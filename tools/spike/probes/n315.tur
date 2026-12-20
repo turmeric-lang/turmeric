@@ -1,0 +1,13 @@
+;; expect: clean
+;; warns: TUR-W0725
+;; a let-bound lambda captures the global's lambda; the global is reassigned; the let-bound lambda runs
+(def ^mut cb : (Option (fn [int] int)) (None))
+(defn main [] : int
+  (let [k 5]
+    (set! cb (Some (fn [x : int] : int (+ x k))))
+    (match cb
+      (Some f) (let [h (fn [y : int] : int (* 2 (f y)))]
+                 (set! cb (None))
+                 (println (h 1)))
+      (None) (println 0)))
+  0)

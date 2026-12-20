@@ -33519,6 +33519,7 @@ static bool osig_field_node_type(const CtorField *f, Type *out) {
 /* The sum `t` is, by its layout: a non-generic defdata (a node, or by value),
  * a Result, an Option of a by-value struct (a pointer box), or a generic
  * defdata's by-value monomorph. */
+static bool g_osig_fn_leaf = false;   /* osig_set_fn_leaf, below */
 static const AdtDef *osig_shead(const Type *t, Type *args, uint8_t *n) {
     *n = 0;
     if (!t) return NULL;
@@ -33531,8 +33532,11 @@ static const AdtDef *osig_shead(const Type *t, Type *args, uint8_t *n) {
         *n != def->n_type_params)
         return NULL;
     if (strcmp(def->name, "Result") == 0) return def;
+    /* (an Option of a lambda is a tagged by-value sum, no niche) */
     if (strcmp(def->name, "Option") == 0)
-        return (*n == 1 && ov_byval_struct(&args[0])) ? def : NULL;
+        return (*n == 1 && (ov_byval_struct(&args[0]) ||
+                            (g_osig_fn_leaf && args[0].kind == TY_FN && !args[0].as.fn.cfnptr)))
+                   ? def : NULL;
     return adt_app_is_byvalue_product(*t) ? def : NULL;
 }
 static bool osig_shead_ok(const AdtDef *def) {
@@ -33567,10 +33571,16 @@ static bool osig_sfield_boxed(const Type *t, const AdtDef *def, const Type *ft) 
 /* 0: a value of `t` owns nothing this pass frees.  1: it owns memory, and
  * osig_sfree builds the free.  -1: it owns, or may own, memory no free is
  * built for. */
+/* Set while the value a `set!` of a global replaces is freed (the pass's
+ * KEPT rules have already said nothing else holds it): a function value is
+ * then a part like a container, freed through the header every lambda's
+ * free goes through.  Off everywhere else -- a local holding a lambda is
+ * the base compiler's to free. */
+void osig_set_fn_leaf(bool on) { g_osig_fn_leaf = on; }
 static int osig_sclass(const Type *t, int depth) {
     if (!t || depth > 6) return -1;
     if (ov_scalar_kind(t->kind)) return 0;
-    if (t->kind == TY_FN) return t->as.fn.cfnptr ? 0 : -1;
+    if (t->kind == TY_FN) return t->as.fn.cfnptr ? 0 : g_osig_fn_leaf ? 1 : -1;
     if (t->kind == TY_TYVAR) return -1;
     if (ov_owns_nothing(*t, 0)) return 0;
     OvKind k = OC_NONE;
@@ -33621,7 +33631,7 @@ static int osig_sclass(const Type *t, int depth) {
                 if (ov_scalar_kind(ft.kind)) fc = 0;
                 /* (a sum stored as its node's word is a part like any other) */
                 else if (node || ov_is_container(&ft) || ov_optc_inner(&ft, &in) ||
-                         ov_byval_struct(&ft))
+                         ov_byval_struct(&ft) || (g_osig_fn_leaf && ft.kind == TY_FN))
                     fc = osig_sclass(&ft, depth + 1);
                 /* (a by-value sum in a sum, a handle, a lambda: how the
                  * constructor holds it is not read here) */
@@ -33656,6 +33666,16 @@ static Form *osig_sfree(Elab *e, const Type *t, const char *nm, bool top, Span s
     OvKind k = OC_NONE;
     bool cl = false;
     Type in;
+    if (t->kind == TY_FN) {
+        /* (tur_closure_drop (:: (:: nm :int) ptr)): through the carrier
+         * word, as osig_build_closure_call; a named function's constant
+         * box is left alone by it */
+        Form *asw[3] = { osig_sym(e, "::", sp), osig_sym(e, nm, sp),
+                         form_keyword(a, sp, intern_cstr(e->st, "int")) };
+        Form *asc[3] = { osig_sym(e, "::", sp), form_list(a, sp, asw, 3), osig_sym(e, "ptr", sp) };
+        Form *cl_i[2] = { osig_sym(e, "tur_closure_drop", sp), form_list(a, sp, asc, 3) };
+        return form_list(a, sp, cl_i, 2);
+    }
     if (ov_is_container(t)) {
         (void)ov_drop_eligible(t, &k, &cl);
         return ov_drop_form(e, ov_sym_target, nm, k, false, ov_elem_desc(t), ov_mm_boxed_vals(t), sp);
@@ -33808,6 +33828,14 @@ bool osig_type_droppable(Elab *e, const Type *t) {
     OvKind k;
     int c = osig_drop_class(e, t, &k);
     return c == 1 || c == 2 || c == 3 || c == 4 || c == 5;
+}
+/* ... when a function value it holds is a part (osig_set_fn_leaf). */
+bool osig_type_droppable_fn(Elab *e, const Type *t) {
+    bool s = g_osig_fn_leaf;
+    g_osig_fn_leaf = true;
+    bool r = osig_type_droppable(e, t);
+    g_osig_fn_leaf = s;
+    return r;
 }
 
 /* The fields of the by-value struct `t` that own memory, as a mask of field

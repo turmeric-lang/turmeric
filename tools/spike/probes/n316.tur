@@ -1,0 +1,14 @@
+;; expect: leak
+;; warns: TUR-W0725
+;; cb's lambda calls hook's lambda through a match binder; hook's lambda reassigns cb while cb's lambda runs
+(def ^mut cb : (Option (fn [int] int)) (None))
+(def ^mut hook : (Option (fn [int] int)) (None))
+(defn call-hook [x : int] : int (match hook (Some h) (h x) (None) 0))
+(defn main [] : int
+  (let [k 5]
+    (set! hook (Some (fn [x : int] : int (do (set! cb (None)) x))))
+    (set! cb (Some (fn [x : int] : int (+ (call-hook x) k))))
+    (match cb
+      (Some f) (println (f 1))
+      (None) (println 0)))
+  0)

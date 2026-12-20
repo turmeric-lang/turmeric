@@ -1,0 +1,14 @@
+;; expect: leak
+;; warns: TUR-W0725
+;; hole 24: a view of a container global captured by a lambda stored in another global, then the first global reassigned (a use-after-free before)
+(def ^mut g : (Vec int) (vec-new))
+(def ^mut wrap : (Option (fn [int] int)) (None))
+(defn main [] : int
+  (set! g (vec-of 1 2 3))
+  (let [v g]
+    (set! wrap (Some (fn [y : int] : int (+ y (vec-len v))))))
+  (set! g (vec-of 9))
+  (match wrap
+    (Some w) (println (w 1))
+    (None) (println 0))
+  0)

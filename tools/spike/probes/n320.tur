@@ -1,0 +1,14 @@
+;; expect: leak
+;; warns: TUR-W0726
+;; one local lambda stored in two globals: pinned, as before
+(def ^mut cb : (Option (fn [int] int)) (None))
+(def ^mut cb2 : (Option (fn [int] int)) (None))
+(defn main [] : int
+  (let [k 5
+        f (fn [x : int] : int (+ x k))]
+    (set! cb (Some f))
+    (set! cb2 (Some f)))
+  (set! cb (None))
+  (match cb2 (Some g) (println (g 1)) (None) (println 0))
+  (set! cb2 (None))
+  0)

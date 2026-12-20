@@ -1,0 +1,15 @@
+;; expect: clean
+;; warns: none
+;; a named function stored in the global, then replaced by a lambda, then by nothing
+(defdata Act (Run (fn [int] int)) (Stop))
+(def ^mut act : Act (Stop))
+(defn dbl [x : int] : int (* 2 x))
+(defn fire [x : int] : int (match act (Run f) (f x) (Stop) -1))
+(defn main [] : int
+  (set! act (Run dbl))
+  (println (fire 3))
+  (let [k 4] (set! act (Run (fn [x : int] : int (+ x k)))))
+  (println (fire 3))
+  (set! act (Stop))
+  (println (fire 3))
+  0)

@@ -1,0 +1,12 @@
+;; expect: clean
+;; warns: none
+;; a global sum of a lambda reassigned: the lambda it held is freed
+(defdata Act (Run (fn [int] int)) (Stop))
+(def ^mut act : Act (Stop))
+(defn main [] : int
+  (let [k 5]
+    (set! act (Run (fn [x : int] : int (+ x k))))
+    (set! act (Run (fn [x : int] : int (- x k))))
+    (match act (Run f) (println (f 1)) (Stop) (println 0))
+    (set! act (Stop)))
+  0)

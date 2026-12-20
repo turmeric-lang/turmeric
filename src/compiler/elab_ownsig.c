@@ -255,8 +255,8 @@ static void warn_kept(const Binding *g, Span sp, int why) {
                         "(said once per global; `tur explain TUR-W0725`)", nm,
                         why == KEPT_GIVEN ? "its value, or a part of it, is handed to code the "
                                             "owned-sig pass has not read (inline C, a function it "
-                                            "could not check, a cast to a plain word), which may "
-                                            "still hold it"
+                                            "could not check, a cast to a plain word, a lambda "
+                                            "that may outlive it), which may still hold it"
                         : why == KEPT_SHARED ? "a copy of the value it held, or a call through it, "
                                              "may still be in use, and nothing counts those"
                         : why == KEPT_NO_FREE ? "no free is built yet for a value of its type"
@@ -733,7 +733,102 @@ static void setdrop_add(const Binding *b) {
     }
     g_setdrop[g_n_setdrop++] = b;
 }
+/* May the value a `set!` of a global replaces be freed when it holds a
+ * function value?  Only when no call through a function value can reach
+ * code that assigns that global (gset_collect; or performs: a handler may),
+ * so no lambda the global held is running when it is replaced.  A copy of the
+ * lambda read out of the global is a view of the global, as for any part of
+ * it: used after the global may have been assigned, it is refused; handed
+ * on, the global is kept (gkeep). */
+/* The globals a lambda may assign while it runs: the body of every lambda
+ * and of each function it calls by name, read for `set!`s of a global
+ * (gset_collect, once the rounds are over; read off the code, checked or
+ * not).  A call through a function value or a dictionary in any of them
+ * may reach any lambda, method or function used as a value, and all of
+ * those are read too.  (A function used as a value is no seed of its own:
+ * its constant box is not freed with the value that held it, so it can run
+ * on after its holder is replaced.) */
+static const Binding **g_gset;
+static uint32_t g_n_gset, g_cap_gset;
+static bool gset_has(const Binding *g) {
+    for (uint32_t i = 0; i < g_n_gset; i++) if (g_gset[i] == g) return true;
+    return false;
+}
+static void gset_add(const Binding *g) {
+    if (!g || gset_has(g)) return;
+    if (g_n_gset == g_cap_gset) {
+        g_cap_gset = g_cap_gset ? g_cap_gset * 2 : 16;
+        g_gset = (const Binding **)realloc(g_gset, g_cap_gset * sizeof *g_gset);
+    }
+    g_gset[g_n_gset++] = g;
+}
+typedef struct { Os *os; const FnDef **q; uint32_t n, cap; bool unk; } GsetQ;
+static void gset_push(GsetQ *w, const FnDef *fd) {
+    if (!fd || !fd->body) return;
+    for (uint32_t i = 0; i < w->n; i++) if (w->q[i] == fd) return;
+    if (w->n == w->cap) {
+        w->cap = w->cap ? w->cap * 2 : 64;
+        w->q = (const FnDef **)realloc(w->q, w->cap * sizeof *w->q);
+    }
+    w->q[w->n++] = fd;
+}
+static FnDef *method_body(Os *os, const Binding *fb);
+static bool dyn_dict(const Expr *c);
+static bool gset_visit(const Expr *x, void *ud) {
+    GsetQ *w = (GsetQ *)ud;
+    if (!x) return false;
+    if (x->kind == EX_SET && x->as.set_.target && x->as.set_.target->is_global) gset_add(x->as.set_.target);
+    if (x->kind == EX_SET_FIELD && x->as.set_field_.receiver &&
+        x->as.set_field_.receiver->kind == EX_VAR && x->as.set_field_.receiver->as.var.binding &&
+        x->as.set_field_.receiver->as.var.binding->is_global)
+        gset_add(x->as.set_field_.receiver->as.var.binding);
+    if (x->kind == EX_CALL) {
+        const Binding *fb = loop_fn(x->as.call_.fn_binding);
+        if (x->as.call_.fn_expr || !fb || !fb->is_global || fb->closure_fn_binding || dyn_dict(x))
+            w->unk = true;
+        if (!x->as.call_.fn_expr && fb && fb->source_fn_def) gset_push(w, fb->source_fn_def);
+        else if (!x->as.call_.fn_expr && fb) gset_push(w, method_body(w->os, fb));
+    }
+    cps_visit_children(x, gset_visit, ud);
+    return false;
+}
+static void gset_collect(Os *os) {
+    GsetQ w = { os, NULL, 0, 0, false };
+    g_n_gset = 0;
+    for (uint32_t i = 0; i < g_n_fns; i++)
+        if (g_fns[i]->is_closure) gset_push(&w, g_fns[i]->fd);
+    bool all = false;
+    for (uint32_t i = 0; i < w.n; i++) {
+        gset_visit(w.q[i]->body, &w);
+        if (w.unk && !all) {
+            all = true;
+            for (uint32_t j = 0; j < g_n_fns; j++) {
+                const OsFn *f = g_fns[j];
+                if (f->is_closure || f->is_method || f->addr_taken) gset_push(&w, f->fd);
+            }
+        }
+    }
+    free(w.q);
+}
+static bool fn_global_free_ok(const Binding *g);
+static bool global_droppable(Os *os, Binding *g) {
+    if (osig_type_droppable(os->e, &g->type)) return true;
+    return fn_global_free_ok(g) && osig_type_droppable_fn(os->e, &g->type);
+}
+static bool fn_global_free_ok(const Binding *g) {
+    /* (a handler may assign it while a lambda waits on a `perform`; another
+     * thread may be running a lambda it held, unless each has its own) */
+    return g && !gset_has(g) && !g_unk_performs && (!g_threads || g->is_thread_local);
+}
+static Expr *mk_drop_x(Os *os, Binding *b, Span sp);
 static Expr *mk_drop(Os *os, Binding *b, Span sp) {
+    bool leaf = g_drop_replaced == 2 && b->is_global && fn_global_free_ok(b);
+    if (leaf) osig_set_fn_leaf(true);
+    Expr *r = mk_drop_x(os, b, sp);
+    if (leaf) osig_set_fn_leaf(false);
+    return r;
+}
+static Expr *mk_drop_x(Os *os, Binding *b, Span sp) {
     Elab *e = os->e;
     if (lambda_struct_in_effect_fn(os, &b->type)) {
         why_unfreed(os, "struct-left-to-base", b, sp);
@@ -3972,9 +4067,10 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
                 if (g_threads && !t->is_thread_local) warn_kept(t, x->span, KEPT_THREADS);
                 else if (os->dry) warn_kept(t, x->span, KEPT_FORM);
                 else if (fn_bind(t)) warn_kept(t, x->span, KEPT_SHARED);
-                else if (!osig_type_droppable(os->e, &t->type) ||
-                         lambda_struct_in_effect_fn(os, &t->type))
-                    warn_kept(t, x->span, KEPT_NO_FREE);
+                else if (!global_droppable(os, t) || lambda_struct_in_effect_fn(os, &t->type))
+                    warn_kept(t, x->span,
+                              holds_closure(&t->type, 0) && osig_type_droppable_fn(os->e, &t->type)
+                                  ? KEPT_SHARED : KEPT_NO_FREE);
                 /* (a struct one field of which is a sum that boxes a plain
                  * struct: the other fields are freed, that box is not) */
                 else if (osig_type_boxes_payload(os->e, &t->type))
@@ -4215,6 +4311,17 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
             Binding *b = cl->captures[i];
             if (!b) continue;
             if (b->osig_role == ROLE_VIEW && !b->osig_param_idx) b = b->osig_root;
+            /* (a view of a global -- or of the captures of the lambda being
+             * walked -- that a lambda which may outlive this expression
+             * keeps: the global may still be read through it after a `set!`
+             * replaces its value, so the global is kept, as for any part of
+             * it handed on) */
+            if (b == &g_groot || b == &g_caproot) {
+                OVal cv = { OM_VIEW, b, true, NULL, 0, false, false, cl->captures[i]->osig_gsrc };
+                g_give_span = x->span;
+                give_x(os, cv, true);
+                continue;
+            }
             if (!b || (b->osig_role != ROLE_OWNER && !b->osig_param_idx)) continue;
             if (b->osig_param_idx && !fn_bind(b) && !tracked(os, &b->type)) continue;
             /* (a function-typed parameter an `async` operand captures: the
@@ -5038,6 +5145,7 @@ void elab_ownsig_program(Elab *e, Expr **items, uint32_t n_items) {
      * each clone is pointed at what its original's body became. */
     Expr **body0 = (Expr **)arena_alloc(e->arena, (g_n_fns ? g_n_fns : 1) * sizeof *body0);
     for (uint32_t i = 0; i < g_n_fns; i++) body0[i] = g_fns[i]->fd->body;
+    gset_collect(&os);
     for (uint32_t i = 0; i < g_n_fns; i++) {
         OsFn *f = g_fns[i];
         Binding *fb = f->fd->binding;

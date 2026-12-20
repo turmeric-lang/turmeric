@@ -1,0 +1,11 @@
+;; expect: clean
+;; warns: none
+;; a global (Option fn) reassigned: the lambda it held is freed (no lambda may reassign it while running)
+(def ^mut cb : (Option (fn [int] int)) (None))
+(defn main [] : int
+  (let [k 5]
+    (set! cb (Some (fn [x : int] : int (+ x k))))
+    (set! cb (Some (fn [x : int] : int (- x k))))
+    (match cb (Some f) (println (f 1)) (None) (println 0))
+    (set! cb (None)))
+  0)

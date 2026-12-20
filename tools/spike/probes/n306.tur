@@ -1,0 +1,10 @@
+;; expect: refused
+;; a lambda copied out of a global, the global reassigned, the copy called
+(def ^mut cb : (Option (fn [int] int)) (None))
+(defn main [] : int
+  (let [k 5]
+    (set! cb (Some (fn [x : int] : int (+ x k))))
+    (match cb
+      (Some f) (do (set! cb (None)) (println (f 1)))
+      (None) (println 0)))
+  0)

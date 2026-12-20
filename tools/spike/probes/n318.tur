@@ -1,0 +1,11 @@
+;; expect: leak
+;; warns: TUR-W0725
+;; a thread-local global whose lambda reassigns it while it runs
+(def ^mut ^thread-local cb : (Option (fn [int] int)) (None))
+(defn main [] : int
+  (let [k 5]
+    (set! cb (Some (fn [x : int] : int (do (set! cb (None)) (+ x k)))))
+    (match cb
+      (Some f) (println (f 1))
+      (None) (println 0)))
+  0)

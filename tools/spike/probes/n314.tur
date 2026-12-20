@@ -1,0 +1,12 @@
+;; expect: refused
+;; the global's lambda handed to a function that reassigns the global, then calls the lambda
+(def ^mut cb : (Option (fn [int] int)) (None))
+(defn clear-then-run [f : (fn [int] int)] : int
+  (do (set! cb (None)) (f 1)))
+(defn main [] : int
+  (let [k 5]
+    (set! cb (Some (fn [x : int] : int (+ x k))))
+    (match cb
+      (Some f) (println (clear-then-run f))
+      (None) (println 0)))
+  0)

@@ -1,0 +1,16 @@
+;; expect: clean
+;; warns: TUR-W0725
+;; the lambda a global holds is captured by a lambda stored in another global: the first global is kept (hole 24; a use-after-free before)
+(def ^mut cb : (Option (fn [int] int)) (None))
+(def ^mut wrap : (Option (fn [int] int)) (None))
+(defn main [] : int
+  (let [k 5]
+    (set! cb (Some (fn [x : int] : int (+ x k))))
+    (match cb
+      (Some f) (set! wrap (Some (fn [y : int] : int (* 2 (f y)))))
+      (None) (println 0))
+    (set! cb (None))
+    (match wrap
+      (Some w) (println (w 1))
+      (None) (println 0)))
+  0)

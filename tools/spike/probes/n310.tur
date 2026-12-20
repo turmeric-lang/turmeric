@@ -1,0 +1,12 @@
+;; expect: leak
+;; warns: TUR-W0725
+;; a lambda that calls a function which reassigns the global it came from: the global is kept
+(def ^mut cb : (Option (fn [int] int)) (None))
+(defn clear-cb [] : int (do (set! cb (None)) 0))
+(defn main [] : int
+  (let [k 5]
+    (set! cb (Some (fn [x : int] : int (+ (clear-cb) x k))))
+    (match cb
+      (Some f) (println (f 1))
+      (None) (println 0)))
+  0)

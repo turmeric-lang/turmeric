@@ -1,0 +1,13 @@
+;; expect: leak
+;; warns: TUR-W0725
+;; cb's lambda calls a function it was handed, which reassigns cb while cb's lambda runs
+(def ^mut cb : (Option (fn [int] int) ) (None))
+(defn clear-cb [x : int] : int (do (set! cb (None)) x))
+(defn apply2 [g : (fn [int] int) x : int] : int (g x))
+(defn main [] : int
+  (let [k 5]
+    (set! cb (Some (fn [x : int] : int (+ (apply2 clear-cb x) k))))
+    (match cb
+      (Some f) (println (f 1))
+      (None) (println 0)))
+  0)
