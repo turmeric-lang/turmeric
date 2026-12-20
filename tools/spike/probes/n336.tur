@@ -1,0 +1,18 @@
+;; expect: leak
+;; warns: TUR-W0725
+;; (still kept at run 39: a struct of a lambda behind a constructor field; docs/reported/owned-sig-global-lambda-shapes-leak.md)
+;; a sum whose constructor boxes a struct of a vector and a lambda
+(defstruct Pocket [items : (Vec int) f : (fn [int] int)])
+(defdata Kit (Has (Vec int) Pocket) (Bare))
+(def ^mut kit : Kit (Bare))
+(defn run-kit [x : int] : int
+  (match kit (Has v p) (+ (vec-len v) (vec-len (. p items)) ((. p f) x)) (Bare) -1))
+(defn main [] : int
+  (let [w : (Vec int) (vec-of 9 9)]
+    (set! kit (Has (vec-of 1) (Pocket (vec-of 2 3) (fn [x : int] : int (+ x (vec-len w)))))))
+  (println (run-kit 1))
+  (set! kit (Has (vec-new) (Pocket (vec-of 1) (fn [x : int] : int x))))
+  (println (run-kit 1))
+  (set! kit (Bare))
+  (println (run-kit 1))
+  0)

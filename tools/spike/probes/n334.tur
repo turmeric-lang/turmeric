@@ -1,0 +1,12 @@
+;; expect: leak
+;; warns: TUR-W0725
+;; a lambda in the global replaces the global while it runs
+(defstruct Handler [f : (fn [int] int) n : int])
+(def ^mut cur : (Option Handler) (None))
+(defn run-cur [x : int] : int (match cur (Some h) ((. h f) x) (None) -1))
+(defn main [] : int
+  (let [v : (Vec int) (vec-of 1 2 3)]
+    (set! cur (Some (Handler (fn [x : int] : int (do (set! cur (None)) (+ x (vec-len v)))) 1))))
+  (println (run-cur 1))
+  (println (run-cur 1))
+  0)

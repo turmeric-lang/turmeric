@@ -1,0 +1,15 @@
+;; expect: leak
+;; warns: TUR-W0725
+;; the Handler taken out by a match is kept by a lambda stored elsewhere
+(defstruct Handler [f : (fn [int] int) n : int])
+(def ^mut cur : (Option Handler) (None))
+(def ^mut keep : (Option (fn [int] int)) (None))
+(defn main [] : int
+  (let [v : (Vec int) (vec-of 1 2 3)]
+    (set! cur (Some (Handler (fn [x : int] : int (+ x (vec-len v))) 1))))
+  (match cur
+    (Some h) (set! keep (Some (fn [x : int] : int ((. h f) x))))
+    (None) (set! keep (None)))
+  (set! cur (None))
+  (println (match keep (Some g) (g 1) (None) -1))
+  0)

@@ -1,0 +1,15 @@
+;; expect: clean
+;; warns: none
+;; a `set!` of an (Option Handler) global, Handler a struct holding a lambda
+(defstruct Handler [f : (fn [int] int) n : int])
+(def ^mut cur : (Option Handler) (None))
+(defn run-cur [x : int] : int (match cur (Some h) ((. h f) x) (None) -1))
+(defn main [] : int
+  (let [v : (Vec int) (vec-of 1 2 3)]
+    (set! cur (Some (Handler (fn [x : int] : int (+ x (vec-len v))) 1))))
+  (println (run-cur 1))
+  (set! cur (Some (Handler (fn [x : int] : int (* x 2)) 2)))
+  (println (run-cur 5))
+  (set! cur (None))
+  (println (run-cur 5))
+  0)

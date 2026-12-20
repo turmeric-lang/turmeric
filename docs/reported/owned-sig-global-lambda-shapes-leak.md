@@ -33,21 +33,40 @@ owned-sig equivalent would be a count kept beside the global, raised around
 a call through a value read out of it, and a `set!` that defers the free
 while the count is non-zero.
 
-## 2. A lambda behind a boxed constructor field
+## 2. A struct holding a lambda, stored inside another type
 
-`owned-global-closure-struct-sums` (`cur : (Option Handler)`, `kit : Kit`,
-and the field store `(set! (.kit held) ...)`, where `Handler` and `Pocket`
-are structs holding a lambda).
+`owned-global-closure-struct-sums` (`kit : Kit`, `slot`/`once : Slot`, and
+the field store `(set! (.kit held) ...)`), `hub` in
+`owned-global-thread-local-sums`; probes `n336`, `n337`, `n338`. Smallest
+repro, no sum at all:
 
-`tracked` does not look through a field the sum boxes, so these globals are
-not tracked at all, and the warning comes from the untracked-global branch
-of `EX_SET` ("no free is built yet"). Tracking them would let the same free
-apply.
+```turmeric
+(defstruct Box1 [f : (fn [int] int) m : int])
+(defstruct Hub [b : Box1 k : int])
+(def ^mut hub : Hub (Hub (Box1 (fn [x : int] : int x) 0) 0))
+(defn main [] : int
+  (set! hub (Hub (Box1 (fn [x : int] : int (+ x 1)) 2) 3))
+  (println ((. (. hub b) f) 1))
+  0)
+```
 
-## 3. `hub` in `owned-global-thread-local-sums` (not yet explained)
+Cause (found at run 39): a struct with a lambda field gets drop glue (its
+lambda field is a boxed handle, `elab_structs.c` "closure-drop-glue S2"),
+and a struct or defdata field of a type with drop glue is stored as an
+erased word with `drop_inner_def` set and no `full_type`
+(`elab_structs.c` around line 1420 and 1683). `holds_closure` reads only
+`full_type`, so `tracked` answers no and the global goes down the
+untracked branch of `EX_SET` (`holds_closure_erased` names it only for the
+warning). The structural free (`osig_sclass`) also refuses any
+`drop_inner_def` field.
 
-`(def ^mut ^thread-local hub : Hub ...)`, `Hub` a struct holding a `Box1`
-that holds a lambda and a sum of vectors. It still warns "no free is built
-yet". Its type looks like one the struct free covers (field kind 4, then
-kind 5 for the lambda), so the cause is not known yet. Separately, its
-thread exit does not free it (`TUR-W0728`).
+Run 39 made the free accept a struct whose only drop glue is its lambda
+fields when it is not behind such a field, which freed
+`cur : (Option Handler)` (an Option's payload keeps its `full_type`; probe
+`n332`). What a fix of the rest needs: `tracked` to see through a
+`drop_inner_def` field for a global (a local of the type is the base
+compiler's, which frees it through the glue), and the free to release the
+erased field -- either by calling the type's own drop glue on it or by
+rebuilding the field's type from `drop_inner_def` and freeing it as
+`osig_sfree` frees an inline struct, plus the box. `hub` also leaks its
+last value at thread exit (`TUR-W0728`).

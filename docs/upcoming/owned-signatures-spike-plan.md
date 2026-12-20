@@ -1,6 +1,6 @@
 # Spike: container ownership from per-function summaries
 
-> **Status:** In progress, last measured 2026-12-20 (run 38). Behind
+> **Status:** In progress, last measured 2026-12-20 (run 39). Behind
 > `--enable=owned-sig` (prototype). Not yet a replacement for
 > `--enable=owned-containers`: see "What the numbers say" and "Known holes
 > and limits". Decided 2026-12-17: Turmeric may reject a program and ask for
@@ -652,7 +652,7 @@ bash tools/spike/owned-score.sh --enable=owned-containers    # the existing work
 bash tools/spike/owned-score.sh --enable=owned-sig           # this work
 SCORE_OUT=/tmp/out bash tools/spike/owned-score.sh --enable=owned-sig   # keep per-fixture output
 SCORE_FILTER='/owned-match-take$' bash tools/spike/owned-score.sh --enable=owned-sig
-bash tools/spike/owned-probes.sh                             # 363 programs, each clean, leaking or refused as its first line says (and warning or not, where a `;; warns:` line says)
+bash tools/spike/owned-probes.sh                             # 370 programs, each clean, leaking or refused as its first line says (and warning or not, where a `;; warns:` line says)
 bash tools/spike/owned-suite.sh --enable=owned-sig           # the whole suite, flag forced on
 bash tools/spike/owned-suite.sh --enable=owned-sig --asan    # the same, every fixture program built with ASan
 TUR_OSIG_TRACE=1 ./build/tur emit-c --enable=owned-sig FILE.tur >/dev/null   # summaries, unfreed reasons
@@ -671,7 +671,7 @@ emitted C that does not compile.
 | none | 1 | 294 | 0 | 7 | 2 |
 | `--enable=owned-containers` | 274 | 30 | 0 | 0 | 0 |
 | `--enable=owned-sig`, first measurement | 105 | 89 | 110 | 0 | 0 |
-| `--enable=owned-sig`, now (run 38; 305 programs) | 185 | 21 | 99 | 0 | 0 |
+| `--enable=owned-sig`, now (run 39; 305 programs) | 185 | 21 | 99 | 0 | 0 |
 
 `elab_ownsig.c` is 5,208 lines (2,083 at the first measurement).
 The default suite (`bash tests/run.sh`, flag off) was run on the tree of the
@@ -733,6 +733,7 @@ Score as rules were added (all on the same 304 programs):
 | a method may own a parameter of its class's type parameter; a directly named method is summarised from its body (P5, hole 23; run 36) | 5,100 | 181 | 25 | 99 | 0 | 0 |
 | a reassigned global frees the lambdas its old value held; a kept lambda's view of a global keeps the global (hole 24) (run 37) | 5,208 | 185 | 21 | 99 | 0 | 0 |
 | a field `set!` frees the lambdas the field held; a lambda stored from inside a lambda hands its capture on (hole 25) (run 38; every verdict the same as run 37's) | 5,224 | 185 | 21 | 99 | 0 | 0 |
+| a struct whose only drop glue is its lambda fields is freed as a part, `(Option Handler)` (run 39; every verdict the same as run 38's) | 5,224 | 185 | 21 | 99 | 0 | 0 |
 
 The count does not only go up: closing a hole turns CLEAN or LEAK programs
 into refusals (rows 4, 5 and 9). The two UNSOUND left before row 9 were not
@@ -787,6 +788,7 @@ enable `owned-containers` themselves are left out, which leaves 4,834 at run 33 
 | 35 (a loop called only by its name is a known callee; ASan; of 4,835) | 4,692 | 125 | 7 | 0 | 11 |
 | 36 (P5: type-parameter owners, directly named methods; ASan; of 4,834; WRONG, ASan and timeout lists the same as run 35's) | 4,702 | 114 | 7 | 0 | 11 |
 | 37 (a reassigned global frees its lambdas, hole 24; ASan; of 4,833) -- **one new refusal, `region-escape-via-store`**, from the first version of hole 24's fix (see hole 25) | 4,700 | 115 | 7 | 0 | 11 |
+| 38 (a field `set!` frees its lambdas; hole 25; ASan; of 4,833; `region-escape-via-store` passes again, every other list the same as run 37's) | 4,701 | 114 | 7 | 0 | 11 |
 
 (SNAPSHOT: the program is right and only its `expected.c` differs. Run 5 has
 one more fixture, added with it. Runs 9 to 11's own summaries say 4,569 or 4,568 (run 12's says 4,572, run 13's 4,569, runs 14 and 15's 4,572, run 16's 4,571, runs 17 and 18's 4,572, run 19's 4,619): the
@@ -1167,7 +1169,7 @@ without the flag. The element-replacement leaks of the first measurement
 
 ## What the numbers say, and what they do not
 
-Numbers as of run 38 (2026-12-20). The tables in "Results" have every run.
+Numbers as of run 39 (2026-12-20). The tables in "Results" have every run.
 
 - **The placement half stays small.** `elab_ownsig.c` is 5,208 lines;
   `elab_owned.c` is 34,154. The rules above are the whole of the pass. They
@@ -1228,8 +1230,8 @@ Numbers as of run 38 (2026-12-20). The tables in "Results" have every run.
   for a different implementation and do not probe this one. 25 holes were
   found and closed (next section). Nearly all of them came from small
   programs written to attack the pass, or from the whole suite run with the
-  flag on, not from the score. `owned-probes.sh` keeps the 363 probe
-  programs (363 of 363 as expected at run 38). There are certainly more holes.
+  flag on, not from the score. `owned-probes.sh` keeps the 370 probe
+  programs (370 of 370 as expected at run 39). There are certainly more holes.
 - **The freeing half is partly addressed.** A free built from a type's
   structure exists for compositions that hold only containers (run 26).
   Everything else still reuses the existing drop glue: lambdas inside, `^heap`
@@ -1667,14 +1669,17 @@ Behaviour:
 
 ## What is next
 
-At run 38, 21 programs leak and 99 are refused (see "What the numbers
+At run 39, 21 programs leak and 99 are refused (see "What the numbers
 say"). The account below follows the leaks down from 44, the count when it
 was written, and its figures are as of each step. Run 37 took the row "a
 struct or sum with no free" down for globals: a reassigned global's
 lambdas are freed when none of them can be running, which made four
 fixtures clean and three leak less (`owned-global-closure-sums` 6104 B to
 2504 B). Run 38 did the same for a `set!` of one field of a global struct
-(`owned-global-closure-sums` 2504 B to 1304 B, probes `n322` to `n331`);
+(`owned-global-closure-sums` 2504 B to 1304 B, probes `n322` to `n331`),
+and run 39 for a global of `(Option S)`, `S` a struct holding a lambda
+(`owned-global-closure-struct-sums` 624 B to 584 B, probes `n332` to
+`n338`);
 what is still kept is in
 [owned-sig-global-lambda-shapes-leak](../reported/owned-sig-global-lambda-shapes-leak.md).
 

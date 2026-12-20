@@ -1,0 +1,17 @@
+;; expect: leak
+;; warns: TUR-W0725
+;; (still kept at run 39: a struct of a lambda behind a constructor field; docs/reported/owned-sig-global-lambda-shapes-leak.md)
+;; a node sum of a struct holding a lambda
+(defstruct Handler [f : (fn [int] int) n : int])
+(defdata Slot (Full Handler) (Empty))
+(def ^mut slot : Slot (Empty))
+(defn run-slot [x : int] : int (match slot (Full h) ((. h f) x) (Empty) -1))
+(defn main [] : int
+  (let [v : (Vec int) (vec-of 1 2 3)]
+    (set! slot (Full (Handler (fn [x : int] : int (+ x (vec-len v))) 1))))
+  (println (run-slot 1))
+  (set! slot (Full (Handler (fn [x : int] : int (* 3 x)) 2)))
+  (println (run-slot 2))
+  (set! slot (Empty))
+  (println (run-slot 2))
+  0)

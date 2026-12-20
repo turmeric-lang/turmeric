@@ -33591,7 +33591,23 @@ static int osig_sclass(const Type *t, int depth) {
         return (ov_drop_eligible(&in, &k, &cl) && k != OC_NONE && !cl) ? 1 : -1;
     const AdtDef *sd = ov_byval_struct(t);
     if (sd) {
-        if (sd->needs_drop_glue || sd->is_copy || sd->is_self_recursive) return -1;
+        if (sd->is_copy || sd->is_self_recursive) return -1;
+        /* (drop glue a struct has only for its function fields -- each a
+         * boxed handle -- is the free this builds, when a function value is
+         * a part; anything else that gives it glue is not read here) */
+        if (sd->needs_drop_glue) {
+            if (!g_osig_fn_leaf || sd->is_heap) return -1;
+            const CtorDef *c0 = sd->ctors[0];
+            bool fnf = false;
+            for (uint32_t fi = 0; fi < c0->n_fields; fi++) {
+                const CtorField *f = &c0->fields[fi];
+                if (f->drop_inner_def || f->kind == TY_RC || f->kind == TY_REF || f->kind == TY_WEAK ||
+                    f->kind == TY_ANY)
+                    return -1;
+                if (f->full_type && f->full_type->kind == TY_FN && !f->full_type->as.fn.cfnptr) fnf = true;
+            }
+            if (!fnf) return -1;
+        }
         bool any = false;
         const CtorDef *c = sd->ctors[0];
         for (uint32_t fi = 0; fi < c->n_fields; fi++) {

@@ -1,0 +1,12 @@
+;; expect: refused
+;; the Handler read out of the global is stored in another global, then the first is replaced
+(defstruct Handler [f : (fn [int] int) n : int])
+(def ^mut cur : (Option Handler) (None))
+(def ^mut keep : (Option Handler) (None))
+(defn main [] : int
+  (let [v : (Vec int) (vec-of 1 2 3)]
+    (set! cur (Some (Handler (fn [x : int] : int (+ x (vec-len v))) 1))))
+  (set! keep cur)
+  (set! cur (None))
+  (println (match keep (Some h) ((. h f) 1) (None) -1))
+  0)
