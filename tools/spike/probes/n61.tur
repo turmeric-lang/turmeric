@@ -1,7 +1,7 @@
-;; expect: leak
-;; warns: TUR-W0725
-;; a global that holds a lambda keeps the one a set! replaces (it may be the
-;; one running, or copied), and the compiler says so
+;; expect: clean
+;; warns: none
+;; a global that holds a lambda frees the one a set! replaces: none of its
+;; lambdas assigns it (kept, with TUR-W0725, until the bare-function slice)
 (defn start [x : int] : int x)
 (def ^mut handler : (fn [int] int) start)
 (defn make-acc [] : (fn [int] int)

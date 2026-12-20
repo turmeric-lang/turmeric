@@ -1,5 +1,5 @@
 ;; expect: clean
-;; warns: TUR-W0725
+;; warns: none
 ;; a thread-local lambda global holding a named function, read but never set on the workers
 (load "stdlib/thread.tur")
 (defn slots-new [] : ptr<void>

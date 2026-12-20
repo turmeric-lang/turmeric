@@ -1,5 +1,5 @@
-;; expect: leak
-;; warns: TUR-W0725
+;; expect: clean
+;; warns: none
 ;; A closure taken out of a container: popped closure stored in a global and called later
 (def ^mut g : (fn [int] int) (fn [x : int] : int x))
 (defn fill [k : int] : nil

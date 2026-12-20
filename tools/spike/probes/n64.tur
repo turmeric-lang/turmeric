@@ -1,7 +1,7 @@
-;; expect: leak
-;; warns: TUR-W0725
-;; a copy of a global lambda is called after the global was assigned: safe,
-;; because the global kept the old one
+;; expect: refused
+;; a copy of a global lambda is called after the global was assigned: the old
+;; value is freed at the set!, so the copy is a stale view and is refused (it
+;; used to read the global itself: let-alias-of-mut-global-fn)
 (defn start [x : int] : int x)
 (def ^mut handler : (fn [int] int) start)
 (defn make-acc [] : (fn [int] int)

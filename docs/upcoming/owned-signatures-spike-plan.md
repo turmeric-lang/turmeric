@@ -1,6 +1,6 @@
 # Spike: container ownership from per-function summaries
 
-> **Status:** In progress, last measured 2026-12-20 (run 40). Behind
+> **Status:** In progress, last measured 2026-12-20 (run 41). Behind
 > `--enable=owned-sig` (prototype). Not yet a replacement for
 > `--enable=owned-containers`: see "What the numbers say" and "Known holes
 > and limits". Decided 2026-12-17: Turmeric may reject a program and ask for
@@ -495,7 +495,24 @@ Rules added after the first measurement:
   same rule (`EX_SET_FIELD`, `lamf`): probes `n322` to `n331`, where a
   lambda in the field that replaces the field, the field's old value read
   out or handed on before the store, and a call through a function value
-  all keep or refuse. What it still keeps:
+  all keep or refuse. Run 41 applied the rule to a global whose type is a
+  bare function value, `(def ^mut h : (fn [int] int) ...)`, which every
+  `set!` used to keep (`fn_bind` in the whole-global branch of `EX_SET`):
+  the old value is freed through `tur_closure_drop` (`mk_drop_x`, under
+  `bare_fn_global_free_ok`), and `gkeep` no longer passes over a
+  function-typed global, so a copy handed on keeps it. Probes `n348` to
+  `n361`: a copy used after the `set!`, stored in a vector, another global,
+  a struct or an Option, captured by a lambda, wrapped by the new value,
+  passed to a call that reassigns the global -- each refused or kept.
+  Writing them found a base-compiler bug with no flag on: a `let` bound to
+  a `^mut` global of function type was a second name for the global
+  (`source_binding`), so `(let [f h] (set! h g) (f 1))` called `g`. Fixed
+  (`tests/fixtures/let-alias-of-mut-global-fn`); two more of the family are
+  open,
+  [mut-global-fn-passed-to-fn-param-read-at-call](../reported/mut-global-fn-passed-to-fn-param-read-at-call.md)
+  and
+  [letrec-binding-mut-global-fn-emits-undeclared-name](../reported/letrec-binding-mut-global-fn-emits-undeclared-name.md).
+  What it still keeps:
   [owned-sig-global-lambda-shapes-leak](../reported/owned-sig-global-lambda-shapes-leak.md).
 - **A field of a field of a fresh struct moves out.** One field of a fresh
   struct already moved out with the rest freed, `(.tag (mk))`. A field of
@@ -672,7 +689,7 @@ bash tools/spike/owned-score.sh --enable=owned-containers    # the existing work
 bash tools/spike/owned-score.sh --enable=owned-sig           # this work
 SCORE_OUT=/tmp/out bash tools/spike/owned-score.sh --enable=owned-sig   # keep per-fixture output
 SCORE_FILTER='/owned-match-take$' bash tools/spike/owned-score.sh --enable=owned-sig
-bash tools/spike/owned-probes.sh                             # 379 programs, each clean, leaking or refused as its first line says (and warning or not, where a `;; warns:` line says)
+bash tools/spike/owned-probes.sh                             # 393 programs, each clean, leaking or refused as its first line says (and warning or not, where a `;; warns:` line says)
 bash tools/spike/owned-suite.sh --enable=owned-sig           # the whole suite, flag forced on
 bash tools/spike/owned-suite.sh --enable=owned-sig --asan    # the same, every fixture program built with ASan
 TUR_OSIG_TRACE=1 ./build/tur emit-c --enable=owned-sig FILE.tur >/dev/null   # summaries, unfreed reasons
@@ -691,11 +708,11 @@ emitted C that does not compile.
 | none | 1 | 294 | 0 | 7 | 2 |
 | `--enable=owned-containers` | 274 | 30 | 0 | 0 | 0 |
 | `--enable=owned-sig`, first measurement | 105 | 89 | 110 | 0 | 0 |
-| `--enable=owned-sig`, now (run 40; 305 programs) | 187 | 19 | 99 | 0 | 0 |
+| `--enable=owned-sig`, now (run 41; 305 programs) | 190 | 16 | 99 | 0 | 0 |
 
-`elab_ownsig.c` is 5,330 lines (2,083 at the first measurement).
+`elab_ownsig.c` is 5,361 lines (2,083 at the first measurement).
 The default suite (`bash tests/run.sh`, flag off) was run on the tree of the
-last row below and passed, 5140 of 5140.
+last row below and passed, 5141 of 5141.
 
 Score as rules were added (all on the same 304 programs):
 
@@ -755,6 +772,7 @@ Score as rules were added (all on the same 304 programs):
 | a field `set!` frees the lambdas the field held; a lambda stored from inside a lambda hands its capture on (hole 25) (run 38; every verdict the same as run 37's) | 5,224 | 185 | 21 | 99 | 0 | 0 |
 | a struct whose only drop glue is its lambda fields is freed as a part, `(Option Handler)` (run 39; every verdict the same as run 38's) | 5,224 | 185 | 21 | 99 | 0 | 0 |
 | a `^thread-local` global's last value is freed at thread exit by the free a `set!` builds; a generic sum's lambda is freed (run 40) | 5,330 | 187 | 19 | 99 | 0 | 0 |
+| a global typed as a bare function frees the value a `set!` replaces (run 41; the three that moved are its three fixtures, every other verdict and leak the same as run 40's) | 5,361 | 190 | 16 | 99 | 0 | 0 |
 
 The count does not only go up: closing a hole turns CLEAN or LEAK programs
 into refusals (rows 4, 5 and 9). The two UNSOUND left before row 9 were not
@@ -1191,7 +1209,7 @@ without the flag. The element-replacement leaks of the first measurement
 
 ## What the numbers say, and what they do not
 
-Numbers as of run 40 (2026-12-20). The tables in "Results" have every run.
+Numbers as of run 41 (2026-12-20). The tables in "Results" have every run.
 
 - **The placement half stays small.** `elab_ownsig.c` is 5,208 lines;
   `elab_owned.c` is 34,154. The rules above are the whole of the pass. They
@@ -1206,7 +1224,7 @@ Numbers as of run 40 (2026-12-20). The tables in "Results" have every run.
   where `owned-containers` refuses none. Refusing is allowed (the 2026-12-17
   decision), but most of the gap is those refusals. The largest reason is
   ownership in function types (item 4 of "What is next").
-- **Of the 19 leaks** (run 40), all but one give a warning (runs 34 and 35 had
+- **Of the 16 leaks** (run 41), all but one give a warning (runs 34 and 35 had
   every one warning; run 33 had three that said nothing). The one that
   says nothing, `owned-hkt-generic-calls-generic` (refused until run 36),
   is the base compiler's own: with the flag off it leaks the same 1904 B,
@@ -1252,8 +1270,8 @@ Numbers as of run 40 (2026-12-20). The tables in "Results" have every run.
   for a different implementation and do not probe this one. 25 holes were
   found and closed (next section). Nearly all of them came from small
   programs written to attack the pass, or from the whole suite run with the
-  flag on, not from the score. `owned-probes.sh` keeps the 379 probe
-  programs (379 of 379 as expected at run 40). There are certainly more holes.
+  flag on, not from the score. `owned-probes.sh` keeps the 393 probe
+  programs (393 of 393 as expected at run 41). There are certainly more holes.
 - **The freeing half is partly addressed.** A free built from a type's
   structure exists for compositions that hold only containers (run 26).
   Everything else still reuses the existing drop glue: lambdas inside, `^heap`
@@ -1691,7 +1709,7 @@ Behaviour:
 
 ## What is next
 
-At run 40, 19 programs leak and 99 are refused (see "What the numbers
+At run 41, 16 programs leak and 99 are refused (see "What the numbers
 say"). The account below follows the leaks down from 44, the count when it
 was written, and its figures are as of each step. Run 37 took the row "a
 struct or sum with no free" down for globals: a reassigned global's

@@ -5,7 +5,7 @@ compiler frees no global's replaced value at all). Filed 2026-12-20, run 37
 of [owned-signatures-spike-plan](../upcoming/owned-signatures-spike-plan.md).
 
 Run 37 made a `set!` of a global free the lambdas the old value held: a sum
-of a lambda, an `(Option (fn ...))` or `(Result (fn ...) E)`, a struct that
+of a lambda (and run 41 a bare function value), an `(Option (fn ...))` or `(Result (fn ...) E)`, a struct that
 holds one, by value. Run 38 did the same for a `set!` of one field of a global
 struct (probes `n322` to `n331`). Both do so only when no lambda can be
 running from the global when it is replaced (the rule is in the plan). These shapes still
@@ -42,8 +42,8 @@ so only those can gain from a count:
 | where | global | what else it needs |
 | --- | --- | --- |
 | `owned-global-closure-sums` | `act` (sum of a lambda) | nothing: the only global kept there |
-| `owned-global-closure-dropped` | `handler` (bare function) | shape 3 below |
-| `owned-global-thread-local-dropped` | `handler` (bare function) | shape 3 below |
+| `owned-global-closure-dropped` | `handler` (bare function) | nothing since run 41 (a bare-function global is freed when no lambda assigns it) |
+| `owned-global-thread-local-dropped` | `handler` (bare function) | nothing since run 41 |
 | `owned-global-closure-struct-sums` | `once` | shape 2; the fixture also leaks `slot`, `kit`, `held` |
 | probes `n310`, `n316`, `n317`, `n318`, `n334` | `cb`, `cur` | nothing |
 | probes `n327`, `n328` | `panel` (field store) | nothing |
@@ -95,31 +95,3 @@ rebuilding the field's type from `drop_inner_def` and freeing it as
 global (`hub`, `slot` in `owned-global-thread-local-cstruct-sums`) also
 leaks its last value at thread exit (`TUR-W0728`): run 40's thread-exit
 free is the same free, so it skips what that free skips.
-
-## 3. A global whose type is a bare function is always kept
-
-`owned-closure-field-handed-out-taken` (`keepf`, 80 B),
-`owned-place-drop-captured-mut-cell-released` (`g`, 80 B),
-`owned-lambda-capture-env-owned` (`handler`, 80 B); with shape 1 as well,
-`handler` in `owned-global-closure-dropped` (264 B) and
-`owned-global-thread-local-dropped` (792 B).
-
-```turmeric
-(def ^mut keepf : (fn [int] int) (fn [x : int] : int x))
-(defn main [] : int
-  (set! keepf (fn [x : int] : int (+ x 1)))
-  (println (keepf 1))
-  0)
-```
-
-Cause: the whole-global branch of `EX_SET` in `src/compiler/elab_ownsig.c`
-warns `KEPT_SHARED` for any global with `fn_bind(t)` and builds no free
-(`else if (fn_bind(t)) warn_kept(...)`, from commit `2840a2c6`). Run 37's
-rule for a sum or struct of lambdas (`fn_global_free_ok`: no lambda assigns
-it, nothing performs, no other thread holds it) was never applied to the
-bare type, and `mk_drop_x` leaves a bare lambda to the base compiler. The
-three fixtures above are `gset=0`, so the run-37 rule would admit them
-without a count. A fix: under `fn_global_free_ok`, free the old value with
-`osig_build_closure_drop`, as run 40's thread-exit free already does for a
-bare-function `^thread-local` (it handles a function used as a value, whose
-constant box is not freed).

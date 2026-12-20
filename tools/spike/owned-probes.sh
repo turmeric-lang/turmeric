@@ -19,7 +19,8 @@ flags=("${@:---enable=owned-sig}")
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 ok=0; bad=0
-for f in "$here"/probes/*.tur; do
+# PROBES=<glob> checks only the matching probes (e.g. PROBES='n3[45]?')
+for f in "$here"/probes/${PROBES:-*}.tur; do
     name=$(basename "$f" .tur)
     want=$(sed -n '1s/^;; expect: //p' "$f")
     got=clean
