@@ -455,6 +455,13 @@ static bool tracked(Os *os, const Type *t) {
     /* (a generic type that mentions a type parameter may own anything --
      * unless the function is checked with its type variables plain) */
     if (t->kind == TY_TYVAR) return !(os->cur && os->cur->tv_plain);
+    /* (an opaque newtype applied to anything is its int64_t handle, its type
+     * parameters phantom: it holds no value of them, ground or not) */
+    if (t->kind == TY_APP) {
+        const Type *h = t;
+        while (h && h->kind == TY_APP) h = h->as.app.fn;
+        if (h && h->kind == TY_ADT && h->as.adt_.def && h->as.adt_.def->is_opaque) return false;
+    }
     if (t->kind == TY_APP && !elab_type_is_ground(t)) return true;
     /* (the bare type of a generic sum -- what its own constructors are typed
      * as inside the library -- may hold anything) */
@@ -1068,6 +1075,37 @@ static bool cur_param(const Os *os, const Binding *b) {
     for (uint32_t i = 0; i < fd->n_params; i++) if (fd->params[i] == b) return true;
     return false;
 }
+/* An instance method owns a parameter whose type is a type variable
+ * (consume_param) and a path would have to free it: nothing can (the type
+ * is unknown; mk_drop places no free for it), so that path leaks it when the
+ * method is called with a value that owns something.  It is the reading
+ * that cannot free twice: the parameter is the method's, not the caller's,
+ * and an inline C callee may have kept it (`schema/always` stores `pure`'s
+ * argument in the schema it makes). */
+static const Binding **g_tv_warned;
+static uint32_t g_n_tv_warned, g_cap_tv_warned;
+static void tv_owner_unfreed(Os *os, Binding *b, Span sp) {
+    if (!(os->cur && os->cur->is_method && b && b->osig_role == ROLE_OWNER &&
+          b->type.kind == TY_TYVAR && !b->osig_captured && cur_param(os, b)))
+        return;
+    why_unfreed(os, "type-parameter-owned", b, sp);
+    /* TUR-W0729: said once per parameter, in the program's own instances */
+    if (!g_final || os->dry || !user_fn(os) || diag_file_is_stdlib(sp.file_id) ||
+        diag_file_is_stdlib(b->span.file_id))
+        return;
+    for (uint32_t i = 0; i < g_n_tv_warned; i++) if (g_tv_warned[i] == b) return;
+    if (g_n_tv_warned == g_cap_tv_warned) {
+        g_cap_tv_warned = g_cap_tv_warned ? g_cap_tv_warned * 2 : 16;
+        g_tv_warned = (const Binding **)realloc(g_tv_warned, g_cap_tv_warned * sizeof *g_tv_warned);
+    }
+    g_tv_warned[g_n_tv_warned++] = b;
+    diag_emit_with_code(DIAG_WARNING, sp, TUR_W0729_METHOD_TYPE_PARAM_DROPPED,
+                        "'%s' is not freed here: this method hands it on elsewhere, so a "
+                        "caller gives it up, but its type is a class type parameter, which "
+                        "has no free, so a value that owns something leaks on this path "
+                        "(said once per parameter; `tur explain TUR-W0729`)",
+                        b->name ? b->name->name : "?");
+}
 static void consume_param(Os *os, Binding *p, Span sp, const Type *ty) {
     if (p->is_borrow || borrowy(&p->type) || (os->cur && os->cur->is_closure)) {
         refuse(os, sp, "a borrowed parameter is kept", p, ty);
@@ -1078,13 +1116,19 @@ static void consume_param(Os *os, Binding *p, Span sp, const Type *ty) {
          * parameter: taken as if the instance had written `^own` there
          * (own_decl), which is what the refusal asked for.  The method's
          * every instance then owns that parameter and every call hands it
-         * over (class_own); the next round walks them so.  Not the
-         * library's instances (their classes are every program's), not a
-         * value of a type parameter (refuse makes the method unchecked),
-         * and not once the rounds are over. */
+         * over (class_own); the next round walks them so.  Not once the
+         * rounds are over.  A parameter whose whole type is a type
+         * variable (`pure`'s `x`) is taken so in any instance, the
+         * library's included: the method keeps the value whole, whatever it
+         * is, and a path that would have to free it leaks it instead
+         * (tv_owner_unfreed: no free exists for a value of unknown type).
+         * Not the library's other parameters (their classes are every
+         * program's: `eq?` would take what it compares), and not a part of
+         * a value of a type parameter (refuse makes the method unchecked). */
         uint32_t bit = 1u << (p->osig_param_idx - 1);
-        if (!user_fn(os) || g_final || !os->dry || (ty && ty->kind == TY_TYVAR) ||
-            p->osig_param_idx > 32) {
+        bool whole_tv = p->type.kind == TY_TYVAR;
+        if (g_final || !os->dry || p->osig_param_idx > 32 ||
+            (!whole_tv && (!user_fn(os) || (ty && ty->kind == TY_TYVAR)))) {
             refuse(os, sp, "a borrowed parameter is kept", p, ty);
             return;
         }
@@ -1980,6 +2024,20 @@ static uint32_t class_own(const TypeClass *tc, uint32_t midx) {
         if (g_fns[i]->is_method && g_fns[i]->tc == tc && g_fns[i]->midx == midx) m |= g_fns[i]->own_decl;
     return m;
 }
+/* The FnDef of the instance method `fb` names, when it has a body the walk
+ * reads (its binding need not point at it). */
+static FnDef *method_body(Os *os, const Binding *fb) {
+    if (!fb) return NULL;
+    for (const TypeClassInstance *in = os->e->typeclass_env.instances; in; in = in->next)
+        for (uint32_t i = 0; i < in->n_method_impls; i++) {
+            FnDef *m = in->method_impls[i];
+            if (!m || m->binding != fb) continue;
+            if (!m->body || m->body->kind == EX_INLINE_C || fb->body_is_inline_c) return NULL;
+            OsFn *f = fn_find(m);
+            return f && f->is_method ? m : NULL;
+        }
+    return NULL;
+}
 static bool g_dj_reads;   /* dict_join: some instance may read a tracked global */
 static bool dict_join(Os *os, const Expr *c, uint8_t *ret, uint32_t *ret_params, bool *ret_g) {
     const Binding *fb = loop_fn(c->as.call_.fn_binding);   /* a representative instance's method */
@@ -2110,8 +2168,11 @@ static bool callee_summary(Os *os, const Expr *c, uint32_t *consumed, uint8_t *r
     if (leaf_is_take(nm) || leaf_is_fresh(nm)) { *ret = R_OWNED; return true; }
     if (leaf_is_read(nm)) { *ret = R_VIEW; *ret_params = 1u; return true; }
     if (leaf_is_pass(nm)) { *ret = R_PARAM; *ret_params = 1u; return true; }
-    if (fn_has_body(fb)) {
-        OsFn *f = fn_register(fb->source_fn_def, false);
+    /* (an instance method a call names directly -- `pure` chosen by the
+     * type it must give -- has a binding that does not point at its FnDef) */
+    FnDef *bfd = fn_has_body(fb) ? fb->source_fn_def : method_body(os, fb);
+    if (bfd) {
+        OsFn *f = fn_register(bfd, false);
         if (!f) return true;
         /* (a generic function checked with plain type variables, called
          * with one bound to a type that may own something -- or one this
@@ -2132,13 +2193,16 @@ static bool callee_summary(Os *os, const Expr *c, uint32_t *consumed, uint8_t *r
             return true;
         }
         uint32_t off = call_off(c);
-        *consumed = (*consumed | f->consumed) >> off;
+        /* (a method records no `consumed`: what it owns is its class's --
+         * a call resolved to one instance hands it over too) */
+        uint32_t own = f->is_method ? class_own(f->tc, f->midx) : 0;
+        *consumed = (*consumed | f->consumed | own) >> off;
         g_cs_given |= (f->pinned >> off) & ~*consumed;
         /* A function value handed to a parameter that is not typed as one
          * (`^fat next : int`): the callee's summary says nothing about a
          * word, so the callee may keep it. */
         for (uint32_t i = 0; i < c->as.call_.n_args && i < 32; i++) {
-            const FnDef *bf = fb->source_fn_def;
+            const FnDef *bf = bfd;
             const Binding *bp = (bf && i + off < bf->n_params) ? bf->params[i + off] : NULL;
             const Expr *ba = c->as.call_.args[i];
             if (!ba || !fnish(ba) || (*consumed & (1u << i))) continue;
@@ -3180,7 +3244,10 @@ static void scope_end(Os *os, uint32_t from, Expr **bodyp, Span sp) {
     caps_settle(os, NULL, from);
     if (!os->dead)
         for (uint32_t i = from; i < os->n_live; i++)
-            if (os->live[i]->osig_moved == MV_NO) os->frees = true;
+            if (os->live[i]->osig_moved == MV_NO) {
+                os->frees = true;
+                tv_owner_unfreed(os, os->live[i], sp);
+            }
     /* A lambda this scope still owns, that no path handed on: its scope
      * frees it.  The base compiler writes that free (it knows what a
      * lambda's captured data needs released, and where the early exits
@@ -3380,6 +3447,7 @@ static void join_arms(Os *os, OArm *arms, uint32_t k, uint32_t n, Span sp) {
                     refuse(os, sp, "one path moves a local another path's value still views", b, NULL);
                 continue;
             }
+            if (!(m & ST_WHOLE)) tv_owner_unfreed(os, b, sp);
             if (os->dry) continue;
             /* this arm still holds what another gave away: it frees that */
             st_set(b, m);
@@ -3803,6 +3871,8 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
     }
     case EX_RETURN: {
         if (x->as.return_.value) (void)walk(os, &x->as.return_.value, SX_RET);
+        for (uint32_t i = 0; !os->dead && i < os->n_live; i++)
+            if (os->live[i]->osig_moved == MV_NO) tv_owner_unfreed(os, os->live[i], x->span);
         if (!os->dry && !os->dead) {
             /* this path frees what it still owns */
             Elab *e = os->e;
@@ -4962,6 +5032,12 @@ void elab_ownsig_program(Elab *e, Expr **items, uint32_t n_items) {
     }
     uint32_t n_opaque = 0;
     g_final = true;
+    /* A dictionary-passing clone shares its original's body and is emitted
+     * from it under another name.  The rewrite below can put a new node at
+     * the top of the body (a `let` for a temporary, the drops at its end), so
+     * each clone is pointed at what its original's body became. */
+    Expr **body0 = (Expr **)arena_alloc(e->arena, (g_n_fns ? g_n_fns : 1) * sizeof *body0);
+    for (uint32_t i = 0; i < g_n_fns; i++) body0[i] = g_fns[i]->fd->body;
     for (uint32_t i = 0; i < g_n_fns; i++) {
         OsFn *f = g_fns[i];
         Binding *fb = f->fd->binding;
@@ -4996,6 +5072,13 @@ void elab_ownsig_program(Elab *e, Expr **items, uint32_t n_items) {
     }
     analyze_top(&os, sl.v, sl.n, true);
     gdefer_settle(&os);
+    for (uint32_t k = 0; k < e->global.n; k++) {
+        Binding *cb = e->global.bindings[k];
+        FnDef *cf = cb ? cb->source_fn_def : NULL;
+        if (!cf || cf->n_dict_clone == 0) continue;
+        for (uint32_t i = 0; i < g_n_fns; i++)
+            if (cf->body == body0[i] && g_fns[i]->fd != cf) { cf->body = g_fns[i]->fd->body; break; }
+    }
     if (g_trace)
         for (uint32_t i = 0; i < g_n_fns; i++) {
             OsFn *f = g_fns[i];

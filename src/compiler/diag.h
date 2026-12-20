@@ -617,6 +617,11 @@ typedef enum DiagCode {
      * the thread exit does not free (a function value, a sum, a box) loses
      * it with each thread.  Once per global. */
     TUR_W0728_THREAD_LOCAL_EXIT_KEPT,
+    /* owned-signatures-spike-plan (--enable=owned-sig): an instance method
+     * that hands a parameter of a class type parameter on somewhere owns it
+     * on every path, and a path that drops it cannot free a value of unknown
+     * type.  Once per parameter. */
+    TUR_W0729_METHOD_TYPE_PARAM_DROPPED,
 } DiagCode;
 
 typedef enum DiagLevel {

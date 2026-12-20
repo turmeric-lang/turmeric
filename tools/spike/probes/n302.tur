@@ -1,0 +1,20 @@
+;; expect: clean
+;; P5 a user method chosen by the type it must give, owning a vector it keeps on one path and frees on the other: the caller hands it over
+(def ^mut keep : (Vec (Vec int)) (vec-new))
+(defclass Wr [f]
+  (wr [x : (Vec int) c : bool] : (f int)))
+(definstance Wr [Option]
+  (wr [x c] (if c (do (vec-push! keep x) (some 1)) (none))))
+(defn main [] : int
+  (let [v : (Vec int) (vec-of 1 2)
+        o (:: (wr v false) (Option int))]
+    (match o
+      (Some n) (println n)
+      (None) (println 0)))
+  (let [u : (Vec int) (vec-of 3)
+        p (:: (wr u true) (Option int))]
+    (match p
+      (Some n) (println n)
+      (None) (println 0)))
+  (println (vec-len keep))
+  0)

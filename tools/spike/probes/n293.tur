@@ -1,0 +1,10 @@
+;; expect: refused
+;; P5 Option's pure owns its argument: reading the vector after it is wrapped is a use after a move
+(defn main [] : int
+  (let [v : (Vec int) (vec-of 1 2)
+        o (:: (pure v) (Option (Vec int)))]
+    (println (vec-len v))
+    (match o
+      (Some w) (println (vec-len w))
+      (None) (println 0)))
+  0)

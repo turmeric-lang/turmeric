@@ -1,0 +1,11 @@
+;; expect: clean
+;; P5 a defopaque applied to an owning type is a plain word: passing it around frees nothing
+(defopaque H [a] :int)
+(defn mk-h [A] [x : int] : (H A) ```c return (int64_t)x; ```)
+(defn un-h [A] [h : (H A)] : int ```c return (int64_t)h; ```)
+(defn pass [h : (H (Vec int))] : (H (Vec int)) h)
+(defn main [] : int
+  (let [h : (H (Vec int)) (mk-h 7)
+        g (pass h)]
+    (println (+ (un-h h) (un-h g))))
+  0)

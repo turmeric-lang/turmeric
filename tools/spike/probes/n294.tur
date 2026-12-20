@@ -1,0 +1,9 @@
+;; expect: clean
+;; P5 Option's pure owns its argument: the option frees the vector it wraps
+(defn main [] : int
+  (let [v : (Vec int) (vec-of 1 2)
+        o (:: (pure v) (Option (Vec int)))]
+    (match o
+      (Some w) (println (vec-len w))
+      (None) (println 0)))
+  0)

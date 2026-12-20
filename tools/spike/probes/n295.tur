@@ -1,0 +1,13 @@
+;; expect: refused
+;; P5 handing one vector to pure twice is two owners
+(defn main [] : int
+  (let [v : (Vec int) (vec-of 1 2)
+        o (:: (pure v) (Option (Vec int)))
+        p (:: (pure v) (Option (Vec int)))]
+    (match o
+      (Some w) (println (vec-len w))
+      (None) (println 0))
+    (match p
+      (Some w) (println (vec-len w))
+      (None) (println 0)))
+  0)

@@ -484,6 +484,7 @@ const char *diag_code_to_string(DiagCode code) {
         case TUR_W0726_LAMBDA_SHARED_KEPT:         return "TUR-W0726";
         case TUR_W0727_LIVE_ACROSS_MULTISHOT:      return "TUR-W0727";
         case TUR_W0728_THREAD_LOCAL_EXIT_KEPT:     return "TUR-W0728";
+        case TUR_W0729_METHOD_TYPE_PARAM_DROPPED:  return "TUR-W0729";
         case TUR_E0400_CONTRACT_VIOLATED:          return "TUR-E0400";
         case TUR_E0401_POSTCOND_VIOLATED:          return "TUR-E0401";
         /* No `default:` -- a member added to the enum without a case is a
@@ -711,6 +712,7 @@ DiagCode diag_code_from_string(const char *s) {
     if (strcmp(s, "TUR-W0726") == 0) return TUR_W0726_LAMBDA_SHARED_KEPT;
     if (strcmp(s, "TUR-W0727") == 0) return TUR_W0727_LIVE_ACROSS_MULTISHOT;
     if (strcmp(s, "TUR-W0728") == 0) return TUR_W0728_THREAD_LOCAL_EXIT_KEPT;
+    if (strcmp(s, "TUR-W0729") == 0) return TUR_W0729_METHOD_TYPE_PARAM_DROPPED;
     if (strcmp(s, "TUR-E0400") == 0) return TUR_E0400_CONTRACT_VIOLATED;
     if (strcmp(s, "TUR-E0401") == 0) return TUR_E0401_POSTCOND_VIOLATED;
     return DIAG_CODE_NONE;
@@ -3937,6 +3939,25 @@ static const DiagExplanation diag_explanations_[] = {
       "as a leak.  It costs memory, never safety.  The way out is to hold\n"
       "the value in a container (a one-element `(Vec T)`), or to `set!` the\n"
       "global to a value that owns nothing before the thread returns.  See\n"
+      "docs/upcoming/owned-signatures-spike-plan.md.\n",
+    },
+    { TUR_W0729_METHOD_TYPE_PARAM_DROPPED,
+      "TUR-W0729: an instance method drops a type-parameter value it owns\n"
+      "\n"
+      "Under --enable=owned-sig an instance method that hands a parameter on\n"
+      "-- stores it, returns it inside a constructor -- on some path owns it:\n"
+      "every call of the method gives the argument up.  When the parameter's\n"
+      "type is the class's type parameter, a path that does not hand it on\n"
+      "has nothing to free it with (the type is not known there), so a value\n"
+      "that owns something leaks on that path:\n"
+      "\n"
+      "    (defclass Keep [f] (keep [x : a] : (f a)))\n"
+      "    (definstance Keep [Option]\n"
+      "      (keep [x] (if (coin) (Some x) (None))))  ; TUR-W0729 on the None arm\n"
+      "\n"
+      "Borrowing the parameter instead would be unsafe: what the method hands\n"
+      "it to may keep it.  It costs memory, never safety.  The way out is to\n"
+      "hand the value on on every path.  See\n"
       "docs/upcoming/owned-signatures-spike-plan.md.\n",
     },
     { TUR_W0727_LIVE_ACROSS_MULTISHOT,

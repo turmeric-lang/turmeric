@@ -1,0 +1,12 @@
+;; expect: clean
+;; P5 a user instance method that hands its type-parameter argument on in every arm
+(defclass Keep [f]
+  (keep [x : a c : bool] : (f a)))
+(definstance Keep [Option]
+  (keep [x c] (if c (some x) (some x))))
+(defn main [] : int
+  (let [o (:: (keep (vec-of 1 2) false) (Option (Vec int)))]
+    (match o
+      (Some w) (println (vec-len w))
+      (None) (println 0)))
+  0)
