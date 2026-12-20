@@ -673,7 +673,7 @@ emitted C that does not compile.
 | `--enable=owned-sig`, first measurement | 105 | 89 | 110 | 0 | 0 |
 | `--enable=owned-sig`, now (run 39; 305 programs) | 185 | 21 | 99 | 0 | 0 |
 
-`elab_ownsig.c` is 5,208 lines (2,083 at the first measurement).
+`elab_ownsig.c` is 5,224 lines (2,083 at the first measurement).
 The default suite (`bash tests/run.sh`, flag off) was run on the tree of the
 last row below and passed, 5140 of 5140.
 
