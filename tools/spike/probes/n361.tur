@@ -1,0 +1,9 @@
+;; expect: refused
+;; bare-function global: the global passed as an argument to a call that reassigns it
+(def ^mut h : (fn [int] int) (fn [x : int] : int x))
+(defn mk [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+(defn swap-in [f : (fn [int] int)] : int (do (set! h (mk 1)) (f 10)))
+(defn main [] : int
+  (set! h (mk 16))
+  (println (swap-in h))
+  0)

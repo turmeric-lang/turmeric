@@ -1,0 +1,28 @@
+;; A `let` bound to a `^mut` global of function type holds the
+;; value the global had at the binding, like any other copy.  It used to be
+;; recorded as a second name for the global (source_binding), so a call
+;; through it read the global at the call and saw a later `set!`.
+(def ^mut h : (fn [int] int) (fn [x : int] : int x))
+(defn add [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+(defn twice [x : int] : int (* 2 x))
+(def ^mut n : int 1)
+
+(defn main [] : int
+  (let [m n]
+    (set! n 2)
+    (println m))                        ; 1
+  (set! h (add 1))
+  (let [f h]
+    (set! h (add 2))
+    (println (f 10)))                   ; 11
+  (let [f h
+        g f]
+    (set! h twice)
+    (println (g 10)))                   ; 12
+  (set! h (add 5))
+  (let [old h]
+    (set! h (fn [x : int] : int (* 3 (old x)))))
+  (println (h 10))                      ; 45
+  (let [f twice]
+    (println (f 10)))                   ; 20
+  0)

@@ -6155,14 +6155,18 @@ Expr *elab_let(Elab *e, const Form *call) {
                  * closure-dispatch protocol on this let binding, and chaining
                  * to __fn_N makes (f x) emit a direct call whose result is the
                  * int64 carrier rather than a function pointer. */
-                if (root->is_global && !root->is_lifted_lambda) b->source_binding = root;
+                /* (not a `^mut` global: that is a variable, and the alias
+                 * is a copy of the value it held at the `let`, not a second
+                 * name that would read the global at each call --
+                 * let-alias-of-mut-global-fn-reads-the-global) */
+                if (root->is_global && !root->is_lifted_lambda && !root->is_mut) b->source_binding = root;
                 /* any-fn-widen-through-local-binding-leaks: the widen-only
                  * alias, which DOES chain to a lifted lambda (see the field's
                  * note in expr.h).  Immutable bindings only. */
                 if (!b->is_mut) {
                     Binding *wroot = init_b->widen_fn_alias ? init_b->widen_fn_alias
                                                             : init_b;
-                    if (wroot->is_global && !wroot->closure_fn_binding &&
+                    if (wroot->is_global && !wroot->closure_fn_binding && !wroot->is_mut &&
                         !wroot->is_param && !wroot->is_poly_fn && !wroot->is_fat)
                         b->widen_fn_alias = wroot;
                 }
@@ -7923,7 +7927,7 @@ Expr *elab_letrec(Elab *e, const Form *call) {
                 pre_b[k]->poly_type  = ib->poly_type;
             } else if (ib->type.kind == TY_FN) {
                 Binding *root = ib->source_binding ? ib->source_binding : ib;
-                if (root->is_global) pre_b[k]->source_binding = root;
+                if (root->is_global && !root->is_mut) pre_b[k]->source_binding = root;
             }
         }
         binds[n_binds].binding = pre_b[k];

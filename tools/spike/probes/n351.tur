@@ -1,0 +1,10 @@
+;; expect: clean
+;; warns: none
+;; bare-function global: a global assigned its own value
+(def ^mut h : (fn [int] int) (fn [x : int] : int x))
+(defn mk [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+(defn main [] : int
+  (set! h (mk 3))
+  (set! h h)
+  (println (h 10))
+  0)

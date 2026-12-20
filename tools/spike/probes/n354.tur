@@ -1,0 +1,13 @@
+;; expect: clean
+;; warns: TUR-W0725
+;; bare-function global: a lambda capturing a copy of the global's value outlives the set!
+(def ^mut h : (fn [int] int) (fn [x : int] : int x))
+(defn mk [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+(def ^mut w : (fn [int] int) (fn [x : int] : int x))
+(defn main [] : int
+  (set! h (mk 7))
+  (let [f h]
+    (set! w (fn [x : int] : int (* 2 (f x)))))
+  (set! h (mk 1))
+  (println (w 10))
+  0)

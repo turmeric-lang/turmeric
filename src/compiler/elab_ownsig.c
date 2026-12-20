@@ -844,9 +844,15 @@ static void gset_collect(Os *os) {
     free(w.q);
 }
 static bool fn_global_free_ok(const Binding *g);
+static bool bare_fn_global_free_ok(const Binding *g);
 static bool global_droppable(Os *os, Binding *g) {
     if (osig_type_droppable(os->e, &g->type)) return true;
     return fn_global_free_ok(g) && osig_type_droppable_fn(os->e, &g->type);
+}
+/* A global typed as a bare function value whose old value a `set!` may free. */
+static bool bare_fn_global_free_ok(const Binding *g) {
+    return g && g->is_global && g->type.kind == TY_FN && !g->type.as.fn.cfnptr && !g->is_poly_fn &&
+           fn_global_free_ok(g);
 }
 static bool fn_global_free_ok(const Binding *g) {
     /* (a handler may assign it while a lambda waits on a `perform`; another
@@ -880,6 +886,19 @@ static Expr *mk_drop_x(Os *os, Binding *b, Span sp) {
     if (fn_bind(b) && b->osig_fn_fate == 3) {
         /* a lambda a `match` took out of a node (match_arms): the base
          * compiler frees nothing a node holds, so this pass frees it */
+        Binding *tn = mk_local(e, "d", b->type, sp);
+        scope_add(e->scope, tn);
+        Expr *cd = osig_build_closure_drop(e, tn, sp);
+        if (!cd) { os->n_leak_nodrop++; return NULL; }
+        osig_retarget(cd, tn, b);
+        os->n_drops++;
+        return cd;
+    }
+    if (g_drop_replaced == 2 && bare_fn_global_free_ok(b)) {
+        /* the value a reassigned global held, a bare function value: the
+         * base compiler frees nothing a global holds, and no lambda may be
+         * running from it (fn_global_free_ok).  Through its header, which
+         * leaves a named function's constant box alone. */
         Binding *tn = mk_local(e, "d", b->type, sp);
         scope_add(e->scope, tn);
         Expr *cd = osig_build_closure_drop(e, tn, sp);
@@ -1298,7 +1317,7 @@ static void gkeep(Os *os, Binding *g) {
         if (g_trace) fprintf(stderr, "osig: every global is kept (a view of any of them is handed on)\n");
         return;
     }
-    if (g->osig_gkept || !g->is_global || g->source_fn_def || g->type.kind == TY_FN ||
+    if (g->osig_gkept || !g->is_global || g->source_fn_def ||
         !tracked(os, &g->type))
         return;
     g->osig_gkept = true;
@@ -4099,8 +4118,11 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
             if (g_final && !(st & ST_WHOLE) && (!os->dry || os->in_generic)) {
                 if (g_threads && !t->is_thread_local) warn_kept(t, x->span, KEPT_THREADS);
                 else if (os->dry) warn_kept(t, x->span, KEPT_FORM);
-                else if (fn_bind(t)) warn_kept(t, x->span, KEPT_SHARED);
-                else if (!global_droppable(os, t) || lambda_struct_in_effect_fn(os, &t->type))
+                /* (a bare function value: freed under the rule of a sum of
+                 * one -- no lambda may be running from it -- else kept) */
+                else if (fn_bind(t) && !bare_fn_global_free_ok(t)) warn_kept(t, x->span, KEPT_SHARED);
+                else if ((!global_droppable(os, t) && !bare_fn_global_free_ok(t)) ||
+                         lambda_struct_in_effect_fn(os, &t->type))
                     warn_kept(t, x->span,
                               holds_closure(&t->type, 0) && osig_type_droppable_fn(os->e, &t->type)
                                   ? KEPT_SHARED : KEPT_NO_FREE);

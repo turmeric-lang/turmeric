@@ -1,0 +1,14 @@
+;; expect: clean
+;; warns: none
+;; bare-function global: a set! in a loop, each lambda capturing a vector
+(def ^mut h : (fn [int] int) (fn [x : int] : int x))
+(defn mk [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+(def ^mut hv : (fn [int] int) (fn [x : int] : int x))
+(defn main [] : int
+  (let [^mut i 0]
+    (while (< i 5)
+      (let [v (vec-of i i i)]
+        (set! hv (fn [x : int] : int (+ x (vec-len v)))))
+      (set! i (+ i 1))))
+  (println (hv 1))
+  0)

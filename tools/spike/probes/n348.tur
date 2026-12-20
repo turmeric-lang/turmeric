@@ -1,0 +1,10 @@
+;; expect: refused
+;; bare-function global: a copy read out of the global, called after a set! replaced it
+(def ^mut h : (fn [int] int) (fn [x : int] : int x))
+(defn mk [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+(defn main [] : int
+  (set! h (mk 1))
+  (let [f h]
+    (set! h (mk 2))
+    (println (f 10)))
+  0)

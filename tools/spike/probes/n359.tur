@@ -1,0 +1,11 @@
+;; expect: refused
+;; bare-function global: the global stored in an Option global, then reassigned
+(def ^mut h : (fn [int] int) (fn [x : int] : int x))
+(defn mk [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+(def ^mut o : (Option (fn [int] int)) (None))
+(defn main [] : int
+  (set! h (mk 14))
+  (set! o (Some h))
+  (set! h (mk 1))
+  (println (match o (Some f) (f 10) (None) -1))
+  0)

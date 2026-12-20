@@ -1,0 +1,11 @@
+;; expect: leak
+;; warns: TUR-W0725
+;; bare-function global: a lambda stored in the global and still called through its local
+(def ^mut h : (fn [int] int) (fn [x : int] : int x))
+(defn mk [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+(defn main [] : int
+  (let [c (mk 4)]
+    (set! h c)
+    (set! h (mk 1))
+    (println (c 10)))
+  0)

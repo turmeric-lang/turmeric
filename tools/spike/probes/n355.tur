@@ -1,0 +1,13 @@
+;; expect: leak
+;; warns: TUR-W0725
+;; bare-function global: the new value wraps the old one
+(def ^mut h : (fn [int] int) (fn [x : int] : int x))
+(defn mk [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+(defn main [] : int
+  (set! h (mk 8))
+  (let [old h]
+    (set! h (fn [x : int] : int (* 3 (old x)))))
+  (println (h 10))
+  (set! h (mk 1))
+  (println (h 10))
+  0)
