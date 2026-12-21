@@ -1272,6 +1272,20 @@ Numbers as of run 41 (2026-12-20). The tables in "Results" have every run.
   programs written to attack the pass, or from the whole suite run with the
   flag on, not from the score. `owned-probes.sh` keeps the 393 probe
   programs (393 of 393 as expected at run 41). There are certainly more holes.
+- **Generated programs (2026-12-21).** `tools/spike/owned-fuzz.py` writes
+  small ownership programs (vectors, a struct and an Option holding one, a
+  vector of vectors, lambdas, `^mut` globals of each, field stores, pushes,
+  helpers that borrow, return fresh or keep, `if`, loops, `match`, and
+  three idioms around views of globals), predicts their output with its
+  own interpreter, and checks each under ASan, UBSan and LSan. Seed 10,
+  300 programs, on run 41's tree: 124 clean, 31 leak with a warning, 144
+  refused, 1 leaks with no warning what the flag-off build leaks too; no
+  wrong answer, sanitizer error or silent leak of the pass's own, and the
+  flag-off build printed what the model printed for all 300. It can fail:
+  with `refuse()` disabled 33 of 100 programs are UNSOUND, with `gkeep()`
+  disabled 21 of 200 (the script's docstring has both). Its vocabulary is
+  small -- no effects, threads, generics, recursion, inline C or
+  lambdas with side effects -- so this is evidence for those shapes only.
 - **The freeing half is partly addressed.** A free built from a type's
   structure exists for compositions that hold only containers (run 26).
   Everything else still reuses the existing drop glue: lambdas inside, `^heap`

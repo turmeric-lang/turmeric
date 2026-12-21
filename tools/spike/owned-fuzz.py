@@ -30,12 +30,38 @@ Verdicts (per program)
   UNSOUND      AddressSanitizer / UBSan error                         -- FAIL
   BUILD        any other build failure (the C did not compile, ...)   -- FAIL
   TIMEOUT      the program ran past the limit                         -- FAIL
+  BASE-REJECTS the base compiler rejects it with the flag off too (a
+               linearity error on a self-assignment, ...)              -- fine
 
 The flag-off arm (`--base`) is built and run too and its stdout compared to
 the model: BASE-WRONG there is a base-compiler bug, or a model bug -- read
 the program before believing either.  A SILENT-LEAK whose flag-off arm leaks
 the same bytes is the base compiler's leak, not the pass's; it is shown as
 SILENT-LEAK(base) and does not fail the run.
+
+Steering
+--------
+A refusal discards the whole program, so the generator mostly writes what
+the pass accepts: a name handed to an owner is not used again, a name bound
+outside a loop is not moved inside it, a view of a global (`(let [v gv])`)
+is not stored as an owner and goes stale at the next `set!` of a global.
+Each rule is broken one time in ten.  It also writes three short idioms
+whose parts are random: a view of a global captured by a lambda stored in
+`gf`, then the global reassigned (the case `gkeep` guards); a view read
+after its global was reassigned; and one handed to `reset-gv-len`, which
+reassigns `gv` (the last two must be refused).  About half the programs
+are accepted (seed 4: 35 clean, 18 leak with a warning, 47 refused).
+
+Proving it can fail
+-------------------
+Two one-line sabotages of src/compiler/elab_ownsig.c, both caught
+(2026-12-21):
+  A. `refuse()` returns at entry: nothing is refused.  Seed 5, 100
+     programs: 33 UNSOUND (heap-use-after-free, double-free).
+  B. `gkeep()` returns at entry: a view of a global handed to something
+     that keeps it no longer keeps the global, so its next `set!` frees what
+     a stored lambda still reads.  Seed 5, 200 programs: 21 UNSOUND.  B went
+     uncaught in 260 programs before the capture idiom was added.
 
 Usage
 -----
@@ -98,6 +124,7 @@ PRELUDE = """\
 (defn optlen [o : (Option (Vec int))] : int (match o (Some v) (vec-len v) (None) -1))
 (defn take-or-new [o : (Option (Vec int))] : (Vec int)
   (match o (Some v) v (None) (:: (vec-new) (Vec int))))
+(defn reset-gv-len [v : (Vec int)] : int (do (set! gv (mk 1)) (vec-len v)))
 (defn vvlen [vv : (Vec (Vec int))] : int
   (let [^mut i   0
         ^mut acc 0]
@@ -146,6 +173,14 @@ class Gen:
         # the pass's refusals -- and holes in them -- stay exercised.
         self.moved = set()
         self.loop_outer = set()
+        # (inside a lambda's body: no call through `gf`, which the lambda may
+        # become -- a program that calls itself without end)
+        self.in_lam = False
+        # Names bound to a view of a global (a `let` of `gv`, `(. gb items)`,
+        # ...): not stored where an owner is wanted, and stale once a global
+        # may have been assigned.
+        self.views = set()
+        self.stale = set()
 
     def fresh(self, p):
         self.n += 1
@@ -155,7 +190,8 @@ class Gen:
     def pick_var(self, env, ty, mut=None, own=False):
         brk = lambda: self.rng.random() < 0.1
         c = [n for (n, t, m) in env if t == ty and (mut is None or m == mut) and
-             (n not in self.moved or brk()) and (not own or n not in self.loop_outer or brk())]
+             (n not in self.moved or brk()) and (not own or n not in self.loop_outer or brk()) and
+             (not own or n not in self.views or brk()) and (n not in self.stale or brk())]
         if not c:
             return None
         n = self.rng.choice(c)
@@ -169,7 +205,7 @@ class Gen:
             opts = [("lit", 3)]
             if d > 0:
                 opts += [("len", 4), ("sum", 3), ("first", 2), ("fieldn", 1), ("call", 3),
-                         ("add", 2), ("optlen", 2), ("vvlen", 1)]
+                         ("add", 2), ("optlen", 2), ("vvlen", 1), ("resetlen", 1)]
             if self.pick_var(env, "int"):
                 opts.append(("var", 3))
             k = self.wchoice(opts)
@@ -189,6 +225,10 @@ class Gen:
                 return ("add", self.expr("int", env, d - 1), self.expr("int", env, d - 1))
             if k == "optlen":
                 return ("optlen", self.expr("O", env, d - 1))
+            if k == "resetlen":
+                a = self.expr("V", env, d - 1, "noview")
+                self.stale |= self.views
+                return ("resetlen", a)
             return ("vvlen", self.expr("VV", env, d - 1))
         opts = []
         if ty == "V":
@@ -209,19 +249,33 @@ class Gen:
                 opts.append(("lenf", 2))
         elif ty == "VV":
             opts = [("vvnew", 3), ("glob", 1)]
-        if own:
+        noview = own == "noview"
+        if noview:
+            own = False
+            opts = [(k, w * 0.1 if k == "glob" else w) for k, w in opts]
+        elif own and own != "let":
             # (a global's value stored where an owner is wanted is refused:
-            # rarely)
-            opts = [(k, w * 0.15 if k == "glob" else w) for k, w in opts]
-        c = [n for (n, t, m) in env if t == ty and n not in self.moved]
+            # rarely.  A `let` of one is a view of the global, which the pass
+            # allows -- and which a lambda capturing it, stored where it
+            # outlives a `set!` of the global, makes the case gkeep guards)
+            opts = [(k, w * 0.05 if k == "glob" else w) for k, w in opts]
+        elif own == "let":
+            # (a view of a plain vector global is allowed; one of a global
+            # Option, struct or field of one is refused: rarely)
+            f = 3 if ty == "V" else 0.05
+            opts = [(k, w * f if k == "glob" else (w * 0.3 if k == "items" else w)) for k, w in opts]
+        c = [n for (n, t, m) in env if t == ty and n not in self.moved and n not in self.stale and
+             not (noview and n in self.views)]
         if c:
             opts.append(("var", 6))
         k = self.wchoice(opts)
         if k == "var":
-            v = self.pick_var(env, ty, own=own)
+            v = self.pick_var(env, ty, own=own) if not noview else self.rng.choice(c)
             if v:
                 return ("var", v)
             k = opts[0][0]
+        if k == "glob" and ty == "F" and self.in_lam:
+            k = "adder"
         if k == "glob":
             return ("glob", self.rng.choice([g for g, t in GLOBALS.items() if t == ty]))
         if k == "vecof":
@@ -248,7 +302,10 @@ class Gen:
             # body: x plus an int reading what is in scope (immutable names only:
             # a lambda's copy of a `^mut` cell is a different question)
             inner = [(n, t, m) for (n, t, m) in env if not m]
-            return ("lam", self.expr("int", inner, max(d - 1, 1)))
+            was, self.in_lam = self.in_lam, True
+            body = self.expr("int", inner, max(d - 1, 1))
+            self.in_lam = was
+            return ("lam", body)
         if k == "vvnew":
             return ("vvnew",)
         raise AssertionError(k)
@@ -273,19 +330,72 @@ class Gen:
             return ("items", ("var", b) if b and self.rng.random() < 0.5 else ("glob", "gb"))
         return ("glob", self.rng.choice(["gv", "gk"]))
 
+    def idiom(self, env):
+        """A few statements real code writes together, parts still random.
+        Names they bind are scoped to the idiom (a nested block)."""
+        src = [("glob", "gv"), ("glob", "gk"), ("items", ("glob", "gb")),
+               ("take", ("glob", "go"))][self.rng.choice([0, 0, 0, 1, 1, 1, 2, 3])]
+        root = {"gv": "gv", "gk": "gk", "gb": "gb", "go": "go"}[
+            src[1] if src[0] == "glob" else src[1][1]]
+        v = self.fresh("v")
+        newv = self.expr("V", env, 1, True)
+        # (stale and pass are shapes the pass must refuse, and one refusal
+        # loses the whole program: rarer)
+        k = self.wchoice([("capture", 4), ("stale", 1), ("pass", 1)])
+        body = []
+        if k == "capture":
+            # a view of a global captured by a lambda stored where it outlives
+            # the global's next value
+            body.append(("setg", "gf", ("lam", ("len", ("var", v)))))
+            if self.rng.random() < 0.7:
+                body.append(self.reassign(root, newv))
+            body.append(("print", ("call", ("glob", "gf"), ("lit", 1))))
+        elif k == "stale":
+            # a view of a global read after the global was reassigned
+            body.append(self.reassign(root, newv))
+            body.append(("print", ("len", ("var", v))))
+        else:
+            # a view of a global handed to a call that reassigns it
+            body.append(("print", ("resetlen", ("var", v))))
+            body.append(("print", ("len", ("glob", "gv"))))
+        return [("if", ("lit", 1), 0, [("let", v, "V", False, src)] + body, [])]
+
+    def is_view(self, e):
+        k = e[0]
+        if k == "glob":
+            return True
+        if k == "var":
+            return e[1] in self.views
+        if k in ("items", "take"):
+            return self.is_view(e[1])
+        return False
+
+    @staticmethod
+    def reassign(root, newv):
+        if root == "gb":
+            return ("setfield", newv)
+        if root == "go":
+            return ("setg", "go", ("some", newv))
+        return ("setg", root, newv)
+
     def block(self, env, d, n):
         out = []
         env = list(env)
         for _ in range(n):
             k = self.wchoice([("let", 5), ("print", 5), ("push", 3), ("setg", 3), ("setfield", 1),
-                              ("keep", 1), ("setl", 1), ("vvpush", 1)] +
+                              ("keep", 1), ("setl", 1), ("vvpush", 1), ("idiom", 0.7)] +
                              ([("if", 1), ("loop", 1), ("match", 1)] if d > 0 else []))
             if k == "let":
                 ty = self.wchoice([("V", 5), ("B", 2), ("O", 2), ("F", 2), ("int", 1), ("VV", 1)])
                 name = self.fresh({"V": "v", "B": "b", "O": "o", "F": "f", "int": "n", "VV": "w"}[ty])
                 mut = self.rng.random() < 0.2
-                out.append(("let", name, ty, mut, self.expr(ty, env, 2, True)))
+                init = self.expr(ty, env, 2, "let")
+                out.append(("let", name, ty, mut, init))
                 env.append((name, ty, mut))
+                if self.is_view(init):
+                    self.views.add(name)
+            elif k == "idiom":
+                out += self.idiom(env)
             elif k == "print":
                 out.append(("print", self.expr("int", env, 2)))
             elif k == "push":
@@ -293,16 +403,22 @@ class Gen:
             elif k == "setg":
                 g = self.rng.choice(list(GLOBALS))
                 out.append(("setg", g, self.expr(GLOBALS[g], env, 2, True)))
+                self.stale |= self.views
             elif k == "setfield":
                 out.append(("setfield", self.expr("V", env, 1, True)))
+                self.stale |= self.views
             elif k == "keep":
                 out.append(("keep", self.expr("V", env, 1, True)))
+                self.stale |= self.views
             elif k == "setl":
                 c = [(n, t) for (n, t, m) in env if m]
                 if c:
                     n_, t = self.rng.choice(c)
-                    out.append(("setl", n_, self.expr(t, env, 1, True)))
+                    e = self.expr(t, env, 1, True)
+                    out.append(("setl", n_, e))
                     self.moved.discard(n_)
+                    self.stale.discard(n_)
+                    (self.views.add if self.is_view(e) else self.views.discard)(n_)
             elif k == "vvpush":
                 w = self.pick_var(env, "VV")
                 out.append(("vvpush", ("var", w) if w else ("glob", "gvv"), self.expr("V", env, 1, True)))
@@ -318,7 +434,10 @@ class Gen:
                 out.append(("loop", self.rng.randint(1, 3), body, self.fresh("i")))
             elif k == "match":
                 name = self.fresh("m")
-                out.append(("match", self.expr("O", env, 1), name,
+                scr = self.expr("O", env, 1)
+                if self.is_view(scr):
+                    self.views.add(name)
+                out.append(("match", scr, name,
                             self.block(env + [(name, "V", False)], d - 1, self.rng.randint(1, 3)),
                             self.block(env, d - 1, self.rng.randint(0, 2))))
         return out
@@ -351,6 +470,8 @@ def r_expr(x):
         return f"(optlen {r_expr(x[1])})"
     if k == "vvlen":
         return f"(vvlen {r_expr(x[1])})"
+    if k == "resetlen":
+        return f"(reset-gv-len {r_expr(x[1])})"
     if k == "vecof":
         return "(vec-of " + " ".join(map(str, x[1])) + ")"
     if k == "mk":
@@ -468,6 +589,10 @@ def ev(x, env, m):
         return len(o[1]) if o[0] == "Some" else -1
     if k == "vvlen":
         return sum(len(e) for e in ev(x[1], env, m))
+    if k == "resetlen":
+        v = ev(x[1], env, m)
+        m.g["gv"] = [0]
+        return len(v)
     if k == "vecof":
         return list(x[1])
     if k == "mk":
@@ -611,7 +736,10 @@ def run_arm(tur, build, src, d, flags, tag):
 
 
 def check(tur, build, seed, idx, n_cases, base, save_dir):
-    src_text, want = gen_program(seed, idx, n_cases)
+    try:
+        src_text, want = gen_program(seed, idx, n_cases)
+    except Exception as ex:  # a generator or model bug: say so, do not stop the run
+        return idx, "GEN-ERROR", f"{type(ex).__name__}: {str(ex)[:120]}", True
     with tempfile.TemporaryDirectory(prefix="ofz") as d:
         src = os.path.join(d, f"ofz_{seed}_{idx}.tur")
         with open(src, "w") as f:
@@ -628,12 +756,14 @@ def check(tur, build, seed, idx, n_cases, base, save_dir):
             else:
                 verdict, detail = "SILENT-LEAK", f"{on['leak']} B"
         off = None
-        if base or verdict in ("SILENT-LEAK", "WRONG", "UNSOUND"):
+        if base or verdict in ("SILENT-LEAK", "WRONG", "UNSOUND", "BUILD"):
             off = run_arm(tur, build, src, d, [], "off")
             if off["status"] == "RAN" and off["stdout"] != want:
                 detail += f" [BASE-WRONG: {diff_line(want, off['stdout'])}]"
             elif off["status"] != "RAN":
                 detail += f" [base: {off['status']} {off.get('detail', '')}]"
+            if verdict == "BUILD" and off["status"] == "BUILD":
+                verdict = "BASE-REJECTS"
             if verdict == "SILENT-LEAK" and off["status"] == "RAN" and off.get("leak", 0) >= on["leak"]:
                 verdict = "SILENT-LEAK(base)"
                 detail += f" (flag off leaks {off['leak']} B)"
@@ -680,7 +810,7 @@ def main():
         sys.stdout.write(s + "\n;; expected output:\n" + "".join(";; " + l + "\n" for l in w.splitlines()))
         return 0
     build = os.path.dirname(os.path.abspath(a.tur))
-    counts, fails = {}, 0
+    counts, fails, why = {}, 0, {}
     with concurrent.futures.ThreadPoolExecutor(a.jobs) as ex:
         futs = [ex.submit(check, a.tur, build, a.seed, i, a.cases, a.base, a.save_dir)
                 for i in range(a.start, a.start + a.n)]
@@ -688,9 +818,14 @@ def main():
             idx, v, detail, fail = fu.result()
             key = v + (" +base-wrong" if "BASE-WRONG" in detail else "")
             counts[key] = counts.get(key, 0) + 1
+            if v == "REFUSED":
+                r = re.sub(r"\('[^']*'\)|'[^']*'", "", detail.split("owner not placed: ")[-1]).strip()
+                why[r] = why.get(r, 0) + 1
             if fail or "BASE-WRONG" in detail:
                 print(f"{'FAIL' if fail else 'NOTE'} seed={a.seed} idx={idx} {v} {detail}", flush=True)
             fails += fail
+    for r, c in sorted(why.items(), key=lambda kv: -kv[1])[:8]:
+        print(f"  refused {c:4d}  {r}")
     print("summary: " + ", ".join(f"{k} {v}" for k, v in sorted(counts.items())) +
           f" (seed {a.seed}, programs {a.start}..{a.start + a.n - 1})")
     return 1 if fails else 0
