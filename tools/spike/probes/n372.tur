@@ -1,0 +1,12 @@
+;; expect: refused
+;; the callee calls the parameter twice with the same vector: the first call
+;; hands it over, so the second reads a moved value
+(defstruct Box [v : (Vec int)])
+(defn wrap [^own x : (Vec int)] : Box (Box x))
+(defn twice [f : (fn [(Vec int)] Box) ^own v : (Vec int)] : int
+  (let [a (f v)
+        b (f v)]
+    (+ (vec-len (.v a)) (vec-len (.v b)))))
+(defn main [] : int
+  (println (twice wrap (vec-of 1 2 3)))
+  0)

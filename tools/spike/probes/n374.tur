@@ -1,0 +1,12 @@
+;; expect: clean
+;; warns: none
+;; the callee calls the parameter with its own (unannotated) parameter: the
+;; linked call takes it over, so apply-b comes to own v, and main hands it a
+;; fresh vector
+(defstruct Box [v : (Vec int)])
+(defn wrap [^own x : (Vec int)] : Box (Box x))
+(defn apply-b [f : (fn [(Vec int)] Box) v : (Vec int)] : Box (f v))
+(defn main [] : int
+  (let [b (apply-b wrap (vec-of 1 2 3))]
+    (println (vec-len (.v b)))
+    0))

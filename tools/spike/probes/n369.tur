@@ -1,0 +1,12 @@
+;; expect: clean
+;; warns: none
+;; one hop (OPLink): a named function that takes its argument over, handed
+;; straight to a parameter its callee only calls; the call hands the vector
+;; over, and wrap's Box owns it (the investigation's probe c3)
+(defstruct Box [v : (Vec int)])
+(defn wrap [^own x : (Vec int)] : Box (Box x))
+(defn apply1 [f : (fn [(Vec int)] Box) ^own v : (Vec int)] : Box (f v))
+(defn main [] : int
+  (let [b (apply1 wrap (vec-of 1 2 3))]
+    (println (vec-len (.v b)))
+    0))

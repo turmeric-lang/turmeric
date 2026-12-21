@@ -114,6 +114,10 @@ typedef struct OsFn {
     uint32_t pinned;      /* the parameters it may keep without owning them: handed to code
                            * the pass has not read.  The caller's value is never freed,
                            * and the caller goes on using it. */
+    bool     unlinked;    /* used as a value somewhere other than straight as the
+                           * argument of a parameter its callee only calls (OPLink) */
+    bool     link_bad;    /* ... or there, beside a function value that does
+                           * something else with an argument */
 } OsFn;
 
 /* A let-bound lambda `l` captured `b`: while the lambda stays where it was
@@ -903,9 +907,10 @@ static Expr *mk_drop_x(Os *os, Binding *b, Span sp) {
         scope_add(e->scope, tn);
         Expr *cd = osig_build_closure_drop(e, tn, sp);
         if (!cd) { os->n_leak_nodrop++; return NULL; }
-        osig_retarget(cd, tn, b);
         os->n_drops++;
-        return cd;
+        /* (read into a local first: such a global is a pointer in C, not
+         * the carrier word the drop's cast starts from) */
+        return mk_let1(e, tn, mk_var(e, b, sp), cd, sp);
     }
     if (fn_bind(b)) {
         /* a lambda nothing took: the base compiler frees one it can see
@@ -2038,6 +2043,7 @@ static void view_check(Os *os, const Binding *b, Span sp, const Type *ty) {
         refuse(os, sp, "a view of a part is used after its container was changed", r, ty);
 }
 
+static bool g_link_walk;   /* the variable walked next is a linked argument (OPLink) */
 static bool g_head_walk;   /* the variable being walked is a call's head, or a let gives it a second name */
 static Binding *g_let_target;   /* the name the lambda being walked is bound to */
 static OVal walk_var(Os *os, Expr **slot, SCtx ctx) {
@@ -2049,6 +2055,8 @@ static OVal walk_var(Os *os, Expr **slot, SCtx ctx) {
         /* a named function used as a value */
         OsFn *f = fn_register(b->source_fn_def, false);
         if (f && !f->addr_taken) { f->addr_taken = true; g_changed = true; }
+        if (f && !g_link_walk && !f->unlinked) { f->unlinked = true; g_changed = true; }
+        g_link_walk = false;
         /* (its instantiations are no longer all seen) */
         if (f && f->tv_plain && !f->opaque) { f->opaque = true; g_changed = true; }
         /* (it captures nothing: there is nothing to free, and any number
@@ -2124,6 +2132,189 @@ static bool leaf_predicate(const Expr *c) {
     if (!fb->body_is_inline_c && fb->source_fn_def->body->kind != EX_INLINE_C) return false;
     if (fb->type.kind != TY_FN || fb->type.as.fn.result_kind != TY_BOOL || c->type.kind != TY_BOOL) return false;
     return fb->type.as.fn.effect_row && effect_row_is_empty(fb->type.as.fn.effect_row);
+}
+
+/* One hop (item 4 of the spike plan, first slice).  A named function handed
+ * straight to a parameter its callee does nothing with but call: a call
+ * through that parameter is not a call of an unknown function -- what it
+ * can reach is exactly the functions the callee's callers hand it.  When
+ * they agree on what they do with an argument (all take it over, all may
+ * keep it, all only read it), the call hands it over that way, and a
+ * function used as a value that consumes or may keep a parameter is not
+ * refused for it.  Anything else that reaches the parameter (a lambda, a
+ * local, a parameter passed on) reads its arguments: the function-value
+ * convention.  Any doubt about a link (the callee is itself used as a
+ * value, a call through the parameter cannot use the summary) refuses as
+ * before. */
+typedef struct { const FnDef *F; uint32_t p; bool lender, bad; uint32_t n, cap; OsFn **r; } OPLink;
+static OPLink *g_pl;
+static uint32_t g_n_pl, g_cap_pl;
+static bool erased_fn_param(const Expr *c, uint32_t i);
+
+static bool g_cs_null;   /* callee_summary: the callee's value can be a null */
+static uint32_t g_cs_given;   /* ... and these arguments it may keep (they are given up) */
+static const Binding *g_pco_b;
+static bool g_pco_bad;
+static bool pco_visit(const Expr *x, void *ud) {
+    if (!x || g_pco_bad) return false;
+    if (x->kind == EX_VAR && x->as.var.binding == g_pco_b) { g_pco_bad = true; return false; }
+    if (x->kind == EX_SET && x->as.set_.target == g_pco_b) { g_pco_bad = true; return false; }
+    if (x->kind == EX_CLOSURE && x->as.closure_.closure) {
+        const struct Closure *cl = x->as.closure_.closure;
+        for (uint32_t i = 0; i < cl->n_captures; i++)
+            if (cl->captures[i] == g_pco_b) { g_pco_bad = true; return false; }
+    }
+    if (x->kind == EX_CALL && !x->as.call_.ctor) {
+        const Expr *h = x->as.call_.fn_expr;
+        if ((!h && x->as.call_.fn_binding == g_pco_b) ||
+            (h && h->kind == EX_VAR && h->as.var.binding == g_pco_b)) {
+            for (uint32_t i = 0; i < x->as.call_.n_args; i++) pco_visit(x->as.call_.args[i], ud);
+            return false;
+        }
+    }
+    cps_visit_children(x, pco_visit, ud);
+    return false;
+}
+/* Is parameter `p` of `F` a function its body only ever calls? */
+static bool param_call_only(const FnDef *F, uint32_t p) {
+    if (!F || !F->body || F->is_variadic || p >= F->n_params || !F->params[p] || !fn_bind(F->params[p]))
+        return false;
+    g_pco_b = F->params[p];
+    g_pco_bad = false;
+    pco_visit(F->body, NULL);
+    return !g_pco_bad;
+}
+static OPLink *plink(const FnDef *F, uint32_t p, bool make) {
+    for (uint32_t i = 0; i < g_n_pl; i++) if (g_pl[i].F == F && g_pl[i].p == p) return &g_pl[i];
+    if (!make) return NULL;
+    if (g_n_pl == g_cap_pl) {
+        g_cap_pl = g_cap_pl ? g_cap_pl * 2 : 16;
+        g_pl = (OPLink *)realloc(g_pl, g_cap_pl * sizeof *g_pl);
+    }
+    g_pl[g_n_pl] = (OPLink){ F, p, false, false, 0, 0, NULL };
+    g_changed = true;
+    return &g_pl[g_n_pl++];
+}
+static void plink_add(OPLink *l, OsFn *r) {
+    for (uint32_t i = 0; i < l->n; i++) if (l->r[i] == r) return;
+    if (l->n == l->cap) {
+        l->cap = l->cap ? l->cap * 2 : 4;
+        l->r = (OsFn **)realloc(l->r, l->cap * sizeof *l->r);
+    }
+    l->r[l->n++] = r;
+    g_changed = true;
+}
+static void plink_reset(void) {
+    for (uint32_t i = 0; i < g_n_pl; i++) free(g_pl[i].r);
+    g_n_pl = 0;
+}
+/* The callee a call names directly, when a link can go through it: a
+ * function with a body, not itself used as a value or reached through a
+ * dictionary. */
+static OsFn *plink_callee(const Expr *c) {
+    const Binding *fb = c->as.call_.fn_binding;
+    if (dyn_dict(c) || c->as.call_.fn_expr || c->as.call_.ctor || !fb || !fb->is_global ||
+        fb->closure_fn_binding || loop_fn(fb) != fb || !fn_has_body(fb))
+        return NULL;
+    return fn_find(fb->source_fn_def);
+}
+static bool plink_host_ok(const OsFn *F) {
+    return F && !F->opaque && !F->addr_taken && !F->is_closure && !F->is_method;
+}
+/* Note what argument `i` of the direct call `c` hands to its callee's
+ * parameter; true when it is a named function the link covers. */
+static bool plink_note(const Expr *c, uint32_t i) {
+    OsFn *F = plink_callee(c);
+    if (!F || !param_call_only(F->fd, i)) return false;
+    OPLink *l = plink(F->fd, i, true);
+    const Expr *a = c->as.call_.args[i];
+    for (int d = 0; a && d < 8; d++) {
+        if (a->kind == EX_POLY_WRAP) a = a->as.poly_wrap_.inner;
+        else if (a->kind == EX_POLY_TO_FAT) a = a->as.poly_to_fat_.inner;
+        else if (a->kind == EX_FN_TO_FAT) a = a->as.fn_to_fat_.inner;
+        else break;
+    }
+    const Binding *b = (a && a->kind == EX_VAR) ? a->as.var.binding : NULL;
+    if (b && b->is_global && fn_has_body(b) && !b->closure_fn_binding) {
+        OsFn *r = fn_register(b->source_fn_def, false);
+        if (r) { plink_add(l, r); return true; }
+    }
+    if (!l->lender) { l->lender = true; g_changed = true; }
+    return false;
+}
+/* The summary of a call through a parameter of the function being walked
+ * that its callers link (OPLink): what the functions that reach it do with
+ * each argument, when they agree. */
+static bool plink_summary(Os *os, const Expr *c, uint32_t *consumed) {
+    const Binding *hb = c->as.call_.fn_expr
+        ? (c->as.call_.fn_expr->kind == EX_VAR ? c->as.call_.fn_expr->as.var.binding : NULL)
+        : c->as.call_.fn_binding;
+    if (!hb || !os->cur || !os->cur->fd || c->as.call_.ctor) return false;
+    const FnDef *fd = os->cur->fd;
+    uint32_t p = 0;
+    while (p < fd->n_params && fd->params[p] != hb) p++;
+    if (p == fd->n_params) return false;
+    OPLink *l = plink(fd, p, false);
+    if (!l || !l->n) return false;
+    uint32_t na = c->as.call_.n_args;
+    bool ok = plink_host_ok(os->cur) && na <= 32 && param_call_only(fd, p);
+    for (uint32_t i = 0; ok && i < na; i++)
+        if (c->as.call_.args[i] && fnish(c->as.call_.args[i]) && erased_fn_param(c, i)) ok = false;
+    if (!ok) {
+        /* (the call reads its arguments: a function linked here that
+         * takes one over must be refused) */
+        if (!l->bad) { l->bad = true; g_changed = true; }
+        return false;
+    }
+    uint32_t cons = 0, kept = 0;
+    for (uint32_t j = 0; j < na; j++) {
+        int mode = l->lender ? 0 : -1;   /* 0 reads, 1 may keep, 2 takes over */
+        bool clash = false;
+        for (uint32_t k = 0; k < l->n; k++) {
+            OsFn *r = l->r[k];
+            int m = 0;
+            if (!r->opaque) {
+                /* (arguments and parameters line up from the right: a call
+                 * through a constrained rank-2 parameter passes the
+                 * dictionaries first, which the function's own parameters
+                 * do not list, and a dictionary-passing clone lists them) */
+                int64_t at = (int64_t)j + (int64_t)r->fd->n_params - (int64_t)na;
+                const Expr *aj = c->as.call_.args[j];
+                if (r->fd->is_variadic || at >= 32) m = 3;
+                else if (at < 0) m = (aj && (tracked(os, &aj->type) || fnish(aj))) ? 3 : 0;
+                else m = (r->consumed & (1u << at)) ? 2 : (r->pinned & (1u << at)) ? 1 : 0;
+            }
+            if (mode < 0) mode = m;
+            else if (mode != m) clash = true;
+        }
+        if (clash || mode == 3) {
+            for (uint32_t k = 0; k < l->n; k++)
+                if (!l->r[k]->link_bad) { l->r[k]->link_bad = true; g_changed = true; }
+            mode = 0;
+        }
+        if (mode == 2) cons |= 1u << j;
+        else if (mode == 1) kept |= 1u << j;
+    }
+    *consumed = cons;
+    g_cs_given = kept;
+    if (g_trace && g_final)
+        fprintf(stderr, "osig: linked-call %s param %u: takes=%x keeps=%x (%u fns%s)\n",
+                fn_name(fd->binding), p, cons, kept, l->n, l->lender ? ", and a lender" : "");
+    return true;
+}
+/* Is every value use of `f` a link that holds? */
+static bool plink_holds(const OsFn *f) {
+    if (f->unlinked || f->link_bad) return false;
+    bool any = false;
+    for (uint32_t i = 0; i < g_n_pl; i++) {
+        const OPLink *l = &g_pl[i];
+        bool in = false;
+        for (uint32_t k = 0; k < l->n; k++) if (l->r[k] == f) in = true;
+        if (!in) continue;
+        any = true;
+        if (l->bad || !plink_host_ok(fn_find(l->F)) || !param_call_only(l->F, l->p)) return false;
+    }
+    return any;
 }
 
 /* The summary of a direct callee.  False: an indirect call (a function
@@ -2236,8 +2427,6 @@ static bool dict_join(Os *os, const Expr *c, uint8_t *ret, uint32_t *ret_params,
     *ret_g = any_g;
     return true;
 }
-static bool g_cs_null;   /* callee_summary: the callee's value can be a null */
-static uint32_t g_cs_given;   /* ... and these arguments it may keep (they are given up) */
 static uint32_t g_cs_field;   /* ... and is exactly this part of the parameter it views */
 /* Does the concrete type `at` give each type variable of `pt` a plain type
  * (a bare machine word: `tv_word_kind`)?  A type variable of the caller's own
@@ -2312,6 +2501,7 @@ static bool callee_summary(Os *os, const Expr *c, uint32_t *consumed, uint8_t *r
         *consumed = own;  /* (but what the method owns is still handed over) */
         return true;
     }
+    if (plink_summary(os, c, consumed)) { *ret = R_OWNED; return true; }
     if (c->as.call_.fn_expr || !fb || !fb->is_global || fb->closure_fn_binding) return false;
     const char *nm = fn_name(fb);
     *consumed = fb->own_param_mask;
@@ -2963,6 +3153,12 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
         }
         if (direct && leaf_is_free(fn_name(fb))) os->frees = true;
     }
+    /* (a named function handed straight to a parameter the callee only
+     * calls: OPLink.  Every argument is noted, so that whatever else
+     * reaches the parameter is known too) */
+    uint32_t linked_m = 0;
+    for (uint32_t i = 0; known && !opaque && i < n && i < 32; i++)
+        if (c->as.call_.args[i] && plink_note(c, i + call_off(c))) linked_m |= 1u << i;
     for (int late = 0; late < 2; late++)
     for (uint32_t i = 0; i < n; i++) {
         Expr **as = &c->as.call_.args[i];
@@ -3020,8 +3216,10 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
             if (!known && i < 32 && erased_fn_param(c, i)) back = true;
             /* (a callee that only may keep it: so may this function -- a
              * parameter of it is not taken over, as for a container below) */
+            g_link_walk = (linked_m & bit) != 0;
             OVal fv = walk(os, as, takes ? SX_STORE : (opaque || back) ? SX_GIVE
                                    : (c_given & bit) ? SX_HAND : SX_ARG);
+            g_link_walk = false;
             g_c_disc = c_disc;
             garg_check(os, c_sets, fv, (*as)->span);
             fly_note(fly, &n_fly, fv, (*as)->span);
@@ -5372,7 +5570,8 @@ static void tl_exit_build(Os *os, Expr **const *v, uint32_t n) {
             Binding *tn = mk_local(e, "d", g->type, sp);
             scope_add(e->scope, tn);
             d = osig_build_closure_drop(e, tn, sp);
-            if (d) osig_retarget(d, tn, g);
+            /* (through a local: the global is a pointer in C) */
+            if (d) d = mk_let1(e, tn, mk_var(e, g, sp), d, sp);
         } else {
             d = mk_drop_x(&o2, g, sp);
         }
@@ -5434,6 +5633,8 @@ void elab_ownsig_program(Elab *e, Expr **items, uint32_t n_items) {
     g_n_abort_warned = 0;
     for (uint32_t i = 0; i < sl.n; i++) abort_scan(*sl.v[i]);
     abort_fns();
+    plink_reset();
+    g_link_walk = false;
     g_threads = false;
     for (uint32_t i = 0; i < g_n_fns && !g_threads; i++)
         if (g_fns[i]->fd && g_fns[i]->fd->binding &&
@@ -5532,7 +5733,7 @@ void elab_ownsig_program(Elab *e, Expr **items, uint32_t n_items) {
         if (f->addr_taken && !f->is_closure) {
             bool view_ret = f->fd->return_type.kind != TY_TYVAR &&
                             (f->ret == R_PARAM || f->ret == R_VIEW || f->ret == R_MIXED);
-            if (f->consumed || f->pinned || view_ret) {
+            if (((f->consumed || f->pinned) && !plink_holds(f)) || view_ret) {
                 os.cur = f;
                 os.dry = false;
                 refuse(&os, f->fd->body->span,

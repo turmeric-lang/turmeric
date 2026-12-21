@@ -1,0 +1,12 @@
+;; expect: refused
+;; the callee is itself used as a value: whoever calls it that way can hand
+;; its parameter anything, so no link through it holds
+(defstruct Box [v : (Vec int)])
+(defn wrap [^own x : (Vec int)] : Box (Box x))
+(defn apply1 [f : (fn [(Vec int)] Box) ^own v : (Vec int)] : Box (f v))
+(defn run [h : (fn [(fn [(Vec int)] Box) (Vec int)] Box)] : int
+  (vec-len (.v (h wrap (vec-of 1 2)))))
+(defn main [] : int
+  (let [b (apply1 wrap (vec-of 1 2 3))]
+    (println (+ (vec-len (.v b)) (run apply1)))
+    0))

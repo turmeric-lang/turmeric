@@ -1,0 +1,20 @@
+;; expect: clean
+;; the "may keep" mode through a link: stash-len hands its vector to inline C
+;; that keeps it, so apply-k's call gives the vector up and nobody frees it,
+;; as a direct call does.  (Clean only because the C static still points at
+;; it.)  Freeing it after the call would be a use-after-free when kept-len
+;; reads it, which ASan would report.
+(defn stash! [v : (Vec int)] : int
+  ```c
+  static int64_t kept = 0;
+  if (v) kept = (int64_t)(intptr_t)v;
+  return kept;
+  ```)
+(defn kept-len [] : int
+  (vec-len (:: (stash! (:: 0 (Vec int))) (Vec int))))
+(defn stash-len [v : (Vec int)] : int (do (stash! v) 0))
+(defn apply-k [f : (fn [(Vec int)] int) ^own v : (Vec int)] : int (f v))
+(defn main [] : int
+  (apply-k stash-len (vec-of 1 2 3))
+  (println (kept-len))
+  0)
