@@ -1,0 +1,19 @@
+;; expect: clean
+;; warns: TUR-W0728
+;; n362 with a ^thread-local struct: a view of its container field captured
+;; by a lambda in a shared global outlives the thread
+(load "stdlib/thread.tur")
+(defstruct Box [items : (Vec int) n : int])
+(def ^mut gf : (fn [int] int) (fn [x : int] : int x))
+(def ^mut ^thread-local tb : Box (Box (:: (vec-new) (Vec int)) 0))
+(defn work [] : int
+  (vec-push! (. tb items) 7)
+  (let [v : (Vec int) (. tb items)]
+    (set! gf (fn [x : int] : int (+ x (vec-len v))))
+    (gf 1)))
+(defn worker [arg : ptr<void>] : ptr<void>
+  (do (work) arg))
+(defn main [] : int
+  (unsafe (let [t (thread-spawn-fn worker (:: 0 ptr<void>))] (thread-join t)))
+  (println (gf 10))
+  0)

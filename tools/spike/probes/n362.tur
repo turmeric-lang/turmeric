@@ -1,0 +1,18 @@
+;; expect: clean
+;; warns: TUR-W0728
+;; a view of a ^thread-local container captured by a lambda stored in a shared
+;; global: the thread exit must not free it (owned-fuzz seed 11 program 64)
+(load "stdlib/thread.tur")
+(def ^mut gf : (fn [int] int) (fn [x : int] : int x))
+(def ^mut ^thread-local tv : (Vec int) (:: (vec-new) (Vec int)))
+(defn work [] : int
+  (vec-push! tv 7)
+  (let [v : (Vec int) tv]
+    (set! gf (fn [x : int] : int (+ x (vec-len v))))
+    (gf 1)))
+(defn worker [arg : ptr<void>] : ptr<void>
+  (do (work) arg))
+(defn main [] : int
+  (unsafe (let [t (thread-spawn-fn worker (:: 0 ptr<void>))] (thread-join t)))
+  (println (gf 10))
+  0)

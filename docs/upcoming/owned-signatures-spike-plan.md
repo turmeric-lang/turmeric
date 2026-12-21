@@ -1,6 +1,6 @@
 # Spike: container ownership from per-function summaries
 
-> **Status:** In progress, last measured 2026-12-20 (run 41). Behind
+> **Status:** In progress, last measured 2026-12-21 (run 42). Behind
 > `--enable=owned-sig` (prototype). Not yet a replacement for
 > `--enable=owned-containers`: see "What the numbers say" and "Known holes
 > and limits". Decided 2026-12-17: Turmeric may reject a program and ask for
@@ -773,6 +773,7 @@ Score as rules were added (all on the same 304 programs):
 | a struct whose only drop glue is its lambda fields is freed as a part, `(Option Handler)` (run 39; every verdict the same as run 38's) | 5,224 | 185 | 21 | 99 | 0 | 0 |
 | a `^thread-local` global's last value is freed at thread exit by the free a `set!` builds; a generic sum's lambda is freed (run 40) | 5,330 | 187 | 19 | 99 | 0 | 0 |
 | a global typed as a bare function frees the value a `set!` replaces (run 41; the three that moved are its three fixtures, every other verdict and leak the same as run 40's) | 5,361 | 190 | 16 | 99 | 0 | 0 |
+| a `^thread-local` global whose value was handed on is not freed at thread exit (hole 26; run 42; every verdict the same as run 41's) | 5,372 | 190 | 16 | 99 | 0 | 0 |
 
 The count does not only go up: closing a hole turns CLEAN or LEAK programs
 into refusals (rows 4, 5 and 9). The two UNSOUND left before row 9 were not
@@ -1209,7 +1210,7 @@ without the flag. The element-replacement leaks of the first measurement
 
 ## What the numbers say, and what they do not
 
-Numbers as of run 41 (2026-12-20). The tables in "Results" have every run.
+Numbers as of run 42 (2026-12-21). The tables in "Results" have every run.
 
 - **The placement half stays small.** `elab_ownsig.c` is 5,208 lines;
   `elab_owned.c` is 34,154. The rules above are the whole of the pass. They
@@ -1224,7 +1225,7 @@ Numbers as of run 41 (2026-12-20). The tables in "Results" have every run.
   where `owned-containers` refuses none. Refusing is allowed (the 2026-12-17
   decision), but most of the gap is those refusals. The largest reason is
   ownership in function types (item 4 of "What is next").
-- **Of the 16 leaks** (run 41), all but one give a warning (runs 34 and 35 had
+- **Of the 16 leaks** (run 42), all but one give a warning (runs 34 and 35 had
   every one warning; run 33 had three that said nothing). The one that
   says nothing, `owned-hkt-generic-calls-generic` (refused until run 36),
   is the base compiler's own: with the flag off it leaks the same 1904 B,
@@ -1267,11 +1268,12 @@ Numbers as of run 41 (2026-12-20). The tables in "Results" have every run.
   `sized-struct-field-share-accept`); none was added. (Run 34's own summary says 4,687:
   one `PASS` line ran into another.)
 - **`UNSOUND 0` here is not a soundness result.** The fixtures were written
-  for a different implementation and do not probe this one. 25 holes were
+  for a different implementation and do not probe this one. 26 holes were
   found and closed (next section). Nearly all of them came from small
   programs written to attack the pass, or from the whole suite run with the
-  flag on, not from the score. `owned-probes.sh` keeps the 393 probe
-  programs (393 of 393 as expected at run 41). There are certainly more holes.
+  flag on, not from the score (hole 26 came from generated programs).
+  `owned-probes.sh` keeps the 395 probe programs (395 of 395 as expected
+  at run 42). There are certainly more holes.
 - **Generated programs (2026-12-21).** `tools/spike/owned-fuzz.py` writes
   small ownership programs (vectors, a struct and an Option holding one, a
   vector of vectors, lambdas, `^mut` globals of each, field stores, pushes,
@@ -1294,9 +1296,27 @@ Numbers as of run 41 (2026-12-20). The tables in "Results" have every run.
   for all 300. The sabotages: A 28 of 100, B 46 of 200. One refusal real
   code meets: a push into a global whose value comes from a call that may
   assign a global (any call through a function value) is refused as "an
-  operand views a value a later operand moves, assigns or changes". Still
-  outside the vocabulary: effects, threads, generics and inline C, so this
-  is evidence for the shapes above only.
+  operand views a value a later operand moves, assigns or changes". Third
+  round (same day): effects (every case runs under a handler for `Ask`
+  that resumes once; a perform anywhere in a case or in an all-int
+  generated function, since the base compiler lowers one nowhere else),
+  generics (`ident` and a `pick` of two arguments), and threads (a quarter
+  of the programs have a `^thread-local` vector global, and run about half
+  their cases each on a thread joined at once). It found hole 26 at its
+  first 300 programs. After the fix, seeds 11 and 12, 300 programs each:
+  42 and 35 clean, 92 and 107 leak with a warning, 131 and 127 refused, 22
+  and 18 the base compiler rejects (a perform it cannot lower, mostly), 13
+  and 13 leak what the flag-off build leaks; no failure. Accepted programs
+  using each new feature, seed 11: threads 30, the thread-local 36,
+  perform 105, generics 143, recursion 75, calls of generated functions
+  126, lambdas with side effects 89 (the script prints this tally). The
+  sabotages: A 17 of 100, B 29 of 200. One more refusal real code meets:
+  a `pick`'s result stored where an owner is needed ("a part of a local"),
+  though `ident`'s is accepted. Still outside the vocabulary: inline C,
+  handlers that resume twice or never (the latter leaks silently, a known
+  limit: "Known holes and limits", Effects), and effects in a function
+  with a container parameter (the base compiler lowers none), so this is
+  evidence for the shapes above only.
 - **The freeing half is partly addressed.** A free built from a type's
   structure exists for compositions that hold only containers (run 26).
   Everything else still reuses the existing drop glue: lambdas inside, `^heap`
@@ -1555,6 +1575,19 @@ this pass, not by a test:
     `with-region`. A lambda that is stored or returned now marks the
     capture handed on (`gives_cap`); one handed to a callee does not.
 
+26. **A `^thread-local` global's value outlived its thread's exit free.**
+    A view of a `^thread-local` container, or of a `^thread-local`
+    struct's container field, captured by a lambda stored in a shared
+    global: the thread ends, the exit free (`osig_tl_exit_class` in
+    `elab_owned.c`, the block free run 40 added) frees the thread's last
+    value, and the main thread calls the lambda -- a heap-use-after-free
+    under ASan, on the run-33 reference build too (probes `n362`, `n363`).
+    `gkeep` had marked the global kept, but only `tl_exit_build`, the path
+    for other types, asked. A kept global now has no exit free
+    (`osig_global_kept`), and TUR-W0728 says so even when no `set!`
+    assigns it. Found by `owned-fuzz.py`'s first threaded programs (seed
+    11, program 64); no fixture or probe reached it.
+
 The rule that lets a lambda take the container it captures was attacked
 with probes before its first whole-suite run. Three use-after-frees, none
 committed: a `defer` that reads the container at scope exit, after the
@@ -1734,7 +1767,7 @@ Behaviour:
 
 ## What is next
 
-At run 41, 16 programs leak and 99 are refused (see "What the numbers
+At run 42, 16 programs leak and 99 are refused (see "What the numbers
 say"). The account below follows the leaks down from 44, the count when it
 was written, and its figures are as of each step. Run 37 took the row "a
 struct or sum with no free" down for globals: a reassigned global's

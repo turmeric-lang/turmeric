@@ -1307,6 +1307,10 @@ static void why_unfreed(Os *os, const char *why, const Binding *b, Span sp) {
 /* ---- what was handed on is not freed ----------------------------------- */
 
 static bool gkept(const Binding *g) { return g_all_gkept || (g && g->osig_gkept); }
+/* (for elab_owned.c's thread-exit free of a `^thread-local` container or
+ * struct: a global whose value was handed on is not freed when the thread
+ * ends either -- a lambda in a shared global may still read it) */
+bool osig_global_kept(const Binding *g) { return g_opt_owned_sig && gkept(g); }
 /* The global `g` (OVal.g: NULL any, &g_gnone none) is handed on. */
 static void gkeep(Os *os, Binding *g) {
     if (g == &g_gnone) return;
@@ -5119,7 +5123,14 @@ static void tl_exit_build(Os *os, Expr **const *v, uint32_t n) {
         Binding *g = x->as.def_.binding;
         if (!g || !g->is_global || !g->is_thread_local || !g->is_mut || !g->name) continue;
         if (diag_file_is_stdlib(g->span.file_id) || borrowy(&g->type)) continue;
-        if (!tracked(os, &g->type) || gkept(g) || osig_tl_exit_frees_all(g)) continue;
+        if (!tracked(os, &g->type)) continue;
+        /* (a value handed on is not freed at the thread's exit: TUR-W0728,
+         * here since a global no `set!` assigns has no other site to say it) */
+        if (gkept(g)) {
+            if (osig_type_owns(e, &g->type) || holds_closure(&g->type, 0)) warn_tl_exit(g, g->span);
+            continue;
+        }
+        if (osig_tl_exit_frees_all(g)) continue;
         if (osig_type_boxes_payload(e, &g->type)) continue;
         /* (a function value it holds is a part: nothing else holds it) */
         bool bare_fn = g->type.kind == TY_FN && !g->type.as.fn.cfnptr;

@@ -20140,6 +20140,7 @@ static bool ov_place_exit_drops(const Binding *b) {
  * closures, rc handles and boxes a plain copy shares are never freed here. */
 static int osig_field_kind(const AdtDef *sd, uint32_t fi, int depth);
 static const AdtDef *osig_struct_def(const Type *t);
+bool osig_global_kept(const Binding *g);   /* elab_ownsig.c */
 static int osig_tl_exit_class(const Binding *b) {
     /* (the flag alone: with owned-containers itself enabled too, its place
      * analysis has run and answers -- g_ov_place_decided.  That flag's
@@ -20148,6 +20149,10 @@ static int osig_tl_exit_class(const Binding *b) {
     if (!g_opt_owned_sig || g_ov_place_decided || !b || !b->is_global ||
         !b->is_thread_local || !b->is_mut)
         return 0;
+    /* (a value the spike's pass saw handed on -- a view of the global a
+     * lambda in a shared global captured -- outlives the thread: not freed
+     * at its exit, and the pass says so with TUR-W0728) */
+    if (osig_global_kept(b)) return 0;
     bool sflag = g_opt_owned_containers;
     g_opt_owned_containers = true;
     int cls = 0;
