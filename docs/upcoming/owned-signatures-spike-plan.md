@@ -1,6 +1,6 @@
 # Spike: container ownership from per-function summaries
 
-> **Status:** In progress, last measured 2026-12-21 (run 45). Behind
+> **Status:** In progress, last measured 2026-12-21 (run 46). Behind
 > `--enable=owned-sig` (prototype). Not yet a replacement for
 > `--enable=owned-containers`: see "What the numbers say" and "Known holes
 > and limits". Decided 2026-12-17: Turmeric may reject a program and ask for
@@ -736,6 +736,19 @@ Rules added after the first measurement:
   lambda argument) is walked as a `let`, and a let-bound lambda borrows a
   function-typed parameter it captures until it is seen to leave, as it
   borrows a container (run 45).
+- **An opaque handle held in a sum beside a container is a word** (run 46).
+  `(Result (Vec cstr) IoError)` used to read as owning nothing: the type
+  classifier the pass shares with `--enable=owned-containers`
+  (`ov_csum_def`, `ov_csum_local_type`) takes a sum's field only as a
+  scalar, an owner or a plain struct, and a `defopaque` handle is none of
+  them, so the vector a `match` took out of an inline-C `Result` was
+  nobody's, and handing it to `fs/paths-free` was refused. It hid until a
+  program loaded `stdlib/fs.tur` itself (without the load `IoError` was an
+  unknown name, read as a type variable). Under owned-sig only
+  (`ov_osig_opaque_word`) such a field is a word: the pass tracks no
+  opaque value anyway, so the sum's free takes the container and leaves
+  the handle to whoever freed it before. Probes `n391`, `n392`; with the
+  rule off, `n391` leaks.
 - **No temporary is made for a value whose type has no free** (`(ExprF B)`
   with `B` a type variable): it freed nothing, and it took a call out of
   tail position, which made the base compiler build a CPS variant that
@@ -841,6 +854,7 @@ Score as rules were added (all on the same 304 programs):
 | an owner live across a perform a handler may not resume is warned, TUR-W0730 (run 43; every verdict and every other warning the same as run 42's, and no fixture gets the new one) | 5,584 | 190 | 16 | 99 | 0 | 0 |
 | a named function handed straight to a parameter its callee only calls is linked to it (item 4's first slice); a bare-function global is read into a local before its free (run 44; every verdict and warning count the same as run 43's -- what it moves is in the whole-suite table) | 5,785 | 190 | 16 | 99 | 0 | 0 |
 | a parameter handed back to its own function keeps its link; a cast of a fresh call holds the value; a dictionary call reads its function arguments' effects (run 45; every verdict the same as run 43's -- what it moves is in the whole-suite table) | 5,934 | 190 | 16 | 99 | 0 | 0 |
+| an opaque handle in a sum beside a container is a word (run 46; every verdict the same as run 43's) | 5,934 | 190 | 16 | 99 | 0 | 0 |
 
 The count does not only go up: closing a hole turns CLEAN or LEAK programs
 into refusals (rows 4, 5 and 9). The two UNSOUND left before row 9 were not
@@ -899,6 +913,7 @@ enable `owned-containers` themselves are left out, which leaves 4,834 at run 33 
 | 40 (a thread-local's last value is freed at thread exit; ASan; of 4,835) -- one new timeout, `cps-tramp-resume-deep-1m`, which runs 61 s with the flag and 62 s without against its 60 s limit when run alone under ASan; every other list the same as run 38's | 4,702 | 114 | 8 | 0 | 11 |
 | 44 (a named function linked to a parameter its callee only calls; ASan; of 4,835; runs 41 to 43 were not run on the whole suite, so this row carries them too) -- 12 fixtures stop being refused; one new refusal, `let-alias-of-mut-global-fn`, from run 41 (a local alias of a global's old lambda, read after a `set!` that now frees it: rightly refused); `cps-tramp-resume-deep-1m` passed this time; WRONG, ASan and SNAPSHOT lists otherwise the same as run 40's | 4,714 | 103 | 7 | 0 | 11 |
 | 45 (a parameter handed back to its own function; a cast of a fresh call; ASan; of 4,835) -- 6 fixtures stop being refused: `hkt-cata-captureless-fn-carrier-arm`, `hkt-cata-fn-arg-carrier`, `hkt-cata-fn-carrier-recursive`, `match-fn-result-thin-arm-first`, `cps-typed-pointer-into-carrier-slot`, `hrt-integration`; none is newly refused; three leave the SNAPSHOT list (`arrow-compose-float`, `load-inside-defmodule-injects-names`, `sf-compose-typed`); WRONG and ASan lists the same as run 44's | 4,723 | 97 | 7 | 0 | 8 |
+| 46 (an opaque handle in a sum is a word; ASan; of 4,835) -- 4 fixtures stop being refused: `fs-interp-basics`, `fs-process-typed-errors`, `fs-stream-walk`, `fs-symlink-perms`, each leaking the same bytes as with the flag off; none is newly refused; every other list the same as run 45's | 4,727 | 93 | 7 | 0 | 8 |
 
 Run 44's first pass, before its last fix, had 21 WRONG: run 41's free of a
 global typed as a bare function read the global -- a `void *` in C -- as the
@@ -1288,7 +1303,7 @@ without the flag. The element-replacement leaks of the first measurement
 
 ## What the numbers say, and what they do not
 
-Numbers as of run 45 (2026-12-21). The tables in "Results" have every run.
+Numbers as of run 46 (2026-12-21). The tables in "Results" have every run.
 
 - **The placement half stays small.** `elab_ownsig.c` is 5,785 lines;
   `elab_owned.c` is 34,154. The rules above are the whole of the pass. They
@@ -1326,8 +1341,8 @@ Numbers as of run 45 (2026-12-21). The tables in "Results" have every run.
   The captured `^mut` cell shapes the count does not cover are open:
   [captured-mut-cell-uncounted-shapes-leak](../reported/captured-mut-cell-uncounted-shapes-leak.md).
 - **Ordinary programs mostly pass.** With the flag forced on and every
-  program built with ASan, 4,723 of 4,835 fixtures that never asked for
-  ownership pass (run 45; 4,702 at run 36). 97 are refused, and 8 differ only in
+  program built with ASan, 4,727 of 4,835 fixtures that never asked for
+  ownership pass (run 46; 4,702 at run 36). 93 are refused, and 8 differ only in
   `expected.c`. The 7 WRONG are not this pass's, and are run 33's.
   `cps-tramp-resume-deep-1m`, WRONG at run 34, passed this time: under
   ASan it takes about 58.5 s on both the run-33 and the run-34 compiler,
@@ -1351,8 +1366,8 @@ Numbers as of run 45 (2026-12-21). The tables in "Results" have every run.
   found and closed (next section). Nearly all of them came from small
   programs written to attack the pass, or from the whole suite run with the
   flag on, not from the score (hole 26 came from generated programs).
-  `owned-probes.sh` keeps the 422 probe programs (422 of 422 as expected
-  at run 45; since run 44 its `warns: none` check covers TUR-W0730, which
+  `owned-probes.sh` keeps the 424 probe programs (424 of 424 as expected
+  at run 46; since run 44 its `warns: none` check covers TUR-W0730, which
   it missed in run 43). There are certainly more holes.
 - **Generated programs (2026-12-21).** `tools/spike/owned-fuzz.py` writes
   small ownership programs (vectors, a struct and an Option holding one, a
@@ -1860,7 +1875,7 @@ Behaviour:
 
 ## What is next
 
-At run 45, 16 programs leak and 99 are refused (see "What the numbers
+At run 46, 16 programs leak and 99 are refused (see "What the numbers
 say"). The account below follows the leaks down from 44, the count when it
 was written, and its figures are as of each step. Run 37 took the row "a
 struct or sum with no free" down for globals: a reassigned global's
