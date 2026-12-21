@@ -1283,9 +1283,20 @@ Numbers as of run 41 (2026-12-20). The tables in "Results" have every run.
   wrong answer, sanitizer error or silent leak of the pass's own, and the
   flag-off build printed what the model printed for all 300. It can fail:
   with `refuse()` disabled 33 of 100 programs are UNSOUND, with `gkeep()`
-  disabled 21 of 200 (the script's docstring has both). Its vocabulary is
-  small -- no effects, threads, generics, recursion, inline C or
-  lambdas with side effects -- so this is evidence for those shapes only.
+  disabled 21 of 200 (the script's docstring has both). Second round
+  (same day): lambdas with side effects (print, push, assign globals --
+  `gf` included -- and keep), and one to four generated functions per
+  program, of one to three parameters of any of those types, calling each
+  other with moves of consumed arguments, three in ten recursive through a
+  counter. Seed 11, 300 programs: 76 clean, 79 leak with a warning, 140
+  refused, 3 the base compiler rejects, 2 leak what the flag-off build
+  leaks; no failure, and the flag-off build printed what the model printed
+  for all 300. The sabotages: A 28 of 100, B 46 of 200. One refusal real
+  code meets: a push into a global whose value comes from a call that may
+  assign a global (any call through a function value) is refused as "an
+  operand views a value a later operand moves, assigns or changes". Still
+  outside the vocabulary: effects, threads, generics and inline C, so this
+  is evidence for the shapes above only.
 - **The freeing half is partly addressed.** A free built from a type's
   structure exists for compositions that hold only containers (run 26).
   Everything else still reuses the existing drop glue: lambdas inside, `^heap`

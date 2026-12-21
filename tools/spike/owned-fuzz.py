@@ -10,7 +10,13 @@ writes small programs from the vocabulary of ownership -- vectors, a struct
 holding one, `(Option (Vec int))`, a vector of vectors, lambdas capturing
 them, `^mut` globals of each, field stores, pushes, helpers that borrow,
 return a fresh value or keep their argument, `if`, loops and `match` -- and
-checks each one.
+checks each one.  Since the second round it also writes lambdas with side
+effects (a body that prints, pushes into what it captured or a global,
+assigns globals -- `gf` included, so a lambda can replace itself while it
+runs -- and keeps), and one to four functions of its own per program: one
+to three parameters of any of the types above, a body and a value of any of
+them, calls between them that move an argument the callee consumes, and
+three in ten counting down an extra parameter and calling themselves.
 
 The expected output comes from the generator's own interpreter of the
 program, not from the base compiler, so the base compiler cannot agree with
@@ -45,23 +51,38 @@ A refusal discards the whole program, so the generator mostly writes what
 the pass accepts: a name handed to an owner is not used again, a name bound
 outside a loop is not moved inside it, a view of a global (`(let [v gv])`)
 is not stored as an owner and goes stale at the next `set!` of a global.
-Each rule is broken one time in ten.  It also writes three short idioms
-whose parts are random: a view of a global captured by a lambda stored in
-`gf`, then the global reassigned (the case `gkeep` guards); a view read
-after its global was reassigned; and one handed to `reset-gv-len`, which
-reassigns `gv` (the last two must be refused).  About half the programs
-are accepted (seed 4: 35 clean, 18 leak with a warning, 47 refused).
+A function that may assign a global (directly, through a call by function
+value, or through another such function) is known as one, and a view is not
+passed to it and goes stale at a call of it; a recursive one's parameters
+are a loop's outer names.  Each rule is broken one time in twenty.  It also
+writes three short idioms whose parts are random: a view of a global
+captured by a lambda stored in `gf`, then the global reassigned (the case
+`gkeep` guards); a view read after its global was reassigned; and one
+handed to `reset-gv-len`, which reassigns `gv` (the last two must be
+refused, and one idiom in ten is one of them).  Just over half the
+programs are accepted (seed 11, 300 programs: 76 clean, 79 leak with a
+warning, 140 refused, 3 the base compiler rejects, 2 leak what the base
+leaks).
+
+One shape the pass refuses that real code writes: a push into a global
+whose value comes from a call that may assign a global -- any call through
+a function value, `(vec-push! gk ((adder 0) 8))` -- is refused ("an operand
+views a value a later operand moves, assigns or changes").  The generator
+mostly writes a call-free value there.
 
 Proving it can fail
 -------------------
 Two one-line sabotages of src/compiler/elab_ownsig.c, both caught
-(2026-12-21):
+(2026-12-21; the second-round generator's counts in brackets):
   A. `refuse()` returns at entry: nothing is refused.  Seed 5, 100
-     programs: 33 UNSOUND (heap-use-after-free, double-free).
+     programs: 33 UNSOUND [28] (heap-use-after-free, double-free).
   B. `gkeep()` returns at entry: a view of a global handed to something
      that keeps it no longer keeps the global, so its next `set!` frees what
-     a stored lambda still reads.  Seed 5, 200 programs: 21 UNSOUND.  B went
-     uncaught in 260 programs before the capture idiom was added.
+     a stored lambda still reads.  Seed 5, 200 programs: 21 UNSOUND [46].
+     B went uncaught in 260 programs before the capture idiom was added.
+To repeat one: add `if (getenv("OSIG_SABOTAGE_A")) return;` as the first
+line of `refuse()` (or `..._B` in `gkeep()`), rebuild, run with the
+variable set, then delete the line and rebuild.
 
 Usage
 -----
@@ -150,6 +171,7 @@ TYNAME = {"int": "int", "V": "(Vec int)", "B": "Box", "O": "(Option (Vec int))",
 class Model:
     def __init__(self):
         self.out = []
+        self.fns = {}
         self.g = {"gv": [], "gk": [], "gb": ([], 0), "go": ("None",),
                   "gf": (lambda x: x), "gvv": []}
 
@@ -169,7 +191,7 @@ class Gen:
         # Names whose value was handed to an owner (a let, a global, a
         # constructor, keep!): mostly not used again.  Names bound outside the
         # loop being generated: mostly not moved inside it (a second turn
-        # would move them again).  Each rule is broken one time in ten, so
+        # would move them again).  Each rule is broken one time in twenty, so
         # the pass's refusals -- and holes in them -- stay exercised.
         self.moved = set()
         self.loop_outer = set()
@@ -181,6 +203,17 @@ class Gen:
         # may have been assigned.
         self.views = set()
         self.stale = set()
+        # Generated functions: name -> (params [(name, type)], return type,
+        # set of consumed parameter indices).  Calls pass a consumed
+        # parameter's argument as a move.
+        self.fns = {}
+        self.fn_order = []
+        self.defining = set()
+        # Functions that may assign a global (directly, through a call by
+        # function value, or through another such function); `assigned` is
+        # set while one is being generated.
+        self.assigns = set()
+        self.assigned = False
 
     def fresh(self, p):
         self.n += 1
@@ -188,7 +221,7 @@ class Gen:
 
     # env: list of (name, type, mutable) visible here, innermost last
     def pick_var(self, env, ty, mut=None, own=False):
-        brk = lambda: self.rng.random() < 0.1
+        brk = lambda: self.rng.random() < 0.05
         c = [n for (n, t, m) in env if t == ty and (mut is None or m == mut) and
              (n not in self.moved or brk()) and (not own or n not in self.loop_outer or brk()) and
              (not own or n not in self.views or brk()) and (n not in self.stale or brk())]
@@ -206,6 +239,8 @@ class Gen:
             if d > 0:
                 opts += [("len", 4), ("sum", 3), ("first", 2), ("fieldn", 1), ("call", 3),
                          ("add", 2), ("optlen", 2), ("vvlen", 1), ("resetlen", 1)]
+                if self.fns_returning("int"):
+                    opts.append(("ucall", 3))
             if self.pick_var(env, "int"):
                 opts.append(("var", 3))
             k = self.wchoice(opts)
@@ -220,14 +255,21 @@ class Gen:
             if k == "fieldn":
                 return ("fieldn", self.expr("B", env, d - 1))
             if k == "call":
-                return ("call", self.expr("F", env, d - 1), self.expr("int", env, 0))
+                # (a call through a function value may assign a global)
+                c = ("call", self.expr("F", env, d - 1), self.expr("int", env, 0))
+                self.stale |= self.views
+                self.assigned = True
+                return c
             if k == "add":
                 return ("add", self.expr("int", env, d - 1), self.expr("int", env, d - 1))
             if k == "optlen":
                 return ("optlen", self.expr("O", env, d - 1))
+            if k == "ucall":
+                return self.ucall("int", env, d)
             if k == "resetlen":
                 a = self.expr("V", env, d - 1, "noview")
                 self.stale |= self.views
+                self.assigned = True
                 return ("resetlen", a)
             return ("vvlen", self.expr("VV", env, d - 1))
         opts = []
@@ -249,6 +291,10 @@ class Gen:
                 opts.append(("lenf", 2))
         elif ty == "VV":
             opts = [("vvnew", 3), ("glob", 1)]
+        if ty == "F":
+            opts.append(("lamb", 3))
+        if d > 0 and self.fns_returning(ty):
+            opts.append(("ucall", 3))
         noview = own == "noview"
         if noview:
             own = False
@@ -283,7 +329,16 @@ class Gen:
         if k == "mk":
             return ("mk", self.rng.randint(0, 5))
         if k == "items":
-            return ("items", self.expr("B", env, d - 1, own))
+            was_moved = set(self.moved)
+            b = self.expr("B", env, d - 1, own)
+            if own and b[0] == "var" and self.rng.random() < 0.8:
+                # (a field of a local stored where an owner is wanted is
+                # refused: mostly the field of a fresh value instead -- and
+                # then the local was not moved)
+                if b[1] not in was_moved:
+                    self.moved.discard(b[1])
+                b = ("mkbox", self.rng.randint(0, 4))
+            return ("items", b)
         if k == "take":
             return ("take", self.expr("O", env, d - 1, True))
         if k == "mkbox":
@@ -308,7 +363,99 @@ class Gen:
             return ("lam", body)
         if k == "vvnew":
             return ("vvnew",)
+        if k == "ucall":
+            return self.ucall(ty, env, d)
+        if k == "lamb":
+            # a lambda with side effects: pushes into what it captured or a
+            # global, assigns globals (`gf` too: the lambda may replace itself
+            # while it runs), keeps, prints -- then a value
+            inner = [(n, t, m) for (n, t, m) in env if not m]
+            was, self.in_lam = self.in_lam, True
+            wa = self.assigned
+            stmts = self.block(inner, 0, self.rng.randint(1, 3), menu="lam")
+            body = self.expr("int", inner, 1)
+            self.in_lam = was
+            self.assigned = wa
+            return ("lamb", stmts, body)
         raise AssertionError(k)
+
+    def calm_int(self, env):
+        """An int no call computes: a literal, a name, a length of a name."""
+        vs = [n for (n, t, m) in env if t == "V" and n not in self.moved and n not in self.stale]
+        ints = [n for (n, t, m) in env if t == "int"]
+        k = self.wchoice([("lit", 3)] + ([("len", 2)] if vs else []) + ([("var", 1)] if ints else []))
+        if k == "len":
+            return ("len", ("var", self.rng.choice(vs)))
+        if k == "var":
+            return ("var", self.rng.choice(ints))
+        return ("lit", self.rng.randint(0, 9))
+
+    def fns_returning(self, ty):
+        # (not from a lambda's body: a function may call `gf`, which may be
+        # that lambda)
+        if self.in_lam:
+            return []
+        return [f for f in self.fn_order if self.fns[f][1] == ty and f not in self.defining]
+
+    def ucall(self, ty, env, d):
+        f = self.rng.choice(self.fns_returning(ty))
+        params, _, consumed, rec = self.fns[f]
+        writes = f in self.assigns
+        args = [self.expr(t, env, max(d - 1, 0),
+                          True if i in consumed else ("noview" if writes else False))
+                for i, (pn, t) in enumerate(params)]
+        if writes:
+            self.stale |= self.views
+            self.assigned = True
+        if rec:
+            args.append(("lit", self.rng.randint(0, 3)))
+        return ("ucall", f, args)
+
+    def gen_fn(self):
+        """A function of 1-3 parameters; its body a block, its value an
+        expression of its return type (a parameter, a part of one, or
+        fresh).  One in three counts down an extra parameter and calls
+        itself, passing its parameters on."""
+        name = f"u{len(self.fn_order)}"
+        rec = self.rng.random() < 0.3
+        params = [(self.fresh("p"), self.wchoice([("V", 5), ("B", 2), ("O", 2), ("F", 2), ("int", 1)]))
+                  for _ in range(self.rng.randint(1, 3))]
+        ret = "int" if rec else self.wchoice([("int", 3), ("V", 3), ("B", 1), ("O", 1), ("F", 1)])
+        saved = (self.moved, self.views, self.stale, self.loop_outer, self.assigned)
+        self.assigned = rec  # (a recursive one: assume so, it calls itself before it is known)
+        self.moved, self.views, self.stale, self.loop_outer = set(), set(), set(), set()
+        env = [(pn, t, False) for pn, t in params]
+        if rec:
+            # (a recursive function's parameters are a loop's outer names:
+            # each turn passes them on, so its body mostly does not move them)
+            self.loop_outer = {pn for pn, _ in params}
+        self.defining = {name}
+        if rec:
+            # (registered first so the body can call itself)
+            self.fns[name] = (params, ret, set(), True)
+            self.fn_order.append(name)
+            stmts = self.block(env, 1, self.rng.randint(1, 3))
+            # (a parameter the body moved is not passed on to the self call --
+            # a fresh value goes in its place; one it did not move is passed on)
+            gone = {pn for pn, _ in params if pn in self.moved}
+            selfcall = ("ucall", name, [self.expr(t, [], 0, True) if pn in gone else ("var", pn)
+                                        for pn, t in params] +
+                        [("add", ("var", "k"), ("lit", -1))])
+            res = ("ifv", ("var", "k"), 0, stmts, ("add", ("lit", 1), selfcall),
+                   self.expr("int", env, 2))
+            body, result = [], res
+        else:
+            body = self.block(env, 1, self.rng.randint(1, 4))
+            result = self.expr(ret, env, 2, True)
+        consumed = {i for i, (pn, _) in enumerate(params) if pn in self.moved}
+        if self.assigned:
+            self.assigns.add(name)
+        self.moved, self.views, self.stale, self.loop_outer, self.assigned = saved
+        self.defining = set()
+        self.fns[name] = (params, ret, consumed, rec)
+        if not rec:
+            self.fn_order.append(name)
+        return (name, params, ret, rec, body, result)
 
     def wchoice(self, opts):
         tot = sum(w for _, w in opts)
@@ -334,14 +481,16 @@ class Gen:
         """A few statements real code writes together, parts still random.
         Names they bind are scoped to the idiom (a nested block)."""
         src = [("glob", "gv"), ("glob", "gk"), ("items", ("glob", "gb")),
-               ("take", ("glob", "go"))][self.rng.choice([0, 0, 0, 1, 1, 1, 2, 3])]
+               ("take", ("glob", "go"))][
+            # (taking a global's Option apart is always refused: rare)
+            3 if self.rng.random() < 0.03 else self.rng.choice([0, 0, 0, 1, 1, 1, 2])]
         root = {"gv": "gv", "gk": "gk", "gb": "gb", "go": "go"}[
             src[1] if src[0] == "glob" else src[1][1]]
         v = self.fresh("v")
         newv = self.expr("V", env, 1, True)
         # (stale and pass are shapes the pass must refuse, and one refusal
         # loses the whole program: rarer)
-        k = self.wchoice([("capture", 4), ("stale", 1), ("pass", 1)])
+        k = self.wchoice([("capture", 18), ("stale", 1), ("pass", 1)])
         body = []
         if k == "capture":
             # a view of a global captured by a lambda stored where it outlives
@@ -378,13 +527,16 @@ class Gen:
             return ("setg", "go", ("some", newv))
         return ("setg", root, newv)
 
-    def block(self, env, d, n):
+    def block(self, env, d, n, menu="all"):
         out = []
         env = list(env)
         for _ in range(n):
-            k = self.wchoice([("let", 5), ("print", 5), ("push", 3), ("setg", 3), ("setfield", 1),
-                              ("keep", 1), ("setl", 1), ("vvpush", 1), ("idiom", 0.7)] +
-                             ([("if", 1), ("loop", 1), ("match", 1)] if d > 0 else []))
+            if menu == "lam":
+                k = self.wchoice([("print", 2), ("push", 4), ("setg", 3), ("keep", 1)])
+            else:
+                k = self.wchoice([("let", 5), ("print", 5), ("push", 3), ("setg", 3), ("setfield", 1),
+                                  ("keep", 1), ("setl", 1), ("vvpush", 1), ("idiom", 0.7)] +
+                                 ([("if", 1), ("loop", 1), ("match", 1)] if d > 0 else []))
             if k == "let":
                 ty = self.wchoice([("V", 5), ("B", 2), ("O", 2), ("F", 2), ("int", 1), ("VV", 1)])
                 name = self.fresh({"V": "v", "B": "b", "O": "o", "F": "f", "int": "n", "VV": "w"}[ty])
@@ -399,17 +551,28 @@ class Gen:
             elif k == "print":
                 out.append(("print", self.expr("int", env, 2)))
             elif k == "push":
-                out.append(("push", self.vtarget(env), self.expr("int", env, 1)))
+                t = self.vtarget(env)
+                # (a push into a global whose value a call computes is refused
+                # whenever the call may assign a global -- any call through a
+                # function value: `(vec-push! gk ((adder 0) 8))`.  Mostly a
+                # call-free value there)
+                glob_t = t[0] == "glob" or (t[0] == "items" and t[1][0] == "glob")
+                val = (self.calm_int(env) if glob_t and self.rng.random() < 0.9
+                       else self.expr("int", env, 1))
+                out.append(("push", t, val))
             elif k == "setg":
                 g = self.rng.choice(list(GLOBALS))
                 out.append(("setg", g, self.expr(GLOBALS[g], env, 2, True)))
                 self.stale |= self.views
+                self.assigned = True
             elif k == "setfield":
                 out.append(("setfield", self.expr("V", env, 1, True)))
                 self.stale |= self.views
+                self.assigned = True
             elif k == "keep":
                 out.append(("keep", self.expr("V", env, 1, True)))
                 self.stale |= self.views
+                self.assigned = True
             elif k == "setl":
                 c = [(n, t) for (n, t, m) in env if m]
                 if c:
@@ -421,7 +584,10 @@ class Gen:
                     (self.views.add if self.is_view(e) else self.views.discard)(n_)
             elif k == "vvpush":
                 w = self.pick_var(env, "VV")
-                out.append(("vvpush", ("var", w) if w else ("glob", "gvv"), self.expr("V", env, 1, True)))
+                tgt = ("var", w) if w else ("glob", "gvv")
+                val = (("vecof", [self.rng.randint(0, 9)]) if tgt[0] == "glob" and self.rng.random() < 0.8
+                       else self.expr("V", env, 1, True))
+                out.append(("vvpush", tgt, val))
             elif k == "if":
                 out.append(("if", self.expr("int", env, 1), self.rng.randint(0, 5),
                             self.block(env, d - 1, self.rng.randint(1, 3)),
@@ -496,6 +662,13 @@ def r_expr(x):
         return f"(fn [x : int] : int (+ x {r_expr(x[1])}))"
     if k == "vvnew":
         return "(:: (vec-new) (Vec (Vec int)))"
+    if k == "lamb":
+        return f"(fn [x : int] : int {r_block(x[1], 4, '(+ x ' + r_expr(x[2]) + ')')})"
+    if k == "ucall":
+        return "(" + " ".join([x[1]] + [r_expr(a) for a in x[2]]) + ")"
+    if k == "ifv":
+        return (f"(if (> {r_expr(x[1])} {x[2]}) {r_block(x[3], 6, r_expr(x[4]))} "
+                f"{r_expr(x[5])})")
     raise AssertionError(k)
 
 
@@ -505,21 +678,21 @@ def r_place(p):
     return p[1]
 
 
-def r_block(stmts, ind):
-    """A block is `(do s ... 0)`; a `let` wraps the rest of its block."""
+def r_block(stmts, ind, tail="0"):
+    """A block is `(do s ... tail)`; a `let` wraps the rest of its block."""
     sp = " " * ind
     if not stmts:
-        return "0"
+        return tail
     items = []
     for i, s in enumerate(stmts):
         if s[0] == "let":
             _, name, ty, mut, e = s
-            rest = r_block(stmts[i + 1:], ind + 2)
+            rest = r_block(stmts[i + 1:], ind + 2, tail)
             items.append(f"(let [{'^mut ' if mut else ''}{name} : {TYNAME[ty]} {r_expr(e)}]\n{sp}  {rest})")
             break
         items.append(r_stmt(s, ind))
     else:
-        items.append("0")
+        items.append(tail)
     if len(items) == 1:
         return items[0]
     return "(do " + f"\n{sp}    ".join(items) + ")"
@@ -621,6 +794,24 @@ def ev(x, env, m):
         return lambda a: wrap(a + ev(body, cenv, m))
     if k == "vvnew":
         return []
+    if k == "lamb":
+        stmts, body, cenv = x[1], x[2], dict(env)
+
+        def f(a):
+            e2 = run_block(stmts, cenv, m)
+            return wrap(a + ev(body, e2, m))
+        return f
+    if k == "ucall":
+        params, rec, fbody, fres = m.fns[x[1]]
+        vals = [ev(a, env, m) for a in x[2]]
+        fenv = {pn: [v] for pn, v in zip(params, vals)}
+        e2 = run_block(fbody, fenv, m)
+        return ev(fres, e2, m)
+    if k == "ifv":
+        if ev(x[1], env, m) > x[2]:
+            e2 = run_block(x[3], env, m)
+            return ev(x[4], e2, m)
+        return ev(x[5], env, m)
     raise AssertionError(k)
 
 
@@ -666,13 +857,18 @@ def run_block(stmts, env, m):
                 run_block(s[4], env, m)
         else:
             raise AssertionError(k)
+    return env
 
 
 def gen_program(seed, idx, n_cases):
     rng = random.Random(seed * 100003 + idx)
     g = Gen(rng)
+    fns = [g.gen_fn() for _ in range(rng.randint(1, 4))]
     cases = [g.block([], 2, rng.randint(3, 8)) for _ in range(n_cases)]
     src = PRELUDE.format(seed=seed, idx=idx)
+    for (name, params, ret, rec, body, result) in fns:
+        ps = [f"{pn} : {TYNAME[t]}" for pn, t in params] + (["k : int"] if rec else [])
+        src += f"\n(defn {name} [{' '.join(ps)}] : {TYNAME[ret]}\n  {r_block(body, 2, r_expr(result))})\n"
     for i, c in enumerate(cases):
         src += f"\n(defn case{i} [] : int\n  {r_block(c, 2)})\n"
     # (and what the globals hold at the end: a free that went wrong shows here)
@@ -680,6 +876,8 @@ def gen_program(seed, idx, n_cases):
     src += ("\n(defn main [] : int\n  (do " + "\n      ".join(f"(case{i})" for i in range(n_cases)) +
             "\n      " + r_block(tail, 6) + "))\n")
     m = Model()
+    for (name, params, ret, rec, body, result) in fns:
+        m.fns[name] = ([pn for pn, _ in params] + (["k"] if rec else []), rec, body, result)
     for c in cases:
         run_block(c, {}, m)
     run_block(tail, {}, m)
