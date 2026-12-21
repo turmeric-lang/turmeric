@@ -3,9 +3,9 @@
 > **Status:** Draft, 2026-12-21. Not started. Part of the
 > [owned-signatures spike](owned-signatures-spike-plan.md) (R2: parity with
 > owned-containers). Fixes the leak of
-> [owned-sig-non-resuming-handler-leaks-silently](../reported/owned-sig-non-resuming-handler-leaks-silently.md);
-> the warning that report asks for comes first and stays for what this plan
-> does not cover.
+> [owned-sig-non-resuming-handler-leaks-silently](../archive/owned-sig-non-resuming-handler-leaks-silently.md),
+> whose warning (TUR-W0730) was built first, 2026-12-21 (run 43), and stays
+> for what this plan does not cover.
 
 ## The problem
 
@@ -72,6 +72,25 @@ frames after it, so the existing unwinders run it on abort:
   "abandoned" when the handler returns. The frames stay reachable from
   wherever it was stored, and are freed only if that holder frees them.
   The warning stays for this case.
+
+## What the warning does not see yet
+
+TUR-W0730 (run 43) is said where an owner is live across a perform that a
+non-resuming clause may handle. Not covered, each a leak with no warning:
+
+- **An abortive `shift`** (`(shift k 0)`, a body that never calls `k`):
+  `abort_scan` reads handle forms and handler values only. A perform site
+  inside a shift's delimited body is warned only if some handler clause
+  in the program may abort. The same check as `clause_resumes`, over the
+  shift's `k`, would cover it.
+- **The fuzzer's check is coarse.** `owned-fuzz.py` counts a leaking
+  program as warned when it has any leak warning, so an unwarned abort
+  leak in a program with another warning passes. With `warn_abort`
+  disabled it caught 1 of 80 programs. A per-name check (the owners the
+  warning names against the bytes the abort leaks) would be exact.
+- **Handler values** are counted (every effect), but a handler value whose
+  clause does not resume does not run compiled today:
+  [handler-value-clause-without-resume-unhandled-effect](../reported/handler-value-clause-without-resume-unhandled-effect.md).
 
 ## Evidence to collect
 

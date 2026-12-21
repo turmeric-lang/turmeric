@@ -1,5 +1,11 @@
 # owned-sig: a handler that never resumes leaks what the continuation held, with no warning
 
+> **Resolved 2026-12-21 (run 43 of the spike):** the warning this report
+> asked for is built, TUR-W0730. The leak itself is not fixed: that is the
+> open plan
+> [owned-sig-free-on-abort-plan](../upcoming/owned-sig-free-on-abort-plan.md),
+> which also lists what the warning does not see. See "As built" at the end.
+
 **Severity:** low (silent leak, `--enable=owned-sig`; the base compiler leaks
 the same bytes). Filed 2026-12-21. The fix asked for here is a warning; the
 leak itself is
@@ -81,7 +87,7 @@ Mirror TUR-W0727 (which warns at `pin_live` for the `^multishot` case):
    model ends the case with the handler's value), so the leak is
    LEAK-WARNED and checked rather than left out.
 
-Rough reach: a pattern match over `tests/fixtures` finds 76 of the 513
+Rough reach (at filing): a pattern match over `tests/fixtures` finds 76 of the 513
 files that use `handle` with a clause whose body never names its
 continuation. That counts every such clause, including ones in programs
 with nothing live across the perform, so the warning would fire in far
@@ -91,3 +97,44 @@ The warning is wanted even once the leak is fixed by
 [owned-sig-free-on-abort-plan](../upcoming/owned-sig-free-on-abort-plan.md):
 that plan frees on abort only where the effect backend lowers the function,
 and the warning stays for the rest.
+
+## As built (2026-12-21)
+
+- `src/compiler/elab_ownsig.c`: `abort_scan` walks every item once (handle
+  forms and handler values, through function and lambda bodies and module
+  bodies) and records the effects with a clause that may not resume
+  (`clause_resumes`: a resume of its own binder or a `panic` / `exit` on
+  every path, through `do`, `let`, `if`, `match` and call arguments; a
+  `^linear` or `^multishot` clause is skipped). A handler value's clause
+  counts for every effect (`g_abort_any`).
+- `abort_fns`: a least fixpoint over the functions, marking each that may
+  perform one of those effects itself or through a callee it names; a call
+  through a function value, a shift, call/cc or yield counts as may. The
+  base compiler's `inferred_effect_row` was tried first and is not yet
+  computed when this pass runs.
+- `pin_live` (a perform, or a call to a function that performs) warns
+  TUR-W0730 for each owner live there when a handler of that effect, or of
+  one the callee may perform, may not resume -- once per name, in user code
+  only. Under `^multishot` TUR-W0727 is given instead, as before.
+- `diag.c` / `diag.h`: the code, its name, and a `tur explain TUR-W0730`
+  entry.
+- Probes: `n92` and `n94` now expect the warning; `n364` (the only
+  non-resuming clause panics: none), `n365` (resumes in one `if` arm:
+  warned), `n366` (through a call: both owners warned), `n367` (the
+  aborting clause is of another effect: none), `n368` (a resume inside a
+  `let`, and one in every `match` arm: none).
+- `tools/spike/owned-fuzz.py`: three cases in ten run under a clause that
+  does not resume (the model ends the case at the perform). A
+  SILENT-LEAK(base) verdict in a program with such a clause is checked
+  against the same program with every clause resuming, so an unwarned
+  abort leak cannot hide behind the flag-off build's own.
+- Measured: the spike's score unchanged (190/16/99/0/0, every verdict and
+  every other warning count the same; no fixture gets TUR-W0730); probes
+  400 of 400; the fuzzer, seed 11, 300 programs: no failure, 101 accepted
+  programs with an aborting handler. With `warn_abort` disabled the fuzzer
+  catches it (seed 6, program 69: "an aborting clause leaks 56 B
+  unwarned"), but only 1 of 80 programs, since a program with any other
+  leak warning counts as warned.
+
+Writing the probes found a base-compiler bug, filed as
+[handler-value-clause-without-resume-unhandled-effect](../reported/handler-value-clause-without-resume-unhandled-effect.md).

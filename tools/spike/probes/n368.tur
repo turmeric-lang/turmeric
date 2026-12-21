@@ -1,0 +1,19 @@
+;; expect: clean
+;; warns: none
+;; a clause whose resume is inside a let, and one that resumes in every match
+;; arm, both resume on every path
+(defeffect Ask [n : int] : int)
+(defeffect Tell [n : int] : int)
+(defn work [k : int] : int
+  (let [v (vec-of k 2 3)
+        a (perform (Ask (vec-len v)))]
+    (vec-push! v a)
+    (vec-len v)))
+(defn outer [k : int] : int
+  (let [u (vec-of k)
+        b (work k)]
+    (+ b (vec-len u))))
+(defn main [] : int
+  (println (handle (outer 1) (Ask [n] r) (let [x (resume r 5)] (+ x 1))))
+  (println (handle (outer 2) (Ask [n] r) (match (Some n) (Some m) (resume r m) (None) (resume r 0))))
+  0)

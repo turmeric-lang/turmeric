@@ -1,0 +1,18 @@
+;; expect: leak
+;; warns: TUR-W0730
+;; an aborting clause reached through a call: u (in outer, live across the
+;; call to work) and v (in work) both leak
+(defeffect Ask [n : int] : int)
+(defeffect Tell [n : int] : int)
+(defn work [k : int] : int
+  (let [v (vec-of k 2 3)
+        a (perform (Ask (vec-len v)))]
+    (vec-push! v a)
+    (vec-len v)))
+(defn outer [k : int] : int
+  (let [u (vec-of k)
+        b (work k)]
+    (+ b (vec-len u))))
+(defn main [] : int
+  (println (handle (outer 1) (Ask [n] r) (+ n 100)))
+  0)

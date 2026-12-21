@@ -7,7 +7,7 @@
 # else is a hole in the rules, or a rule that got coarser.
 #
 # A probe may also say which warning its build must give, on a line of its
-# own: `;; warns: TUR-W0725` (or `TUR-W0721`, `TUR-W0726`, `TUR-W0727`, `TUR-W0728`, `TUR-W0729`), or `;; warns:
+# own: `;; warns: TUR-W0725` (or `TUR-W0721`, `TUR-W0726`, `TUR-W0727`, `TUR-W0728`, `TUR-W0729`, `TUR-W0730`), or `;; warns:
 # none` for none of the five "this is kept, not freed" warnings.
 #
 #   bash tools/spike/owned-probes.sh [--enable=owned-sig]

@@ -1,6 +1,6 @@
 # Spike: container ownership from per-function summaries
 
-> **Status:** In progress, last measured 2026-12-21 (run 42). Behind
+> **Status:** In progress, last measured 2026-12-21 (run 43). Behind
 > `--enable=owned-sig` (prototype). Not yet a replacement for
 > `--enable=owned-containers`: see "What the numbers say" and "Known holes
 > and limits". Decided 2026-12-17: Turmeric may reject a program and ask for
@@ -774,6 +774,7 @@ Score as rules were added (all on the same 304 programs):
 | a `^thread-local` global's last value is freed at thread exit by the free a `set!` builds; a generic sum's lambda is freed (run 40) | 5,330 | 187 | 19 | 99 | 0 | 0 |
 | a global typed as a bare function frees the value a `set!` replaces (run 41; the three that moved are its three fixtures, every other verdict and leak the same as run 40's) | 5,361 | 190 | 16 | 99 | 0 | 0 |
 | a `^thread-local` global whose value was handed on is not freed at thread exit (hole 26; run 42; every verdict the same as run 41's) | 5,372 | 190 | 16 | 99 | 0 | 0 |
+| an owner live across a perform a handler may not resume is warned, TUR-W0730 (run 43; every verdict and every other warning the same as run 42's, and no fixture gets the new one) | 5,584 | 190 | 16 | 99 | 0 | 0 |
 
 The count does not only go up: closing a hole turns CLEAN or LEAK programs
 into refusals (rows 4, 5 and 9). The two UNSOUND left before row 9 were not
@@ -1210,7 +1211,7 @@ without the flag. The element-replacement leaks of the first measurement
 
 ## What the numbers say, and what they do not
 
-Numbers as of run 42 (2026-12-21). The tables in "Results" have every run.
+Numbers as of run 43 (2026-12-21). The tables in "Results" have every run.
 
 - **The placement half stays small.** `elab_ownsig.c` is 5,208 lines;
   `elab_owned.c` is 34,154. The rules above are the whole of the pass. They
@@ -1225,7 +1226,7 @@ Numbers as of run 42 (2026-12-21). The tables in "Results" have every run.
   where `owned-containers` refuses none. Refusing is allowed (the 2026-12-17
   decision), but most of the gap is those refusals. The largest reason is
   ownership in function types (item 4 of "What is next").
-- **Of the 16 leaks** (run 42), all but one give a warning (runs 34 and 35 had
+- **Of the 16 leaks** (run 43), all but one give a warning (runs 34 and 35 had
   every one warning; run 33 had three that said nothing). The one that
   says nothing, `owned-hkt-generic-calls-generic` (refused until run 36),
   is the base compiler's own: with the flag off it leaks the same 1904 B,
@@ -1272,8 +1273,8 @@ Numbers as of run 42 (2026-12-21). The tables in "Results" have every run.
   found and closed (next section). Nearly all of them came from small
   programs written to attack the pass, or from the whole suite run with the
   flag on, not from the score (hole 26 came from generated programs).
-  `owned-probes.sh` keeps the 395 probe programs (395 of 395 as expected
-  at run 42). There are certainly more holes.
+  `owned-probes.sh` keeps the 400 probe programs (400 of 400 as expected
+  at run 43). There are certainly more holes.
 - **Generated programs (2026-12-21).** `tools/spike/owned-fuzz.py` writes
   small ownership programs (vectors, a struct and an Option holding one, a
   vector of vectors, lambdas, `^mut` globals of each, field stores, pushes,
@@ -1313,10 +1314,15 @@ Numbers as of run 42 (2026-12-21). The tables in "Results" have every run.
   sabotages: A 17 of 100, B 29 of 200. One more refusal real code meets:
   a `pick`'s result stored where an owner is needed ("a part of a local"),
   though `ident`'s is accepted. Still outside the vocabulary: inline C,
-  handlers that resume twice or never (the latter leaks silently, a known
-  limit: "Known holes and limits", Effects), and effects in a function
-  with a container parameter (the base compiler lowers none), so this is
-  evidence for the shapes above only.
+  handlers that resume twice, and effects in a function with a container
+  parameter (the base compiler lowers none), so this is evidence for the
+  shapes above only. Fourth round (run 43): three cases
+  in ten run under a clause that does not resume, checked against
+  TUR-W0730; seed 11, 300 programs: 35 clean, 102 leak with a warning, 131
+  refused, 22 the base compiler rejects, 10 leak what the flag-off build
+  leaks (each checked against the same program with every clause
+  resuming, so an unwarned abort leak cannot hide there); no failure; 101
+  accepted programs have an aborting handler.
 - **The freeing half is partly addressed.** A free built from a type's
   structure exists for compositions that hold only containers (run 26).
   Everything else still reuses the existing drop glue: lambdas inside, `^heap`
@@ -1664,12 +1670,13 @@ Soundness (a program this accepts may still be wrong):
   function that may perform, is pinned (never freed). The test is per
   program, not per handler: one `^multishot` case anywhere pins every
   function that performs. In any program, a handler that never resumes
-  leaks what the continuation held (probes `n92`, `n94`), with no warning:
-  [owned-sig-non-resuming-handler-leaks-silently](../reported/owned-sig-non-resuming-handler-leaks-silently.md)
-  asks for one, and
-  [owned-sig-free-on-abort-plan](owned-sig-free-on-abort-plan.md) for the
-  free, through the unwinders the effect backend already runs for an
-  abandoned frame.
+  leaks what the continuation held (probes `n92`, `n94`). Since run 43
+  TUR-W0730 says so where an owner is live across such a perform
+  ([owned-sig-non-resuming-handler-leaks-silently](../archive/owned-sig-non-resuming-handler-leaks-silently.md));
+  the free itself, through the unwinders the effect backend already runs
+  for an abandoned frame, and what the warning does not see yet (an
+  abortive `shift`), are
+  [owned-sig-free-on-abort-plan](owned-sig-free-on-abort-plan.md).
 - **A captured `^mut` cell that owns its container, under effects: not
   tested.** The case that would break the run-32 rule is a handler that
   writes the cell (through a writer lambda) while a callee holds a read of
@@ -1772,7 +1779,7 @@ Behaviour:
 
 ## What is next
 
-At run 42, 16 programs leak and 99 are refused (see "What the numbers
+At run 43, 16 programs leak and 99 are refused (see "What the numbers
 say"). The account below follows the leaks down from 44, the count when it
 was written, and its figures are as of each step. Run 37 took the row "a
 struct or sum with no free" down for globals: a reassigned global's

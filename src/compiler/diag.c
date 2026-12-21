@@ -485,6 +485,7 @@ const char *diag_code_to_string(DiagCode code) {
         case TUR_W0727_LIVE_ACROSS_MULTISHOT:      return "TUR-W0727";
         case TUR_W0728_THREAD_LOCAL_EXIT_KEPT:     return "TUR-W0728";
         case TUR_W0729_METHOD_TYPE_PARAM_DROPPED:  return "TUR-W0729";
+        case TUR_W0730_LIVE_ACROSS_ABORT:          return "TUR-W0730";
         case TUR_E0400_CONTRACT_VIOLATED:          return "TUR-E0400";
         case TUR_E0401_POSTCOND_VIOLATED:          return "TUR-E0401";
         /* No `default:` -- a member added to the enum without a case is a
@@ -713,6 +714,7 @@ DiagCode diag_code_from_string(const char *s) {
     if (strcmp(s, "TUR-W0727") == 0) return TUR_W0727_LIVE_ACROSS_MULTISHOT;
     if (strcmp(s, "TUR-W0728") == 0) return TUR_W0728_THREAD_LOCAL_EXIT_KEPT;
     if (strcmp(s, "TUR-W0729") == 0) return TUR_W0729_METHOD_TYPE_PARAM_DROPPED;
+    if (strcmp(s, "TUR-W0730") == 0) return TUR_W0730_LIVE_ACROSS_ABORT;
     if (strcmp(s, "TUR-E0400") == 0) return TUR_E0400_CONTRACT_VIOLATED;
     if (strcmp(s, "TUR-E0401") == 0) return TUR_E0401_POSTCOND_VIOLATED;
     return DIAG_CODE_NONE;
@@ -3961,6 +3963,34 @@ static const DiagExplanation diag_explanations_[] = {
       "it to may keep it.  It costs memory, never safety.  The way out is to\n"
       "hand the value on on every path.  See\n"
       "docs/upcoming/owned-signatures-spike-plan.md.\n",
+    },
+    { TUR_W0730_LIVE_ACROSS_ABORT,
+      "TUR-W0730: an owner live across a perform leaks if the handler does not resume\n"
+      "\n"
+      "Under --enable=owned-sig a value with one owner -- a container, a\n"
+      "lambda that captures, a struct or sum of those -- is freed where its\n"
+      "owner's scope ends.  When that scope contains a `perform`, the code\n"
+      "after the `perform` is a continuation, and the free is part of it.  A\n"
+      "handler clause that returns without resuming the continuation -- an\n"
+      "exception, an early exit -- never runs that code, so the value leaks:\n"
+      "\n"
+      "    (defn work [k : int] : int\n"
+      "      (let [v (vec-of k 2 3)\n"
+      "            a (perform (Ask 1))]   ; TUR-W0730: v is live here\n"
+      "        (vec-push! v a)\n"
+      "        (vec-len v)))\n"
+      "    ... (handle (work 1) (Ask [n] r) (+ n 100))   ; r is never resumed\n"
+      "\n"
+      "The warning is given when some handler of the effect performed (or,\n"
+      "for a call to a function that performs, of any effect) may return\n"
+      "without resuming: its clause does not resume on every path.  A clause\n"
+      "that ends in `panic` or `exit` does not count -- the program ends.\n"
+      "Said once per name.  It costs memory, never safety.\n"
+      "\n"
+      "The ways out are to make the value after the `perform` rather than\n"
+      "before it, to hand it to the code that performs, or to resume.  See\n"
+      "docs/upcoming/owned-sig-free-on-abort-plan.md, which plans freeing\n"
+      "it on that path too.\n",
     },
     { TUR_W0727_LIVE_ACROSS_MULTISHOT,
       "TUR-W0727: an owner live across a perform is never freed (multi-shot)\n"

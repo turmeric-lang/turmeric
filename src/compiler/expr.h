@@ -1946,6 +1946,10 @@ struct FnDef {
      * declared_effect_row lives in Type.as.fn.effect_row (the annotated row);
      * this field carries the pass-computed row so both can coexist. */
     EffectRow     *inferred_effect_row;
+    /* owned-sig TUR-W0730 (elab_ownsig.c, abort_fns): this function's slot
+     * in the pass's may-perform-an-aborting-effect table, valid while
+     * osig_ab_gen is that table's generation. */
+    uint32_t       osig_ab_idx, osig_ab_gen;
     /* serial-receiver-effect-under-if-closure-or-leaf (shape 3): the effects
      * of the context callees of every serial-reset that hands this function
      * its continuation -- the frames a `(k v)` in it runs, whose effects

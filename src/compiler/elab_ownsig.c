@@ -2571,8 +2571,214 @@ static void warn_pinned(Os *os, const Binding *b, Span sp) {
                         "free twice, so it leaks (said once per name; `tur explain TUR-W0727`)",
                         b->name->name);
 }
-static void pin_live(Os *os, Span sp) {
-    if (g_resume_once) return;
+/* TUR-W0730: a handler that may return without resuming its continuation
+ * skips the frees written after the `perform` (they are on the
+ * continuation's path), so what is live across it leaks then.  Which
+ * effects have such a handler, found once per program (abort_scan): a
+ * clause may abort unless its body resumes on every path (clause_resumes).
+ * g_abort_any: one whose effect is not known by name (a handler value), or
+ * the question for a call to a function that performs, whose summary says
+ * that it performs but not what. */
+static const Symbol **g_abort_effs;
+static uint32_t g_n_abort_effs, g_cap_abort_effs;
+static bool g_abort_any;
+static const Binding **g_abort_warned;
+static uint32_t g_n_abort_warned, g_cap_abort_warned;
+/* Does `e` resume the continuation `k` on every path through it -- or end
+ * the program (`panic`, `exit`), where a leak does not matter? */
+static bool clause_resumes(const Expr *e, const Binding *k) {
+    if (!e) return false;
+    switch (e->kind) {
+    case EX_RESUME: case EX_DISCONTINUE: {
+        const Expr *ke = e->kind == EX_RESUME ? e->as.resume_.resume->k : e->as.discontinue_.discontinue->k;
+        if (ke && ke->kind == EX_VAR && ke->as.var.binding == k) return true;
+        if (e->kind == EX_RESUME) return clause_resumes(e->as.resume_.resume->value, k);
+        return false;
+    }
+    case EX_PANIC: case EX_PANIC_WITH:
+        return true;
+    case EX_DO:
+        for (uint32_t i = 0; i < e->as.do_.n; i++)
+            if (clause_resumes(e->as.do_.items[i], k)) return true;
+        return false;
+    case EX_LET:
+        for (uint32_t i = 0; i < e->as.let_.n; i++)
+            if (clause_resumes(e->as.let_.bindings[i].init, k)) return true;
+        return clause_resumes(e->as.let_.body, k);
+    case EX_IF:
+        return clause_resumes(e->as.if_.cond, k) ||
+               (clause_resumes(e->as.if_.then_, k) && clause_resumes(e->as.if_.else_or_null, k));
+    case EX_MATCH: {
+        if (clause_resumes(e->as.match_.scrutinee, k)) return true;
+        if (e->as.match_.n_arms == 0) return false;
+        for (uint32_t i = 0; i < e->as.match_.n_arms; i++)
+            if (!clause_resumes(e->as.match_.arms[i].body, k)) return false;
+        return true;
+    }
+    case EX_CALL: {
+        const Expr *fe = e->as.call_.fn_expr;
+        /* (a multi-shot continuation called as a function) */
+        if (fe && fe->kind == EX_VAR && fe->as.var.binding == k) return true;
+        const Binding *fb = e->as.call_.fn_binding;
+        if (fb && fb->name && (strcmp(fb->name->name, "panic") == 0 || strcmp(fb->name->name, "exit") == 0))
+            return true;
+        for (uint32_t i = 0; i < e->as.call_.n_args; i++)
+            if (clause_resumes(e->as.call_.args[i], k)) return true;
+        return false;
+    }
+    default:
+        return false;
+    }
+}
+static void abort_eff_add(const Symbol *eff) {
+    if (!eff) { g_abort_any = true; return; }
+    for (uint32_t i = 0; i < g_n_abort_effs; i++) if (g_abort_effs[i] == eff) return;
+    if (g_n_abort_effs == g_cap_abort_effs) {
+        g_cap_abort_effs = g_cap_abort_effs ? g_cap_abort_effs * 2 : 8;
+        g_abort_effs = (const Symbol **)realloc(g_abort_effs, g_cap_abort_effs * sizeof *g_abort_effs);
+    }
+    g_abort_effs[g_n_abort_effs++] = eff;
+}
+static void abort_cases(const struct HandleExpr *h, bool named) {
+    if (!h) return;
+    for (uint8_t i = 0; i < h->n_cases; i++) {
+        const HandleCase *c = &h->cases[i];
+        /* (`^linear k` must resume exactly once; a `^multishot` one pins
+         * what is live anyway: TUR-W0727) */
+        if (c->cont_kind == CK_LINEAR || c->cont_kind == CK_MULTISHOT || c->resumable_payload) continue;
+        if (clause_resumes(c->body, c->k_binding)) continue;
+        if (getenv("TUR_OSIG_WHY"))
+            fprintf(stderr, "OSIG-WHY abort-clause %s\n", c->effect_name ? c->effect_name->name : "?");
+        abort_eff_add(named ? c->effect_name : NULL);
+    }
+}
+static bool abort_visit(const Expr *c, void *ud);
+static void abort_scan(const Expr *e) {
+    if (!e) return;
+    switch (e->kind) {
+    case EX_HANDLE: abort_cases(e->as.handle_.handle, true); break;
+    case EX_HANDLER_LIT: abort_cases(e->as.handler_lit_.handle, false); break;
+    case EX_FN: if (e->as.fn_.fn) abort_scan(e->as.fn_.fn->body); return;
+    case EX_CLOSURE:
+        if (e->as.closure_.closure && e->as.closure_.closure->fn) abort_scan(e->as.closure_.closure->fn->body);
+        return;
+    case EX_FN_DEF: if (e->as.fn_def_.fn) abort_scan(e->as.fn_def_.fn->body); return;
+    case EX_DEFMODULE:
+        if (e->as.defmodule_.mod)
+            for (uint32_t j = 0; j < e->as.defmodule_.mod->n_body; j++) abort_scan(e->as.defmodule_.mod->body[j]);
+        return;
+    default: break;
+    }
+    cps_visit_children(e, abort_visit, NULL);
+}
+static bool abort_visit(const Expr *c, void *ud) { (void)ud; abort_scan(c); return false; }
+/* Which functions may perform an effect a handler may not resume: itself,
+ * or through a callee it names (least fixpoint, abort_fns).  A call
+ * through a function value, a shift, call/cc or yield counts as may. */
+typedef struct { FnDef *fd; bool ab; } AbFn;
+static AbFn *g_abl;
+static uint32_t g_n_abl, g_cap_abl, g_ab_gen;
+static uint32_t abl_slot(FnDef *fd) {
+    if (fd->osig_ab_gen == g_ab_gen && fd->osig_ab_idx < g_n_abl && g_abl[fd->osig_ab_idx].fd == fd)
+        return fd->osig_ab_idx;
+    if (g_n_abl == g_cap_abl) {
+        g_cap_abl = g_cap_abl ? g_cap_abl * 2 : 64;
+        g_abl = (AbFn *)realloc(g_abl, g_cap_abl * sizeof *g_abl);
+    }
+    g_abl[g_n_abl] = (AbFn){ fd, false };
+    fd->osig_ab_gen = g_ab_gen;
+    fd->osig_ab_idx = g_n_abl;
+    return g_n_abl++;
+}
+static bool may_abort(const Symbol *eff, const Expr *call);
+static bool abl_visit(const Expr *c, void *ud);
+static bool body_may_abort(const Expr *e) {
+    if (!e) return false;
+    switch (e->kind) {
+    case EX_PERFORM:
+        if (e->as.perform_.perform && may_abort(e->as.perform_.perform->effect_name, NULL)) return true;
+        break;
+    case EX_SHIFT: case EX_SHIFT0: case EX_CALLCC: case EX_YIELD:
+        return true;
+    case EX_CALL:
+        if (e->as.call_.fn_expr) return true;
+        if (e->as.call_.fn_binding && e->as.call_.fn_binding->source_fn_def &&
+            g_abl[abl_slot(e->as.call_.fn_binding->source_fn_def)].ab)
+            return true;
+        break;
+    /* (a lambda's body runs where it is called: a call through a value) */
+    case EX_FN: case EX_CLOSURE:
+        return false;
+    default: break;
+    }
+    bool found = false;
+    cps_visit_children(e, abl_visit, &found);
+    return found;
+}
+static bool abl_visit(const Expr *c, void *ud) {
+    if (body_may_abort(c)) { *(bool *)ud = true; return true; }
+    return false;
+}
+static void abort_fix(void) {
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (uint32_t i = 0; i < g_n_abl; i++)   /* (g_n_abl may grow: a callee seen first here) */
+            if (!g_abl[i].ab && body_may_abort(g_abl[i].fd->body)) { g_abl[i].ab = true; changed = true; }
+    }
+}
+static void abort_fns(void) {
+    g_ab_gen++;
+    g_n_abl = 0;
+    if (g_abort_any || g_n_abort_effs == 0) return;
+    for (uint32_t i = 0; i < g_n_fns; i++) if (g_fns[i]->fd) (void)abl_slot(g_fns[i]->fd);
+    abort_fix();
+}
+/* May a handler of `eff` not resume?  `eff` NULL: of what the call `call`
+ * performs -- by abort_fns's table for a named callee, else yes (a
+ * function value, a shift, call/cc). */
+static bool may_abort(const Symbol *eff, const Expr *call) {
+    if (g_abort_any) return true;
+    if (g_n_abort_effs == 0) return false;
+    if (eff) {
+        for (uint32_t i = 0; i < g_n_abort_effs; i++) if (g_abort_effs[i] == eff) return true;
+        return false;
+    }
+    const Binding *fb = call && call->kind == EX_CALL && !call->as.call_.fn_expr ? call->as.call_.fn_binding : NULL;
+    FnDef *fd = fb ? fb->source_fn_def : NULL;
+    if (!fd) return true;
+    /* (a callee no walk reached, as a walk stops at its first yes: settle it) */
+    bool known = fd->osig_ab_gen == g_ab_gen && fd->osig_ab_idx < g_n_abl && g_abl[fd->osig_ab_idx].fd == fd;
+    uint32_t k = abl_slot(fd);
+    if (!known) { abort_fix(); k = abl_slot(fd); }
+    return g_abl[k].ab;
+}
+static void warn_abort(Os *os, const Binding *b, Span sp) {
+    if (!g_final || os->dry || !b || !user_fn(os) || diag_file_is_stdlib(sp.file_id) ||
+        diag_file_is_stdlib(b->span.file_id) || !b->name || b->name->name[0] == '_')
+        return;
+    for (uint32_t i = 0; i < g_n_abort_warned; i++) if (g_abort_warned[i] == b) return;
+    if (g_n_abort_warned == g_cap_abort_warned) {
+        g_cap_abort_warned = g_cap_abort_warned ? g_cap_abort_warned * 2 : 16;
+        g_abort_warned = (const Binding **)realloc(g_abort_warned, g_cap_abort_warned * sizeof *g_abort_warned);
+    }
+    g_abort_warned[g_n_abort_warned++] = b;
+    diag_emit_with_code(DIAG_WARNING, sp, TUR_W0730_LIVE_ACROSS_ABORT,
+                        "'%s' leaks if the continuation is not resumed: it is live across this "
+                        "`perform`, its free comes after it, and a handler in this program may "
+                        "return without resuming (said once per name; `tur explain TUR-W0730`)",
+                        b->name->name);
+}
+/* `eff`: the effect performed, or NULL for `call`, a call to a function
+ * that performs (or NULL for both: a shift, call/cc, yield). */
+static void pin_live(Os *os, Span sp, const Symbol *eff, const Expr *call) {
+    if (g_resume_once) {
+        if (may_abort(eff, call))
+            for (uint32_t i = 0; i < os->n_live; i++)
+                if (os->live[i]->osig_moved == MV_NO && !os->live[i]->osig_captured)
+                    warn_abort(os, os->live[i], sp);
+        return;
+    }
     for (uint32_t i = 0; i < os->n_live; i++)
         if (os->live[i]->osig_moved == MV_NO && !os->live[i]->osig_captured) {
             why_unfreed(os, "live-across-perform", os->live[i], sp);
@@ -2971,7 +3177,7 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
     if (c_sets) g_groot.osig_gen = ++g_gen_ctr;
     if (c_disc) g_groot.osig_pgen = ++g_gen_ctr;
     /* a callee that performs: this function's remainder is a continuation */
-    if (c_perf) pin_live(os, c->span);
+    if (c_perf) pin_live(os, c->span, NULL, c);
     if (r.k == OM_VIEW && !r.root && !r.temp && res_g) { r.root = &g_groot; r.g = c_gb; }
     if (!pass_one || !tr_res) r = finish(os, slot, r, ctx);
     /* The temporaries this call only read are freed after it -- unless its
@@ -4516,7 +4722,8 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
     case EX_PERFORM: case EX_SHIFT: case EX_SHIFT0: case EX_CALLCC: case EX_YIELD:
     case EX_CLONEABLE_SHIFT: case EX_SERIAL_SHIFT: {
         os->performs = true;
-        pin_live(os, x->span);
+        pin_live(os, x->span, x->kind == EX_PERFORM && x->as.perform_.perform
+                                  ? x->as.perform_.perform->effect_name : NULL, NULL);
         SCtx saved = os->gen_ctx;
         bool sg = os->gen_give;
         os->gen_ctx = SX_USE;
@@ -5222,6 +5429,11 @@ void elab_ownsig_program(Elab *e, Expr **items, uint32_t n_items) {
     g_resume_once = cps_compile_is_whole_program();
     for (uint32_t i = 0; i < sl.n && g_resume_once; i++)
         if (cps_item_has_multishot(*sl.v[i])) g_resume_once = false;
+    g_n_abort_effs = 0;
+    g_abort_any = false;
+    g_n_abort_warned = 0;
+    for (uint32_t i = 0; i < sl.n; i++) abort_scan(*sl.v[i]);
+    abort_fns();
     g_threads = false;
     for (uint32_t i = 0; i < g_n_fns && !g_threads; i++)
         if (g_fns[i]->fd && g_fns[i]->fd->binding &&

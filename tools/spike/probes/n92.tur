@@ -1,4 +1,5 @@
 ;; expect: leak
+;; warns: TUR-W0730
 ;; A handler that never resumes: the continuation never runs, so what it
 ;; held is never freed.  A leak, not a memory error.
 (defeffect Ask [n : int] : int)

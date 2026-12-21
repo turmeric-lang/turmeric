@@ -25,9 +25,11 @@ result); generics -- `ident`, and `pick`, which returns one of two
 arguments; and threads -- a quarter of the programs have `tv`, a
 `^thread-local` vector global, and run about half their cases each on a
 thread spawned and joined at once (in the model, a fresh `tv` for that
-case).  Not in it: inline C, handlers that resume twice or never (one that
-never resumes leaks what the continuation held with no warning, a limit
-the plan lists), and threads that run at the same time.
+case).  Since the fourth: three cases in ten run under a clause that does
+not resume (in the model, a perform there ends the case; what the case
+printed or changed before it stays), whose leak TUR-W0730 must warn of.
+Not in it: inline C, handlers that resume twice, and threads that run at
+the same time.
 
 The expected output comes from the generator's own interpreter of the
 program, not from the base compiler, so the base compiler cannot agree with
@@ -54,7 +56,11 @@ The flag-off arm (`--base`) is built and run too and its stdout compared to
 the model: BASE-WRONG there is a base-compiler bug, or a model bug -- read
 the program before believing either.  A SILENT-LEAK whose flag-off arm leaks
 the same bytes is the base compiler's leak, not the pass's; it is shown as
-SILENT-LEAK(base) and does not fail the run.
+SILENT-LEAK(base) (a NOTE line) and does not fail the run -- unless the
+program has a clause that does not resume and the same program with every
+clause resuming leaks less: then the abort leak went unwarned, and it is a
+SILENT-LEAK.  "Warned" means any TUR-W0721 to W0730 in the build, so an
+unwarned leak in a program with some other warning passes.
 
 Steering
 --------
@@ -89,7 +95,11 @@ What it found
 Hole 26 of the plan, at its first 300 threaded programs (seed 11,
 program 64): a view of a `^thread-local` container captured by a lambda
 stored in a shared global, freed by the thread's exit while the lambda
-still read it.  Probes n362 and n363 keep it.
+still read it.  Probes n362 and n363 keep it.  Writing the fourth round's
+probes found a base-compiler bug: a handler value whose clause does not
+resume aborts the compiled program with "unhandled effect"
+(docs/reported/handler-value-clause-without-resume-unhandled-effect.md);
+the generator uses `handle` forms only.
 
 Proving it can fail
 -------------------
@@ -104,6 +114,9 @@ Two one-line sabotages of src/compiler/elab_ownsig.c, both caught
 With the third round's generator (effects, generics, threads): A 17 of
 100, B 29 of 200 (fewer than the second round's, as more programs stop at
 a base-compiler rejection or another refusal first).
+  C. `warn_abort()` returns at entry: no TUR-W0730.  Seed 6, 80 programs:
+     1 SILENT-LEAK ("an aborting clause leaks 56 B unwarned"); the rest of
+     its aborting programs carry another leak warning, which counts.
 To repeat one: add `if (getenv("OSIG_SABOTAGE_A")) return;` as the first
 line of `refuse()` (or `..._B` in `gkeep()`), rebuild, run with the
 variable set, then delete the line and rebuild.
@@ -195,11 +208,16 @@ TYNAME = {"int": "int", "V": "(Vec int)", "B": "Box", "O": "(Option (Vec int))",
 # an Option ("Some", list) or ("None",), a function a Python callable.
 
 
+class Abort(Exception):
+    """A perform under a handler that does not resume."""
+
+
 class Model:
     def __init__(self):
         self.out = []
         self.fns = {}
         self.ask_k = 0
+        self.aborting = False
         self.g = {"gv": [], "gk": [], "gb": ([], 0), "go": ("None",),
                   "gf": (lambda x: x), "gvv": []}
 
@@ -845,7 +863,11 @@ def ev(x, env, m):
         m.g["gv"] = [0]
         return len(v)
     if k == "perf":
-        return wrap(ev(x[1], env, m) + m.ask_k)
+        n = ev(x[1], env, m)
+        if m.aborting:
+            # (the case's handler does not resume: the case ends here)
+            raise Abort()
+        return wrap(n + m.ask_k)
     if k == "ident":
         return ev(x[1], env, m)
     if k == "pick":
@@ -958,6 +980,9 @@ def gen_program(seed, idx, n_cases):
     # of their own, joined before the next case starts: the same order as
     # the model, and a fresh `tv` each)
     on_thread = [threaded and rng.random() < 0.5 for _ in range(n_cases)]
+    # (three cases in ten run under a handler that does not resume: a perform
+    # there ends the case, and what the case held leaks -- TUR-W0730)
+    aborts = [rng.random() < 0.3 for _ in range(n_cases)]
     src = PRELUDE.format(seed=seed, idx=idx)
     if threaded:
         src = src.replace("(defstruct Box", '(load "stdlib/thread.tur")\n(defstruct Box', 1)
@@ -969,7 +994,8 @@ def gen_program(seed, idx, n_cases):
     for i, c in enumerate(cases):
         src += f"\n(defn case{i} [] : int\n  {r_block(c, 2)})\n"
         # (each case under a handler for Ask that resumes once with n + ask_k)
-        src += f"(defn run{i} [] : int (handle (case{i}) (Ask [n] r) (resume r (+ n {ask_k}))))\n"
+        clause = f"(+ n {ask_k})" if aborts[i] else f"(resume r (+ n {ask_k}))"
+        src += f"(defn run{i} [] : int (handle (case{i}) (Ask [n] r) {clause}))\n"
         if on_thread[i]:
             src += f"(defn w{i} [arg : ptr<void>] : ptr<void> (do (run{i}) arg))\n"
             calls.append(f"(unsafe (let [t (thread-spawn-fn w{i} (:: 0 ptr<void>))] (thread-join t)))")
@@ -985,12 +1011,17 @@ def gen_program(seed, idx, n_cases):
     for (name, params, ret, rec, body, result) in fns:
         m.fns[name] = ([pn for pn, _ in params] + (["k"] if rec else []), rec, body, result)
     for i, c in enumerate(cases):
+        main_tv = m.g["tv"]
         if on_thread[i]:
-            main_tv, m.g["tv"] = m.g["tv"], []
+            m.g["tv"] = []
+        m.aborting = aborts[i]
+        try:
             run_block(c, {}, m)
+        except Abort:
+            pass
+        m.aborting = False
+        if on_thread[i]:
             m.g["tv"] = main_tv
-        else:
-            run_block(c, {}, m)
     run_block(tail, {}, m)
     return src, "".join(o + "\n" for o in m.out)
 
@@ -999,6 +1030,7 @@ def gen_program(seed, idx, n_cases):
 # Running
 
 
+ABORT_RE = re.compile(r"\(Ask \[n\] r\) \(\+ n (\d+)\)\)")
 LEAK_RE = re.compile(r"SUMMARY: AddressSanitizer: (\d+) byte\(s\) leaked")
 SAN_RE = re.compile(r"ERROR: AddressSanitizer: [a-z-]+|runtime error: [^\n]*")
 
@@ -1019,7 +1051,7 @@ def run_arm(tur, build, src, d, flags, tag):
                     "detail": re.search(r"error \[TUR-E07\d\d\][^\n]*", blog).group(0)[:160]}
         m = re.search(r"error[^\n]*", blog)
         return {"status": "BUILD", "build": blog, "detail": (m.group(0) if m else blog[-300:])[:200]}
-    res = {"build": blog, "warned": bool(re.search(r"warning \[TUR-W072[1-9]\]", blog))}
+    res = {"build": blog, "warned": bool(re.search(r"warning \[TUR-W07(2[1-9]|30)\]", blog))}
     # (twice: LeakSanitizer ends the process before a buffered stdout is
     # flushed, so the output is read with leak detection off, and the leak
     # count from a second run)
@@ -1049,6 +1081,7 @@ FEATURES = [
     ("threads", r"thread-spawn-fn"),
     ("thread-local", r"\(set! tv |[ (]tv[ )]"),
     ("perform", r"\(perform "),
+    ("an aborting handler", r"\(Ask \[n\] r\) \(\+ n"),
     ("generics", r"\((ident|pick) "),
     ("recursion", r" k : int\]"),
     ("calls of generated functions", r"\(u\d+ "),
@@ -1093,6 +1126,17 @@ def check(tur, build, seed, idx, n_cases, base, save_dir):
             if verdict == "SILENT-LEAK" and off["status"] == "RAN" and off.get("leak", 0) >= on["leak"]:
                 verdict = "SILENT-LEAK(base)"
                 detail += f" (flag off leaks {off['leak']} B)"
+                # (the flag-off build leaks on abort too, so an abort leak
+                # the pass did not warn of would hide here: the same program
+                # with every clause resuming must leak as much)
+                if ABORT_RE.search(src_text):
+                    rsrc = os.path.join(d, f"ofz_{seed}_{idx}_resumed.tur")
+                    with open(rsrc, "w") as f:
+                        f.write(ABORT_RE.sub(r"(Ask [n] r) (resume r (+ n \1)))", src_text))
+                    rs = run_arm(tur, build, rsrc, d, ["--enable=owned-sig"], "res")
+                    if rs["status"] == "RAN" and rs["leak"] < on["leak"]:
+                        verdict = "SILENT-LEAK"
+                        detail += f" [an aborting clause leaks {on['leak'] - rs['leak']} B unwarned]"
         fail = verdict in ("SILENT-LEAK", "WRONG", "UNSOUND", "BUILD", "TIMEOUT")
         if save_dir and (fail or "BASE-WRONG" in detail):
             os.makedirs(save_dir, exist_ok=True)
@@ -1150,7 +1194,7 @@ def main():
             if v == "REFUSED":
                 r = re.sub(r"\('[^']*'\)|'[^']*'", "", detail.split("owner not placed: ")[-1]).strip()
                 why[r] = why.get(r, 0) + 1
-            if fail or "BASE-WRONG" in detail:
+            if fail or "BASE-WRONG" in detail or v == "SILENT-LEAK(base)":
                 print(f"{'FAIL' if fail else 'NOTE'} seed={a.seed} idx={idx} {v} {detail}", flush=True)
             fails += fail
     for r, c in sorted(why.items(), key=lambda kv: -kv[1])[:8]:

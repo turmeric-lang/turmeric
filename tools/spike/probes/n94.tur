@@ -1,4 +1,5 @@
 ;; expect: leak
+;; warns: TUR-W0730
 ;; Two handlers: one resumes (freed), the outer aborts (the performer's
 ;; owners leak).
 (defeffect Show [n : int] : int)

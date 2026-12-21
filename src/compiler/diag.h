@@ -622,6 +622,11 @@ typedef enum DiagCode {
      * on every path, and a path that drops it cannot free a value of unknown
      * type.  Once per parameter. */
     TUR_W0729_METHOD_TYPE_PARAM_DROPPED,
+    /* owned-signatures-spike-plan (--enable=owned-sig): an owner live
+     * across a `perform`, in a program where a handler of that effect may
+     * not resume the continuation, leaks when it does not (the free is on
+     * the continuation's path).  Once per name. */
+    TUR_W0730_LIVE_ACROSS_ABORT,
 } DiagCode;
 
 typedef enum DiagLevel {
