@@ -1664,7 +1664,12 @@ Soundness (a program this accepts may still be wrong):
   function that may perform, is pinned (never freed). The test is per
   program, not per handler: one `^multishot` case anywhere pins every
   function that performs. In any program, a handler that never resumes
-  leaks what the continuation held (probes `n92`, `n94`).
+  leaks what the continuation held (probes `n92`, `n94`), with no warning:
+  [owned-sig-non-resuming-handler-leaks-silently](../reported/owned-sig-non-resuming-handler-leaks-silently.md)
+  asks for one, and
+  [owned-sig-free-on-abort-plan](owned-sig-free-on-abort-plan.md) for the
+  free, through the unwinders the effect backend already runs for an
+  abandoned frame.
 - **A captured `^mut` cell that owns its container, under effects: not
   tested.** The case that would break the run-32 rule is a handler that
   writes the cell (through a writer lambda) while a callee holds a read of
