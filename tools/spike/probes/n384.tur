@@ -1,0 +1,11 @@
+;; expect: clean
+;; warns: none
+;; a parameter handed back to its own function at its own position (direct
+;; recursion) is still only called: the link holds, and take-len frees each
+;; vector the call through f hands it.
+(defn walk-n [f : (fn [(Vec int)] int) n : int] : int
+  (if (= n 0) 0 (+ (f (vec-of n)) (walk-n f (- n 1)))))
+(defn take-len [^own v : (Vec int)] : int (vec-len v))
+(defn main [] : int
+  (println (walk-n take-len 3))
+  0)

@@ -1,0 +1,12 @@
+;; expect: clean
+;; warns: none
+;; ... and handed back from inside a lambda that does nothing else with it.
+(defn walk-n [f : (fn [(Vec int)] int) n : int] : int
+  (if (= n 0)
+    0
+    (let [k (fn [m : int] : int (walk-n f m))]
+      (+ (f (vec-of n)) (k (- n 1))))))
+(defn take-len [^own v : (Vec int)] : int (vec-len v))
+(defn main [] : int
+  (println (walk-n take-len 3))
+  0)

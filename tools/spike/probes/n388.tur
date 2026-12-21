@@ -1,0 +1,16 @@
+;; expect: refused
+;; an instance method that calls the function it is handed does what that
+;; function does: here bump assigns a global, so the view w of that global
+;; may not be read after the call (dict_join reads the effects off the
+;; function arguments, as a direct call does).
+(load "stdlib/typeclass-functor.tur")
+(defdata Box [a] (Box a))
+(definstance Functor [Box]
+  (fmap [b g] (match b (Box x) (Box (g x)))))
+(def ^mut g-v (vec-of 1 2 3))
+(defn bump [x : int] : int (do (set! g-v (vec-of 9)) x))
+(defn main [] : int
+  (let [w g-v
+        b (fmap (Box 1) bump)]
+    (println (vec-len w)))
+  0)

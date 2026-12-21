@@ -1,0 +1,28 @@
+;; expect: leak
+;; cata over a container carrier: the erased fmap result, cast back to
+;; (ExprF B), is fresh (word-cast-of-fresh-call), and alg takes it over, so
+;; the vectors in it are alg's to free.  No vector leaks; what does is the
+;; lambda each cata call makes (left to the base compiler) and the Expr tree
+;; main builds as an argument (a recursive type this pass does not free) --
+;; 240 bytes against 440 with the flag off.
+(load "stdlib/typeclass-functor.tur")
+(defdata ExprF [a] (LitF :int) (AddF a a))
+(defdata Expr (Roll (ExprF Expr)))
+(definstance Functor [ExprF]
+  (fmap [c g]
+    (match c
+      (LitF n)   (LitF n)
+      (AddF x y) (AddF (g x) (g y)))))
+(defn unroll-e [e : Expr] : (ExprF Expr) (match e (Roll l) (:: l (ExprF Expr))))
+(defn cata [B] [alg : (fn [(ExprF B)] B) e : Expr] : B
+  (alg (:: (fmap (unroll-e e) (fn [c : Expr] : B (cata alg c))) (ExprF B))))
+(defn vec-alg [^own l : (ExprF (Vec int))] : (Vec int)
+  (match l
+    (LitF n)   (vec-of n)
+    (AddF x y) (let [n (+ (vec-len x) (vec-len y))] (vec-of n n))))
+(defn lit [n : int] : Expr (Roll (LitF n)))
+(defn add [x : Expr y : Expr] : Expr (Roll (AddF x y)))
+(defn main [] : int
+  (let [v (cata vec-alg (add (lit 3) (add (lit 4) (lit 5))))]
+    (println (vec-len v)))
+  0)

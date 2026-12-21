@@ -1870,7 +1870,11 @@ static OTemp temp_open(Os *os, Expr **slot) {
     OTemp t = { NULL, NULL, os->n_live, { NULL, NULL }, { NULL, NULL }, 0 };
     /* (a function value is not hoisted: the base compiler frees a lambda
      * it can see never leaves its expression) */
-    if (os->dry || (*slot)->type.kind == TY_FN || lambda_struct_in_effect_fn(os, &(*slot)->type)) {
+    /* (nor a value of a type with no free -- `(ExprF B)`, `B` a type
+     * variable: the binding would free nothing, and it takes a call out of
+     * tail position) */
+    if (os->dry || (*slot)->type.kind == TY_FN || lambda_struct_in_effect_fn(os, &(*slot)->type) ||
+        !osig_type_droppable(os->e, &(*slot)->type)) {
         t.b = &g_dry_owner;
         g_dry_owner.osig_role = ROLE_OWNER;
         g_dry_owner.osig_moved = MV_NO;
@@ -2155,6 +2159,24 @@ static bool g_cs_null;   /* callee_summary: the callee's value can be a null */
 static uint32_t g_cs_given;   /* ... and these arguments it may keep (they are given up) */
 static const Binding *g_pco_b;
 static bool g_pco_bad;
+static const FnDef *g_pco_F;   /* ... the function it is a parameter of */
+static uint32_t g_pco_p;       /* ... and its position */
+static bool g_pco_lam;         /* visiting a lambda that captures it */
+/* Is `a` (argument `i` of the call `c`) the parameter handed straight back
+ * to the function it belongs to, at its own position (`(cata alg c)` in
+ * `cata`)?  What reaches it there is what reaches it here. */
+static bool pco_self_fwd(const Expr *c, uint32_t i, const Expr *a) {
+    for (int d = 0; a && d < 8; d++) {
+        if (a->kind == EX_POLY_WRAP) a = a->as.poly_wrap_.inner;
+        else if (a->kind == EX_POLY_TO_FAT) a = a->as.poly_to_fat_.inner;
+        else if (a->kind == EX_FN_TO_FAT) a = a->as.fn_to_fat_.inner;
+        else break;
+    }
+    if (!a || a->kind != EX_VAR || a->as.var.binding != g_pco_b || !g_pco_F || i != g_pco_p) return false;
+    const Binding *fb = c->as.call_.fn_binding;
+    return !c->as.call_.fn_expr && !c->as.call_.ctor && fb && fb->is_global && !fb->closure_fn_binding &&
+           c->as.call_.n_args == g_pco_F->n_params && fb->source_fn_def == g_pco_F;
+}
 static bool pco_visit(const Expr *x, void *ud) {
     if (!x || g_pco_bad) return false;
     if (x->kind == EX_VAR && x->as.var.binding == g_pco_b) { g_pco_bad = true; return false; }
@@ -2162,17 +2184,54 @@ static bool pco_visit(const Expr *x, void *ud) {
     if (x->kind == EX_CLOSURE && x->as.closure_.closure) {
         const struct Closure *cl = x->as.closure_.closure;
         for (uint32_t i = 0; i < cl->n_captures; i++)
-            if (cl->captures[i] == g_pco_b) { g_pco_bad = true; return false; }
+            if (cl->captures[i] == g_pco_b) {
+                /* (a lambda may hand it back to this function, and do
+                 * nothing else with it: no call through it -- the lambda
+                 * may run after this call is over -- and no other use) */
+                if (g_pco_lam || !cl->fn || !cl->fn->body) { g_pco_bad = true; return false; }
+                g_pco_lam = true;
+                pco_visit(cl->fn->body, ud);
+                g_pco_lam = false;
+                return false;
+            }
     }
     if (x->kind == EX_CALL && !x->as.call_.ctor) {
         const Expr *h = x->as.call_.fn_expr;
         if ((!h && x->as.call_.fn_binding == g_pco_b) ||
             (h && h->kind == EX_VAR && h->as.var.binding == g_pco_b)) {
+            if (g_pco_lam) { g_pco_bad = true; return false; }
             for (uint32_t i = 0; i < x->as.call_.n_args; i++) pco_visit(x->as.call_.args[i], ud);
+            return false;
+        }
+        bool fwd = false;
+        for (uint32_t i = 0; i < x->as.call_.n_args; i++)
+            if (pco_self_fwd(x, i, x->as.call_.args[i])) fwd = true;
+        if (fwd) {
+            if (h) pco_visit(h, ud);
+            for (uint32_t i = 0; i < x->as.call_.n_args; i++)
+                if (!pco_self_fwd(x, i, x->as.call_.args[i])) pco_visit(x->as.call_.args[i], ud);
             return false;
         }
     }
     cps_visit_children(x, pco_visit, ud);
+    return false;
+}
+/* Does an expression mention g_pco_b at all (a variable, a call head, a
+ * capture)?  Sets g_pco_bad. */
+static bool uses_visit(const Expr *x, void *ud) {
+    if (!x || g_pco_bad) return false;
+    if ((x->kind == EX_VAR && x->as.var.binding == g_pco_b) ||
+        (x->kind == EX_SET && x->as.set_.target == g_pco_b) ||
+        (x->kind == EX_CALL && !x->as.call_.fn_expr && x->as.call_.fn_binding == g_pco_b)) {
+        g_pco_bad = true;
+        return false;
+    }
+    if (x->kind == EX_CLOSURE && x->as.closure_.closure) {
+        const struct Closure *cl = x->as.closure_.closure;
+        for (uint32_t i = 0; i < cl->n_captures; i++)
+            if (cl->captures[i] == g_pco_b) { g_pco_bad = true; return false; }
+    }
+    cps_visit_children(x, uses_visit, ud);
     return false;
 }
 /* Is parameter `p` of `F` a function its body only ever calls? */
@@ -2181,7 +2240,11 @@ static bool param_call_only(const FnDef *F, uint32_t p) {
         return false;
     g_pco_b = F->params[p];
     g_pco_bad = false;
+    g_pco_F = F;
+    g_pco_p = p;
+    g_pco_lam = false;
     pco_visit(F->body, NULL);
+    g_pco_F = NULL;
     return !g_pco_bad;
 }
 static OPLink *plink(const FnDef *F, uint32_t p, bool make) {
@@ -2228,6 +2291,14 @@ static bool plink_note(const Expr *c, uint32_t i) {
     if (!F || !param_call_only(F->fd, i)) return false;
     OPLink *l = plink(F->fd, i, true);
     const Expr *a = c->as.call_.args[i];
+    /* (the parameter handed back to its own function: param_call_only
+     * allowed it, and it adds nothing to what reaches it) */
+    g_pco_b = F->fd->params[i];
+    g_pco_F = F->fd;
+    g_pco_p = i;
+    bool self = pco_self_fwd(c, i, a);
+    g_pco_F = NULL;
+    if (self) return true;
     for (int d = 0; a && d < 8; d++) {
         if (a->kind == EX_POLY_WRAP) a = a->as.poly_wrap_.inner;
         else if (a->kind == EX_POLY_TO_FAT) a = a->as.poly_to_fat_.inner;
@@ -2380,6 +2451,46 @@ static FnDef *method_body(Os *os, const Binding *fb) {
         }
     return NULL;
 }
+/* What a function value handed to a callee may do when the callee calls it. */
+typedef struct { Os *os; bool sets, reads, perf, disc; } OEff;
+static void eff_fn(OEff *q, OsFn *f) {
+    if (!f || f->calls_param) { q->sets = q->reads = q->perf = q->disc = true; return; }
+    q->disc |= f->g_disc;
+    q->sets |= f->g_sets;
+    q->reads |= f->g_reads;
+    q->perf |= f->performs;
+}
+static bool eff_visit(const Expr *x, void *ud) {
+    OEff *q = (OEff *)ud;
+    if (!x) return false;
+    if (x->kind == EX_CLOSURE) {
+        eff_fn(q, (x->as.closure_.closure && x->as.closure_.closure->fn)
+                      ? fn_register(x->as.closure_.closure->fn, true) : NULL);
+        return false;
+    }
+    if (x->kind == EX_FN || x->kind == EX_FN_DEF) {
+        eff_fn(q, x->as.fn_.fn ? fn_register(x->as.fn_.fn, x->as.fn_.fn->closure != NULL) : NULL);
+        return false;
+    }
+    if (x->kind == EX_VAR) {
+        const Binding *b = x->as.var.binding;
+        if (b && b->is_global && fn_has_body(b)) eff_fn(q, fn_register(b->source_fn_def, false));
+        else if (b && b->is_global && b->source_fn_def) { /* a leaf: touches no global */ }
+        else if (b && fn_bind(b) && cur_param(q->os, b)) q->os->calls_param = true;
+        else if (x->type.kind == TY_FN) {
+            q->sets |= g_unk_sets; q->reads |= g_unk_reads; q->perf |= g_unk_performs;
+            q->disc |= g_unk_disc;
+        }
+        return false;
+    }
+    if (x->kind == EX_CALL) {
+        q->sets |= g_unk_sets; q->reads |= g_unk_reads; q->perf |= g_unk_performs;
+        q->disc |= g_unk_disc;
+        return false;
+    }
+    cps_visit_children(x, eff_visit, ud);
+    return false;
+}
 static bool g_dj_reads;   /* dict_join: some instance may read a tracked global */
 static bool dict_join(Os *os, const Expr *c, uint8_t *ret, uint32_t *ret_params, bool *ret_g) {
     const Binding *fb = loop_fn(c->as.call_.fn_binding);   /* a representative instance's method */
@@ -2416,7 +2527,19 @@ static bool dict_join(Os *os, const Expr *c, uint8_t *ret, uint32_t *ret_params,
             all_owned = false;
             continue;
         }
-        if (f->g_sets || f->g_disc || f->performs || f->calls_param || f->inval) DJ_NO("an instance method has effects");
+        if (f->g_sets || f->g_disc || f->performs || f->inval) DJ_NO("an instance method has effects");
+        if (f->calls_param) {
+            /* (an instance that calls a function it is handed does what
+             * that function does: as for a direct callee, read off the
+             * function arguments of this call) */
+            OEff q = { os, false, false, false, false };
+            for (uint32_t i = 0; i < c->as.call_.n_args; i++) {
+                const Expr *a = c->as.call_.args[i];
+                if (a && fnish(a)) eff_visit(a, &q);
+            }
+            if (q.sets || q.disc || q.perf) DJ_NO("a function an instance method calls has effects");
+            g_dj_reads = g_dj_reads || q.reads;
+        }
         if (f->ret == R_BOT && f->tr_ret && !f->ret_null && g_final) DJ_NO("an instance method's value was never seen");
         if (f->ret != R_OWNED && f->ret != R_BOT) all_owned = false;
         any_g = any_g || f->ret_g;
@@ -2638,46 +2761,6 @@ static bool erased_fn_param(const Expr *c, uint32_t i) {
     return false;
 }
 
-/* What a function value handed to a callee may do when the callee calls it. */
-typedef struct { Os *os; bool sets, reads, perf, disc; } OEff;
-static void eff_fn(OEff *q, OsFn *f) {
-    if (!f || f->calls_param) { q->sets = q->reads = q->perf = q->disc = true; return; }
-    q->disc |= f->g_disc;
-    q->sets |= f->g_sets;
-    q->reads |= f->g_reads;
-    q->perf |= f->performs;
-}
-static bool eff_visit(const Expr *x, void *ud) {
-    OEff *q = (OEff *)ud;
-    if (!x) return false;
-    if (x->kind == EX_CLOSURE) {
-        eff_fn(q, (x->as.closure_.closure && x->as.closure_.closure->fn)
-                      ? fn_register(x->as.closure_.closure->fn, true) : NULL);
-        return false;
-    }
-    if (x->kind == EX_FN || x->kind == EX_FN_DEF) {
-        eff_fn(q, x->as.fn_.fn ? fn_register(x->as.fn_.fn, x->as.fn_.fn->closure != NULL) : NULL);
-        return false;
-    }
-    if (x->kind == EX_VAR) {
-        const Binding *b = x->as.var.binding;
-        if (b && b->is_global && fn_has_body(b)) eff_fn(q, fn_register(b->source_fn_def, false));
-        else if (b && b->is_global && b->source_fn_def) { /* a leaf: touches no global */ }
-        else if (b && fn_bind(b) && cur_param(q->os, b)) q->os->calls_param = true;
-        else if (x->type.kind == TY_FN) {
-            q->sets |= g_unk_sets; q->reads |= g_unk_reads; q->perf |= g_unk_performs;
-            q->disc |= g_unk_disc;
-        }
-        return false;
-    }
-    if (x->kind == EX_CALL) {
-        q->sets |= g_unk_sets; q->reads |= g_unk_reads; q->perf |= g_unk_performs;
-        q->disc |= g_unk_disc;
-        return false;
-    }
-    cps_visit_children(x, eff_visit, ud);
-    return false;
-}
 /* May the call `c` assign or read a tracked global?  May its value view one? */
 static Binding *g_ce_gb;   /* ... which (OVal.g) */
 static void call_effects(Os *os, const Expr *c, bool *sets, bool *reads, bool *res_g, bool *perf,
@@ -4194,6 +4277,30 @@ static OVal walk_match(Os *os, Expr **slot, SCtx ctx) {
     return r;
 }
 
+/* Is `c` a call whose value its summary says is fresh -- every function it
+ * can reach hands back a value it owns (a dictionary method each of whose
+ * instances builds its result)?  A cast that types that call's word (an
+ * erased method result read back as `(ExprF B)`) then holds the only owner
+ * of it, as the call would if its type were not erased. */
+static bool word_cast_of_fresh_call(Os *os, const Expr *c) {
+    /* (through the `let`s a lifted lambda argument is bound by: their
+     * value is their body's) */
+    for (int d = 0; c && (c->kind == EX_LET || c->kind == EX_LETREC) && d < 4; d++) c = c->as.let_.body;
+    if (!c || c->kind != EX_CALL || c->as.call_.ctor) return false;
+    uint32_t cons = 0, rp = 0;
+    uint8_t ret = R_VIEW;
+    bool opq = false;
+    bool ok = callee_summary(os, c, &cons, &ret, &rp, &opq) && !opq &&
+              /* (a value not seen yet -- a recursive call in the first
+               * rounds -- may still turn out owned; the last round asks for
+               * owned) */
+              (ret == R_OWNED || (ret == R_BOT && !g_final)) && !rp &&
+              !g_cs_null;
+    if (g_trace && g_final)
+        fprintf(stderr, "osig: word-cast-of-call line %u: %s\n", (unsigned)c->span.line,
+                ok ? "fresh, owned here" : "not known fresh");
+    return ok;
+}
 static OVal walk(Os *os, Expr **slot, SCtx ctx) {
     Expr *x = *slot;
     if (!x) return OV_NONE;
@@ -4244,6 +4351,24 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
                 plain = false;
             }
         }
+        if (!plain && nb == 1 && x->as.let_.bindings[0].binding && x->as.let_.bindings[0].init &&
+            x->as.let_.bindings[0].init->kind == EX_CLOSURE && x->as.let_.bindings[0].init->as.closure_.closure) {
+            /* One lambda that does not name itself (a lifted lambda
+             * argument, `(fmap xs (fn [c] ...))`): no recursion is bound,
+             * so it is a `let` of the lambda -- which borrows what it
+             * captured until it is seen to leave. */
+            const struct Closure *cl = x->as.let_.bindings[0].init->as.closure_.closure;
+            bool self = false;
+            for (uint32_t k = 0; k < cl->n_captures; k++)
+                if (cl->captures[k] == x->as.let_.bindings[0].binding) self = true;
+            if (!self && cl->fn && cl->fn->body) {
+                g_pco_b = x->as.let_.bindings[0].binding;
+                g_pco_bad = false;
+                uses_visit(cl->fn->body, NULL);
+                self = g_pco_bad;
+            }
+            if (!self) return walk_let(os, slot, ctx);
+        }
         if (!plain) goto generic;
         for (uint32_t i = 0; i < nb; i++) {
             Expr *in = x->as.let_.bindings[i].init;
@@ -4266,6 +4391,10 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
             /* a cast that makes a tracked value out of a plain word: where it
              * came from cannot be read off the code, so nothing is assumed
              * about the function */
+            if (word_cast_of_fresh_call(os, x->as.ascribe_.inner)) {
+                (void)walk(os, &x->as.ascribe_.inner, SX_USE);
+                return finish(os, slot, OV_OWNED, ctx);
+            }
             OVal z = { OM_VIEW, &g_groot, false, NULL, 0, true, false, &g_gnone };
             const Expr *in = x->as.ascribe_.inner;
             if (in->kind == EX_VAR && in->as.var.binding && !in->as.var.binding->is_mut &&
@@ -4278,13 +4407,30 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
             os->gen_ctx = SX_USE;
             os->gen_give = true;
             generic_visit(x->as.ascribe_.inner, os);
-            if (os->cur && !os->cur->opaque) { os->cur->opaque = true; g_changed = true; }
+            if (os->cur && !os->cur->opaque) {
+                if (g_trace)
+                    fprintf(stderr, "osig: opaque-because %s: a cast makes a tracked value out of a word "
+                                    "(line %u)\n", fn_name(os->cur->fd->binding), (unsigned)x->span.line);
+                os->cur->opaque = true;
+                g_changed = true;
+            }
             return finish(os, slot, z, ctx);
         }
         /* (an ascription that erases the type hands the value to nobody) */
         return walk(os, &x->as.ascribe_.inner,
                     tracked(os, &x->type) || !tracked(os, &x->as.ascribe_.inner->type) ? ctx : SX_HAND);
     case EX_BYVAL_CLONE: return walk(os, &x->as.byval_clone_.expr, ctx);
+    case EX_REINTERPRET:
+        /* a compiler-written bit cast: only the one from a word to a tracked
+         * value of a fresh call is read (as the cast above); the rest stay
+         * with the generic walk */
+        if (x->as.reinterpret_.expr && !x->as.reinterpret_.retain && tracked(os, &x->type) &&
+            !tracked(os, &x->as.reinterpret_.expr->type) && x->as.reinterpret_.expr->type.kind != TY_FN &&
+            word_cast_of_fresh_call(os, x->as.reinterpret_.expr)) {
+            (void)walk(os, &x->as.reinterpret_.expr, SX_USE);
+            return finish(os, slot, OV_OWNED, ctx);
+        }
+        goto generic;
     case EX_BUILTIN: {
         /* An operator that computes a plain value from its operands: they are
          * read where they stand, and a fresh one is freed after it. */
@@ -4813,7 +4959,10 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
                 continue;
             }
             /* (bound to a name: it borrows this until it is seen to leave) */
-            if (lt && b != lt && !fn_bind(b) && !b->osig_captured && b != &g_groot && b != &g_caproot) {
+            /* (a function-typed parameter too: this function does not free
+             * it, so the lambda borrowing it is all there is to know) */
+            if (lt && b != lt && (!fn_bind(b) || (b->osig_param_idx && cl->captures[i] == b)) &&
+                !b->osig_captured && b != &g_groot && b != &g_caproot) {
                 cap_add(os, lt, b, x->span);
                 continue;
             }
