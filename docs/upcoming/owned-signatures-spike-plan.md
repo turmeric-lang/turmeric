@@ -1160,6 +1160,134 @@ the one convention for function values (rows 3, 6 and 10). Function types carry 
 function value takes its argument over"; a program that needs one has no
 rewrite today. That is a language change, not a rule in this pass.
 
+### The 93 refused at run 46, one by one
+
+Each of the 93 fixtures run 46 refuses was read at its first error (the
+fixture's source around the line `tur --enable=owned-sig emit-c` names), most
+of them in full. The library entries were confirmed with `TUR_OSIG_TRACE=1`.
+Five claims were tested by editing a copy of the fixture: they are marked
+"tried" below. Everything else is a judgment from reading the code.
+
+| Group | Fixtures |
+| --- | --- |
+| Rightly refused: the program needs a rewrite | 24 |
+| Rightly refused: the program needs an annotation | 3 |
+| Rightly refused: a value is moved after a perform that may resume more than once | 3 |
+| Library: the refusal comes from a stdlib function | 9 |
+| Checker limit | 53 |
+| Not understood | 1 |
+
+So 30 are refusals this discipline means to make, 9 are fixed in the
+library, and 53 are work on the checker. The 53 fall into eight shapes. The
+three largest are function types with no ownership (16), a lambda that keeps
+its function parameter (8) and moving a part out of a value that dies (9):
+together 33.
+
+**Rightly refused, rewrite (24).** One value with two owners, or a value used
+after it was handed over:
+- a closure kept in a global and also by its `let`, a struct or a lambda's
+  env: closure-arg-kept-by-factory-lambda, closure-arg-owned-by-result-struct-kept,
+  closure-in-confined-struct-freed, closure-moved-into-result-struct-kept,
+  closure-word-into-void-pointer-slot, fn-param-passed-through-fn-value,
+  fn-param-set-into-fn-global, fnfield-read-kept-not-freed,
+  fnfield-struct-holder-closure-freed;
+- a value in two fields or two containers, or used after a constructor or
+  push took it: fn-param-lambda-at-sum-factory-kept (`(P f f)`),
+  sum-with-container-arm-byvalue, sum-with-container-arm-recursive-byvalue,
+  vec-of-tvec-eq, vec-of-tvec-eq-manual, process-output,
+  fnfield-struct-binder-forward-callee, gc-blind-spot-cycle-through-vec (the
+  cycle it builds aliases a Vec; its first error is at `rc/of`, an
+  unrewritten form);
+- other: closure-env-owns-capture-refused (a lambda hands out its capture,
+  used after the env is gone), closure-handed-back-by-either-argument-kept
+  (returns a struct holding a view of a local), global-move-only-read-twice
+  (two globals share one value), mut-container-arg-read-in-order (an argument
+  views a `^mut` local a later argument reassigns), rc-family-type-in-app-argument
+  (frees a field of an rc-shared struct), generic-map-assoc-sig-tyvar-value
+  (returns an element of a temporary map; first error inside `map-get`),
+  tail-backedge-carrier-arg-into-typed-param (hands an element of a local to
+  the next turn; tried: `^own prev` alone still refuses, as it should, until
+  the element is taken out of the vector).
+
+**Rightly refused, annotation (3).** refine-loop-invariant-frozen-grant-declines
+(tried: `^borrow` on the inline-C parameter, accepted),
+closure-let-in-self-tail-loop (tried: `^own g`, accepted),
+sum-closure-payload-dict-dispatch-kept (an instance method keeps a borrowed
+binder; not tried).
+
+**Rightly refused, multi-shot (3).** closure-owner-struct-cps-reaped,
+cps-byvalue-struct-closure-field-value, struct-field-closure-sum-kept: a
+`let` bound before a perform is moved after it; a handler that resumes twice
+moves it twice. The same function without the perform is accepted
+(`get-fn` in struct-field-closure-sum-kept). Accepting these needs an effect
+known to resume at most once.
+
+**Library (9).** markdown-blocks, markdown-gfm, markdown-headings,
+markdown-inlines, markdown-math (`markdown/doc-free` frees fields of a
+parameter it does not own); dead-base-ctor-trap and
+generic-closure-return-type-app (`tcons` casts its `:int` tail to
+`(Cons A)` and is opaque); logic-reify (`run-logic` hands back a view of a
+global); zip-find-next (`zip/find-next` is opaque).
+
+**Checker limits (53).**
+
+| Shape | Fixtures | Plan item |
+| --- | --- | --- |
+| Function types carry no ownership: a function value that consumes or keeps its parameter, or whose result views its parameter or its env | 16 | 4 and P4 |
+| A part moved out of a value that dies (a match binder of a temporary or of a local not used again) | 9 | none yet |
+| A lambda keeps its function parameter in the lambda it returns (the signal-function shape) | 8 | 3 |
+| A struct or local that holds a view and stays in its scope | 7 | none yet |
+| A form this spike does not rewrite (`handle`, `open`, `set!` through `&mut`, `::` reinterpret) | 6 | unrewritten forms |
+| Owned on one path, borrowed on another (needs a drop flag) | 3 | none yet |
+| Other, one each | 3 | -- |
+| A named-let binder cannot be written `^own` | 1 | self tail calls |
+
+- Function types (16): await-below-unthreaded-frame-refused,
+  constrained-generic-record-lambda-dispatch, cps-direct-ascribed-adt-int-bridge,
+  cps-direct-tail-erasing-ascription, fn-value-fat-normalized-params,
+  fn-value-matrix-ok-rows, generic-hkt-lambda-tyvar-param,
+  generic-lambda-in-record-field-float, generic-returned-lambda-heap-app,
+  hkt-cata-mixed-fn-value-carrier, hrt-nested-lambda-enclosing-kind,
+  van-laarhoven-lens-compose, -delegate, -generic, -wide-compose,
+  -wide-generic.
+- Part out of a dying value (9): closure-binder-restored-in-ctor,
+  cps-match-binder-view-into-cps-call, fn-param-through-type-variable-slot,
+  fn-value-one-arm-match-keeps-box (tried: with `^own f` it is still refused
+  here), heap-sum-generic-rebuild, sum-closure-payload-fresh-call-kept,
+  sum-closure-payload-kept, sum-local-of-closure-struct-kept,
+  sum-local-of-closure-struct-option-kept.
+- Lambda keeps its function parameter (8): closure-slot-ptr-void-fn-word,
+  fat-captureless-closure-ptr-void, fat-shim-void-ptr-arrow-compose,
+  parsec-generic-do-m-binder, sf-apply-fat-arg-bridge,
+  sf-let-bind-with-inner-call, vec-captureless-fat-closure-readback,
+  vec-typed-fat-closure-readback.
+- A struct that holds a view (7): closure-handed-back-by-either-argument,
+  closure-handed-back-by-either-argument-cps,
+  fn-param-boxed-into-returned-holder-freed, fnfield-getter-closure-not-taken,
+  fnfield-struct-binder-shared-closure, mut-aggregate-captured-by-lambda,
+  vec-fn-element-bound-by-let.
+- Unrewritten forms (6): borrow-set-deref-container (`set!` through `&mut`),
+  exists-method-returns-carrier-vec (`open`),
+  fat-shim-arg-to-performing-callee and fn-value-join-in-effectful-fn-fat
+  (`handle`), nullary-generic-grounded-by-later-sibling (reinterpret),
+  van-laarhoven-lens-show-deep.
+- Drop flag (3): fn-value-join-box-reclaimed, fn-value-through-if-or-match,
+  return-of-fn-value.
+- Other (3): fnfield-owner-struct-copy-kept (a scalar field read after the
+  by-value struct was moved into a global), mut-closure-struct-captured-by-lambda
+  (a `^mut` local moved out of its cell after the lambda sharing it is dead),
+  let-alias-of-mut-global-fn. Run 44 called the last one rightly refused. It
+  is listed here because the rule decided on 2026-12-17 is that a global's
+  old value still in use leaks with a warning, and this shape is refused
+  instead.
+- Named let (1): named-let-compound-annotation-result (tried: `^own` on the
+  binder is a parse error).
+
+**Not understood (1).** borrow-of-match-view-binder: `ev` is summarised as
+consuming its map, so passing it twice is refused. `map-assoc` on a borrowed
+map in a plain function is accepted (tried), so the cause is in the
+self-recursive call with a match-binder key, not found yet.
+
 ### What the existing work leaks on
 
 `owned-containers` leaks on 30 of the 304. On those 30 the spike is
