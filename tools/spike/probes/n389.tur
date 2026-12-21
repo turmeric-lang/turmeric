@@ -1,0 +1,14 @@
+;; expect: clean
+;; the check docs/reported/owned-sig-carrier-readback-makes-caller-opaque.md
+;; asked for: a by-value struct that holds a vector, read back from a
+;; constrained generic's carrier.  The readback hands back the one copy
+;; (the carrier cell is freed), so the cast's value owns the vector and
+;; dropping it frees the vector once.
+(defstruct Holder [n : int items : (Vec int)])
+(defn wrap [^m] [^Applicative m h : Holder d : (m int)] : (m Holder) (pure h))
+(defn main [] : int
+  (let [o (:: (wrap (Holder 7 (vec-of 1 2 3)) (some 0)) (Option Holder))]
+    (match o
+      (Some w) (println (vec-len (.items w)))
+      (None) (println 0)))
+  0)

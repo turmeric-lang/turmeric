@@ -1,0 +1,13 @@
+;; expect: leak
+;; warns: none
+;; the shape of docs/reported/owned-sig-carrier-readback-makes-caller-opaque.md
+;; run 45 does not cover: the constrained generic hands back its own
+;; parameter, not a fresh value, so the cast's value is not known to be
+;; owned, main is opaque, and the vector leaks silently.
+(defn same [^m] [^Applicative m x : (m (Vec int))] : (m (Vec int)) x)
+(defn main [] : int
+  (let [o (:: (same (some (vec-of 1 2 3))) (Option (Vec int)))]
+    (match o
+      (Some w) (println (vec-len w))
+      (None) (println 0)))
+  0)

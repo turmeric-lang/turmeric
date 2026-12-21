@@ -1,11 +1,14 @@
-;; expect: clean
+;; expect: leak
 ;; a cast back from a word a function declared `: int` hands back -- an
 ;; erased view of its parameter, not a fresh value.  The cast must not be
-;; read as owning it (word-cast-of-fresh-call): freeing w would free v.
+;; read as owning it (word-cast-of-fresh-call): freeing w at the end of its
+;; scope would free v, which is read after.
+;; It leaks v, as with the flag off: erase hands its parameter to a cast to
+;; a word, so it "may keep" it, and main gives v up.
 (defn erase [v : (Vec int)] : int (:: v :int))
 (defn main [] : int
-  (let [v (vec-of 1 2 3)
-        w (:: (erase v) (Vec int))]
-    (println (vec-len w))
+  (let [v (vec-of 1 2 3)]
+    (let [w (:: (erase v) (Vec int))]
+      (println (vec-len w)))
     (println (vec-len v)))
   0)

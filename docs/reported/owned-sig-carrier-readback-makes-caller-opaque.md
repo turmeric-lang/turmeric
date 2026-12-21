@@ -1,5 +1,18 @@
 # owned-sig: a value read back from a constrained generic's carrier makes its caller opaque
 
+**Status: open (partly fixed).** Run 45 (2026-12-21) reads the cast as owned
+when its inner expression is a call whose summary says the value is owned
+(the first fix direction below, `word_cast_of_fresh_call`): probe `n299`, the
+repro here, is now clean, and `n389` checks the by-value case this report
+asked about (a struct holding a vector, read back from the carrier: clean).
+**Not fixed:** a cast of a call whose value is not known to be owned -- a
+constrained generic that hands back its own parameter
+(`(defn same [^m] [^Applicative m x : (m (Vec int))] : (m (Vec int)) x)`,
+probe `n390`) -- still makes the caller opaque, and the vector leaks
+silently. Fixing that needs the second direction below (the instantiated,
+ground result type), or the cast reading the callee's "hands back parameter
+N" summary.
+
 **Severity:** low (silent leak, `--enable=owned-sig` only; the base compiler
 leaks the same bytes). Found 2026-12-20 writing the P5 probes of
 [owned-signatures-spike-plan](../upcoming/owned-signatures-spike-plan.md).

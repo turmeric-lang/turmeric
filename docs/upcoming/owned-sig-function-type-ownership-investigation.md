@@ -2,8 +2,11 @@
 
 > Status: investigation (2026-12-18). Option (d)'s first slice, one hop for a
 > named function, is built (run 44 of the spike plan, 2026-12-21): 9 of the 10
-> P2 fixtures and 3 of P3 pass. Not built: lambdas at a linked parameter, a
-> parameter passed on, option (a)'s annotation, a view result (P4). The two
+> P2 fixtures and 3 of P3 pass. Run 45 added a parameter handed back to its
+> own function (`cata`'s recursion: three `hkt-cata-*` fixtures and
+> `match-fn-result-thin-arm-first`). Not built: lambdas at a linked
+> parameter, a parameter passed to another function, option (a)'s
+> annotation, a view result (P4). The two
 > cheaper slices in section 5 were built in the spike plan,
 > P6 in run 35 and P5 in run 36. It is item 4
 > of "What is next" in

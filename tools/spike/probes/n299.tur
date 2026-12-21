@@ -1,6 +1,6 @@
-;; expect: leak
+;; expect: clean
 ;; warns: none
-;; P5 pure inside a constrained generic, run at Option with an owning argument: the value read back from the carrier is cast to a tracked type, which makes main opaque, so nothing frees it (docs/reported/owned-sig-carrier-readback-makes-caller-opaque.md)
+;; P5 pure inside a constrained generic, run at Option with an owning argument: the value read back from the carrier is cast to a tracked type.  Until run 45 that made main opaque and the vector leaked; now the cast of a call whose value is owned holds it (word_cast_of_fresh_call), and it is freed.  The shape still open is n390 (docs/reported/owned-sig-carrier-readback-makes-caller-opaque.md)
 (defn wrap [^m] [^Applicative m v : (Vec int) d : (m int)] : (m (Vec int)) (pure v))
 (defn main [] : int
   (let [o (:: (wrap (vec-of 1 2 3) (some 0)) (Option (Vec int)))]
