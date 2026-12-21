@@ -1,0 +1,18 @@
+;; expect: leak
+;; warns: none
+;; an opaque handle the program frees itself, in a sum beside a container:
+;; the String in Err is released by the program and left alone by the
+;; sum's free; the vector in Ok is the pass's to free.  What leaks is 43 B
+;; of the String runtime's own (tur_string_from_bytes), the same with the
+;; flag off: a free of the handle by the sum would be a double free.
+(load "stdlib/string.tur")
+(defn mk [ok : bool] : (Result (Vec int) String)
+  (if ok (Ok (vec-of 1 2)) (Err (string/from-cstr "bad"))))
+(defn show [ok : bool] : int
+  (match (mk ok)
+    (Ok v) (do (println (vec-len v)) 0)
+    (Err s) (do (println (string/to-cstr s)) (string/release s) 1)))
+(defn main [] : int
+  (show true)
+  (show false)
+  0)

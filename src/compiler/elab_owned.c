@@ -24070,6 +24070,13 @@ static bool ov_csum_is_node(const Type *t) {
  * drop can free -- at least one of those.  (Drop glue a closure field gives
  * the type is the only kind admitted: an rc or a drop-glued struct field is
  * neither.) */
+/* owned-sig: an opaque newtype is its int64 handle, and the pass tracks
+ * none -- so a sum that holds one beside a container, `(Result (Vec cstr)
+ * IoError)`, frees the container and leaves the handle to whoever freed it
+ * before.  (Not under owned-containers, which reads such a sum as nobody's.) */
+static bool ov_osig_opaque_word(const Type *t) {
+    return g_opt_owned_sig && t && t->kind == TY_ADT && t->as.adt_.def && t->as.adt_.def->is_opaque;
+}
 static const AdtDef *ov_csum_def(const Type *t) {
     Type args[16];
     uint8_t n = 0;
@@ -24101,6 +24108,7 @@ static const AdtDef *ov_csum_def(const Type *t) {
                 return NULL;
             }
             bool scalar = ov_scalar_kind(ft.kind);
+            if (!scalar && ov_osig_opaque_word(&ft)) scalar = true;
             /* (a struct of containers owns them: ov_csum_type_cstruct) */
             bool owner = !scalar && (ov_csum_type_owner(&ft) || ov_csum_type_cstruct(&ft));
             /* A plain struct -- inline, or a box the place frees -- except
@@ -24227,7 +24235,7 @@ static bool ov_csum_local_type(const Type *t) {
             Type ft = ov_csum_field_type(t, c, fi);
             bool fcl = !ov_csum_is_node(t) && ov_csum_type_closure(&ft);
             bool fct = ov_csum_type_container(&ft) || ov_csum_local_cstruct(t, def, &ft);
-            bool ok = fcl || fct || ov_scalar_kind(ft.kind) ||
+            bool ok = fcl || fct || ov_scalar_kind(ft.kind) || ov_osig_opaque_word(&ft) ||
                       (ov_csum_type_plain_struct(&ft) && !ov_csum_field_boxed(t, def, &ft));
             free_struct_app_type(ft);
             if (!ok) return false;
@@ -34245,3 +34253,4 @@ int64_t osig_cell_desc(const Type *t) {
         return 0;
     return ov_container_desc(t, 1);
 }
+
