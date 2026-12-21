@@ -1,10 +1,12 @@
 # owned-sig: a handler that never resumes leaks what the continuation held, with no warning
 
-> **Resolved 2026-12-21 (run 43 of the spike):** the warning this report
-> asked for is built, TUR-W0730. The leak itself is not fixed: that is the
-> open plan
+> **Status: open (partly addressed).** Run 43 of the spike built the
+> warning this report asked for, TUR-W0730 (see "As built" at the end). The
+> leak itself is NOT fixed: the bytes still leak when the handler does not
+> resume. That work is the open plan
 > [owned-sig-free-on-abort-plan](../upcoming/owned-sig-free-on-abort-plan.md),
-> which also lists what the warning does not see. See "As built" at the end.
+> which also lists what the warning does not see yet. This report stays here
+> until the leak is gone.
 
 **Severity:** low (silent leak, `--enable=owned-sig`; the base compiler leaks
 the same bytes). Filed 2026-12-21. The fix asked for here is a warning; the
@@ -137,4 +139,4 @@ and the warning stays for the rest.
   leak warning counts as warned.
 
 Writing the probes found a base-compiler bug, filed as
-[handler-value-clause-without-resume-unhandled-effect](../reported/handler-value-clause-without-resume-unhandled-effect.md).
+[handler-value-clause-without-resume-unhandled-effect](handler-value-clause-without-resume-unhandled-effect.md).

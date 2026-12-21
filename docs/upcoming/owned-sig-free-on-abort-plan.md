@@ -3,7 +3,7 @@
 > **Status:** Draft, 2026-12-21. Not started. Part of the
 > [owned-signatures spike](owned-signatures-spike-plan.md) (R2: parity with
 > owned-containers). Fixes the leak of
-> [owned-sig-non-resuming-handler-leaks-silently](../archive/owned-sig-non-resuming-handler-leaks-silently.md),
+> [owned-sig-non-resuming-handler-leaks-silently](../reported/owned-sig-non-resuming-handler-leaks-silently.md),
 > whose warning (TUR-W0730) was built first, 2026-12-21 (run 43), and stays
 > for what this plan does not cover.
 

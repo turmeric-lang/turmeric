@@ -1672,7 +1672,7 @@ Soundness (a program this accepts may still be wrong):
   function that performs. In any program, a handler that never resumes
   leaks what the continuation held (probes `n92`, `n94`). Since run 43
   TUR-W0730 says so where an owner is live across such a perform
-  ([owned-sig-non-resuming-handler-leaks-silently](../archive/owned-sig-non-resuming-handler-leaks-silently.md));
+  ([owned-sig-non-resuming-handler-leaks-silently](../reported/owned-sig-non-resuming-handler-leaks-silently.md));
   the free itself, through the unwinders the effect backend already runs
   for an abandoned frame, and what the warning does not see yet (an
   abortive `shift`), are

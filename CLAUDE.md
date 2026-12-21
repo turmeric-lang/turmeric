@@ -57,6 +57,17 @@ whose path falls under `docs/reported/history/`, and any `Bash` command that
 references that path, is denied before it runs. No git config or per-clone
 setup is required -- the hook ships with the repo.
 
+**"Resolved" means the defect the report describes is gone** -- its repro
+no longer shows it. A report whose fix is partial stays in `docs/reported/`,
+with its status line saying what is done and what is not. That includes:
+- a warning added for a leak that still leaks;
+- some shapes fixed and others left;
+- the rest of the work moved to a plan.
+
+Never archive a report with unfinished work, and never leave remaining
+shapes only in an archived report: nobody reads the archive, and an
+archived report says "done".
+
 If you find a resolved report sitting in `docs/reported/` (or a stray
 `docs/reported/history/`), relocate it to `docs/archive/` (or
 `docs/archive/history/`); do not duplicate an already-archived report.
