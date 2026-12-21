@@ -1213,16 +1213,16 @@ without the flag. The element-replacement leaks of the first measurement
 
 Numbers as of run 43 (2026-12-21). The tables in "Results" have every run.
 
-- **The placement half stays small.** `elab_ownsig.c` is 5,208 lines;
+- **The placement half stays small.** `elab_ownsig.c` is 5,584 lines;
   `elab_owned.c` is 34,154. The rules above are the whole of the pass. They
   moved programs in batches of five to forty, not one at a time.
 - **Nothing was unsound on these programs** at the end. Every earlier
   unsoundness had a rule as its cause, not a shape: a summary stored in the
   wrong place, a missing consume, a missing "view goes stale".
-- **It is not at parity.** Of the 305 owned programs, 185 are clean against
+- **It is not at parity.** Of the 305 owned programs, 190 are clean against
   `owned-containers`' 275 (its 274 of run 33's 304, plus the 305th,
   `owned-place-drop-captured-mut-cell-released`, which its leak check
-  passes). It leaks on fewer (21 against 30) but refuses 99,
+  passes). It leaks on fewer (16 against 30) but refuses 99,
   where `owned-containers` refuses none. Refusing is allowed (the 2026-12-17
   decision), but most of the gap is those refusals. The largest reason is
   ownership in function types (item 4 of "What is next").
