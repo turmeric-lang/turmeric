@@ -1,6 +1,6 @@
 # Spike: container ownership from per-function summaries
 
-> **Status:** In progress, last measured 2026-12-21 (run 43). Behind
+> **Status:** In progress, last measured 2026-12-21 (run 44). Behind
 > `--enable=owned-sig` (prototype). Not yet a replacement for
 > `--enable=owned-containers`: see "What the numbers say" and "Known holes
 > and limits". Decided 2026-12-17: Turmeric may reject a program and ask for
@@ -677,6 +677,37 @@ Rules added after the first measurement:
   is refused for another reason). `owned-containers`' `ov_cell_own`, with
   this pass's summaries in place of its callee facts. Probes `n214` to
   `n236`; `n35` changed from leak to clean.
+- **A named function handed straight to a parameter its callee only calls
+  is linked to it** (run 44; item 4's first slice, option (d) of
+  [owned-sig-function-type-ownership-investigation](owned-sig-function-type-ownership-investigation.md),
+  one hop). When a callee's body does nothing with a function-typed
+  parameter but call it -- it does not pass it on, capture it, store it or
+  assign it -- a call through it reaches exactly the functions its callers
+  hand it. Each named function written as such an argument (through a
+  poly-wrap or fat conversion) is linked to the parameter (`OPLink`);
+  anything else written there (a lambda, a local, a parameter passed on)
+  is a lender, which reads its arguments. At a call through the parameter
+  the linked functions are joined argument by argument: if every one takes
+  the argument over, the call hands it over (moved, as to a known callee
+  that consumes it); if every one may keep it, the call gives it up and
+  never frees it, as a direct call to such a function does; if every one
+  only reads it, the call lends it. Arguments and parameters line up from
+  the right, so the dictionaries a call through a constrained rank-2
+  parameter passes first map to nothing (they must not be tracked or
+  function values). A function used as a value that consumes or may keep a
+  parameter is then refused only when some use of it is not a link, or the
+  functions at one of its links disagree on an argument, or the link cannot
+  be trusted: its callee is itself used as a value, is a method, a lambda
+  or opaque, or one of its calls through the parameter cannot use the joined
+  summary (an argument the head takes as a plain word). Such a call lends,
+  so a function that takes the argument over there would double-free it;
+  that is why the link then refuses. What it does not cover yet: lambdas
+  (a lambda reaching a linked parameter is a lender, so a consuming lambda
+  stays refused), a callee that passes the parameter on (`cata`'s recursion
+  in the four `hkt-cata-*` fixtures), and values that travel through a
+  record, a returned closure or a partial application. A function whose
+  value is a view is refused as before (P4). Probes `n369` to `n380`; with
+  the join forced to "reads", five of them turn UNSOUND.
 - The base compiler's own "free this fresh box after its reader" mark comes
   off any value this pass takes over (two owners otherwise).
 
@@ -775,6 +806,7 @@ Score as rules were added (all on the same 304 programs):
 | a global typed as a bare function frees the value a `set!` replaces (run 41; the three that moved are its three fixtures, every other verdict and leak the same as run 40's) | 5,361 | 190 | 16 | 99 | 0 | 0 |
 | a `^thread-local` global whose value was handed on is not freed at thread exit (hole 26; run 42; every verdict the same as run 41's) | 5,372 | 190 | 16 | 99 | 0 | 0 |
 | an owner live across a perform a handler may not resume is warned, TUR-W0730 (run 43; every verdict and every other warning the same as run 42's, and no fixture gets the new one) | 5,584 | 190 | 16 | 99 | 0 | 0 |
+| a named function handed straight to a parameter its callee only calls is linked to it (item 4's first slice); a bare-function global is read into a local before its free (run 44; every verdict and warning count the same as run 43's -- what it moves is in the whole-suite table) | 5,785 | 190 | 16 | 99 | 0 | 0 |
 
 The count does not only go up: closing a hole turns CLEAN or LEAK programs
 into refusals (rows 4, 5 and 9). The two UNSOUND left before row 9 were not
@@ -831,6 +863,16 @@ enable `owned-containers` themselves are left out, which leaves 4,834 at run 33 
 | 37 (a reassigned global frees its lambdas, hole 24; ASan; of 4,833) -- **one new refusal, `region-escape-via-store`**, from the first version of hole 24's fix (see hole 25) | 4,700 | 115 | 7 | 0 | 11 |
 | 38 (a field `set!` frees its lambdas; hole 25; ASan; of 4,833; `region-escape-via-store` passes again, every other list the same as run 37's) | 4,701 | 114 | 7 | 0 | 11 |
 | 40 (a thread-local's last value is freed at thread exit; ASan; of 4,835) -- one new timeout, `cps-tramp-resume-deep-1m`, which runs 61 s with the flag and 62 s without against its 60 s limit when run alone under ASan; every other list the same as run 38's | 4,702 | 114 | 8 | 0 | 11 |
+| 44 (a named function linked to a parameter its callee only calls; ASan; of 4,835; runs 41 to 43 were not run on the whole suite, so this row carries them too) -- 12 fixtures stop being refused; one new refusal, `let-alias-of-mut-global-fn`, from run 41 (a local alias of a global's old lambda, read after a `set!` that now frees it: rightly refused); `cps-tramp-resume-deep-1m` passed this time; WRONG, ASan and SNAPSHOT lists otherwise the same as run 40's | 4,714 | 103 | 7 | 0 | 11 |
+
+Run 44's first pass, before its last fix, had 21 WRONG: run 41's free of a
+global typed as a bare function read the global -- a `void *` in C -- as the
+carrier word (`.s = handler_11` in a union), which cc warns about
+(`-Wint-conversion`), and the suite fails a fixture on that warning. Fifteen
+fixtures hold such a global; fourteen failed the same way with run 43's
+compiler, and the fifteenth had been refused until run 44. The program was
+right (the same bits either way); the free now reads the global into a
+local first, and all fifteen pass but the one rightly refused.
 
 (SNAPSHOT: the program is right and only its `expected.c` differs. Run 5 has
 one more fixture, added with it. Runs 9 to 11's own summaries say 4,569 or 4,568 (run 12's says 4,572, run 13's 4,569, runs 14 and 15's 4,572, run 16's 4,571, runs 17 and 18's 4,572, run 19's 4,619): the
@@ -1211,9 +1253,9 @@ without the flag. The element-replacement leaks of the first measurement
 
 ## What the numbers say, and what they do not
 
-Numbers as of run 43 (2026-12-21). The tables in "Results" have every run.
+Numbers as of run 44 (2026-12-21). The tables in "Results" have every run.
 
-- **The placement half stays small.** `elab_ownsig.c` is 5,584 lines;
+- **The placement half stays small.** `elab_ownsig.c` is 5,785 lines;
   `elab_owned.c` is 34,154. The rules above are the whole of the pass. They
   moved programs in batches of five to forty, not one at a time.
 - **Nothing was unsound on these programs** at the end. Every earlier
@@ -1226,7 +1268,7 @@ Numbers as of run 43 (2026-12-21). The tables in "Results" have every run.
   where `owned-containers` refuses none. Refusing is allowed (the 2026-12-17
   decision), but most of the gap is those refusals. The largest reason is
   ownership in function types (item 4 of "What is next").
-- **Of the 16 leaks** (run 43), all but one give a warning (runs 34 and 35 had
+- **Of the 16 leaks** (run 44, the same as run 43's), all but one give a warning (runs 34 and 35 had
   every one warning; run 33 had three that said nothing). The one that
   says nothing, `owned-hkt-generic-calls-generic` (refused until run 36),
   is the base compiler's own: with the flag off it leaks the same 1904 B,
@@ -1248,8 +1290,8 @@ Numbers as of run 43 (2026-12-21). The tables in "Results" have every run.
   The captured `^mut` cell shapes the count does not cover are open:
   [captured-mut-cell-uncounted-shapes-leak](../reported/captured-mut-cell-uncounted-shapes-leak.md).
 - **Ordinary programs mostly pass.** With the flag forced on and every
-  program built with ASan, 4,702 of 4,834 fixtures that never asked for
-  ownership pass (run 36). 114 are refused, and 11 differ only in
+  program built with ASan, 4,714 of 4,835 fixtures that never asked for
+  ownership pass (run 44; 4,702 at run 36). 103 are refused, and 11 differ only in
   `expected.c`. The 7 WRONG are not this pass's, and are run 33's.
   `cps-tramp-resume-deep-1m`, WRONG at run 34, passed this time: under
   ASan it takes about 58.5 s on both the run-33 and the run-34 compiler,
@@ -1273,8 +1315,9 @@ Numbers as of run 43 (2026-12-21). The tables in "Results" have every run.
   found and closed (next section). Nearly all of them came from small
   programs written to attack the pass, or from the whole suite run with the
   flag on, not from the score (hole 26 came from generated programs).
-  `owned-probes.sh` keeps the 400 probe programs (400 of 400 as expected
-  at run 43). There are certainly more holes.
+  `owned-probes.sh` keeps the 412 probe programs (412 of 412 as expected
+  at run 44; since run 44 its `warns: none` check covers TUR-W0730, which
+  it missed in run 43). There are certainly more holes.
 - **Generated programs (2026-12-21).** `tools/spike/owned-fuzz.py` writes
   small ownership programs (vectors, a struct and an Option holding one, a
   vector of vectors, lambdas, `^mut` globals of each, field stores, pushes,
@@ -1779,7 +1822,7 @@ Behaviour:
 
 ## What is next
 
-At run 43, 16 programs leak and 99 are refused (see "What the numbers
+At run 44, 16 programs leak and 99 are refused (see "What the numbers
 say"). The account below follows the leaks down from 44, the count when it
 was written, and its figures are as of each step. Run 37 took the row "a
 struct or sum with no free" down for globals: a reassigned global's
@@ -1960,6 +2003,19 @@ function that cannot free the argument it does not return) and
    ([own-in-fn-type-or-lambda-param-read-as-a-parameter](../reported/own-in-fn-type-or-lambda-param-read-as-a-parameter.md)).
    Its proposed first slice infers, for a known callee that only calls its
    function parameter, whether each argument is handed over.
+   **First slice done (run 44):** a named function handed straight to a
+   parameter its callee only calls is linked to it (see "The rules"). With
+   the flag forced on, 12 ordinary fixtures stopped being refused: 9 of the
+   investigation's 10 P2 and 3 of its P3 (`fn-value-fat-normalized-tyvar-params`,
+   `fn-with-fn-param-passed-as-value`, `hrt-curried-fn-result`). The tenth
+   P2, `await-below-unthreaded-frame-refused`, writes the function through a
+   cast, `(:: level3o (forall [a] (-> a a)))`, which the link does not look
+   through (a cast can change what the arguments are). Still refused with one of the four
+   function-value messages: 45 ordinary fixtures. The next slices, by what
+   they hold: lambdas reaching a linked parameter (about 20 of the 45 name a
+   lambda, `__fn_N`); a callee that passes the parameter on, including its
+   own recursion (`cata`: the four `hkt-cata-*`); a view result (P4, which
+   needs a convention in the type).
    **P6 done (run 35):** a loop called only by its name is a known callee
    (see "The rules"). Of the investigation's four P6 fixtures,
    `letrec-self-recursive-carrier-vec-return` passes; of the

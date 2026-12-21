@@ -1,7 +1,10 @@
 # owned-sig: ownership in function types -- investigation
 
-> Status: investigation (2026-12-18). Nothing it proposes for function types is
-> built; the two cheaper slices in section 5 were built in the spike plan,
+> Status: investigation (2026-12-18). Option (d)'s first slice, one hop for a
+> named function, is built (run 44 of the spike plan, 2026-12-21): 9 of the 10
+> P2 fixtures and 3 of P3 pass. Not built: lambdas at a linked parameter, a
+> parameter passed on, option (a)'s annotation, a view result (P4). The two
+> cheaper slices in section 5 were built in the spike plan,
 > P6 in run 35 and P5 in run 36. It is item 4
 > of "What is next" in
 > [owned-signatures-spike-plan](owned-signatures-spike-plan.md), looked at
