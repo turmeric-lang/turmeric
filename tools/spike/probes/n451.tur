@@ -1,0 +1,11 @@
+;; expect: clean
+;; warns: none
+;; the other field read after the payload of the first was taken.
+(defstruct S [o : (Option (Vec int)) xs : (Vec int)])
+(defn main [] : int
+  (let [s (S (some (vec-of 4 1)) (vec-of 5 6 7))
+        all (:: (vec-new) (Vec (Vec int)))]
+    (do (match (.o s) (Some v) (vec-push! all v) (None) nil)
+        (println (vec-len (.xs s)))
+        (println (vec-len all))))
+  0)

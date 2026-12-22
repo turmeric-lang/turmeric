@@ -1,0 +1,8 @@
+;; expect: clean
+;; warns: none
+;; the scope's value as an argument.
+(defdata P (PV (Vec int) (Vec int)) (PN))
+(defn main [] : int
+  (println (vec-len (let [o (PV (vec-of 1) (vec-of 2 3))]
+                      (match o (PV a b) b (PN) (vec-of 9)))))
+  0)

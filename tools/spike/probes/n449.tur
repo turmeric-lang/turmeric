@@ -1,0 +1,12 @@
+;; expect: clean
+;; warns: none
+;; a `match` on a field of a struct this function owns takes the payload out
+;; (run 56); the other field is freed.
+(defstruct S [o : (Option (Vec int)) xs : (Vec int)])
+(defn get [k : int] : (Vec int)
+  (let [s (S (if (> k 2) (some (vec-of k 1)) (none)) (vec-of 5 6 7))]
+    (match (.o s) (Some v) v (None) (vec-of 9))))
+(defn main [] : int
+  (println (vec-get (get 4) 0))
+  (println (vec-get (get 1) 0))
+  0)

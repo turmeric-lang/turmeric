@@ -1,0 +1,12 @@
+;; expect: refused
+;; warns: none
+;; a view of the field's payload, bound before the payload is taken, read
+;; after.
+(defstruct S [o : (Option (Vec int)) xs : (Vec int)])
+(defn eat [^own v : (Vec int)] : int (vec-len v))
+(defn main [] : int
+  (let [s (S (some (vec-of 4 1)) (vec-of 5 6 7))
+        o (.o s)]
+    (println (match (.o s) (Some v) (eat v) (None) 0))
+    (println (match o (Some v) (vec-get v 0) (None) 0)))
+  0)

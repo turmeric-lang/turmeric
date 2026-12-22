@@ -1,0 +1,15 @@
+;; expect: clean
+;; warns: none
+;; the same with containers, in a loop.
+(defdata P (PV (Vec int) (Vec int)) (PN))
+(defn pick [k : int] : int
+  (let [v (let [o (if (> k 2) (PV (vec-of k 1) (vec-of k 2 3)) (PN))]
+            (match o (PV a b) b (PN) (vec-of 9)))]
+    (+ (vec-len v) (vec-get v 0))))
+(defn main [] : int
+  (let [^mut i 0 ^mut acc 0]
+    (while (< i 50)
+      (set! acc (+ acc (pick i)))
+      (set! i (+ i 1)))
+    (println acc))
+  0)

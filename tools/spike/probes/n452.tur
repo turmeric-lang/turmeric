@@ -1,0 +1,13 @@
+;; expect: clean
+;; warns: none
+;; the struct is a parameter: taking a part takes the parameter over, and the
+;; function frees the rest of it.
+(defstruct S [o : (Option (Vec int)) xs : (Vec int)])
+(defn grab [s : S all : (Vec (Vec int))] : int
+  (match (.o s) (Some v) (do (vec-push! all v) 1) (None) 0))
+(defn main [] : int
+  (let [s (S (some (vec-of 4 1)) (vec-of 5 6 7))
+        all (:: (vec-new) (Vec (Vec int)))]
+    (println (grab s all))
+    (println (vec-len all)))
+  0)

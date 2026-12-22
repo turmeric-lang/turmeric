@@ -1,0 +1,15 @@
+;; expect: leak
+;; warns: none
+;; one arm hands out a local of the outer scope, read again afterwards: the value
+;; may view either of two owners, so neither is freed (safe, but silent:
+;; docs/reported/owned-sig-view-of-either-owner-leaks-silently.md).
+(defdata P (PV (Vec int) (Vec int)) (PN))
+(defn pick [k : int] : int
+  (let [d (vec-of 7 8)
+        v (let [o (if (> k 2) (PV (vec-of k 1) (vec-of k 2 3)) (PN))]
+            (match o (PV a b) b (PN) d))]
+    (+ (vec-len v) (vec-len d))))
+(defn main [] : int
+  (println (pick 1))
+  (println (pick 5))
+  0)

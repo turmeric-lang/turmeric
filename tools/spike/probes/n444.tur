@@ -1,0 +1,14 @@
+;; expect: clean
+;; warns: none
+;; an inner scope as a binding's value: a `match` hands out one lambda of a
+;; sum that ends with the scope (run 56).  The other lambda and the node are
+;; freed there.
+(defdata Two (T2 (fn [int] int) (fn [int] int)) (T0))
+(defn pick [k : int] : int
+  (let [h (let [o (T2 (fn [x : int] : int (+ x k)) (fn [x : int] : int (* x k)))]
+            (match o (T2 f g) g (T0) (fn [x : int] : int x)))]
+    (h 3)))
+(defn main [] : int
+  (println (pick 5))
+  (println (pick 6))
+  0)

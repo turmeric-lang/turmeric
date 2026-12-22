@@ -4216,6 +4216,58 @@ static OVal scope_value(Os *os, uint32_t from, OVal bv, Span sp, const Type *ty)
     return bv;
 }
 
+/* `(let [o (T2 f g)] (match o (T2 a b) b ...))` where its reader only
+ * borrows it -- another `let`'s init, an argument: the value is a part of a
+ * local that ends with this scope, which only an owner can take out.  When
+ * the scope's value is such a `match` and borrowing it would be refused, the
+ * scope asks for an owner instead, as a function's result does, if that is
+ * not refused too.  (Only a `match` on a local of this very scope: each
+ * walks its scope twice more.  Not in the library, as for walk_match's
+ * noglue.) */
+static uint32_t scope_trial(Os *os, Expr *l, uint32_t from, SCtx ctx) {
+    uint32_t n = os->n_live, nc0 = os->n_caps, ne0 = os->n_eops;
+    uint32_t *st = snap(os);
+    OCap *caps0 = (OCap *)malloc((nc0 + 1) * sizeof *caps0);
+    if (nc0) memcpy(caps0, os->caps, nc0 * sizeof *caps0);
+    bool dry0 = os->dry, dead0 = os->dead, op0 = os->cur->opaque, ch0 = g_changed;
+    uint32_t ref0 = os->refusals, rp0 = os->ret_params, cons0 = os->consumed, pin0 = os->pinned;
+    os->dry = true;
+    os->refusals = 0;
+    OVal v = walk(os, &l->as.let_.body, ctx);
+    (void)scope_value(os, from, v, l->span, &l->type);
+    uint32_t got = os->refusals;
+    os->dry = dry0; os->dead = dead0; os->refusals = ref0;
+    os->ret_params = rp0; os->consumed = cons0; os->pinned = pin0;
+    os->cur->opaque = op0;
+    g_changed = ch0;
+    os->n_live = n;
+    os->n_eops = ne0;
+    os->n_caps = nc0;
+    if (nc0) memcpy(os->caps, caps0, nc0 * sizeof *caps0);
+    restore(os, st, n);
+    free(st);
+    free(caps0);
+    return got;
+}
+static bool let_needs_take(Os *os, Expr *l, uint32_t from, SCtx ctx) {
+    if ((ctx != SX_USE && ctx != SX_ARG) || !os->cur || os->cur->opaque || !user_fn(os) || os->in_generic ||
+        !tracked(os, &l->type) || borrowy(&l->type))
+        return false;
+    const Expr *t = l->as.let_.body;
+    for (int d = 0; t && d < 16; d++) {
+        if (t->kind == EX_LET) t = t->as.let_.body;
+        else if (t->kind == EX_DO && t->as.do_.n) t = t->as.do_.items[t->as.do_.n - 1];
+        else break;
+    }
+    if (!t || t->kind != EX_MATCH) return false;
+    const Expr *sc = t->as.match_.scrutinee;
+    if (sc && sc->kind == EX_GET_FIELD) sc = sc->as.get_field_.struct_expr;
+    if (!sc || sc->kind != EX_VAR) return false;
+    bool mine = false;
+    for (uint32_t i = 0; i < l->as.let_.n; i++)
+        if (l->as.let_.bindings[i].binding == sc->as.var.binding) mine = true;
+    return mine && scope_trial(os, l, from, ctx) && !scope_trial(os, l, from, SX_STORE);
+}
 static OVal walk_let(Os *os, Expr **slot, SCtx ctx) {
     Expr *l = *slot;
     Elab *e = os->e;
@@ -4303,8 +4355,9 @@ static OVal walk_let(Os *os, Expr **slot, SCtx ctx) {
         bind_role(os, lb->binding, v);
         if (lam && lb->binding->osig_role != ROLE_OWNER) caps_settle(os, lb->binding, 0);
     }
+    SCtx bctx = !pap_lt && let_needs_take(os, l, live0, ctx) ? SX_STORE : ctx;
     if (pap_lt) g_let_target = pap_lt;
-    OVal bv = walk(os, &l->as.let_.body, ctx);
+    OVal bv = walk(os, &l->as.let_.body, bctx);
     g_let_target = NULL;
     bv = scope_value(os, live0, bv, l->span, &l->type);
     scope_end(os, live0, &l->as.let_.body, l->span);
@@ -4552,6 +4605,21 @@ static OVal walk_match(Os *os, Expr **slot, SCtx ctx) {
                 sv.root->osig_role == ROLE_OWNER && !sv.root->osig_captured && !cap_any(os, sv.root) &&
                 st_get(sv.root) == 0;
     bool take = cand && ((have_tmp && !noglue) || match_needs_take(os, x, sv, ctx));
+    if (!take && !have_tmp && (unboxed || boxed || noglue) && user_fn(os) &&
+        x->as.match_.scrutinee->kind == EX_GET_FIELD && sv.k == OM_VIEW && !sv.whole && !sv.deep &&
+        !sv.temp && sv.field >= 1 && sv.field <= 31 && sv.root && sv.root->osig_role == ROLE_OWNER &&
+        !sv.root->osig_captured && !cap_any(os, sv.root) && sv.root->osig_moved == MV_NO &&
+        !(sv.root->osig_fmoved & (1u << (sv.field - 1))) && match_needs_take(os, x, sv, ctx)) {
+        /* `(match (.b w) (B h) h ...)`: one field of a struct this function
+         * owns, whose arms need to own a part.  The field moves out, as it
+         * would as a value (finish), and is then a fresh scrutinee. */
+        sv.root->osig_fmoved |= 1u << (sv.field - 1);
+        if (!os->dry) taken_add(sv.root);
+        tmp = temp_open(os, &x->as.match_.scrutinee);
+        have_tmp = true;
+        sv.root = tmp.b; sv.whole = true; sv.field = 0;
+        take = true;
+    }
     if (g_trace && g_final && noglue) fprintf(stderr, "osig: noglue-match line %u take=%d\n", (unsigned)x->span.line, take);
     OVal r = match_arms(os, x, sv, take, boxed, ctx);
     if (have_tmp) {
