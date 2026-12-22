@@ -1,0 +1,35 @@
+;; returned-captureless-lambda-shim-leaks-through-let-or-do: a function whose
+;; declared result is a fn type returns a fat box, every tail leaf shimmed
+;; into one by stage 2 of fn-value normalization.  Reached through a `let`,
+;; a `do` or an `if`, the box leaked on every call (24 B): the wrapper kept
+;; its thin type, so the caller never learned the result was a fresh box it
+;; owns.  Returned directly it was freed.  Each shape below is now freed by
+;; its caller; a result stored in a global is kept.  Leak-checked.
+(defn via-do [] : (fn [int] int) (do 1 (fn [c : int] : int (+ c 200))))
+(defn via-let [] : (fn [int] int) (let [_x 1] (fn [c : int] : int (+ c 100))))
+(defn via-let-cap [k : int] : (fn [int] int) (let [x k] (fn [c : int] : int (+ c x))))
+(defn via-if [b : bool] : (fn [int] int)
+  (if b (fn [c : int] : int (+ c 1)) (fn [c : int] : int (+ c 2))))
+(defn via-do-if [b : bool] : (fn [int] int)
+  (do 1 (if b (fn [c : int] : int (+ c 3)) (fn [c : int] : int (+ c 4)))))
+(defn named [c : int] : int (* c 3))
+(defn via-named [] : (fn [int] int) (do 1 named))
+(defn direct [] : (fn [int] int) (fn [c : int] : int (+ c 300)))
+
+(def ^mut gfn : (fn [int] int) (fn [c : int] : int c))
+
+(defn run [i : int n : int acc : int] : int
+  (if (= i n)
+    acc
+    (run (+ i 1) n (+ acc ((via-do) i) ((via-let) i) ((via-let-cap i) i)
+                      ((via-if (= 0 (mod i 2))) i) ((via-do-if (= 0 (mod i 3))) i)
+                      ((via-named) i) ((direct) i)))))
+
+(defn main [] : int
+  (println (run 0 50 0))
+  (let [f (via-do)]
+    (println (+ (f 1) (f 2))))
+  (set! gfn (via-let))
+  (println (gfn 5))
+  (println ((via-if false) 10))
+  0)

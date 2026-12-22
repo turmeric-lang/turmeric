@@ -1,0 +1,56 @@
+;; closure-sum-field-handed-out-leaks (`get-fn`): a function whose tail is a
+;; `match` on a local it built in place -- a sum, or a struct's closure-sum
+;; field -- and whose arms answer the payload binder or a lambda of their own
+;; hands its caller a fresh closure: the one the constructor made, which
+;; nothing else holds.  The caller frees it, and the struct local frees the
+;; field's box the match copied the value out of.  Before 2026-12-13 each call
+;; leaked the closure, and the struct's box with it.  Leak-checked.
+(defdata Box (B (fn [int] int)) (E))
+(defdata Big (Bg (fn [int] int) int int int int))
+(defstruct V [b : Box n : int])
+(defstruct V2 [b : Box c : Box])
+(defstruct W [b : (Option (fn [int] int)) n : int])
+;; The struct's field; the other arm a captureless lambda.
+(defn get-fn [k : int] : (fn [int] int)
+  (let [w (V (B (fn [x : int] : int (+ x k))) 3)]
+    (match (.b w) (B h) h (E) (fn [x : int] : int x))))
+;; A plain sum local.
+(defn get-sum [k : int] : (fn [int] int)
+  (let [o (B (fn [x : int] : int (+ x k 10)))]
+    (match o (B h) h (E) (fn [x : int] : int x))))
+;; The arm that runs answers a capturing lambda of its own.
+(defn get-cap-arm [k : int] : (fn [int] int)
+  (let [w (V (E) 3)]
+    (match (.b w) (B h) h (E) (fn [x : int] : int (* x k)))))
+;; An Option field.
+(defn get-opt [k : int] : (fn [int] int)
+  (let [w (W (Some (fn [x : int] : int (- x k))) 3)]
+    (match (.b w) (Some h) h (None) (fn [x : int] : int x))))
+;; The second of two closure-sum fields; the first is dropped with the local.
+(defn get-two [k : int] : (fn [int] int)
+  (let [w (V2 (B (fn [x : int] : int (+ x k 1000)))
+              (B (fn [x : int] : int (+ x k 2000))))]
+    (match (.c w) (B h) h (E) (fn [x : int] : int x))))
+;; A constructor with scalar fields beside the closure; one arm.
+(defn get-big [k : int] : (fn [int] int)
+  (let [o (Bg (fn [x : int] : int (+ x k 50)) 1 2 3 4)]
+    (match o (Bg h a b c d) h)))
+(defn spin [i : int acc : int] : int
+  (if (= i 0)
+    acc
+    (let [f (get-fn i)
+          g (get-sum i)
+          h (get-cap-arm i)
+          o (get-opt i)
+          t (get-two i)
+          bg (get-big i)]
+      (spin (- i 1) (+ acc (f 1) (g 1) (h 2) (o 1) (t 1) (bg 1))))))
+(defn main [] : int
+  (println (spin 20 0))
+  (println ((get-fn 5) 1))
+  (println ((get-sum 5) 1))
+  (println ((get-cap-arm 5) 2))
+  (println ((get-opt 5) 1))
+  (println ((get-two 5) 1))
+  (println ((get-big 5) 1))
+  0)

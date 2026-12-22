@@ -1,0 +1,21 @@
+;; owned-binder-moved-out-then-sum-read: the arm hands `v` to a function
+;; that takes ownership of it, which may free it; `d` still points at it.
+(defdata D (Drag (Vec int) int) (Stop))
+
+(defn weight [^borrow d : D] : int
+  (match d
+    (Drag v k) (+ (vec-len v) k)
+    (Stop)     0))
+
+(defn eat [^own v : (Vec int)] : int
+  (vec-len v))
+
+(defn g [d : D] : int
+  (do (match d
+        (Drag v k) (eat v)
+        (Stop)     0)
+      (weight d)))
+
+(defn main [] : int
+  (println (g (Drag (vec-of 1 2 3) 2)))
+  0)

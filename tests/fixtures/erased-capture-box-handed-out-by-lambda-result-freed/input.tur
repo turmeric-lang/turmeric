@@ -1,0 +1,54 @@
+;; erased-capture-box-handed-out-by-lambda-result-leaks: inside a generic, a
+;; lambda whose result hands out a capture of a type variable -- `(fn [] :
+;; (Option A) (Some x))` -- left the struct's box (and, spawned, the erased
+;; thunk's sum node) to leak at `A := Pt`.  The spawn's await, a match on a
+;; call of a let-bound lambda, and a let binding it, now each own what they
+;; are handed.  Run under the leak check.
+(defstruct Pt [x : int y : int])
+(defstruct Named [n : cstr k : int])
+
+(defn spawn-some [A] [x : A] : int
+  (match (await (async (fn [] : (Option A) (Some x))))
+    (Some v) 1
+    (None) 0))
+
+(defn spawn-read [A] [x : A d : A] : A
+  (match (await (async (fn [] : (Option A) (Some x))))
+    (Some v) v
+    (None) d))
+
+(defn spawn-if [A] [x : A c : bool] : int
+  (match (await (async (fn [] : (Option A) (if c (Some x) (None)))))
+    (Some v) 1
+    (None) 0))
+
+(defn call-some [A] [x : A] : int
+  (let [f (fn [] : (Option A) (Some x))]
+    (match (f) (Some v) 1 (None) 0)))
+
+(defn call-twice [A] [x : A] : int
+  (let [f (fn [] : (Option A) (Some x))]
+    (+ (match (f) (Some v) 1 (None) 0) (match (f) (Some v) 2 (None) 0))))
+
+(defn call-let [A] [x : A] : int
+  (let [f (fn [] : (Option A) (Some x))
+        o (f)
+        p (f)]
+    (+ (match o (Some v) 1 (None) 0) (match p (Some v) 2 (None) 0))))
+
+(defn concrete [p : Pt] : int
+  (let [f (fn [] : (Option Pt) (Some p))]
+    (+ (match (f) (Some v) (.x v) (None) 0) (match (f) (Some v) (.y v) (None) 0))))
+
+(defn main [] : int
+  (println (spawn-some (Pt 1 2)))
+  (println (spawn-some 5))
+  (println (spawn-some (Named "a" 1)))
+  (println (.y (spawn-read (Pt 3 4) (Pt 0 0))))
+  (println (spawn-if (Pt 1 2) true))
+  (println (call-some (Pt 1 2)))
+  (println (call-twice (Pt 1 2)))
+  (println (call-twice 5))
+  (println (call-let (Pt 1 2)))
+  (println (concrete (Pt 1 2)))
+  0)

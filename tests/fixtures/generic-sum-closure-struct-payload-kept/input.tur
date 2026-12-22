@@ -1,0 +1,37 @@
+;; generic-sum-closure-struct-payload-freed's shapes where the struct or its
+;; closure outlives the sum: a getter that hands the struct out, an identity
+;; that hands the sum back, a match that calls through a binder.  Nothing
+;; may free what is still called afterwards; the non-generic twin
+;; `(defdata BoxN (BN Fn1 int) (EN))` gives the same answers.
+(defstruct Fn1 [f : (fn [int] int) n : int])
+(defdata BoxF [A] (BF Fn1 A) (EF))
+
+(defn usef [r : (BoxF int)] : int
+  (match r
+    (BF h v) (+ ((. h f) 1) v)
+    (EF)     0))
+
+(defn geth [r : (BoxF int)] : Fn1
+  (match r
+    (BF h v) h
+    (EF)     (Fn1 (fn [x : int] : int 0) 0)))
+
+(defn idb [r : (BoxF int)] : (BoxF int) r)
+
+(defn mk [i : int] : (BoxF int) (BF (Fn1 (fn [x : int] : int (* x i)) 1) i))
+
+(defn drive [i : int acc : int] : int
+  (if (= i 0)
+    acc
+    (let [h  (geth (mk 3))
+          g  ((. h f) 7)
+          r2 (idb (mk 2))
+          k  (usef r2)
+          m  (match (mk 4)
+               (BF hh v) ((. hh f) v)
+               (EF)      0)]
+      (drive (- i 1) (+ acc g k m)))))
+
+(defn main [] : int
+  (println (drive 5 0))
+  0)

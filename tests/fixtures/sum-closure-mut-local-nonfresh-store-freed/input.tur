@@ -1,0 +1,65 @@
+;; sum-closure-payload-never-dropped item 7: a `^mut` sum-of-closures local
+;; that also stores a value it does not own -- a `^borrow` parameter, or an
+;; init that is one -- carries a runtime ownership flag.  A store releases
+;; the closure it replaces only while the flag says the local owns it, then
+;; sets the flag to whether the new value is fresh; the scope's drop runs
+;; under the flag too.  Every closure the local built is released (the
+;; program is leak-checked), and the caller's closure `g` is never freed:
+;; it is still called at the end.
+(defn run-opt [o : (Option (fn [int] int)) x : int] : int
+  (match o
+    (Some f) (f x)
+    (None)   0))
+(def dbl (fn [x : int] : int (* x 2)))
+(defn store-param [k : int ^borrow g : (fn [int] int)] : int
+  (let [^mut o (Some (fn [x : int] : int (+ x k)))
+        ^mut s 0]
+    (set! s (run-opt o 1))
+    (set! o (Some g))
+    (+ s (run-opt o 10))))
+(defn store-global [k : int] : int
+  (let [^mut o (Some (fn [x : int] : int (+ x k)))
+        ^mut s 0]
+    (set! s (run-opt o 1))
+    (set! o (Some dbl))
+    (+ s (run-opt o 10))))
+(defn param-then-fresh [k : int ^borrow g : (fn [int] int)] : int
+  (let [^mut o (Some g)
+        ^mut s 0]
+    (set! s (run-opt o 1))
+    (set! o (Some (fn [x : int] : int (* x k))))
+    (+ s (run-opt o 10))))
+(defn back-and-forth [k : int ^borrow g : (fn [int] int)] : int
+  (let [^mut o (Some (fn [x : int] : int (+ x k)))
+        ^mut i 0
+        ^mut s 0]
+    (while (< i 4)
+      (if (< i 2)
+        (set! o (Some g))
+        (set! o (Some (fn [x : int] : int (- x k)))))
+      (set! s (+ s (run-opt o i)))
+      (set! i (+ i 1)))
+    s))
+;; A read bound by a nested `let` -- `run-opt` calls the payload, which is
+;; not a projection of it -- beside a store, borrowed and fresh.
+(defn nested-param [k : int ^borrow g : (fn [int] int)] : int
+  (let [^mut o (Some (fn [x : int] : int (+ x k)))]
+    (let [a (run-opt o 1)]
+      (set! o (Some g))
+      (+ a (run-opt o 10)))))
+(defn nested-fresh [k : int] : int
+  (let [^mut o (Some (fn [x : int] : int (+ x k)))]
+    (let [a (run-opt o 1)]
+      (set! o (Some (fn [x : int] : int (* x k))))
+      (+ a (run-opt o 10)))))
+(defn main [] : int
+  (let [k 3
+        g (fn [x : int] : int (+ x (* k 100)))]
+    (println (store-param 5 g))
+    (println (store-global 5))
+    (println (back-and-forth 7 g))
+    (println (param-then-fresh 4 g))
+    (println (nested-param 5 g))
+    (println (nested-fresh 5))
+    (println (g 1)))
+  0)

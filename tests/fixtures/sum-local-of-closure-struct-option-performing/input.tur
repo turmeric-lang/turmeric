@@ -1,0 +1,71 @@
+;; sum-local-of-closure-struct-leaks, the CPS half: an (Option Handler) /
+;; (Result Handler int) local in a performing function, whose struct owns a
+;; closure.  The entry boundary's reap list releases the payload box through
+;; the struct's drop glue (__dk_reap_glue_once), so the closure goes with it;
+;; it used to free the box alone and leak the closure (24 B per call).  The
+;; registration is once per box: a multi-shot resume reaches it again.  A
+;; struct stored into a global is kept.  Leak-checked.
+(defeffect Ask [] : int)
+(defstruct Handler [f : (fn [int] int) n : int])
+(def ^mut kept (Handler (fn [x : int] : int x) 0))
+
+(defn b1 [k : int] : int
+  (let [s (Some (Handler (fn [x : int] : int (+ x k)) 2))
+        j (perform (Ask))]
+    (match s (Some h) ((. h f) j) (None) 0)))
+
+;; resumed twice: one release, after both
+(defn b2 [k : int] : int
+  (let [s (Some (Handler (fn [x : int] : int (* x k)) 3))
+        j (perform (Ask))]
+    (match s (Some h) (+ ((. h f) j) (. h n)) (None) 0)))
+
+;; the field's closure bound by a let and called
+(defn m1 [k : int] : int
+  (let [s (Some (Handler (fn [x : int] : int (+ x k)) 2))
+        j (perform (Ask))]
+    (match s (Some h) (let [g (. h f)] (+ (g j) (g 1))) (None) 0)))
+
+;; the perform inside the arm that reads the struct
+(defn m2 [k : int] : int
+  (let [s (Some (Handler (fn [x : int] : int (+ x k)) 2))]
+    (match s (Some h) (+ ((. h f) 1) (perform (Ask))) (None) 0)))
+
+;; built between two performs, capturing the first one's value
+(defn m3 [k : int] : int
+  (let [a (perform (Ask))
+        s (Some (Handler (fn [x : int] : int (+ x k a)) 2))
+        j (perform (Ask))]
+    (match s (Some h) (+ ((. h f) j) (. h n)) (None) 0)))
+
+;; (ascribed: an unascribed `(Ok ..)` leaves E open and takes the generic
+;; heap Result, which is not this release)
+(defn r1 [k : int] : int
+  (let [r (:: (Ok (Handler (fn [x : int] : int (- x k)) 4)) (Result Handler int))
+        j (perform (Ask))]
+    (match r (Ok h) (+ ((. h f) j) (. h n)) (Err e) e)))
+
+;; one entry per iteration, each its own box
+(defn loop-b1 [n : int acc : int] : int
+  (if (= n 0)
+    acc
+    (loop-b1 (- n 1) (+ acc (handle (b1 n) (Ask [] k) (resume k n))))))
+
+;; stored into a global: not freed
+(defn k1 [k : int] : int
+  (let [s (Some (Handler (fn [x : int] : int (+ x k)) 2))
+        j (perform (Ask))]
+    (match s (Some h) (do (set! kept h) j) (None) 0)))
+
+(defn main [] : int
+  (println (handle (b1 1) (Ask [] k) (resume k 10)))                 ; 11
+  (println (handle (b2 2) (Ask [] ^multishot k) (+ (k 5) (k 7))))    ; 13 + 17 = 30
+  (println (handle (m1 5) (Ask [] k) (resume k 1)))                  ; 6 + 6 = 12
+  (println (handle (m2 5) (Ask [] k) (resume k 100)))                ; 6 + 100 = 106
+  (println (handle (m3 5) (Ask [] k) (resume k 10)))                 ; 25 + 2 = 27
+  (println (handle (m3 5) (Ask [] ^multishot k) (+ (k 1) (k 2))))    ; 19 + 21 = 40
+  (println (handle (r1 3) (Ask [] k) (resume k 50)))                 ; 47 + 4 = 51
+  (println (loop-b1 100 0))                                          ; 10100
+  (println (handle (k1 5) (Ask [] k) (resume k 1)))                  ; 1
+  (println ((. kept f) 10))                                          ; 15
+  0)

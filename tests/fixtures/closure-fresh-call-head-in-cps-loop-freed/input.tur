@@ -1,0 +1,44 @@
+;; closure-sum-field-handed-out-leaks (call-head): a self-tail loop runs on
+;; the CPS backend, and there a call of a function that returns a fresh
+;; closure lowers to a CT_LETCALL when the backend will not hand the call to
+;; the direct emitter whole -- `mk`'s body calls a closure value.  Nothing
+;; freed the env it bound: 24 B a turn, whether the call is the head of an
+;; application, `((mk i inc) 1)` (the elaborator binds it to a `__call_head`
+;; local), or a `let` local only called.  Both are reaped now as a raw let's
+;; closure is: at the loop's backedge when every use is a call, else when the
+;; outermost entry returns (spin-ask, which performs, so its turns run in a
+;; continuation).  spin-keep stores what it binds, which must stay callable.
+(defeffect Ask [] : int)
+(def ^mut keep : (fn [int] int) (fn [x : int] : int x))
+(defn inc [x : int] : int (+ x 1))
+(defn mk [k : int f : (fn [int] int)] : (fn [int] int)
+  (let [j (f k)]
+    (fn [x : int] : int (+ x j))))
+(defn spin-head [i : int acc : int] : int
+  (if (= i 0)
+    acc
+    (spin-head (- i 1) (+ acc ((mk i inc) 1)))))
+(defn spin-let [i : int acc : int] : int
+  (if (= i 0)
+    acc
+    (let [g (mk i inc)]
+      (spin-let (- i 1) (+ acc (g 1) (g 2))))))
+(defn spin-ask [i : int acc : int] : int
+  (if (= i 0)
+    acc
+    (let [n (perform (Ask))]
+      (spin-ask (- i 1) (+ acc ((mk i inc) n))))))
+(defn spin-keep [i : int acc : int] : int
+  (if (= i 0)
+    acc
+    (let [g (mk i inc)]
+      (do (set! keep g)
+          (spin-keep (- i 1) (+ acc 1))))))
+
+(defn main [] : int
+  (println (spin-head 100 0))   ; sum of (i + 1) + 1 over 1..100 = 5250
+  (println (spin-let 100 0))    ; sum of 2i + 5 over 1..100 = 10600
+  (println (handle (spin-ask 100 0) (Ask [] k) (resume k 1)))  ; 5250
+  (println (spin-keep 1 0))     ; 1
+  (println (keep 5))            ; 5 + 1 + 1 = 7
+  0)

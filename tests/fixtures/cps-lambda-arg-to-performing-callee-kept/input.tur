@@ -1,0 +1,43 @@
+;; The must-keep twin of cps-lambda-arg-to-performing-callee-freed: a lambda
+;; written straight into the argument of a callee that performs AND keeps
+;; it.  `store-perf` hands its `^fat` parameter to `keep-it`, which stores it
+;; in a global, so the slot is in neither non-retaining mask: the entry
+;; boundary must not reap the lambda's env, and the `(Option Pt)` box the
+;; lambda captures must not be freed with its `let`.  Reading `saved` after
+;; the handler has returned runs the kept lambda over both, which is a
+;; use-after-free if either was released.
+;; requires.leak-check: the kept lambdas are reachable from the globals at
+;; exit, not leaked.
+(defstruct Pt [x : int y : int])
+(defn mko [k : int] : (Option Pt) (if (> k 0) (Some (Pt k (* k 10))) (None)))
+(defeffect Ask [] : int)
+
+(defn ident [x : int] : int x)
+(def ^mut saved : (fn [int] int) ident)
+(def ^mut saved2 : (fn [int] int) ident)
+
+(defn keep-it [^fat g : (fn [int] int)] : int
+  (do (set! saved g) 0))
+(defn keep-it2 [^fat g : (fn [int] int)] : int
+  (do (set! saved2 g) 0))
+(defn store-perf [^fat f : (fn [int] int)] : int
+  (let [a (perform (Ask))]
+    (+ a (keep-it f))))
+(defn store-perf2 [^fat f : (fn [int] int)] : int
+  (let [a (perform (Ask))]
+    (+ a (keep-it2 f) (f 1))))
+
+(defn keep-box [k : int] : int
+  (let [o (mko k)]
+    (store-perf (fn [z : int] : int (match o (Some p) (+ z (.y p)) (None) z)))))
+(defn keep-scal [k : int] : int
+  (store-perf2 (fn [z : int] : int (* z k))))
+
+(defn main [] : int
+  (println (saved 7))                                       ; 7
+  (println (handle (keep-box 4) (Ask [] k) (resume k 100))) ; 100
+  (println (saved 7))                                       ; 7 + 40 = 47
+  (println (handle (keep-scal 6) (Ask [] k) (resume k 1)))  ; 1 + 6 = 7
+  (println (saved2 5))                                      ; 30
+  (println (saved 2))                                       ; 42
+  0)

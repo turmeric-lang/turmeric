@@ -1,0 +1,69 @@
+;; let-bound-sum-payload-captured-by-lambda-leaks: a `let` local holding a
+;; fresh (Option Pt) -- its payload rides in a malloc'd box -- captured by a
+;; lambda the same `let` binds leaked the box: the escape walk read any
+;; capture as an escape, and the lambda's env glue frees none of what it
+;; captured.  A lambda whose body keeps nothing of the box, and whose every
+;; later use is a call, no longer counts: the scope frees the box (or, in a
+;; function the CPS backend lowers, the entry's reap list does, once -- so a
+;; ^multishot resume calls the lambda twice over a live box).  A lambda
+;; stored in a global keeps it.  Leak-checked.
+(defstruct Pt [x : int y : int])
+(defeffect Ask [] : int)
+(defn mko [k : int] : (Option Pt) (if (> k 0) (Some (Pt k (* k 10))) (None)))
+
+;; the lambda reads the box and is only called
+(defn cap-read [k : int] : int
+  (let [o (mko k)
+        f (fn [] : int (match o (Some p) (.x p) (None) -1))]
+    (+ (f) (match o (Some p) (.y p) (None) 0))))
+
+;; handed to a callee that only calls it
+(defn call0 [g : (fn [] int)] : int (g))
+(defn cap-arg [k : int] : int
+  (let [o (mko k)
+        f (fn [] : int (match o (Some p) (+ (.x p) (.y p)) (None) -1))]
+    (call0 f)))
+
+;; kept: the lambda is stored in a global and called after the let (it is
+;; called first: under owned-containers the store moves it)
+(def ^mut gf : (fn [] int) (fn [] : int 0))
+(defn cap-stored [k : int] : int
+  (let [o (mko k)
+        f (fn [] : int (match o (Some p) (.x p) (None) -1))
+        r (f)]
+    (set! gf f)
+    r))
+
+;; a performing function: the local bound before the perform
+(defn cap-cps [k : int] : int
+  (let [o (mko k)
+        f (fn [] : int (match o (Some p) (.x p) (None) -1))
+        t (perform (Ask))]
+    (+ t (f))))
+
+;; ...and after it
+(defn cap-cps-after [k : int] : int
+  (let [t (perform (Ask))
+        o (mko (+ k t))
+        f (fn [] : int (match o (Some p) (.y p) (None) -1))]
+    (+ t (f))))
+
+(defn main [] : int
+  (let [^mut i 0 ^mut acc 0]
+    (while (< i 20)
+      (set! acc (+ acc (cap-read i) (cap-arg i)
+                   (handle (cap-cps i) (Ask [] k) (resume k 1))
+                   (handle (cap-cps-after i) (Ask [] ^multishot k)
+                     (+ (resume k 1) (resume k 2)))))
+      (set! i (+ i 1)))
+    (println acc))
+  (println (cap-read 5))
+  (println (cap-arg 3))
+  (println (cap-stored 6))
+  (println (gf))
+  (println (handle (cap-cps 4) (Ask [] k) (resume k 1)))
+  (println (handle (cap-cps 4) (Ask [] ^multishot k) (+ (resume k 1) (resume k 2))))
+  (println (handle (cap-cps-after 2) (Ask [] k) (resume k 1)))
+  (println (handle (cap-cps-after 2) (Ask [] ^multishot k) (+ (resume k 1) (resume k 2))))
+  (println (cap-read 0))
+  0)

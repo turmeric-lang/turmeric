@@ -7,6 +7,16 @@
 ;; is still callable afterwards.  held-cap is the same question of a plain sum
 ;; local handed out as the let's value: a lambda captured it first, so the
 ;; caller's match does not take it.  Not leak-checked: what escapes leaks.
+;; (p2 lends the struct to a reader, so it is freed since 2026-12-13:
+;; struct-closure-sum-lent-to-reader-freed.  copy-struct, held-cap and
+;; via-id are freed by their callers since the same day -- an alias, a lambda
+;; the let only calls and an identity call keep nothing:
+;; closure-sum-handed-out-through-alias-freed.  cap's lambda owns the struct
+;; since the same day, its env glue dropping the closure:
+;; closure-sum-captured-by-returned-lambda-freed.  get-fn's caller frees
+;; the closure the match hands out, and the local the field's box, since the
+;; same day too: closure-handed-out-of-match-on-fresh-local-freed.  All stay
+;; here for their values.)
 (defeffect Ask [] : int)
 (defdata Box (B (fn [int] int)) (E))
 (defstruct V [b : Box n : int])

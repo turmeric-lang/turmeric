@@ -1,0 +1,89 @@
+;; owned-unwrap-or-fresh-default-leaks: an optional container local read
+;; again after the `unwrap-or` (or hand `match`) that takes from it, and a
+;; conditional of a fresh default and a local's container handed straight
+;; to a reader.  The local's scope frees it (its `match` read as a view of
+;; it), and the value bound to the `match` -- or the argument, bound first
+;; -- is freed only where its fresh arm ran.  Run under ASan's leak check.
+
+(defn maybe [n : int] : (Option (Vec int))
+  (if (< (mod n 3) 1) (None) (Some (vec-of n n))))
+
+(defn mk [n : int] : (Result (Vec int) cstr)
+  (if (> n 0) (ok (vec-of n n n)) (err "z")))
+
+;; read again after `unwrap-or`
+(defn reread [n : int] : int
+  (let [o (maybe n)
+        v (unwrap-or o (vec-of 7))]
+    (+ (vec-len v) (if (some? o) 10 0))))
+
+;; unwrapped twice
+(defn twice [n : int] : int
+  (let [o (maybe n)
+        a (unwrap-or o (vec-of 7))
+        b (unwrap-or o (vec-of 8 8))]
+    (+ (vec-len a) (vec-len b))))
+
+;; a hand `match` over a default bound first
+(defn hand [n : int] : int
+  (let [o (maybe n)
+        d (vec-of 7)
+        v (match o (Some w) w (None) d)]
+    (+ (vec-len v) (if (some? o) 10 0))))
+
+;; a carrier sum
+(defn sum-reread [n : int] : int
+  (let [r (mk (- (mod n 3) 1))
+        v (match r (Ok w) w (Err e) (vec-of 7))]
+    (+ (vec-len v) (if (ok? r) 10 0))))
+
+;; handed straight to a reader
+(defn arg-reread [n : int] : int
+  (let [o (maybe n)]
+    (+ (vec-len (unwrap-or o (vec-of 7))) (if (some? o) 10 0))))
+
+(defn arg-if [n : int] : int
+  (let [v (vec-of n)]
+    (+ (vec-len (if (> (mod n 2) 0) v (vec-of 7 7))) (vec-len v))))
+
+(defn arg-sum [n : int] : int
+  (let [r (mk (- (mod n 3) 1))]
+    (+ (vec-len (match r (Ok w) w (Err e) (vec-of 7))) (if (ok? r) 10 0))))
+
+;; a `^mut` local
+(defn mut-arg [n : int] : int
+  (let [^mut o (maybe n)]
+    (set! o (maybe (+ n 1)))
+    (vec-len (unwrap-or o (vec-of 7)))))
+
+(defn mut-bound [n : int] : int
+  (let [^mut o (maybe n)]
+    (set! o (maybe (+ n 1)))
+    (let [v (unwrap-or o (vec-of 7))]
+      (vec-push! v 3)
+      (+ (vec-len v) (if (some? o) 10 0)))))
+
+;; pushed into the caller's Vec: kept, not freed
+(defn keep-it [keep : (Vec (Vec int)) n : int] : int
+  (let [o (maybe n)
+        v (match o (Some w) w (None) (vec-of 7))]
+    (vec-push! keep v)
+    (if (some? o) 1 0)))
+
+(defn run [f : (fn [int] int) i : int acc : int] : int
+  (if (< i 20) (run f (+ i 1) (+ acc (f i))) acc))
+
+(defn main [] : int
+  (println (run reread 0 0))
+  (println (run twice 0 0))
+  (println (run hand 0 0))
+  (println (run sum-reread 0 0))
+  (println (run arg-reread 0 0))
+  (println (run arg-if 0 0))
+  (println (run arg-sum 0 0))
+  (println (run mut-arg 0 0))
+  (println (run mut-bound 0 0))
+  (let [keep (:: (vec-new) (Vec (Vec int)))]
+    (println (+ (keep-it keep 2) (keep-it keep 3)))
+    (println (+ (vec-len (vec-get keep 0)) (vec-len (vec-get keep 1)))))
+  0)

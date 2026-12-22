@@ -941,6 +941,16 @@ void emit_inline_c_raw_locals_collect(const Expr *body,
  * question of performing bodies, where a `perform` is emitter code around its
  * arguments.  Every other caller keeps the conservative answer. */
 static bool g_inlc_walk_perform = false;
+bool expr_subtree_has_inline_c(const Expr *e);
+/* ...and the CPS emitter's entry-boundary reap asks it of a callee's body the
+ * same way (cps-closure-sum-across-signature-leaks). */
+bool expr_subtree_has_inline_c_cps(const Expr *e) {
+    bool sv = g_inlc_walk_perform;
+    g_inlc_walk_perform = true;
+    bool r = expr_subtree_has_inline_c(e);
+    g_inlc_walk_perform = sv;
+    return r;
+}
 
 bool expr_subtree_has_inline_c(const Expr *e) {
     if (!e) return false;
@@ -1231,6 +1241,12 @@ static bool g_esc_allow_sum_accessors = false;
  * carrier walk's binders may BORROW (the SR4 pbp read), so it keeps treating
  * the scrutinee as an escape. */
 static bool g_esc_copying_match_ok = false;
+/* generic-sum-wide-struct-box-has-no-owner (a local lent to a callee): the
+ * caller of a vsp walk has checked that `b`'s sum is plain data (every
+ * constructor field a scalar or a struct of scalars), so a callee's
+ * nonretain_vsp_param_mask bit says all there is to say about the box.  Read
+ * only together with g_esc_copying_match_ok, which a nested walk clears. */
+bool g_esc_vsp_plain = false;
 /* async-capturing-body-env-never-freed: the program being emitted, for the
  * one question the walk asks of the backend (below).  NULL outside an
  * emission -- during elaboration, where the backend has chosen nothing yet. */
@@ -1324,6 +1340,34 @@ static bool g_esc_struct_root = false;
  * the result positions of the body. */
 static const Expr *const *g_esc_tails = NULL;
 static uint32_t g_esc_n_tails = 0;
+/* generic-sum-wide-struct-box-has-no-owner: more uses set aside, like the
+ * walk's `ignore` -- the arm tails through which a producer hands out its
+ * local, `(let [h ..] (if c h (Gone)))` (fresh_let_binding_returned).  Each
+ * is an EX_VAR naming the asked-about binding, so a nested walk over another
+ * binding skipping it loses nothing. */
+static const Expr *const *g_esc_ignored = NULL;
+static uint32_t g_esc_n_ignored = 0;
+void esc_set_ignored_tails(const Expr *const *v, uint32_t n) {
+    g_esc_ignored = v;
+    g_esc_n_ignored = v ? n : 0;
+}
+/* closure-arg-to-self-handling-callee-kept: the `perform`s of the body asked
+ * about that a `handle` of that same body discharges, its continuation only
+ * resumed in place (elab_infer_nonretain_fn_mask_delimited).  The
+ * continuation such a `perform` captures ends inside the body, so it is not
+ * an escape: only its arguments can carry the binding out, as under
+ * g_esc_perform_ok.  Set by that inference alone; NULL elsewhere. */
+static const Expr *const *g_esc_delim_performs = NULL;
+static uint32_t g_esc_n_delim_performs = 0;
+void esc_set_delimited_performs(const Expr *const *v, uint32_t n) {
+    g_esc_delim_performs = v;
+    g_esc_n_delim_performs = v ? n : 0;
+}
+static bool esc_perform_delimited(const Expr *x) {
+    for (uint32_t i = 0; i < g_esc_n_delim_performs; i++)
+        if (g_esc_delim_performs[i] == x) return true;
+    return false;
+}
 bool sum_box_reader_name(const char *nm) {
     /* Concrete stdlib defns only, each body audited for "reads, never
      * retains": the accessors copy a payload word or return a bool; the two
@@ -1421,9 +1465,48 @@ static const CtorField *esc_field_of(const Expr *gf) {
     uint32_t fi = gf->as.get_field_.field_idx;
     return fi < ctor->n_fields ? &ctor->fields[fi] : NULL;
 }
+/* fnfield-getter-closure-has-no-owner: a static call of a one-parameter
+ * function whose whole body reads a field of that parameter, `(defn get-run
+ * [h : H] : (fn [int] int) (.run h))`.  The call's value is that field of its
+ * argument, read exactly as `(.run a)` reads it; the callee keeps nothing
+ * else.  Returns the body's field read (for esc_field_of), or NULL. */
+static const Expr *esc_getter_call_read(const Expr *c) {
+    if (!c || c->kind != EX_CALL || c->as.call_.ctor || c->as.call_.fn_expr ||
+        c->as.call_.dict_arg || c->as.call_.n_args != 1 || !call_dispatch_is_static(c))
+        return NULL;
+    const Binding *fb = c->as.call_.fn_binding;
+    const FnDef *fd = fb ? fb->source_fn_def : NULL;
+    if (!fd || fd->n_params != 1 || !fd->params || !fd->params[0] || !fd->body ||
+        fd->closure || fd->params[0]->is_mut || fd->params[0]->is_mut_cell)
+        return NULL;
+    const Expr *x = fd->body;
+    for (int d = 0; x && d < 16; d++) {
+        if (x->kind == EX_ASCRIBE) x = x->as.ascribe_.inner;
+        else if (x->kind == EX_DO && x->as.do_.n == 1) x = x->as.do_.items[0];
+        else if (x->kind == EX_FN_TO_FAT && x->as.fn_to_fat_.inner_is_fat)
+            x = x->as.fn_to_fat_.inner;
+        else break;
+    }
+    if (!x || x->kind != EX_GET_FIELD) return NULL;
+    const Expr *se = x->as.get_field_.struct_expr;
+    while (se && se->kind == EX_ASCRIBE) se = se->as.ascribe_.inner;
+    return (se && se->kind == EX_VAR && se->as.var.binding == fd->params[0]) ? x : NULL;
+}
 /* Is `gf` a read of a struct alias's field?  `*is_fn` says whether that
  * field holds a closure (which may be `b`). */
 static bool esc_alias_field_read(const EscAlias *a, const Expr *gf, bool *is_fn) {
+    if (gf && gf->kind == EX_CALL && a->n_st > 0) {
+        /* ...through a getter call (esc_getter_call_read) */
+        const Expr *rd = esc_getter_call_read(gf);
+        if (!rd) return false;
+        const Expr *arg = gf->as.call_.args[0];
+        while (arg && arg->kind == EX_ASCRIBE) arg = arg->as.ascribe_.inner;
+        if (!arg || arg->kind != EX_VAR || !esc_alias_is_st(a, arg->as.var.binding))
+            return false;
+        const CtorField *f = esc_field_of(rd);
+        *is_fn = !f || f->kind == TY_FN;
+        return true;
+    }
     if (!gf || gf->kind != EX_GET_FIELD || a->n_st == 0) return false;
     const Expr *se = gf->as.get_field_.struct_expr;
     while (se && se->kind == EX_ASCRIBE) se = se->as.ascribe_.inner;
@@ -1460,9 +1543,18 @@ static bool esc_alias_passthrough_call(const EscAlias *a, const Expr *c, int dep
 }
 /* Does `x` evaluate to a struct alias: one by name, or handed back by a
  * pass-through call? */
+static const Expr *esc_peel_value_wrap(const Expr *x) {
+    /* (fnfield-struct-handed-on-still-leaks idg2: a generic's call of another
+     * generic reaches its result through a carrier reinterpret, which hands
+     * the same word on) */
+    while (x && (x->kind == EX_ASCRIBE ||
+                 (x->kind == EX_REINTERPRET && !x->as.reinterpret_.retain)))
+        x = x->kind == EX_ASCRIBE ? x->as.ascribe_.inner : x->as.reinterpret_.expr;
+    return x;
+}
 static bool esc_alias_struct_value(const EscAlias *a, const Expr *x, int depth) {
     if (depth > 16 || a->n_st == 0) return false;
-    while (x && x->kind == EX_ASCRIBE) x = x->as.ascribe_.inner;
+    x = esc_peel_value_wrap(x);
     if (!x) return false;
     if (x->kind == EX_VAR) return esc_alias_is_st(a, x->as.var.binding);
     return esc_alias_passthrough_call(a, x, depth);
@@ -1471,7 +1563,7 @@ static bool esc_alias_struct_value(const EscAlias *a, const Expr *x, int depth) 
  * it evaluates -- a pass-through call's other arguments. */
 static void esc_push_value_rest(const EscAlias *a, const Expr *x, const Expr ***stackp,
                                 int *spp, size_t *capp, int depth) {
-    while (x && x->kind == EX_ASCRIBE) x = x->as.ascribe_.inner;
+    x = esc_peel_value_wrap(x);
     if (!x || x->kind != EX_CALL || depth > 16) return;
     const Binding *fb = x->as.call_.fn_binding;
     uint32_t m = fb ? fb->resalias_fnfield_param_mask : 0;
@@ -2348,6 +2440,18 @@ static bool esc_factory_param_dies_with_result(const Binding *fb, uint32_t i) {
     return true;
 }
 
+/* fnfield-struct-handed-on-still-leaks (a7): ...and a closure-owning struct
+ * parameter the result captures and only reads
+ * (fresh_closure_captured_struct_params). */
+static bool esc_factory_struct_param_dies_with_result(const Binding *fb, uint32_t i) {
+    if (fb && !fb->returns_fresh_closure && fb->source_binding) fb = fb->source_binding;
+    if (!fb || i >= 32 || !fb->returns_fresh_closure ||
+        !(fb->fresh_closure_captured_struct_params & (1u << i)))
+        return false;
+    if (g_opt_owned_containers && (fb->own_param_mask & (1u << i))) return false;
+    return true;
+}
+
 /* ...asked of `c`, a static call of a closure factory: each argument that is
  * `b` (or an alias of it) at such a position is noted in `skip` (bit i). */
 static bool esc_factory_call_args(const Expr *c, const Binding *b, const EscAlias *al,
@@ -2370,7 +2474,10 @@ static bool esc_factory_call_args(const Expr *c, const Binding *b, const EscAlia
         }
         bool names_b = a && a->kind == EX_VAR &&
                        (a->as.var.binding == b || (al && esc_alias_is_cl(al, a->as.var.binding)));
-        if (names_b && esc_factory_param_dies_with_result(c->as.call_.fn_binding, i))
+        /* (a struct alias at a struct position: the struct walk's root) */
+        bool names_st = a && a->kind == EX_VAR && al && esc_alias_is_st(al, a->as.var.binding);
+        if (names_st ? esc_factory_struct_param_dies_with_result(c->as.call_.fn_binding, i)
+                     : names_b && esc_factory_param_dies_with_result(c->as.call_.fn_binding, i))
             *skip |= 1u << i;
     }
     return *skip != 0;
@@ -2450,6 +2557,14 @@ static bool binding_escapes_impl_x(const Expr *e, const Binding *b,
         /* Part B: the caller's return-tail use of `b` -- already accounted for
          * (its value is copied out before the free) -- is not an escape. */
         if (cur == ignore) continue;
+        /* generic-sum-wide-struct-box-has-no-owner: the same for a local
+         * handed out from several arms (esc_set_ignored_tails). */
+        if (g_esc_n_ignored) {
+            bool skip = false;
+            for (uint32_t k = 0; k < g_esc_n_ignored; k++)
+                if (g_esc_ignored[k] == cur) skip = true;
+            if (skip) continue;
+        }
         /* fnfield-owner-struct-copy-outlives-scope: a struct alias as the
          * function's result, when that is what is being asked. */
         if (al.n_tails && esc_is_tail(&al, cur) && esc_alias_struct_value(&al, cur, 0)) {
@@ -2564,6 +2679,36 @@ static bool binding_escapes_impl_x(const Expr *e, const Binding *b,
                                         esc_alias_names_b(&al, arg);
                     if (box_accessor && arg_is_b)
                         continue;
+                    /* let-bound-sum-payload-captured-by-lambda-leaks (3): the
+                     * sum-box walk's lambda alias (the EX_LET arm below) for a
+                     * lambda written straight into a slot that keeps nothing.
+                     * The CPS path packs it for a performing callee without
+                     * the inner `let` the elaborator hoists it into elsewhere,
+                     * `(let [o (mko k)] (apply-perf (fn [z] .. o ..)))`.  It
+                     * has no other name, so its body is all its uses of `b`. */
+                    if (!aliasing && !allow_any_cast && g_esc_copying_match_ok &&
+                        g_esc_allow_sum_accessors && !fe && barg &&
+                        barg->kind == EX_CLOSURE && barg->as.closure_.closure &&
+                        call_dispatch_is_static(cur) && !g_esc_call_head_only &&
+                        !esc_inline_c_visit(barg, NULL)) {
+                        const struct Closure *cc = barg->as.closure_.closure;
+                        const Binding *sfb = cur->as.call_.fn_binding;
+                        bool holds = false;
+                        for (uint32_t ci = 0; ci < cc->n_captures; ci++)
+                            if (cc->captures[ci] == b || esc_alias_any(&al, cc->captures[ci]))
+                                holds = true;
+                        bool keeps_nothing = sfb && sfb->type.kind == TY_FN && (
+                            (i < sfb->type.as.fn.arity && sfb->type.as.fn.arg_flags &&
+                             FN_ARG_FLAG(sfb->type.as.fn, i, FA_BORROW)) ||
+                            (i < 32 && (sfb->nonretain_param_mask & (1u << i))) ||
+                            (i < 32 && g_esc_perform_ok &&
+                             (sfb->nonretain_box_param_mask & (1u << i))));
+                        if (holds && keeps_nothing && cc->fn && cc->fn->body &&
+                            !cc->is_shift_receiver && !cc->is_effect_payload) {
+                            ESC_PUSH(cc->fn->body);
+                            continue;
+                        }
+                    }
                     /* fnfield-owner-struct-copy-outlives-scope: a struct alias
                      * (the root of a struct walk, or a struct built around
                      * `b`) handed to a parameter the callee only reads
@@ -2573,7 +2718,12 @@ static bool binding_escapes_impl_x(const Expr *e, const Binding *b,
                         !g_esc_call_head_only && esc_alias_struct_value(&al, arg, 0)) {
                         const Binding *sfb = cur->as.call_.fn_binding;
                         bool reads = sfb && i < 32 &&
-                            (sfb->nonretain_fnfield_param_mask & (1u << i));
+                            ((sfb->nonretain_fnfield_param_mask & (1u << i)) ||
+                             /* fnfield-struct-handed-on-still-leaks: an owner
+                              * that frees at the DK entry boundary, after
+                              * every resume, lends to a callee that performs */
+                             (g_esc_perform_ok &&
+                              (sfb->nonretain_fnfield_reaped_param_mask & (1u << i))));
                         if (!reads && sfb && sfb->type.kind == TY_FN &&
                             i < sfb->type.as.fn.arity && sfb->type.as.fn.arg_flags &&
                             FN_ARG_FLAG(sfb->type.as.fn, i, FA_BORROW))
@@ -2601,6 +2751,12 @@ static bool binding_escapes_impl_x(const Expr *e, const Binding *b,
                         const Binding *sfb = cur->as.call_.fn_binding;
                         if (sfb && i < 32 &&
                             (sfb->nonretain_sum_param_mask & (1u << i)))
+                            continue;
+                        /* generic-sum-wide-struct-box-has-no-owner: a user
+                         * generic sum of plain data lent to a callee that
+                         * keeps none of it. */
+                        if (sfb && i < 32 && g_esc_copying_match_ok && g_esc_vsp_plain &&
+                            (sfb->nonretain_vsp_param_mask & (1u << i)))
                             continue;
                     }
                     /* closure-drop-glue S1: a `^borrow` fn-param (FA_BORROW) is
@@ -2823,6 +2979,37 @@ static bool binding_escapes_impl_x(const Expr *e, const Binding *b,
                             continue;
                         }
                     }
+                    /* let-bound-sum-payload-captured-by-lambda-leaks: the
+                     * sum-box walk (vsp_box_binding_escapes) takes one alias
+                     * of the closure walk's below -- a lambda bound here that
+                     * captures `b`.  Its body is walked as `b`'s uses, and the
+                     * lambda's own uses as `b`'s: calls, and hand-offs to a
+                     * parameter that only calls it, keep it in.  That covers a
+                     * lambda an inner `let` binds, and a lambda argument the
+                     * elaborator hoists into one,
+                     * `(let [o (mko k)] (apply3 (fn [z] .. o ..)))`. */
+                    if (!aliasing && !allow_any_cast && g_esc_copying_match_ok &&
+                        g_esc_allow_sum_accessors && cur->kind == EX_LET && lb &&
+                        lb != b && !lb->is_mut && !lb->is_mut_cell && !lb->is_global &&
+                        lb->type.kind == TY_FN && al.n_cl < ESC_MAX_ALIAS) {
+                        const Expr *pv = init;
+                        while (pv && pv->kind == EX_ASCRIBE) pv = pv->as.ascribe_.inner;
+                        if (pv && pv->kind == EX_CLOSURE && pv->as.closure_.closure &&
+                            !esc_inline_c_visit(pv, NULL)) {
+                            const struct Closure *cc = pv->as.closure_.closure;
+                            bool holds = false;
+                            for (uint32_t ci = 0; ci < cc->n_captures; ci++)
+                                if (cc->captures[ci] == b ||
+                                    esc_alias_any(&al, cc->captures[ci]))
+                                    holds = true;
+                            if (holds && cc->fn && cc->fn->body &&
+                                !cc->is_shift_receiver && !cc->is_effect_payload) {
+                                al.cl[al.n_cl++] = lb;
+                                esc_push_raw(&stack, &sp, &cap, cc->fn->body);
+                                continue;
+                            }
+                        }
+                    }
                     /* EscAlias: a struct built around `b`, or a closure field
                      * read out of one.  Registered in binding order, before
                      * the body is walked. */
@@ -2834,11 +3021,15 @@ static bool binding_escapes_impl_x(const Expr *e, const Binding *b,
                         const Expr *pv = init;
                         while (pv && pv->kind == EX_ASCRIBE) pv = pv->as.ascribe_.inner;
                         /* `(let [r (pick h g n)] ...)`: the result is `h`. */
-                        if (pv && pv->kind == EX_CALL && al.n_st < ESC_MAX_ALIAS &&
-                            lb->type.kind == TY_ADT &&
-                            esc_alias_passthrough_call(&al, pv, 0)) {
+                        /* (a type-variable local too, in a generic --
+                         * fnfield-struct-handed-on-still-leaks idg3: `(let [y
+                         * (idg2 x)] y)` holds the struct `x` is) */
+                        const Expr *pc = esc_peel_value_wrap(pv);
+                        if (pc && pc->kind == EX_CALL && al.n_st < ESC_MAX_ALIAS &&
+                            (lb->type.kind == TY_ADT || lb->type.kind == TY_TYVAR) &&
+                            esc_alias_passthrough_call(&al, pc, 0)) {
                             al.st[al.n_st++] = lb;
-                            esc_push_value_rest(&al, pv, &stack, &sp, &cap, 0);
+                            esc_push_value_rest(&al, pc, &stack, &sp, &cap, 0);
                             continue;
                         }
                         /* `(let [f (fn [x] ((.run h) x))] ...)`: a lambda that
@@ -3079,7 +3270,7 @@ static bool binding_escapes_impl_x(const Expr *e, const Binding *b,
                  * list -- runs after every resume the entry sees, so for
                  * such an owner a perform is not an escape; only its
                  * arguments can carry `b` out (closure_binding_escapes_reaped). */
-                if (g_esc_perform_ok) {
+                if (g_esc_perform_ok || esc_perform_delimited(cur)) {
                     for (uint32_t i = 0; i < cur->as.perform_.perform->n_args; i++)
                         ESC_PUSH(cur->as.perform_.perform->args[i]);
                     break;
@@ -3628,6 +3819,12 @@ bool closure_capture_can_be_owned(const Expr *let, uint32_t idx, const Expr *lam
         if (closure_binding_escapes(c->fn->body, b)) return false;
         return true;
     }
+    /* closure-sum-field-handed-out-leaks (`cap`): a sum-of-closures local, or
+     * a struct local with closure-sum fields and no `fn` field of its own,
+     * built fresh, whose closures the lambda's body only calls -- before the
+     * fnfield owner's arm, whose release drops `fn` fields alone. */
+    if (emit_scp_capture_type(b->type))
+        return emit_scp_capture_ownable(let, idx, c);
     if (b->type.kind == TY_ADT && b->fnfield_owner) {
         if (!fnfield_struct_escapes(let, b, let->as.let_.bindings[idx].init)) return false;
         if (fnfield_struct_escapes(c->fn->body, b, NULL)) return false;
@@ -3812,6 +4009,18 @@ bool vsp_box_binding_escapes(const Expr *e, const Binding *b) {
     return r;
 }
 
+/* cps-let-bound-sum-payload-box-leaks: the walk above for an owner that frees
+ * at the outermost DK entry's exit (the reap list), as
+ * sum_box_binding_escapes_reaped is for the carrier: a `perform` is then no
+ * escape, only its arguments can carry `b` out. */
+bool vsp_box_binding_escapes_reaped(const Expr *e, const Binding *b) {
+    bool save = g_esc_perform_ok;
+    g_esc_perform_ok = true;
+    bool r = vsp_box_binding_escapes(e, b);
+    g_esc_perform_ok = save;
+    return r;
+}
+
 /* mut-glued-sum-local-set-leaks: the walk above for a `^mut` local, with a
  * `set!` of it whose value `set_ok` admits counted as a write, not an escape;
  * `ignore` is a use set aside (the tail that hands the local out), as in
@@ -3840,6 +4049,79 @@ bool sum_box_mut_binding_escapes(const Expr *e, const Binding *b, const Expr *ig
                     : sum_box_binding_escapes_except(e, b, ignore);
     g_esc_set_ok = NULL;
     g_esc_set_ud = NULL;
+    return r;
+}
+
+/* generic-sum-wide-struct-box-has-no-owner: plain data -- every field of
+ * every constructor a scalar, or a struct of scalars (boxed or not).  A copy
+ * of such a sum, or of a binder matched out of it, shares its payload box and
+ * nothing else; and nothing but that box's owner frees any of it, on either
+ * flag arm.  `t` resolved (no type variable is plain).  A `cstr` counts as a
+ * scalar: a copy of it points at the string, never into the box that held
+ * it, and no glue frees the string with the box. */
+static bool plain_scalar_kind(TypeKind k) {
+    switch (k) {
+        case TY_INT: case TY_BOOL: case TY_FLOAT: case TY_NIL: case TY_CSTR:
+        case TY_INT8: case TY_INT16: case TY_INT32: case TY_INT64:
+        case TY_UINT8: case TY_UINT16: case TY_UINT32: case TY_UINT64:
+        case TY_FLOAT32: case TY_FLOAT64:
+            return true;
+        default:
+            return false;
+    }
+}
+static bool plain_struct_def(const AdtDef *sd, int depth) {
+    if (!sd || depth > 4 || sd->is_heap || sd->is_opaque || sd->n_ctors != 1 ||
+        !sd->ctors || !sd->ctors[0] || sd->needs_drop_glue)
+        return false;
+    const CtorDef *c = sd->ctors[0];
+    for (uint32_t fi = 0; fi < c->n_fields; fi++) {
+        const Type *ft = c->fields[fi].full_type;
+        if (plain_scalar_kind(ft ? ft->kind : c->fields[fi].kind)) continue;
+        if (ft && ft->kind == TY_ADT && plain_struct_def(ft->as.adt_.def, depth + 1))
+            continue;
+        return false;
+    }
+    return true;
+}
+bool type_is_plain_struct(Type rt) {
+    return rt.kind == TY_ADT && plain_struct_def(rt.as.adt_.def, 0);
+}
+bool sum_type_plain_data(Type rt) {
+    AdtDef *def = NULL;
+    Type args[16];
+    uint8_t n_args = 0;
+    if (!type_extract_adt_app(&rt, &def, args, &n_args) || !def) return false;
+    if (def->is_heap || def->is_opaque || !def->ctors || def->is_self_recursive)
+        return false;
+    for (uint32_t ci = 0; ci < def->n_ctors; ci++) {
+        const CtorDef *c = def->ctors[ci];
+        if (!c) return false;
+        for (uint32_t fi = 0; fi < c->n_fields; fi++) {
+            if (!c->fields[fi].full_type) return false;
+            Type r = substitute_adt_app_type_owned(c->fields[fi].full_type, def, args);
+            bool ok = plain_scalar_kind(r.kind) ||
+                      (r.kind == TY_ADT && plain_struct_def(r.as.adt_.def, 0));
+            free_struct_app_type(r);
+            if (!ok) return false;
+        }
+    }
+    return true;
+}
+
+/* ...and the freshness walk above (sum_box_mut_binding_escapes) for a local
+ * of such a sum: a copying match on it is a read, and so is a lend to a
+ * callee whose nonretain_vsp_param_mask bit is set -- the producer's
+ * `(let [h (Has ..)] (do (rd h) h))` hands out the only box. */
+bool sum_box_plain_binding_escapes(const Expr *e, const Binding *b, const Expr *ignore,
+                                   bool reaped,
+                                   bool (*set_ok)(const Expr *, void *), void *ud) {
+    bool sv_perform = g_esc_perform_ok, sv_plain = g_esc_vsp_plain;
+    if (reaped) g_esc_perform_ok = true;
+    g_esc_vsp_plain = true;
+    bool r = vsp_mut_box_binding_escapes(e, b, ignore, set_ok, ud);
+    g_esc_vsp_plain = sv_plain;
+    g_esc_perform_ok = sv_perform;
     return r;
 }
 
@@ -4723,6 +5005,30 @@ static bool closure_result_may_view_capture(const Expr *x, const struct Closure 
 }
 
 bool closure_env_drop_ok_under_scalar_result(const struct Closure *c) {
+    /* closure-consuming-drop-capture-released-again: a body that hands a
+     * capture on -- `(fn [] (rel r))` -- spent it; the glue would release it
+     * a second time after the call.  The env is kept instead, or its box
+     * freed alone (emit_expr.c, let_binding_spent_env_freeable). */
+    if (c && c->consumes_capture) return false;
+    return closure_result_free_of_env(c);
+}
+
+/* call-once-closures-missing (a path that never calls): does the thunk of
+ * this lambda, which spends a capture, clear its env's glue header on entry?
+ * Then a TUR_CLOSURE_DROP after a call frees the box alone (a NULL header is
+ * "free the base"), and one with no call before it runs the full glue.  Only
+ * the direct-style thunk does (emit_fns.c); a colored body may be lowered by
+ * the CPS backend.  Such an env is never a shared (counted) one: the share
+ * gate asks closure_env_drop_ok_under_scalar_result, which refuses it. */
+bool closure_thunk_clears_header(const struct Closure *c) {
+    return c && c->consumes_capture && c->fn && !c->fn->is_cps &&
+           c->fn->n_params > 0 && !c->is_shift_receiver && !c->is_effect_payload;
+}
+
+/* Can nothing the closure returns point into its env box or a capture -- a
+ * scalar result, or one closure_result_may_view_capture clears -- with no
+ * inline C reading the env?  Then the box may go once the call is done. */
+bool closure_result_free_of_env(const struct Closure *c) {
     if (!c || !c->fn || c->n_captures == 0) return false;
     if (c->is_shift_receiver || c->is_effect_payload) return false;
     TypeKind rk = c->fn->return_type.kind;
@@ -4883,6 +5189,12 @@ static bool box_reader_result_void_sink(const char *name) {
  * The alias set is a file-scope stack, like the sum flag: the walk is not
  * reentrant.  Bounded; overflow refuses (conservative). */
 static bool g_bc_strict_handoff = false;
+/* cps-recursive-sum-spine-never-dropped (a local lent to a performing
+ * callee): when set, a static callee's own_cps_lend_mask bit confines its
+ * argument too -- the callee keeps nothing once a free waits for the entry
+ * boundary's reap list.  Set only by emit_let_spine_reapable_cps_lend. */
+static EmitCtx *g_bc_cps_lend_ctx = NULL;
+static uint32_t own_cps_lend_mask(EmitCtx *ctx, const Binding *fb);
 /* byvalue-recursive-shared-copies-leak: the walk's root is a ^borrow
  * parameter.  Nothing derived from a borrow is ever an OWNER (ownership
  * provenance refuses it), so a local bound to any value that may point into
@@ -4962,6 +5274,9 @@ static bool bc_call_result_aliases_b(const Expr *x, const Binding *b) {
 
 /* The unmodelled-form answer: defer to the strict escape walk for `b`, and in
  * strict mode for every tracked alias too. */
+/* vsp_param_is_nonretaining: a hand-off to a callee's
+ * nonretain_vsp_param_mask slot is a read. */
+static bool g_bc_vsp_mode = false;
 static bool bc_unmodelled(const Expr *e, const Binding *b) {
     if (catch_box_binding_escapes(e, b)) return false;
     if (g_bc_strict_handoff) {
@@ -5220,6 +5535,18 @@ static bool box_uses_confined(const Expr *e, const Binding *b, bool confined) {
                 }
                 bool ok = box_uses_confined(e->as.match_.arms[i].guard, b, true) &&
                           box_uses_confined(e->as.match_.arms[i].body, b, confined);
+                /* A binder of the WHOLE scrutinee, `(match o q (set! g q))`,
+                 * is another name for `b` itself, box and all.  The strict
+                 * mode tracks it above; outside it nothing did, so a callee
+                 * that stored it got its sum bit and the caller freed what
+                 * the store still held (heap-use-after-free).  Ask the same
+                 * question of the binder. */
+                const MatchPattern *wp = &e->as.match_.arms[i].pattern;
+                if (ok && !aliasing && wp->is_var && wp->var_binding &&
+                    bc_expr_roots_at_b(e->as.match_.scrutinee, b))
+                    ok = box_uses_confined(e->as.match_.arms[i].guard, wp->var_binding, true) &&
+                         box_uses_confined(e->as.match_.arms[i].body, wp->var_binding,
+                                           confined);
                 g_bc_n_alias = saved_n;
                 if (!ok) return false;
             }
@@ -5359,8 +5686,12 @@ static bool box_uses_confined(const Expr *e, const Binding *b, bool confined) {
                 bool arg_sink = sink ||
                     (fb_static && i < 32 && !via_ref &&
                      (fb->nonretain_ptr_param_mask & (1u << i))) ||
+                    (g_bc_cps_lend_ctx && fb_static && i < 32 && !via_ref &&
+                     ((own_cps_lend_mask(g_bc_cps_lend_ctx, fb) >> i) & 1u)) ||
                     (g_esc_allow_sum_accessors && fb_static && i < 32 &&
-                     (fb->nonretain_sum_param_mask & (1u << i)));
+                     (fb->nonretain_sum_param_mask & (1u << i))) ||
+                    (g_bc_vsp_mode && fb_static && i < 32 &&
+                     (fb->nonretain_vsp_param_mask & (1u << i)));
                 if (via_ref && a && a->kind == EX_VAR && bc_is_b(a->as.var.binding, b)) {
                     if (fb_static && i < 32 && (fb->nonretain_ref_param_mask & (1u << i)))
                         continue;                  /* read through the borrow, not kept */
@@ -5410,6 +5741,21 @@ static bool box_uses_confined(const Expr *e, const Binding *b, bool confined) {
             }
             return box_uses_confined(e->as.call_.dict_arg, b, false);
         }
+        /* cps-recursive-sum-spine-never-dropped (a local lent to a performing
+         * callee): `(handle (sum-ticks s) ..)`.  The handle's value is its
+         * body's or a clause's, and the strict walk's default below would read
+         * the call in the body without the CPS lend masks.  Only for the reap
+         * (g_bc_cps_lend_ctx): a free at the entry boundary waits for every
+         * resume, including one of a continuation a clause stores. */
+        case EX_HANDLE:
+            if (g_bc_cps_lend_ctx && e->as.handle_.handle) {
+                const HandleExpr *h = e->as.handle_.handle;
+                if (!box_uses_confined(h->body, b, confined)) return false;
+                for (uint8_t i = 0; i < h->n_cases; i++)
+                    if (!box_uses_confined(h->cases[i].body, b, confined)) return false;
+                return true;
+            }
+            return bc_unmodelled(e, b);
         default:
             /* Stores / returns / captures / unmodeled forms: defer to the strict
              * escape walk.  It sees `b` itself (not a bound alias -- those are
@@ -5458,6 +5804,71 @@ bool localowned_capturing_closure_confined(const Expr *init, const Binding *lb,
     g_bc_n_alias = 0;
     g_bc_alias_overflow = false;
     return r;
+}
+
+/* let-bound-sum-payload-captured-by-lambda-leaks (2): every use of the
+ * lambda the `let` binds at `j` after its init is a call -- or a capture by a
+ * lambda bound later in the same `let` whose body only calls it, and which is
+ * itself confined the same way, `(let [o .. f (fn [] .. o ..) g (fn [] (+ 1
+ * (f)))] (g))`.  A lambda kept by such a capture runs only when the capturing
+ * one does, and that one never leaves the scope. */
+static bool bc_lambda_confined_in_let(const Expr *let, uint32_t j, int depth) {
+    if (depth > 8) return false;
+    const Binding *lb = let->as.let_.bindings[j].binding;
+    for (uint32_t k = j + 1; k < let->as.let_.n; k++) {
+        const Expr *init = let->as.let_.bindings[k].init;
+        if (!init || !closure_binding_escapes(init, lb)) continue;
+        const Binding *kb = let->as.let_.bindings[k].binding;
+        if (!kb || kb->is_mut || kb->is_mut_cell || kb->is_global) return false;
+        const struct Closure *cl = bc_init_closure(init);
+        if (!cl || !cl->fn || !cl->fn->body || !bc_closure_captures_b(cl, lb))
+            return false;
+        if (cl->is_shift_receiver || cl->is_effect_payload) return false;
+        /* (the entry boundary's reap waits for every resume, so for it a
+         * `perform` in the capturing lambda is emitter code, not inline C
+         * that could keep the lambda it captured -- `g (fn [] (+ (perform
+         * (Ask)) (f)))`, let-bound-sum-payload-captured-by-lambda-leaks (2)) */
+        if (g_esc_perform_ok ? expr_subtree_has_inline_c_cps(cl->fn->body)
+                             : expr_subtree_has_inline_c(cl->fn->body))
+            return false;
+        if (closure_binding_escapes(cl->fn->body, lb)) return false;
+        if (!bc_lambda_confined_in_let(let, k, depth + 1)) return false;
+    }
+    return !closure_binding_escapes(let->as.let_.body, lb);
+}
+
+/* cps-closure-sum-across-signature-leaks (capture): the lambda the `let`
+ * binds at `j` is only ever called in the let (bc_lambda_confined_in_let),
+ * for a caller that has asked about its captures itself. */
+bool let_lambda_only_called(const Expr *let, uint32_t j) {
+    if (!let || let->kind != EX_LET || j >= let->as.let_.n) return false;
+    const Binding *lb = let->as.let_.bindings[j].binding;
+    if (!lb || lb->is_mut || lb->is_mut_cell || lb->is_global) return false;
+    return bc_lambda_confined_in_let(let, j, 0);
+}
+
+/* ...the question localowned_capturing_closure_confined asks of the lambda
+ * the `let` binds at `j`, with its later uses followed through such
+ * captures. */
+bool localowned_capturing_closure_confined_let(const Expr *let, uint32_t j,
+                                               const Binding *b) {
+    if (!let || (let->kind != EX_LET && let->kind != EX_LETREC) || j >= let->as.let_.n || !b)
+        return false;
+    const Binding *lb = let->as.let_.bindings[j].binding;
+    const struct Closure *cl = bc_init_closure(let->as.let_.bindings[j].init);
+    if (!cl || !lb) return false;
+    g_bc_strict_handoff = true;
+    g_bc_root_unowned = b->is_borrow;
+    g_bc_n_alias = 0;
+    g_bc_alias_overflow = false;
+    bool r = bc_closure_captures_b(cl, b) &&
+             bc_capturing_closure_ok(cl, lb, b, NULL, 0);
+    if (g_bc_alias_overflow) r = false;
+    g_bc_strict_handoff = false;
+    g_bc_root_unowned = false;
+    g_bc_n_alias = 0;
+    g_bc_alias_overflow = false;
+    return r && bc_lambda_confined_in_let(let, j, 0);
 }
 
 bool localowned_param_is_nonretaining(const Expr *body, const Binding *p) {
@@ -5523,6 +5934,19 @@ bool sum_param_is_nonretaining(const Expr *body, const Binding *p,
     g_esc_allow_sum_accessors = true;
     bool r = box_uses_confined(body, p, /*confined=*/result_cannot_carry);
     g_esc_allow_sum_accessors = false;
+    return r;
+}
+
+/* generic-sum-wide-struct-box-has-no-owner (a local lent to a callee): the
+ * walk above for a user generic sum's parameter (nonretain_vsp_param_mask).
+ * The bit is read only for a sum of plain data, so a hand-off to another
+ * callee whose bit is set is a read here too -- the same condition carries. */
+bool vsp_param_is_nonretaining(const Expr *body, const Binding *p,
+                               bool result_cannot_carry) {
+    bool sv = g_bc_vsp_mode;
+    g_bc_vsp_mode = true;
+    bool r = sum_param_is_nonretaining(body, p, result_cannot_carry);
+    g_bc_vsp_mode = sv;
     return r;
 }
 
@@ -10901,7 +11325,10 @@ char *emit_carrier_bridge(EmitCtx *ctx, Buf *body,
                          * null carrier (SR3 slice A), so a None allocates
                          * nothing and must not be freed. */
                         char *vtmp = fresh_tmp(ctx);
-                        if (!emit_readback_nested_sum_box(ctx, body, cname,
+                        /* (an element box holds the by-value layout) */
+                        bool byval = emit_owned_carrier_byval_is(src_str);
+                        emit_owned_carrier_byval_clear(src_str);
+                        if (byval || !emit_readback_nested_sum_box(ctx, body, cname,
                                                           concrete_ty, ctmp, vtmp)) {
                         indent_buf(body, ctx->indent);
                         buf_printf(body, "%s %s = (%s ? (*(%s *)(intptr_t)(%s)) : %s);\n",
@@ -10951,7 +11378,9 @@ char *emit_carrier_bridge(EmitCtx *ctx, Buf *body,
                     buf_printf(body, "int64_t %s = (int64_t)(intptr_t)(%s);\n",
                                ctmp, src_str);
                     char *vtmp = fresh_tmp(ctx);
-                    if (!emit_readback_nested_sum_box(ctx, body, cname,
+                    bool byval = emit_owned_carrier_byval_is(src_str);
+                    emit_owned_carrier_byval_clear(src_str);
+                    if (byval || !emit_readback_nested_sum_box(ctx, body, cname,
                                                       concrete_ty, ctmp, vtmp)) {
                         indent_buf(body, ctx->indent);
                         buf_printf(body, "%s %s = (*(%s *)(intptr_t)(%s));\n",
@@ -12242,6 +12671,40 @@ static uint32_t own_cps_lend_mask(EmitCtx *ctx, const Binding *fb) {
     }
     uint32_t v = 0;
     return own_map_get(&g_cpslend, fb, &v) ? v : 0;
+}
+
+/* cps-recursive-sum-spine-never-dropped (a local lent to a performing
+ * callee): `(let [s (build 3)] (handle (sum-ticks s) ..))`.  The elaborator's
+ * confinement walk read the hand-off as a move -- `sum-ticks` performs, so
+ * its nonretain mask leaves the parameter out (a direct caller's free after
+ * the call would run once per resume) -- and flagged the local
+ * `spine_reap_cps_lend` instead of `drops_local_owned_reaped`.  The entry
+ * boundary's reap runs after every resume, so ask the same walk again, a
+ * `perform` no escape and a callee's own_cps_lend_mask bit a lend: the
+ * question the fresh-argument reap (emit_call_arg_is_lent_fresh_spine_cps)
+ * asks of a temporary. */
+bool localowned_scope_confined(const Binding *lb, const Expr *body,
+                               bool scalar_result, const LetBinding *later,
+                               uint32_t n_later);          /* elab_forms.c */
+bool localowned_scalar_kind(TypeKind k);                   /* elab_forms.c */
+bool emit_let_spine_reapable_cps_lend(EmitCtx *ctx, const Expr *let, uint32_t i) {
+    if (!ctx || !let || (let->kind != EX_LET && let->kind != EX_LETREC) ||
+        i >= let->as.let_.n)
+        return false;
+    const Binding *lb = let->as.let_.bindings[i].binding;
+    if (!lb || !lb->spine_reap_cps_lend || lb->is_mut || lb->is_mut_cell) return false;
+    (void)own_cps_lend_mask(ctx, lb);    /* settle the fixed point before the walk */
+    const Expr *body = let->as.let_.body;
+    bool scalar = body && localowned_scalar_kind(body->type.kind);
+    uint32_t n_later = let->as.let_.n - i - 1;
+    const LetBinding *later = n_later ? &let->as.let_.bindings[i + 1] : NULL;
+    EmitCtx *sv_ctx = g_bc_cps_lend_ctx;
+    g_bc_cps_lend_ctx = ctx;
+    bool sv = esc_perform_ok_swap(true);
+    bool ok = localowned_scope_confined(lb, body, scalar, later, n_later);
+    esc_perform_ok_swap(sv);
+    g_bc_cps_lend_ctx = sv_ctx;
+    return ok;
 }
 
 /* cps-recursive-sum-spine-never-dropped: the CPS twin of the question above.

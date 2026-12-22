@@ -772,6 +772,11 @@ typedef struct {
      * after a leaf's value, around a `return`'s (ov_sv_cond_handoff) -- are
      * taken as given: such a path never yields the handle. */
     bool           sv_own_drops;
+    /* sum-with-container-arm-node-never-freed: the scope's node-only drop of
+     * `v` itself, `(defer (tur-owned-node-release v))`, is taken as given --
+     * a carrier-sum node's walk asked whether it only lends the node
+     * (ov_csum_holder), once its scope drop is in place. */
+    bool           node_drop_ok;
 } OvWalk;
 static bool g_ov_ret_free;
 /* Set by a caller of ov_scope_ok_sets that wants the moves the walk took as
@@ -1023,11 +1028,25 @@ static bool g_ov_any_container_place;
 #define OV_DSUM_PLACE 12
 static const AdtDef *ov_dsum_def(const Type *t);
 static bool ov_dsum_fresh(const Expr *x);
+static bool ov_spine_def_ok(const AdtDef *d);
+static uint32_t ov_cpass_infer(const Binding *b, Binding *const *params, uint32_t n_params,
+                               const Expr *body, uint32_t *clean);
+static bool ov_cpass_guard_ok(const Binding *fb, uint32_t ai, const Type *at, const Type *rt);
+static Form *ov_csum_pass_release_named(Elab *e, const char *nm, const char *res, Span sp);
+static bool ov_csum_node_arg(const Expr *a);
+static bool ov_csum_pass_node(const Expr *c);
+static const Expr *ov_arg_hoist_call(const Expr *x);
+static bool ov_cp_def_ok(const Type *t);
+static uint32_t ov_csum_pass_later(const LetBinding *binds, uint32_t n_binds, uint32_t j,
+                                   const Expr *body, uint32_t *argi);
+static bool ov_spine_tail(const Binding *self, const AdtDef *d, const Expr *x, int k);
 static bool ov_dsum_rets_fresh(const Expr *body);
 static bool ov_dsum_body_fresh(const Expr *body);
 static bool ov_dsum_fresh_over_locals(const LetBinding *binds, uint32_t n_binds, uint32_t k,
                                       const Expr *body);
 static bool ov_optc_fresh_over_locals(const LetBinding *binds, uint32_t n_binds, uint32_t k,
+                                      const Expr *body);
+static bool ov_csum_fresh_over_locals(const LetBinding *binds, uint32_t n_binds, uint32_t k,
                                       const Expr *body);
 static bool ov_part_call_over_locals(const LetBinding *binds, uint32_t n_binds, uint32_t k,
                                      const Expr *body);
@@ -1411,6 +1430,7 @@ bool elab_owned_param_lent_dsum(const Binding *fb, uint32_t i, const Type *t) {
     return ov_callee_lends_arg(fb, i, t) || (fb->owned_dsum_part_param_mask & (1u << i));
 }
 
+
 static bool ov_ok(OvWalk *w, const Expr *x, bool value_free);
 static uint32_t ov_holder_fields(OvWalk *w, const Expr *init, const Binding *lb, int *fs,
                                  uint32_t room);
@@ -1434,6 +1454,12 @@ static int ov_part_alias_walk(OvWalk *w, const Expr *init, const Binding *lb,
                               const LetBinding *rest, uint32_t n_rest, const Expr *body,
                               bool rename);
 static const Symbol *g_ov_cur_fn;
+/* An entry point the elaborator calls while it elaborates a function body
+ * runs walks that tell a self call (a back edge, a fact still being
+ * inferred) from another call by this name: set it to the function being
+ * elaborated first, never leave it to whichever function the last check
+ * ran in (owned-pass-stale-current-function). */
+#define OV_ENTER(e) (g_ov_cur_fn = (e)->current_fn_name)
 /* The parameters of the function elab_owned_check_reads is checking (P7:
  * a call through one of them, ov_arg_lends_fn); none elsewhere. */
 static Binding *const *g_ov_cur_params;
@@ -1487,6 +1513,19 @@ static bool ov_named_loop_captures(const Expr *lam, const Binding *b) {
     return false;
 }
 
+static bool ov_csum_holder(OvWalk *w, const Expr *init, const Binding *lb,
+                           const LetBinding *rest, uint32_t n_rest, const Expr *body);
+/* Is `x` `(tur-owned-node-release v)` -- a carrier-sum node's node-only drop
+ * (ov_csum_node_only_drop)? */
+static bool ov_is_node_release_of(const Expr *x, const Binding *v) {
+    x = ov_peel(x);
+    if (!x || x->kind != EX_CALL || x->as.call_.fn_expr || x->as.call_.n_args != 1) return false;
+    const Binding *fb = x->as.call_.fn_binding;
+    if (!fb || !fb->name || strcmp(fb->name->name, "tur-owned-node-release") != 0) return false;
+    const Expr *a = ov_peel(x->as.call_.args[0]);
+    return a && a->kind == EX_VAR && a->as.var.binding == v;
+}
+static Type ov_csum_field_type(const Type *t, const CtorDef *c, uint32_t fi);
 static bool ov_returns_call_alias(OvWalk *w, const Expr *init, bool walk) {
     const Expr *nl_lam = NULL;
     const Expr *x = ov_named_loop_entry(ov_peel(init), &nl_lam);
@@ -1545,14 +1584,71 @@ static bool ov_path_leaves(const Expr *x) {
  * ov_fresh calls fresh: the flag would be set where the value may be the
  * handle.  owned-get-or-default-arm-local-leaks.) */
 static bool ov_fresh(const Expr *x, int depth);
+/* (a branch a take hand-off has given its drops, `(do LEAF DROP..)`
+ * (ov_take_handoff's keep leaves): the leaf, when no drop names the handle) */
+static const Expr *ov_cond_branch(OvWalk *w, const Expr *b) {
+    b = ov_peel(b);
+    if (!b || b->kind != EX_DO || b->as.do_.n < 2) return b;
+    for (uint32_t i = 1; i < b->as.do_.n; i++) {
+        const Expr *it = b->as.do_.items[i];
+        if (!it || it->kind != EX_DEFER || !it->as.defer_.owned_container_drop ||
+            ov_mentions(w, it))
+            return b;
+    }
+    return ov_peel(b->as.do_.items[0]);
+}
+/* (while owned_vec_returns_param_mask is computed for an optional container
+ * parameter: a `match` on the handle itself whose arm hands on its container
+ * binder -- `v (match o (Some w) w (None) d)` -- is the payload on that arm
+ * (ov_cond_alias_other).  Never in a scope drop's walk: there the payload's
+ * own owner is decided by the take hand-off.) */
+static bool g_ov_rpay_walk;
+static const Binding *ov_take_value(const MatchArm *arm, const Expr *y, uint32_t *field);
 static bool ov_cond_alias_other(OvWalk *w, const Expr *init, bool walk, int d, bool other) {
     const Expr *x = ov_peel(init);
-    if (!x || d > 4 || x->kind != EX_IF || !x->as.if_.else_or_null) return false;
+    if (!x || d > 4) return false;
+    if (g_ov_rpay_walk && x->kind == EX_MATCH && x->as.match_.n_arms &&
+        !x->as.match_.non_exhaustive && ov_is_v_var(w, ov_peel(x->as.match_.scrutinee))) {
+        bool any = false;
+        for (uint32_t i = 0; i < x->as.match_.n_arms; i++) {
+            const MatchArm *arm = &x->as.match_.arms[i];
+            const Expr *b = ov_cond_branch(w, arm->body);
+            if (!b || arm->guard) return false;
+            if (ov_path_leaves(b)) continue;
+            uint32_t fi = 0;
+            const Binding *tb = ov_take_value(arm, b, &fi);
+            if (tb && fi == UINT32_MAX && b->kind == EX_VAR && b->as.var.binding == tb) {
+                any = true;
+                continue;
+            }
+            if (!other || ov_mentions(w, b)) return false;
+            if (walk && !ov_ok(w, arm->body, true)) return false;
+        }
+        return any;
+    }
+    /* (owned-match-handoff-let-bound-leaks: a `match` reads as the `if` does
+     * -- `v (match o (Some w) w (None) d)` with `d` the handle -- when its
+     * scrutinee and guards do not name the handle, so no arm's binder is a
+     * part of it; every arm body is a branch.) */
+    const Expr *br[16];
+    uint32_t nbr = 0;
+    if (x->kind == EX_IF && x->as.if_.else_or_null) {
+        br[nbr++] = x->as.if_.then_;
+        br[nbr++] = x->as.if_.else_or_null;
+    } else if (x->kind == EX_MATCH && x->as.match_.n_arms && x->as.match_.n_arms <= 16 &&
+               !x->as.match_.non_exhaustive && !ov_mentions(w, x->as.match_.scrutinee)) {
+        for (uint32_t i = 0; i < x->as.match_.n_arms; i++) {
+            if (x->as.match_.arms[i].guard && ov_mentions(w, x->as.match_.arms[i].guard))
+                return false;
+            br[nbr++] = x->as.match_.arms[i].body;
+        }
+    } else {
+        return false;
+    }
     if (other && (!w->v || w->sv || w->spath_n)) other = false;
-    const Expr *br[2] = { x->as.if_.then_, x->as.if_.else_or_null };
     bool any = false;
-    for (int k = 0; k < 2; k++) {
-        const Expr *b = ov_peel(br[k]);
+    for (uint32_t k = 0; k < nbr; k++) {
+        const Expr *b = ov_cond_branch(w, br[k]);
         if (!b) return false;
         if (ov_path_leaves(b)) continue;
         if (ov_is_v_var(w, b) || ov_returns_call_alias(w, b, false) ||
@@ -1566,18 +1662,25 @@ static bool ov_cond_alias_other(OvWalk *w, const Expr *init, bool walk, int d, b
     }
     if (!any) return false;
     if (!walk) return true;
-    if (!ov_ok(w, x->as.if_.cond, true)) return false;
-    for (int k = 0; k < 2; k++) {
-        const Expr *b = ov_peel(br[k]);
+    if (x->kind == EX_IF) {
+        if (!ov_ok(w, x->as.if_.cond, true)) return false;
+    } else {
+        if (!ov_ok(w, x->as.match_.scrutinee, true)) return false;
+        for (uint32_t i = 0; i < x->as.match_.n_arms; i++)
+            if (x->as.match_.arms[i].guard && !ov_ok(w, x->as.match_.arms[i].guard, true))
+                return false;
+    }
+    for (uint32_t k = 0; k < nbr; k++) {
+        const Expr *b = ov_cond_branch(w, br[k]);
         if (ov_path_leaves(b)) {
-            if (!ov_ok(w, br[k], false)) return false;
+            if (!ov_ok(w, b, false)) return false;
         } else if (ov_is_v_var(w, b)) {
             continue;
         } else if (ov_returns_call_alias(w, b, false)) {
             if (!ov_returns_call_alias(w, b, true)) return false;
         } else if (ov_cond_alias_other(w, b, false, d + 1, other)) {
             if (!ov_cond_alias_other(w, b, true, d + 1, other)) return false;
-        } else if (!other || ov_mentions(w, b) || !ov_ok(w, br[k], true)) {
+        } else if (!other || ov_mentions(w, b) || !ov_ok(w, b, true)) {
             return false;
         }
     }
@@ -1752,6 +1855,9 @@ typedef struct {
     const Binding *callee;
     uint32_t       param;
     bool           whole_struct;   /* owned_struct_lend_mask, not the container masks */
+    /* (lent, never handed back: a self call's node release,
+     * elab_owned_self_node_args) */
+    bool           strict;
     Type           at;
 } OvTent;
 typedef struct {
@@ -1782,6 +1888,7 @@ static bool ov_tent_take(const Binding *fb, uint32_t i, bool whole_struct, const
     t->callee = fb;
     t->param = i;
     t->whole_struct = whole_struct;
+    t->strict = false;
     if (at) t->at = *at;
     else memset(&t->at, 0, sizeof t->at);
     return true;
@@ -1799,6 +1906,7 @@ static void ov_tent_register(Elab *e, Expr *drop, const OvTentSet *s) {
 }
 
 static bool ov_callee_lends_or_returns_arg(const Binding *fb, uint32_t i, const Type *at);
+static bool ov_callee_lends_arg(const Binding *fb, uint32_t i, const Type *at);
 
 void elab_owned_resolve_tentative_lends(Elab *e) {
     OvTentPending *p = (OvTentPending *)e->owned_tent_pending;
@@ -1810,6 +1918,7 @@ void elab_owned_resolve_tentative_lends(Elab *e) {
             const Binding *fb = t->callee;
             if (!fb->nonretain_inferred) ok = false;
             else if (t->whole_struct) ok = (fb->owned_struct_lend_mask & (1u << t->param)) != 0;
+            else if (t->strict) ok = !fb->owned_facts_waiting && ov_callee_lends_arg(fb, t->param, &t->at);
             else ok = ov_callee_lends_or_returns_arg(fb, t->param, &t->at);
         }
         if (ok || !p->drop || p->drop->kind != EX_DEFER) continue;
@@ -2473,6 +2582,36 @@ static int ov_wrap_view_call(OvWalk *w, const Expr *x, bool walk) {
     return ov_ok(w, x->as.call_.dict_arg, false) ? hj : -1;
 }
 
+/* sum-with-container-arm-node-never-freed: is `a` a call rebuilding a node
+ * from the handle (owned_csum_pass_mask, through a parameter its callee does
+ * not lend), or from another such call -- `(bump d)`, `(bump (bump d))`, the
+ * inner one under the argument hoist's `let` -- every other argument one the
+ * walk passes?  Each value is a node of the call's own (ov_csum_pass_node),
+ * over the handle's containers, that the next call only reads. */
+static const Expr *ov_unhoist_arg(const Expr *hoist, const Expr *a);
+static bool ov_pass_chain_v(OvWalk *w, const Expr *a, int depth) {
+    const Expr *p = ov_peel(a);
+    if (!p || depth > 8 || !ov_mentions(w, a)) return false;
+    const Expr *hl = p->kind == EX_LET ? p : NULL;
+    const Expr *c = hl ? ov_arg_hoist_call(hl) : p;
+    if (!c || c->kind != EX_CALL || !ov_csum_pass_node(c)) return false;
+    const Binding *nfb = c->as.call_.fn_binding;
+    bool found = false;
+    for (uint32_t j = 0; j < c->as.call_.n_args; j++) {
+        const Expr *na = c->as.call_.args[j];
+        if (hl) na = ov_unhoist_arg(hl, na);
+        if (!found && j < 32 && ov_csum_def(&na->type) &&
+            (nfb->owned_csum_pass_mask & (1u << j)) && !ov_callee_lends_arg(nfb, j, &na->type) &&
+            (ov_is_v_var(w, ov_peel(na)) ||
+             (ov_peel(na) && ov_peel(na)->kind != EX_VAR && ov_pass_chain_v(w, na, depth + 1)))) {
+            found = true;
+            continue;
+        }
+        if (!ov_ok(w, na, false)) return false;
+    }
+    return found;
+}
+
 static bool ov_ok(OvWalk *w, const Expr *x, bool value_free) {
     if (!x) return true;
     if (w->n_exempt && ov_is_exempt(w, x)) return true;
@@ -2650,6 +2789,14 @@ static bool ov_ok(OvWalk *w, const Expr *x, bool value_free) {
                     w->alias[w->n_alias++] = lb;
                     continue;
                 }
+                /* sum-with-container-arm-node-never-freed: a carrier-sum
+                 * node built over the handle parameter, `(let [d (Drag v
+                 * n)] (weight d))`, that the rest only lends (its scope
+                 * frees the node alone, ov_csum_node_only_drop). */
+                if (x->kind == EX_LET &&
+                    ov_csum_holder(w, init, lb, x->as.let_.bindings + i + 1,
+                                   x->as.let_.n - i - 1, x->as.let_.body))
+                    continue;
                 /* P5: a lambda over the handle the rest only calls. */
                 if (ov_lam_let_lends(w, x, i)) continue;
                 /* P5: a local of a nested part on the handle's path. */
@@ -2850,6 +2997,9 @@ static bool ov_ok(OvWalk *w, const Expr *x, bool value_free) {
              * binding took, ov_part_walk_drop's -- the scope drop the walk
              * asks about, of the root or the part's word, never a read) */
             if (x->owned_part_owner && w->v && ov_drop_captures(x, w->v)) return true;
+            if (w->node_drop_ok && w->v && x->as.defer_.owned_container_drop &&
+                ov_is_node_release_of(x->as.defer_.body, w->v))
+                return true;
             if (x->as.defer_.is_drop_glue) return ov_ok(w, x->as.defer_.body, true);
             return !ov_mentions(w, x->as.defer_.body);
         case EX_CALL: {
@@ -2951,6 +3101,40 @@ static bool ov_ok(OvWalk *w, const Expr *x, bool value_free) {
                         ov_callee_lends_arg(fb, i, &a->type))
                         continue;
                 }
+                /* sum-with-container-arm-node-never-freed: a carrier-sum
+                 * node built over the handle -- `(weight (Drag v n))` --
+                 * handed straight to a parameter the callee only lends: the
+                 * node is a temporary the call lends (the argument hoist
+                 * releases it alone, ov_csum_node_arg), and the handle with
+                 * it. */
+                if (fb_static && i < 32 && ov_csum_node_arg(a) && ov_mentions(w, a) &&
+                    ov_callee_lends_arg(fb, i, &a->type)) {
+                    const Expr *nc = ov_peel(a);
+                    bool nok = true, nfound = false;
+                    for (uint32_t j = 0; nok && j < nc->as.call_.n_args; j++) {
+                        const Expr *na = nc->as.call_.args[j];
+                        if (ov_is_v_var(w, ov_peel(na))) {
+                            nfound = true;
+                            continue;
+                        }
+                        if (!ov_ok(w, na, false)) nok = false;
+                    }
+                    if (nok && nfound) continue;
+                }
+                /* ...and a call rebuilding a node from the handle, a
+                 * carrier-sum parameter -- `(weight (bump d))`, `(lop (bump
+                 * d) ..)` -- handed straight to a parameter the callee only
+                 * lends: the inner callee reads the node and puts its
+                 * containers in its value alone (owned_csum_pass_mask), whose
+                 * node is a temporary the call lends (released alone after
+                 * it, ov_csum_pass_node), and the handle with it. */
+                /* (A chain of them too, `(weight (bump (bump d)))`: each
+                 * inner value is a node the outer call reads and the hoist
+                 * releases alone after it -- ov_pass_chain_v.) */
+                if (fb_static && i < 32 && ov_peel(a) &&
+                    (ov_peel(a)->kind == EX_CALL || ov_peel(a)->kind == EX_LET) &&
+                    ov_callee_lends_arg(fb, i, &a->type) && ov_pass_chain_v(w, a, 0))
+                    continue;
                 /* P7: the handle lent by reference, `(& v)`, to a `&C`
                  * parameter the callee only lends. */
                 if (ov_is_v_ref(w, a)) {
@@ -3354,6 +3538,107 @@ static bool ov_holder_walk(const Binding *t, uint32_t fi, const LetBinding *rest
     return !w2.overflow && !w2.saw_free;
 }
 
+/* sum-with-container-arm-node-never-freed: is `init` a constructor of the
+ * carrier-sum local `lb` that takes the handle -- a container PARAMETER --
+ * as a field and keeps nothing of it in the others, and does the rest of the
+ * `let` (`rest`, then `body`) only lend `lb`?  Then `lb`'s scope frees the
+ * node alone (ov_csum_node_only_drop) or leaks it, never the container, and
+ * the parameter is lent: `(defn g [v : (Vec int) n : int] : int (let [d
+ * (Drag v n)] (weight d)))`.  (Or a carrier-sum parameter whose container
+ * binder the node takes, `(match d (Drag v k) (let [e (Drag v (+ k 1))]
+ * (weight e)) ...)`: the walk's alias of it.)  Parameters only: a fresh local moved into
+ * such a node is the node's own (ov_csum_fresh_over_locals), which frees
+ * it. */
+static bool ov_csum_holder(OvWalk *w, const Expr *init, const Binding *lb,
+                           const LetBinding *rest, uint32_t n_rest, const Expr *body) {
+    const Binding *v = w->v;
+    /* (...or a carrier-sum LOCAL's container binder, the same shape: the
+     * local's scope frees it, after the node's) */
+    bool local_sum = v && !v->is_param && !v->is_global && !v->is_borrow &&
+                     (ov_csum_def(&v->type) || ov_dsum_def(&v->type)) &&
+                     !ov_is_container(&v->type);
+    if (!v || !(v->is_param || local_sum) || v->is_mut || v->is_mut_cell || v->is_global ||
+        w->sv ||
+        w->v_ref || w->spath_n || w->mut_set_ok ||
+        !(ov_is_container(&v->type) || ov_csum_def(&v->type) || local_sum) || !lb ||
+        !lb->name || lb->is_mut || lb->is_mut_cell || lb->is_global || lb->is_param ||
+        n_rest > 64)
+        return false;
+    const AdtDef *def = ov_csum_def(&lb->type);
+    const Expr *c = ov_peel(init);
+    if (!def || !c || c->kind != EX_CALL || c->as.call_.fn_expr) return false;
+    /* (or a call rebuilding its value from the handle, a carrier-sum
+     * PARAMETER, `(let [e (bump d)] (weight e))`: the callee reads the node
+     * and puts its containers in the value alone, and the value's node is
+     * its own -- ov_csum_pass_node) */
+    bool pass = !c->as.call_.ctor && !local_sum && ov_csum_def(&v->type) && ov_csum_pass_node(c);
+    if (!c->as.call_.ctor && !pass) return false;
+    bool ctor_of = false;
+    for (uint32_t ci = 0; ci < def->n_ctors; ci++)
+        if (def->ctors[ci] == c->as.call_.ctor) ctor_of = true;
+    if (!ctor_of && !pass) return false;
+    /* (the node's drop is the node-only one: no closure, no node of its
+     * own kind) */
+    for (uint32_t ci = 0; ci < def->n_ctors; ci++) {
+        const CtorDef *cd = def->ctors[ci];
+        for (uint32_t fi = 0; fi < cd->n_fields; fi++) {
+            Type fty = ov_csum_field_type(&lb->type, cd, fi);
+            bool bad = ov_csum_type_closure(&fty) ||
+                       (fty.kind == TY_ADT && fty.as.adt_.def == def);
+            free_struct_app_type(fty);
+            if (bad) return false;
+        }
+    }
+    bool held = false;
+    for (uint32_t ai = 0; ai < c->as.call_.n_args; ai++) {
+        const Expr *a = ov_peel(c->as.call_.args[ai]);
+        if (a && a->kind == EX_VAR && ov_is_v_var(w, a) &&
+            (!local_sum || (a->as.var.binding != v && a->as.var.binding &&
+                            a->as.var.binding->owned_binder_scrut)) &&
+            (pass ? ai < 32 && (c->as.call_.fn_binding->owned_csum_pass_mask & (1u << ai)) &&
+                        !ov_callee_lends_arg(c->as.call_.fn_binding, ai,
+                                             &c->as.call_.args[ai]->type)
+                  : ov_is_container(&a->type))) {
+            if (held && pass) return false;
+            held = true;
+            continue;
+        }
+        if (ov_mentions(w, c->as.call_.args[ai])) return false;
+    }
+    if (!held) return false;
+    if (ov_scope_has_tail_use_later(lb, rest, n_rest, body)) return false;
+    const Expr *later[64];
+    for (uint32_t j = 0; j < n_rest; j++) later[j] = rest[j].init;
+    OvWalk w2;
+    memset(&w2, 0, sizeof w2);
+    w2.v = lb;
+    w2.node_drop_ok = true;
+    const LetBinding *slb = g_ov_later_lb;
+    uint32_t sln = g_ov_later_n;
+    OvTentSet *st = g_ov_tent;
+    g_ov_later_lb = rest;
+    g_ov_later_n = n_rest;
+    OvTentSet tent;
+    tent.n = 0;
+    g_ov_tent = &tent;
+    bool freed = false;
+    /* (the node's own scope walk, as ov_csum_node_only_drop runs it: not
+     * the parameter inference's readings of its handle) */
+    bool spa = g_ov_part_alias, sya = g_ov_payload_alias, srp = g_ov_rpay_walk;
+    g_ov_part_alias = g_ov_payload_alias = g_ov_rpay_walk = false;
+    bool ok = ov_scope_walk(&w2, later, n_rest, body, /*body_value_free=*/false, &freed);
+    g_ov_part_alias = spa;
+    g_ov_payload_alias = sya;
+    g_ov_rpay_walk = srp;
+    g_ov_tent = st;
+    g_ov_later_lb = slb;
+    g_ov_later_n = sln;
+    if (!ok || freed || tent.n || w2.n_sets || w2.n_rets || w2.n_reinit ||
+        w2.n_reinit_cond || w2.overflow)
+        return false;
+    return true;
+}
+
 /* P5: is `init` a read of a nested part on the handle's path, `(. o inn)`
  * of the walk at `(. (. o inn) ys)`, bound to the local `lb` -- a copy of
  * the part, whose own field at the rest of the path is the handle?  1 when
@@ -3750,6 +4035,29 @@ static bool ov_sv_dead_exempt(OvWalk *w, const Binding *v, const Expr *const *la
 static const Binding *ov_ralias_local(const Expr *init);
 static bool g_ov_ralias_payload;
 static bool ov_payload_hand_leaf(const Expr *c, const Binding *v);
+/* owned-unwrap-or-fresh-default-leaks: binding `i` of the `let` `x` is an
+ * `if`/`match` whose leaves are fresh or earlier locals of `x` it hands on --
+ * `(let [d (dflt) v (match o (Some w) w (None) d)] (vec-push! v 7) v)` --
+ * and none of those locals is named past it: as the value of a `let` of
+ * the bindings ahead of it (ov_let_leaves_yield_fresh), which the scope
+ * drops settle alike (ov_cond_later_init). */
+static bool ov_let_cond_init_fresh(const Expr *x, uint32_t i, int depth) {
+    const Expr *init = ov_peel(x->as.let_.bindings[i].init);
+    if (!init || (init->kind != EX_IF && init->kind != EX_MATCH) || i == 0 || depth > 8)
+        return false;
+    for (uint32_t j = 0; j < i; j++) {
+        const Binding *bj = x->as.let_.bindings[j].binding;
+        if (!bj) return false;
+        for (uint32_t q = i + 1; q < x->as.let_.n; q++)
+            if (ov_names_b(bj, x->as.let_.bindings[q].init, false)) return false;
+        if (ov_names_b(bj, x->as.let_.body, false)) return false;
+    }
+    Expr syn = *x;
+    syn.as.let_.n = i;
+    syn.as.let_.body = (Expr *)x->as.let_.bindings[i].init;
+    return ov_let_leaves_yield_fresh(&syn, syn.as.let_.body, depth + 1);
+}
+
 static bool ov_let_yields_fresh(const Expr *x, int depth) {
     const Expr *body = x->as.let_.body;
     const Expr *tail = ov_peel(body);
@@ -3901,7 +4209,8 @@ static bool ov_let_yields_fresh(const Expr *x, int depth) {
                 : payload ? (ov_optc_inner(&lb->type, NULL)
                                ? !ov_optc_fresh(x->as.let_.bindings[i].init, depth + 1)
                                : !ov_csum_fresh(x->as.let_.bindings[i].init, depth + 1))
-                        : !ov_fresh(x->as.let_.bindings[i].init, depth + 1))
+                        : (!ov_fresh(x->as.let_.bindings[i].init, depth + 1) &&
+                           !ov_let_cond_init_fresh(x, i, depth)))
                 return false;
             const Expr *later[64];
             uint32_t nl = 0;
@@ -6853,7 +7162,10 @@ static void owned_vec_infer_masks_body(Binding *b, Binding *const *params, uint3
                 if (!(r & (1u << i))) continue;
                 bool freed = false;
                 g_ov_payload_alias = (rpay & (1u << i)) != 0 || saved_pa;
+                bool srw = g_ov_rpay_walk;
+                g_ov_rpay_walk = (rpay & (1u << i)) != 0;
                 bool ok = ov_scope_ok(params[i], NULL, 0, body, /*body_value_free=*/true, &freed);
+                g_ov_rpay_walk = srw;
                 g_ov_payload_alias = saved_pa;
                 if (!ok || freed) r &= ~(1u << i);
             }
@@ -6959,6 +7271,12 @@ static void owned_vec_infer_masks_body(Binding *b, Binding *const *params, uint3
             b->owned_dsum_own_param_mask = ov_rb_infer(b, params, n_params, body);
         for (uint32_t i = 0; i < n_params && i < 32; i++)
             if (b->owned_dsum_own_param_mask & (1u << i)) ov_rb_attach(params[i]);
+        /* ...or, failing all of those, one whose nodes it builds over
+         * containers it may not own. */
+        b->owned_dsum_spine_fresh = false;
+        if (!b->owned_returns_fresh_sum && !rets && rt->kind == TY_ADT &&
+            ov_spine_def_ok(rt->as.adt_.def))
+            b->owned_dsum_spine_fresh = ov_spine_tail(b, rt->as.adt_.def, body, 0);
     }
     /* P5: a struct of containers it builds over containers it was handed --
      * not a rebuild, whose value is fresh or its source's already. */
@@ -6979,6 +7297,13 @@ static void owned_vec_infer_masks_body(Binding *b, Binding *const *params, uint3
         b->owned_wrap_param_mask =
             ov_wrap_param_mask(b, params, n_params, body, b->owned_vec_nonretain_mask,
                                ov_optc_inner(rt, NULL));
+    /* sum-with-container-arm-node-never-freed: ...or one it rebuilds from
+     * the containers of a carrier-sum node it was handed. */
+    b->owned_csum_pass_mask = 0;
+    b->owned_csum_pass_clean_mask = 0;
+    if (ov_csum_def(rt) && !ov_has_return_visit(body, NULL))
+        b->owned_csum_pass_mask = ov_cpass_infer(b, params, n_params, body,
+                                                 &b->owned_csum_pass_clean_mask);
     /* P7: a struct nesting parts of containers built over part parameters,
      * `(defn mko [i : Inner] (Outer i (vec-of 1)))`. */
     {
@@ -7387,6 +7712,7 @@ static bool ov_cond_value_kind(const Expr *x) {
 static const char *ov_leaf_shares(const Expr *x, int depth);
 static const char *ov_binder_shares(const Binding *b, int depth);
 static Binding *ov_binder_root_param(const Binding *b, int depth);
+static void ov_binder_move_consumes(const Binding *vb);
 static const char *ov_cond_leaf_shares(const Expr *x, int depth) {
     x = ov_peel_fn_arg(x);
     if (!x || depth > 16) return NULL;
@@ -7616,6 +7942,22 @@ static const char *ov_sum_local_take_built(Binding *b, Span at, bool apply, int 
         if (r->owned_is_read)
             return "the constructor it was built with took a borrowed read of a "
                    "container's element, which that container owns";
+        /* sum-with-container-arm-node-never-freed: a `match` binder, as one
+         * moved itself is (ov_own_arg_refusal): a global's or a borrowed
+         * view's is refused, and a parameter's consumes it -- `(match d (Drag
+         * v k) (let [e (Drag v (+ k 1))] (vec-push! kd e)))` gives up a part
+         * of what the caller handed in, so its callers owe it an owner. */
+        if (r->owned_binder_scrut) {
+            const char *bw = ov_binder_shares(r, 0);
+            if (bw) return bw;
+            Binding *rp = ov_binder_root_param(r, 0);
+            if (rp && rp->is_borrow)
+                return "it is bound by a `match` on a borrowed view, owned elsewhere";
+            if (rp && rp->owned_lambda_param)
+                return "it is bound by a `match` on a lambda's parameter, which its caller "
+                       "still owns";
+            if (rp && apply) OV_CONSUMED(rp);
+        }
         const char *why = ov_local_shares(r, 0);
         if (!why && r->type.kind == TY_FN && r->owned_init)
             why = ov_call_shares_global(r->owned_init, 0);
@@ -7625,6 +7967,9 @@ static const char *ov_sum_local_take_built(Binding *b, Span at, bool apply, int 
         if (!apply) continue;
         OV_MOVED(r);
         binding_mark_moved(r, at);
+        /* (a `match` binder's move, which a later read of the scrutinee
+         * must respect: ov_moved_part_reads) */
+        if (r->owned_binder_scrut) ov_note_move(r, v);
         for (Binding *q = r->owned_alias_of; q && !q->is_global; q = q->owned_alias_of) {
             if (q->is_param) break;
             OV_MOVED(q);
@@ -8066,6 +8411,7 @@ static bool ov_moved_all(const Binding *v) {
 
 Binding *elab_owned_taken_binder_read(Elab *e, const Form *recv, const char *field,
                                       uint32_t len) {
+    OV_ENTER(e);
     if (!g_opt_owned_containers || !recv || recv->tag != F_SYM || !field) return NULL;
     Binding *b = scope_lookup(e->scope, recv->as.sym);
     if (!b || !b->owned_binder_taken || !b->is_moved) return NULL;
@@ -8169,19 +8515,13 @@ static const char *ov_binder_shares(const Binding *b, int depth) {
     const Binding *s = sc->as.var.binding;
     if (s->is_global) {
         if (s->source_fn_def && !s->is_mut) return NULL;
-        /* (R2 takes a binder for the place itself only where the place walk
-         * does -- a sum place's, an optional container place's, and a struct
-         * place's optional container or carrier sum field's.  A struct place
-         * matched whole, `(match g (P xs k) ..)`, binds a view R2 never
-         * sees: an owner that took `xs` would free what `g` keeps.) */
-        if (s->owned_place_id) {
-            if (s->owned_place_kind != OV_STRUCT_PLACE) return NULL;
-            const Expr *sc0 = ov_peel_fn_arg(b->owned_binder_scrut);
-            Type oin;
-            if (sc0 && sc0->kind == EX_GET_FIELD &&
-                (ov_optc_inner(&sc0->type, &oin) || ov_csum_def(&sc0->type)))
-                return NULL;
-        }
+        /* A place's binder too, of any kind (owned-sum-place-binder-moved):
+         * the place walk (R2) takes the binders of a sum place, an optional
+         * container place and a struct place's optional container or carrier
+         * sum field as views of the place, but it refuses only one held past
+         * a `set!` of it (TUR-E0720).  A move into another owner -- `(set! gv
+         * v)`, a push, a new node pushed -- left the place holding what that
+         * owner frees. */
         return "it is bound by a `match` on a global's value, which the global keeps";
     }
     if (s->is_borrow) return "it is bound by a `match` on a borrowed view, owned elsewhere";
@@ -8216,6 +8556,14 @@ static Binding *ov_binder_root_param(const Binding *b, int depth) {
     if (s->is_param && !s->is_global) return s;
     if (s->owned_binder_scrut) return ov_binder_root_param(s, depth + 1);
     return NULL;
+}
+
+/* A `match` binder moved into a value: the parameter it is a view of, if
+ * any, is consumed (as ov_binder_consumes_param does for one moved itself). */
+static void ov_binder_move_consumes(const Binding *vb) {
+    if (!vb || !vb->owned_binder_scrut) return;
+    Binding *rp = ov_binder_root_param(vb, 0);
+    if (rp && !rp->is_borrow && !rp->owned_lambda_param) OV_CONSUMED(rp);
 }
 
 /* R1: the `match` binder `b` moves into an owner.  When it is a view of a
@@ -8827,6 +9175,7 @@ static Binding *const *g_ov_body_params;
 static uint32_t g_ov_body_np;
 void elab_owned_body_params(Elab *e, const Symbol *fn_name, Binding *const *params,
                             uint32_t n_params) {
+    OV_ENTER(e);
     g_ov_body_fn = fn_name;
     g_ov_body_params = params;
     g_ov_body_np = params ? n_params : 0;
@@ -8997,6 +9346,7 @@ static void ov_own_arg_leftovers(Elab *e, Expr *call, uint32_t i) {
 }
 
 bool elab_owned_check_own_args(Elab *e, Expr *call_expr, const Binding *fb) {
+    OV_ENTER(e);
     if (!g_opt_owned_containers || !fb || !call_expr) return true;
     const Expr *x = ov_peel(call_expr);
     if (!x || x->kind != EX_CALL) return true;
@@ -12456,6 +12806,10 @@ static bool ov_csum_is_node(const Type *t);
 static Form *ov_dsum_rest_free_keep(Elab *e, const Type *t, const char *old,
                                     const CtorDef *taken, uint32_t keep, Span sp,
                                     uint32_t *n);
+static Form *ov_dsum_rest_free_keeps(Elab *e, const Type *t, const char *old,
+                                     const uint32_t *keeps, Span sp, uint32_t *n);
+static Form *ov_dsum_rest_free_flag(Elab *e, const Type *t, const char *old, const char *flag,
+                                    Span sp, uint32_t *n);
 static int64_t ov_dsum_field_code(const AdtDef *d, uint32_t ci, uint32_t fi);
 static Type ov_csum_field_type(const Type *t, const CtorDef *c, uint32_t fi);
 static bool ov_csum_type_container(const Type *ft);
@@ -12953,6 +13307,7 @@ static void ov_param_handoff_body(Elab *e, Binding *const *params, uint32_t n_pa
                                   Expr **bodyp);
 void elab_owned_param_handoff(Elab *e, Binding *const *params, uint32_t n_params,
                               Expr **bodyp) {
+    OV_ENTER(e);
     if (!g_opt_owned_containers || g_interpret_mode || !e || !bodyp || !*bodyp) return;
     if ((*bodyp)->kind == EX_INLINE_C) return;
     /* (a self call is a call of this function: ov_has_backedge) */
@@ -12961,6 +13316,12 @@ void elab_owned_param_handoff(Elab *e, Binding *const *params, uint32_t n_params
     ov_param_handoff_body(e, params, n_params, bodyp);
     g_ov_cur_fn = saved_cur;
 }
+static bool ov_csum_param_droppable(const Type *t);
+static bool ov_take_csum_stmt_ok(const Type *t);
+static bool ov_take_handoff(Elab *e, Binding *v, const Expr *const *later, uint32_t nl,
+                            Expr **bodyp, bool optc, Span span);
+/* Set while the take hand-off serves a parameter (ov_param_handoff_body). */
+static bool g_ov_take_param;
 static void ov_param_handoff_body(Elab *e, Binding *const *params, uint32_t n_params,
                                   Expr **bodyp) {
     /* P7: an element a `vec-set!` through a container parameter replaces (or
@@ -13008,6 +13369,62 @@ static void ov_param_handoff_body(Elab *e, Binding *const *params, uint32_t n_pa
         (void)ov_move_handoff(e, p, NULL, 0, bodyp, kind, closures, ov_elem_desc(&p->type),
                               ov_mm_boxed_vals(&p->type), (*bodyp)->span);
     }
+    /* sum-with-container-arm-node-never-freed: a carrier sum parameter one
+     * path moves into an owner -- `(if (> (weight d) 3) (do (vec-push! kd d)
+     * 1) 0)` -- is consumed, so its callers hand it over (R1, the slot is
+     * `^own`); the paths that do not move it free it, node and containers,
+     * as a carrier sum local's do (ov_move_handoff, ov_sum_local_drop_call).
+     * Not one with a closure: the base compiler's drop of a fresh by-value
+     * sum local is what releases those, and a parameter has none. */
+    for (uint32_t i = 0; i < n_params; i++) {
+        Binding *p = params[i];
+        if (!p || !p->is_param || p->owned_lambda_param || p->is_borrow || p->is_global ||
+            p->is_mut || p->is_mut_cell || !p->own_moved ||
+            !(p->own_consumed_param || p->is_own) || p->owned_n_moves == 0 ||
+            p->owned_n_moves > 4 || !ov_csum_param_droppable(&p->type))
+            continue;
+        (void)ov_move_handoff(e, p, NULL, 0, bodyp, OC_NONE, false, 0, false, (*bodyp)->span);
+    }
+    /* ...and a carrier sum node parameter an arm of a `match` on it gives a
+     * container binder up from, as a statement -- `(match d (Drag v k) (if (>
+     * k 3) (do (vec-push! keep v) 1) 0) (Stop) 0)` -- is consumed the same way
+     * (ov_binder_consumes_param): the take hand-off frees the node's other
+     * containers and the node on that leaf, and all of it on the others, as
+     * for a local of one (ov_take_csum_stmt_ok).  Statement takes only
+     * (g_ov_take_param): a binder handed out as the value is what the
+     * function hands back of its parameter, the caller's to free. */
+    for (uint32_t i = 0; i < n_params; i++) {
+        Binding *p = params[i];
+        if (!p || !p->is_param || p->owned_lambda_param || p->is_borrow || p->is_global ||
+            p->is_mut || p->is_mut_cell || p->own_moved || !p->own_consumed_param ||
+            !p->name || !ov_take_csum_stmt_ok(&p->type))
+            continue;
+        bool saved = g_ov_take_param;
+        g_ov_take_param = true;
+        (void)ov_take_handoff(e, p, NULL, 0, bodyp, false, (*bodyp)->span);
+        g_ov_take_param = saved;
+    }
+}
+
+/* A carrier sum parameter's free on a path that still owns it: an optional
+ * container, or a carrier sum (ov_csum_local_type) of containers and plain
+ * values, no closure. */
+static bool ov_csum_param_droppable(const Type *t) {
+    /* (an optional container: its own free, ov_optc_free_named) */
+    if (ov_optc_inner(t, NULL)) return true;
+    const AdtDef *def = ov_csum_def(t);
+    if (!def || ov_dsum_def(t) || ov_dsum_clo_elem(t) || !ov_csum_local_type(t))
+        return false;
+    for (uint32_t ci = 0; ci < def->n_ctors; ci++) {
+        const CtorDef *c = def->ctors[ci];
+        for (uint32_t fi = 0; c && fi < c->n_fields; fi++) {
+            Type ft = ov_csum_field_type(t, c, fi);
+            bool clo = ov_csum_type_closure(&ft);
+            free_struct_app_type(ft);
+            if (clo) return false;
+        }
+    }
+    return true;
 }
 
 /* P5: the take hand-off.  A fresh optional container or carrier sum local
@@ -13034,6 +13451,10 @@ typedef struct {
         const Binding  *node;
         const MatchArm *arm;
         uint32_t        tj;
+        /* ...and the fields beside `tj` the leaf's statements name (moved
+         * out, or kept from the free all the same): the drop frees the
+         * others, then the node (ov_take_stmt_binders) */
+        uint32_t        kmask;
     } part[16];                     /* the leaves of an arm that takes */
     uint32_t        n_part;
     Expr          **keep[16];       /* the leaves that take nothing */
@@ -13041,7 +13462,39 @@ typedef struct {
     uint32_t        n_found;        /* takes found as a statement on a path */
     bool            bad;
     bool            dsum;           /* the local is a deep sum (ov_dsum_def) */
+    /* ...or a carrier sum node whose walk table holds containers and plain
+     * values alone (ov_take_csum_stmt_ok): a leaf's statements may move a
+     * container binder out, as a deep sum's may */
+    bool            cstmt;
+    /* ...and the `match` on it is a statement of the body, nothing after it
+     * naming it (ov_take_stmt_match): each leaf's value is dropped, so its
+     * last form is a statement too */
+    bool            stmt;
+    /* ...and the `when`s of a taking leaf -- an `if` with no `else` -- that
+     * move binders of its arm nothing else in the leaf names: the `else` the
+     * hand-off fills frees those fields (ov_take_when_els) */
+    struct {
+        Expr           *ifx;
+        const MatchArm *arm;
+        uint32_t        mask;
+        bool            fill_then;  /* (an `unless`: the drop goes in `then`) */
+    } els[8];
+    uint32_t        n_els;
+    /* ...and a parameter's statement `match` that items after it read --
+     * `(match d (Drag v k) (vec-push! kk v) (Stop) nil) (+ (vec-len kk)
+     * (weight d))`, each read a lend done by then: the `do` holding it, and
+     * the `match`.  The drops go after the `do`'s value, one per constructor
+     * (ov_take_end_drop), not in the leaves. */
+    Expr           *end_do;
+    const Expr     *end_match;
+    const MatchArm *karm[16];       /* (the arm of each keep, where known) */
     OvTentSet       tent;           /* the walk's tentative lends */
+    /* sum-with-container-arm-node-never-freed: the node binders of a `match`
+     * on a sub-node of the arm's -- `(Cons x r) (match r (Cons y q) q ..)`
+     * -- each a node of the local's tree below the arm's own (the walk keeps
+     * the one a leaf hands out, at any depth) */
+    const Binding  *sub[8];
+    uint32_t        n_sub;
 } OvTake;
 
 /* The container `y` (an arm's value, through the drop glue trailing it)
@@ -13143,6 +13596,82 @@ static const Binding *ov_take_dsum_whole(const Binding *v, const MatchArm *arm, 
     return tb;
 }
 
+/* sum-with-container-arm-node-never-freed: may a keep walk free the other
+ * fields of constructor `ct` of `d` (ov_take_dsum_whole's rule)?  And the
+ * binders of `arm`'s pattern that are nodes of `d` itself (OV_DS_SELF). */
+static bool ov_take_ctor_walkable(const AdtDef *d, const CtorDef *ct) {
+    uint32_t ci = 0;
+    while (ci < d->n_ctors && d->ctors[ci] != ct) ci++;
+    if (ci == d->n_ctors) return false;
+    for (uint32_t i = 0; i < ct->n_fields; i++) {
+        int64_t fc = ov_dsum_field_code(d, ci, i);
+        if (!(fc == 0 || fc > 0 || fc == -5 || fc == -6)) return false;
+    }
+    return true;
+}
+static bool ov_take_self_binder(const AdtDef *d, const MatchArm *arm, const Binding *b) {
+    const CtorDef *ct = arm ? arm->pattern.ctor : NULL;
+    if (!b || !ct || arm->pattern.is_var || !arm->pattern.bindings) return false;
+    uint32_t ci = 0;
+    while (ci < d->n_ctors && d->ctors[ci] != ct) ci++;
+    if (ci == d->n_ctors) return false;
+    for (uint32_t i = 0; i < arm->pattern.n_bindings && i < ct->n_fields; i++)
+        if (arm->pattern.bindings[i] == b)
+            return ov_dsum_field_code(d, ci, i) == -5 && b->type.kind == TY_ADT &&
+                   b->type.as.adt_.def == d;
+    return false;
+}
+
+/* sum-with-container-arm-node-never-freed: a deep sum local's take leaf
+ * that is a constructor of the local's def over one node the arm binds of
+ * that def (or a sub-node a nested `match` binds, h->sub) and fresh
+ * containers and nodes, `(Cons (vec-of 1) r)`.  That binder, its occurrence
+ * in *var and its field in *tj; or NULL. */
+static bool ov_dsum_fresh(const Expr *x);
+static const Binding *ov_take_ctor_over_sub(const OvTake *h, const Binding *v,
+                                            const MatchArm *arm, const Expr *x,
+                                            const Expr **var, uint32_t *tj) {
+    const AdtDef *vd = (v->type.kind == TY_ADT) ? v->type.as.adt_.def : NULL;
+    for (int k = 0; x && x->kind == EX_DO && k < 8; k++) {
+        uint32_t n = ov_do_value_items(x);
+        x = n ? x->as.do_.items[n - 1] : NULL;
+    }
+    const Expr *c = ov_peel(x);
+    if (!vd || !arm || !c || c->kind != EX_CALL || !c->as.call_.ctor || c->as.call_.fn_expr ||
+        c->type.kind != TY_ADT || c->type.as.adt_.def != vd ||
+        !ov_take_ctor_walkable(vd, arm->pattern.ctor))
+        return NULL;
+    const Binding *cand = NULL;
+    const Expr *cv = NULL;
+    uint32_t cj = 0;
+    for (uint32_t i = 0; i < c->as.call_.n_args; i++) {
+        const Expr *a = c->as.call_.args[i];
+        const Expr *pa = ov_peel(a);
+        if (!pa) return NULL;
+        if (pa->kind == EX_VAR && pa->as.var.binding && pa->type.kind == TY_ADT &&
+            pa->type.as.adt_.def == vd) {
+            const Binding *bb = pa->as.var.binding;
+            bool is_sub = false;
+            for (uint32_t q = 0; q < h->n_sub; q++)
+                if (h->sub[q] == bb) is_sub = true;
+            uint32_t aj = UINT32_MAX;
+            for (uint32_t q = 0; !is_sub && arm->pattern.bindings && q < arm->pattern.n_bindings; q++)
+                if (arm->pattern.bindings[q] == bb && ov_take_self_binder(vd, arm, bb)) aj = q;
+            if (cand || (!is_sub && aj == UINT32_MAX)) return NULL;
+            cand = bb;
+            cv = pa;
+            cj = is_sub ? 0 : aj;
+            continue;
+        }
+        if (ov_scalar_kind(pa->type.kind) || pa->type.kind == TY_CSTR) continue;
+        if (!(ov_fresh(a, 0) || (ov_dsum_def(&a->type) && ov_dsum_fresh(a)))) return NULL;
+    }
+    if (!cand) return NULL;
+    *var = cv;
+    *tj = cj;
+    return cand;
+}
+
 /* Is `node` an argument of a call `x` runs unconditionally -- `x` itself,
  * or one in its `do` items or `let` inits and body (the R1 patch and the
  * argument hoists wrap a call in those)? */
@@ -13189,6 +13718,270 @@ static const Binding *ov_arm_taken_binder(const MatchArm *arm, bool *bad) {
     return tb;
 }
 
+/* The binders of `arm` (a deep sum local's) that fill a field the free walk
+ * would free, named in a statement before the leaf: each occurrence (for
+ * the take's walk to pass over) and the field mask.  A capture or an
+ * inline-C block of one is bad: the drop could not tell where it went. */
+typedef struct {
+    const MatchArm *arm;
+    const AdtDef   *def;
+    const Expr     *occ[8];
+    uint32_t        n;
+    uint32_t        mask;
+    bool            bad;
+} OvStmtB;
+static int ov_stmt_binder_field(const OvStmtB *u, const Binding *b) {
+    const CtorDef *ct = u->arm->pattern.ctor;
+    if (!b || !ct || !u->def || u->arm->pattern.is_var || !u->arm->pattern.bindings) return -1;
+    uint32_t ci = 0;
+    while (ci < u->def->n_ctors && u->def->ctors[ci] != ct) ci++;
+    if (ci == u->def->n_ctors) return -1;
+    for (uint32_t i = 0; i < u->arm->pattern.n_bindings && i < ct->n_fields && i < 32; i++)
+        if (u->arm->pattern.bindings[i] == b)
+            return ov_dsum_field_code(u->def, ci, i) != 0 ? (int)i : -1;
+    return -1;
+}
+static bool ov_take_stmt_binders_visit(const Expr *c, void *ud) {
+    OvStmtB *u = (OvStmtB *)ud;
+    if (u->bad) return true;
+    switch (c->kind) {
+        case EX_VAR: {
+            int fi = ov_stmt_binder_field(u, c->as.var.binding);
+            if (fi < 0) return false;
+            if (u->n == 8) { u->bad = true; return true; }
+            u->occ[u->n++] = c;
+            u->mask |= 1u << fi;
+            return false;
+        }
+        case EX_CLOSURE: {
+            const struct Closure *cl = c->as.closure_.closure;
+            if (!cl) { u->bad = true; return true; }
+            for (uint32_t i = 0; i < cl->n_captures; i++)
+                if (ov_stmt_binder_field(u, cl->captures[i]) >= 0) { u->bad = true; return true; }
+            return false;
+        }
+        case EX_INLINE_C:
+            u->bad = true;
+            return true;
+        case EX_CALL: {
+            /* (one lent to a call, `(vec-len x)`, stays the walk's: the
+             * keep walk frees it after the leaf, as before) */
+            const Binding *fb = c->as.call_.fn_binding;
+            bool st = !c->as.call_.fn_expr && !c->as.call_.ctor && fb &&
+                      call_dispatch_is_static(c);
+            if (c->as.call_.fn_expr) ov_take_stmt_binders_visit(c->as.call_.fn_expr, ud);
+            for (uint32_t i = 0; i < c->as.call_.n_args && !u->bad; i++) {
+                const Expr *a = c->as.call_.args[i];
+                const Expr *pa = ov_peel(a);
+                if (!a) continue;
+                if (st && pa && pa->kind == EX_VAR &&
+                    ov_stmt_binder_field(u, pa->as.var.binding) >= 0 && i < 32 &&
+                    ov_callee_lends_arg(fb, i, &a->type))
+                    continue;
+                ov_take_stmt_binders_visit(a, ud);
+            }
+            return u->bad;
+        }
+        default:
+            cps_visit_children(c, ov_take_stmt_binders_visit, ud);
+            return u->bad;
+    }
+}
+static void ov_take_stmt_binders(const Expr *x, OvStmtB *u) {
+    if (x) ov_take_stmt_binders_visit(x, u);
+}
+
+/* sum-with-container-arm-node-never-freed: a consumed carrier sum node
+ * parameter whose one `match` is not the body's value -- under the body's
+ * `let`, `(let [kk (vec-new)] (match d ..))`, or a statement of it, `(match d
+ * (Drag v k) (vec-push! kk (Drag v k)) (Stop) nil) (vec-len kk)` -- takes the
+ * hand-off as one in value position does.  A parameter's only: its scope is
+ * the whole body, and nothing else frees it. */
+static bool ov_take_stmt_scope(const OvTake *h) {
+    return h->cstmt && !h->dsum && !h->stmt && g_ov_take_param;
+}
+/* Does `x` name `v` only as an argument a static call lends whose value is
+ * a plain number or flag -- `(weight d)`: a read that runs and is done,
+ * which nothing after it can hold a view through?  (Not a `cstr`: one may
+ * point into a container of `v`.) */
+static bool ov_plain_value_kind(TypeKind k) {
+    return k != TY_CSTR && ov_scalar_kind(k);
+}
+/* ...or as the scrutinee of a `match` each of whose binders that is not a
+ * plain value is read the same way -- `(match d (Drag v k) (+ (vec-len v)
+ * k) (Stop) 0)`.  Nothing it computes can then hold a part of `v`, whatever
+ * its type.  Not inside a `defer`, which may run after the drop; a capture
+ * counts twice (ov_rb_count), so a lambda never passes. */
+typedef struct {
+    const Binding *v;
+    uint32_t       lent;
+    bool           bad;
+    int            depth;
+} OvLentOcc;
+static bool ov_only_lent_read_d(const Expr *x, const Binding *v, int depth);
+static bool ov_lent_occ_visit(const Expr *c, void *ud) {
+    OvLentOcc *u = (OvLentOcc *)ud;
+    if (u->bad) return true;
+    if (c->kind == EX_DEFER && ov_rb_count(c, u->v)) {
+        u->bad = true;
+        return true;
+    }
+    if (c->kind == EX_CALL && !c->as.call_.fn_expr && !c->as.call_.ctor &&
+        c->as.call_.fn_binding && call_dispatch_is_static(c) && ov_plain_value_kind(c->type.kind))
+        for (uint32_t i = 0; i < c->as.call_.n_args && i < 32; i++) {
+            const Expr *a = c->as.call_.args[i];
+            const Expr *pa = ov_peel(a);
+            if (pa && pa->kind == EX_VAR && pa->as.var.binding == u->v &&
+                ov_callee_lends_arg(c->as.call_.fn_binding, i, &a->type))
+                u->lent++;
+        }
+    if (c->kind == EX_MATCH) {
+        const Expr *sc = ov_peel(c->as.match_.scrutinee);
+        if (sc && sc->kind == EX_VAR && sc->as.var.binding == u->v) {
+            u->lent++;
+            for (uint32_t i = 0; i < c->as.match_.n_arms && !u->bad; i++) {
+                const MatchArm *ar = &c->as.match_.arms[i];
+                const MatchPattern *pt = &ar->pattern;
+                for (uint32_t j = 0; j <= pt->n_bindings && !u->bad; j++) {
+                    const Binding *b = j < pt->n_bindings
+                                           ? (pt->bindings ? pt->bindings[j] : NULL)
+                                           : (pt->is_var ? pt->var_binding : NULL);
+                    if (!b || ov_plain_value_kind(b->type.kind)) continue;
+                    if (u->depth > 4 || !ov_only_lent_read_d(ar->body, b, u->depth + 1) ||
+                        (ar->guard && !ov_only_lent_read_d(ar->guard, b, u->depth + 1)))
+                        u->bad = true;
+                }
+            }
+        }
+    }
+    cps_visit_children(c, ov_lent_occ_visit, ud);
+    return u->bad;
+}
+static bool ov_only_lent_read_d(const Expr *x, const Binding *v, int depth) {
+    uint32_t n = x ? ov_rb_count(x, v) : 0;
+    if (!n) return true;
+    OvLentOcc u = { v, 0, false, depth };
+    ov_lent_occ_visit(x, &u);
+    return !u.bad && u.lent == n;
+}
+static bool ov_only_lent_read(const Expr *x, const Binding *v) {
+    return ov_only_lent_read_d(x, v, 0);
+}
+
+/* The item of the `do` `x` (its first `n` items its value's) that is a
+ * `match` on `v` as a statement, no item after it naming `v`, or
+ * UINT32_MAX. */
+static uint32_t ov_take_stmt_match(const Expr *x, uint32_t n, const Binding *v, bool *late) {
+    uint32_t mi = UINT32_MAX;
+    *late = false;
+    for (uint32_t i = 0; i + 1 < n; i++) {
+        const Expr *it = x->as.do_.items[i];
+        const Expr *sc = (it && it->kind == EX_MATCH && it->as.match_.n_arms > 0)
+                             ? ov_peel(it->as.match_.scrutinee)
+                             : NULL;
+        if (!sc || sc->kind != EX_VAR || sc->as.var.binding != v) continue;
+        if (mi != UINT32_MAX) return UINT32_MAX;
+        mi = i;
+    }
+    if (mi == UINT32_MAX) return UINT32_MAX;
+    /* (an item after it may lend it to a call whose value is a plain number
+     * or flag: the drops then wait for the `do`'s end) */
+    for (uint32_t j = mi + 1; j < x->as.do_.n; j++)
+        if (ov_rb_count(x->as.do_.items[j], v)) {
+            if (j >= n || !ov_only_lent_read(x->as.do_.items[j], v)) return UINT32_MAX;
+            *late = true;
+        }
+    return mi;
+}
+/* A statement leaf's part: the drop frees the node's fields the statements
+ * did not name, then the node. */
+static void ov_take_stmt_part(OvTake *h, Expr **slot, const MatchArm *arm, const OvStmtB *sbs) {
+    if (h->n_part == 16 || h->n_exempt + sbs->n > 16) { h->bad = true; return; }
+    for (uint32_t q = 0; q < sbs->n; q++) h->exempt[h->n_exempt++] = sbs->occ[q];
+    h->part[h->n_part].slot = slot;
+    h->part[h->n_part].binder = NULL;
+    h->part[h->n_part].skip = 0;
+    h->part[h->n_part].node = NULL;
+    h->part[h->n_part].arm = arm;
+    h->part[h->n_part].tj = UINT32_MAX;
+    h->part[h->n_part].kmask = sbs->mask;
+    h->n_part++;
+}
+
+/* sum-with-container-arm-node-never-freed: a taking leaf's statement `if`
+ * -- `(do (when (keep? x) (vec-push! keep x)) r)`, an `unless`, an `if` with
+ * both branches -- one branch of which moves a binder of `arm` that the
+ * other, the test and every other item of the leaf (`outer`: the names
+ * outside these items) leave unnamed: the other branch frees that field
+ * (OvTake.els, filled by the hand-off), so it is moved on both and the
+ * leaf's drop spares it.  The moving branch's own statements are walked the
+ * same way, `(when a (when b (vec-push! keep x)))`.  Each such drop is on a
+ * path that never names the field, so one the walk misses only leaks. */
+static uint32_t ov_take_names(const Binding *v, const MatchArm *arm, const Expr *x, bool *bad) {
+    OvStmtB u;
+    memset(&u, 0, sizeof u);
+    u.arm = arm;
+    u.def = (v->type.kind == TY_ADT) ? v->type.as.adt_.def : NULL;
+    ov_take_stmt_binders(x, &u);
+    if (u.bad) *bad = true;
+    return u.mask;
+}
+static uint32_t ov_take_moves(const Binding *v, const MatchArm *arm, const Expr *x) {
+    OvStmtB u;
+    memset(&u, 0, sizeof u);
+    u.arm = arm;
+    u.def = (v->type.kind == TY_ADT) ? v->type.as.adt_.def : NULL;
+    ov_take_stmt_binders(x, &u);
+    if (u.bad) return 0;
+    uint32_t m = u.mask;
+    /* (each occurrence a move of it, not a read the drop would cut short) */
+    for (uint32_t q = 0; q < u.n; q++) {
+        const Binding *ob = u.occ[q]->as.var.binding;
+        int fi = ov_stmt_binder_field(&u, ob);
+        if (fi >= 0 && (!ob || !ob->own_moved)) m &= ~(1u << fi);
+    }
+    return m;
+}
+static void ov_take_when_els_r(OvTake *h, const Binding *v, const MatchArm *arm,
+                               Expr *const *items, uint32_t n, uint32_t outer, int d) {
+    if (d > 4) return;
+    for (uint32_t i = 0; i < n; i++) {
+        Expr *it = items[i];
+        if (!it || it->kind != EX_IF || !it->as.if_.then_) continue;
+        bool bad = false;
+        uint32_t others = outer | ov_take_names(v, arm, it->as.if_.cond, &bad);
+        for (uint32_t j = 0; j < n; j++)
+            if (j != i) others |= ov_take_names(v, arm, items[j], &bad);
+        if (bad) continue;
+        for (int br = 0; br < 2; br++) {
+            Expr *mv = br == 0 ? it->as.if_.then_ : it->as.if_.else_or_null;
+            Expr *ot = br == 0 ? it->as.if_.else_or_null : it->as.if_.then_;
+            if (!mv) continue;
+            uint32_t on = ot ? ov_take_names(v, arm, ot, &bad) : 0;
+            if (bad) break;
+            uint32_t m = ov_take_moves(v, arm, mv) & ~others & ~on;
+            if (m && h->n_els < 8) {
+                h->els[h->n_els].ifx = it;
+                h->els[h->n_els].arm = arm;
+                h->els[h->n_els].mask = m;
+                h->els[h->n_els].fill_then = br != 0;
+                h->n_els++;
+            }
+            /* (the moving branch's own statements) */
+            Expr *const *slot = br == 0 ? &it->as.if_.then_ : &it->as.if_.else_or_null;
+            if (mv->kind == EX_DO && mv->as.do_.n)
+                ov_take_when_els_r(h, v, arm, mv->as.do_.items, ov_do_value_items(mv), others,
+                                   d + 1);
+            else
+                ov_take_when_els_r(h, v, arm, slot, 1, others, d + 1);
+        }
+    }
+}
+static void ov_take_when_els(OvTake *h, const Binding *v, const MatchArm *arm,
+                             Expr *const *items, uint32_t n) {
+    ov_take_when_els_r(h, v, arm, items, n, 0, 0);
+}
+
 static void ov_take_leaves(OvTake *h, const Binding *v, Expr **slot, const MatchArm *arm,
                            const Binding *sb, uint32_t sskip, int d) {
     Expr *x = *slot;
@@ -13199,6 +13992,21 @@ static void ov_take_leaves(OvTake *h, const Binding *v, Expr **slot, const Match
     if (x->kind == EX_DO) {
         uint32_t n = x->as.do_.n ? ov_do_value_items(x) : 0;
         if (n == 0) { h->bad = true; return; }
+        if (!arm && ov_take_stmt_scope(h)) {
+            bool late = false;
+            uint32_t mi = ov_take_stmt_match(x, n, v, &late);
+            if (mi != UINT32_MAX) {
+                if (late) {
+                    if (h->end_do) { h->bad = true; return; }
+                    h->end_do = x;
+                    h->end_match = x->as.do_.items[mi];
+                }
+                h->stmt = true;
+                ov_take_leaves(h, v, &x->as.do_.items[mi], NULL, NULL, 0, d + 1);
+                h->stmt = false;
+                return;
+            }
+        }
         /* R1's move of a field of the arm's binder, as a statement here --
          * `(do (vec-push! kept (.toks p)) 1)`, at the arm's top or under an
          * `if` of it: every leaf below runs after it, and no other does (the
@@ -13215,14 +14023,85 @@ static void ov_take_leaves(OvTake *h, const Binding *v, Expr **slot, const Match
             h->n_found++;
             break;
         }
+        /* sum-with-container-arm-node-never-freed: a deep sum local's arm
+         * whose statements name what it binds before handing one binder out
+         * -- `(Cons x r) (do (vec-push! keep x) r)`, a stack's pop: the drop
+         * frees the node's other fields and the node, never one named. */
+        if ((h->dsum || h->cstmt) && arm && !sb && !tb0 && (n > 1 || h->stmt)) {
+            OvStmtB sbs;
+            memset(&sbs, 0, sizeof sbs);
+            sbs.arm = arm;
+            sbs.def = (v->type.kind == TY_ADT) ? v->type.as.adt_.def : NULL;
+            for (uint32_t i = 0; i + 1 < n && !sbs.bad; i++)
+                ov_take_stmt_binders(x->as.do_.items[i], &sbs);
+            if (sbs.bad) { h->bad = true; return; }
+            /* (a statement `match`'s leaf: its last form is one too) */
+            if (h->stmt) {
+                ov_take_stmt_binders(x->as.do_.items[n - 1], &sbs);
+                if (sbs.bad) { h->bad = true; return; }
+                if (sbs.mask) {
+                    ov_take_when_els(h, v, arm, x->as.do_.items, n);
+                    ov_take_stmt_part(h, slot, arm, &sbs);
+                    return;
+                }
+            }
+            if (sbs.mask) {
+                const Expr *tv = NULL;
+                uint32_t tj = 0;
+                const Binding *db =
+                    ov_take_dsum_whole(v, arm, x->as.do_.items[n - 1], &tv, &tj);
+                /* (or a value of nothing the arm binds, `(Nil)`: the drop
+                 * frees all but what the statements named) */
+                if (!db) {
+                    OvStmtB lv;
+                    memset(&lv, 0, sizeof lv);
+                    lv.arm = arm;
+                    lv.def = sbs.def;
+                    ov_take_stmt_binders(x->as.do_.items[n - 1], &lv);
+                    if (lv.bad || lv.n || ov_rb_count(x->as.do_.items[n - 1], v)) {
+                        h->bad = true;
+                        return;
+                    }
+                    tj = UINT32_MAX;
+                }
+                if ((db && (tj >= 32 || (sbs.mask & (1u << tj)))) || h->n_part == 16 ||
+                    h->n_exempt + sbs.n + 1 > 16) {
+                    h->bad = true;
+                    return;
+                }
+                if (tv) h->exempt[h->n_exempt++] = tv;
+                for (uint32_t q = 0; q < sbs.n; q++) h->exempt[h->n_exempt++] = sbs.occ[q];
+                ov_take_when_els(h, v, arm, x->as.do_.items, n);
+                h->part[h->n_part].slot = slot;
+                h->part[h->n_part].binder = NULL;
+                h->part[h->n_part].skip = 0;
+                h->part[h->n_part].node = NULL;
+                h->part[h->n_part].arm = arm;
+                h->part[h->n_part].tj = tj;
+                h->part[h->n_part].kmask = sbs.mask | (tj < 32 ? 1u << tj : 0);
+                h->n_part++;
+                return;
+            }
+        }
         ov_take_leaves(h, v, &x->as.do_.items[n - 1], arm, sb, sskip, d + 1);
         return;
     }
-    if (x->kind == EX_IF) {
+    if (x->kind == EX_IF && !(h->stmt && arm && !sb && !x->as.if_.else_or_null)) {
         if (!x->as.if_.else_or_null) { h->bad = true; return; }
         ov_take_leaves(h, v, &x->as.if_.then_, arm, sb, sskip, d + 1);
         ov_take_leaves(h, v, &x->as.if_.else_or_null, arm, sb, sskip, d + 1);
         return;
+    }
+    /* (the body's `let`, its inits naming none of `v`: its body's leaves) */
+    if (x->kind == EX_LET && !arm && ov_take_stmt_scope(h) && !elab_let_is_ctl_hoist(x)) {
+        bool names = false;
+        /* (an init may read it -- `w (weight d)`: done before the `match`) */
+        for (uint32_t i = 0; i < x->as.let_.n && !names; i++)
+            if (!ov_only_lent_read(x->as.let_.bindings[i].init, v)) names = true;
+        if (!names) {
+            ov_take_leaves(h, v, &x->as.let_.body, arm, sb, sskip, d + 1);
+            return;
+        }
     }
     /* An arm's `let`, `(let [m (.n p)] (vec-push! kept (.toks p)) m)`: its
      * leaves are its body's, and a move in an init runs before them all. */
@@ -13240,6 +14119,48 @@ static void ov_take_leaves(OvTake *h, const Binding *v, Expr **slot, const Match
             h->n_found++;
             break;
         }
+        /* sum-with-container-arm-node-never-freed: inits that name what the
+         * arm binds -- a new node over its container, `(let [e (Drag v (+ k
+         * 1))] (do (vec-push! kd e) 1))` -- and a body that names none of it:
+         * the inits are the leaf's statements (the `do` case), the `let` one
+         * leaf whose drop frees all of the node they did not name. */
+        if ((h->dsum || h->cstmt) && !sb && !tb0) {
+            OvStmtB sbs;
+            memset(&sbs, 0, sizeof sbs);
+            sbs.arm = arm;
+            sbs.def = (v->type.kind == TY_ADT) ? v->type.as.adt_.def : NULL;
+            for (uint32_t i = 0; i < x->as.let_.n && !sbs.bad; i++)
+                ov_take_stmt_binders(x->as.let_.bindings[i].init, &sbs);
+            if (sbs.bad) { h->bad = true; return; }
+            /* (each one moved -- into the new node, by R1 -- not a `let`
+             * alias that only reads it, which the full drop frees as before) */
+            bool moved = sbs.mask != 0;
+            for (uint32_t q = 0; moved && q < sbs.n; q++)
+                if (!sbs.occ[q]->as.var.binding || !sbs.occ[q]->as.var.binding->own_moved)
+                    moved = false;
+            if (moved) {
+                OvStmtB lv;
+                memset(&lv, 0, sizeof lv);
+                lv.arm = arm;
+                lv.def = sbs.def;
+                ov_take_stmt_binders(x->as.let_.body, &lv);
+                if (lv.bad || lv.n || ov_rb_count(x->as.let_.body, v) || h->n_part == 16 ||
+                    h->n_exempt + sbs.n > 16) {
+                    h->bad = true;
+                    return;
+                }
+                for (uint32_t q = 0; q < sbs.n; q++) h->exempt[h->n_exempt++] = sbs.occ[q];
+                h->part[h->n_part].slot = slot;
+                h->part[h->n_part].binder = NULL;
+                h->part[h->n_part].skip = 0;
+                h->part[h->n_part].node = NULL;
+                h->part[h->n_part].arm = arm;
+                h->part[h->n_part].tj = UINT32_MAX;
+                h->part[h->n_part].kmask = sbs.mask;
+                h->n_part++;
+                return;
+            }
+        }
         ov_take_leaves(h, v, &x->as.let_.body, arm, sb, sskip, d + 1);
         return;
     }
@@ -13250,8 +14171,29 @@ static void ov_take_leaves(OvTake *h, const Binding *v, Expr **slot, const Match
         bool on_v = sc && sc->kind == EX_VAR && sc->as.var.binding == v;
         /* (a match on `v` inside an arm of one: whose take is whose) */
         if (on_v && arm) { h->bad = true; return; }
+        /* (a match on a sub-node of the arm's -- or of one such match's
+         * -- names the nodes below it: a leaf may hand one out, at any
+         * depth, the keep walk freeing the rest of the tree) */
+        const Binding *scb = (sc && sc->kind == EX_VAR) ? sc->as.var.binding : NULL;
+        const AdtDef *vd = (v->type.kind == TY_ADT) ? v->type.as.adt_.def : NULL;
+        bool on_sub = false;
+        if (!on_v && h->dsum && arm && !sb && vd && scb && ov_take_ctor_walkable(vd, arm->pattern.ctor)) {
+            on_sub = ov_take_self_binder(vd, arm, scb);
+            for (uint32_t i = 0; !on_sub && i < h->n_sub; i++)
+                if (h->sub[i] == scb) on_sub = true;
+        }
         for (uint32_t a = 0; a < x->as.match_.n_arms; a++) {
             MatchArm *ar = &x->as.match_.arms[a];
+            if (!on_v && on_sub) {
+                uint32_t saved_sub = h->n_sub;
+                if (!ar->guard && ar->pattern.ctor && ov_take_ctor_walkable(vd, ar->pattern.ctor))
+                    for (uint32_t j = 0; ar->pattern.bindings && j < ar->pattern.n_bindings; j++)
+                        if (ov_take_self_binder(vd, ar, ar->pattern.bindings[j]) && h->n_sub < 8)
+                            h->sub[h->n_sub++] = ar->pattern.bindings[j];
+                ov_take_leaves(h, v, &ar->body, arm, sb, sskip, d + 1);
+                h->n_sub = saved_sub;
+                continue;
+            }
             if (!on_v) {
                 ov_take_leaves(h, v, &ar->body, arm, sb, sskip, d + 1);
                 continue;
@@ -13275,12 +14217,51 @@ static void ov_take_leaves(OvTake *h, const Binding *v, Expr **slot, const Match
         return;
     }
     uint32_t fi;
+    /* A statement `match`'s leaf (ov_take_stmt_match): what it names of the
+     * arm's binders, moved or kept, as a `do`'s statements; a leaf naming
+     * none drops all of `v`. */
+    if (h->stmt && arm && !sb) {
+        OvStmtB sbs;
+        memset(&sbs, 0, sizeof sbs);
+        sbs.arm = arm;
+        sbs.def = (v->type.kind == TY_ADT) ? v->type.as.adt_.def : NULL;
+        ov_take_stmt_binders(x, &sbs);
+        if (sbs.bad) { h->bad = true; return; }
+        if (sbs.mask) {
+            ov_take_when_els(h, v, arm, slot, 1);
+            ov_take_stmt_part(h, slot, arm, &sbs);
+            return;
+        }
+        if (h->n_keep == 16) { h->bad = true; return; }
+        h->karm[h->n_keep] = arm;
+        h->keep[h->n_keep++] = slot;
+        return;
+    }
     /* A deep sum local's: a sub-node or a container it binds whole, the
      * rest of the node dropped beside it. */
     if (h->dsum && arm && !sb) {
         const Expr *tv = NULL;
         uint32_t tj = 0;
         const Binding *db = ov_take_dsum_whole(v, arm, x, &tv, &tj);
+        if (!db && h->n_sub) {
+            const Expr *y = x;
+            for (int k = 0; y && y->kind == EX_DO && k < 8; k++) {
+                uint32_t n = ov_do_value_items(y);
+                y = n ? y->as.do_.items[n - 1] : NULL;
+            }
+            const Expr *py = ov_peel(y);
+            for (uint32_t i = 0; py && py->kind == EX_VAR && i < h->n_sub; i++)
+                if (h->sub[i] == py->as.var.binding) {
+                    db = h->sub[i];
+                    tv = py;
+                    tj = 0;
+                }
+        }
+        /* (or a new node over a sub-node it binds and fresh parts, `(Cons
+         * (vec-of 1) r)`: the keep walk frees the rest after the leaf has
+         * built it -- the drops follow the value -- so a plain field may
+         * read the rest, and a container or node field must be fresh) */
+        if (!db) db = ov_take_ctor_over_sub(h, v, arm, x, &tv, &tj);
         if (db) {
             if (h->n_part == 16 || h->n_exempt == 16) { h->bad = true; return; }
             h->exempt[h->n_exempt++] = tv;
@@ -13290,6 +14271,7 @@ static void ov_take_leaves(OvTake *h, const Binding *v, Expr **slot, const Match
             h->part[h->n_part].node = ov_is_container(&db->type) ? NULL : db;
             h->part[h->n_part].arm = arm;
             h->part[h->n_part].tj = tj;
+            h->part[h->n_part].kmask = 0;
             h->n_part++;
             return;
         }
@@ -13320,14 +14302,77 @@ static void ov_take_leaves(OvTake *h, const Binding *v, Expr **slot, const Match
     h->keep[h->n_keep++] = slot;
 }
 
+/* sum-with-container-arm-node-never-freed: a carrier sum node -- a
+ * non-generic defdata on the carrier (ov_csum_is_node) -- with a walk table
+ * whose fields are containers and plain values alone: a take leaf whose
+ * statements move a container binder out, `(Drag v k) (do (vec-push! keep v)
+ * 1)`, frees the node's other containers (ov_dsum_rest_free_keep) and
+ * releases the node. */
+bool owned_dsum_walkable(const AdtDef *d);
+static bool ov_take_csum_stmt_ok(const Type *t) {
+    if (!t || t->kind != TY_ADT || !ov_csum_is_node(t)) return false;
+    const AdtDef *d = ov_csum_def(t);
+    if (!d || d != t->as.adt_.def || !owned_dsum_walkable(d)) return false;
+    for (uint32_t ci = 0; ci < d->n_ctors; ci++)
+        for (uint32_t fi = 0; d->ctors[ci] && fi < d->ctors[ci]->n_fields; fi++)
+            if (ov_dsum_field_code(d, ci, fi) < 0) return false;
+    return true;
+}
+
 /* Does `v`'s scope take the hand-off (filling *h)?  The same answer on every
  * engine: the interpreter builds no drops, but R1 and the fresh inference
  * read the flag it sets. */
+/* The parameter take's run-time flag (OvTake.end_do): its `let`, elaborated
+ * with a body the hand-off replaces; `(set! FLAG K)`, or with `clear`
+ * `(set! FLAG (bit-and FLAG ~K))`; and `(do first then)`, typed as `then`. */
+static uint32_t g_ov_tk_seq;
+static Expr *ov_elab_mut_let(Elab *e, const char *flag, Span sp) {
+    Arena *a = e->arena;
+    Form *vec_i[3] = { form_sym(a, sp, intern_cstr(e->st, "^mut")),
+                       form_sym(a, sp, intern_cstr(e->st, flag)), form_int(a, sp, -1) };
+    Form *let_i[3] = { form_sym(a, sp, intern_cstr(e->st, "let")), form_vec(a, sp, vec_i, 3),
+                       form_int(a, sp, 0) };
+    bool saved = g_ov_building_drop;
+    g_ov_building_drop = true;
+    Expr *x = elab_form(e, form_list(a, sp, let_i, 3));
+    g_ov_building_drop = saved;
+    if (!x || x->kind != EX_LET || x->as.let_.n != 1 || !x->as.let_.bindings[0].binding ||
+        !x->as.let_.bindings[0].binding->is_mut)
+        return NULL;
+    return x;
+}
+static Expr *ov_flag_set(Elab *e, const char *flag, int64_t k, bool clear, Span sp) {
+    Arena *a = e->arena;
+    Form *val = form_int(a, sp, clear ? (int64_t)~(uint64_t)k : k);
+    if (clear) {
+        Form *b_i[3] = { form_sym(a, sp, intern_cstr(e->st, "bit-and")),
+                         form_sym(a, sp, intern_cstr(e->st, flag)), val };
+        val = form_list(a, sp, b_i, 3);
+    }
+    Form *s_i[3] = { form_sym(a, sp, intern_cstr(e->st, "set!")),
+                     form_sym(a, sp, intern_cstr(e->st, flag)), val };
+    bool saved = g_ov_building_drop;
+    g_ov_building_drop = true;
+    Expr *x = elab_form(e, form_list(a, sp, s_i, 3));
+    g_ov_building_drop = saved;
+    return x;
+}
+static Expr *ov_do_pair(Elab *e, Expr *first, Expr *then) {
+    Expr **items = (Expr **)arena_alloc(e->arena, 2 * sizeof(Expr *));
+    items[0] = first;
+    items[1] = then;
+    Expr *d = expr_new(e->arena, EX_DO, then->type, then->span);
+    d->as.do_.items = items;
+    d->as.do_.n = 2;
+    return d;
+}
+
 static bool ov_take_check(Binding *v, const Expr *const *later, uint32_t nl, Expr **bodyp,
                           OvTake *h) {
     if (v->is_mut || ov_moved_all(v) || ov_has_backedge(*bodyp)) return false;
     memset(h, 0, sizeof *h);
     h->dsum = v->type.kind == TY_ADT && ov_dsum_def(&v->type);
+    h->cstmt = !h->dsum && ov_take_csum_stmt_ok(&v->type);
     ov_take_leaves(h, v, bodyp, NULL, NULL, 0, 0);
     if (h->bad || h->n_part == 0) return false;
     OvWalk w;
@@ -13347,10 +14392,53 @@ static bool ov_csum_is_node(const Type *t);
 static Form *ov_dsum_walk_keep_named(Elab *e, const char *nm, const char *keep, Span sp);
 static Form *ov_dsum_rest_free_named(Elab *e, const Type *t, const char *old,
                                      const CtorDef *taken, uint32_t tj, Span sp);
+/* sum-with-container-arm-node-never-freed: the take hand-off of a deep sum
+ * local whose spine alone is its own (ov_dsum_spine_take): every drop walks
+ * nodes only, and a taking leaf must hand out a sub-node. */
+static bool g_ov_take_spine;
+/* `(tur-owned-spine-walk (tur-owned-sum-table (& NM)) (tur-owned-sum-word
+ * (& NM)) KEEP)`, KEEP `(tur-owned-sum-word (& K))` or 0. */
+static Form *ov_spine_walk_named(Elab *e, const char *nm, const char *keep, Span sp) {
+    Arena *a = e->arena;
+    Form *ref_i[2] = { form_sym(a, sp, intern_cstr(e->st, "&")),
+                       form_sym(a, sp, intern_cstr(e->st, nm)) };
+    Form *ref2_i[2] = { form_sym(a, sp, intern_cstr(e->st, "&")),
+                        form_sym(a, sp, intern_cstr(e->st, nm)) };
+    Form *tab_i[2] = { form_sym(a, sp, intern_cstr(e->st, "tur-owned-sum-table")),
+                       form_list(a, sp, ref_i, 2) };
+    Form *w_i[2] = { form_sym(a, sp, intern_cstr(e->st, "tur-owned-sum-word")),
+                     form_list(a, sp, ref2_i, 2) };
+    Form *kf = form_int(a, sp, 0);
+    if (keep) {
+        Form *ref3_i[2] = { form_sym(a, sp, intern_cstr(e->st, "&")),
+                            form_sym(a, sp, intern_cstr(e->st, keep)) };
+        Form *k_i[2] = { form_sym(a, sp, intern_cstr(e->st, "tur-owned-sum-word")),
+                         form_list(a, sp, ref3_i, 2) };
+        kf = form_list(a, sp, k_i, 2);
+    }
+    Form *walk_i[4] = { form_sym(a, sp, intern_cstr(e->st, "tur-owned-spine-walk")),
+                        form_list(a, sp, tab_i, 2), form_list(a, sp, w_i, 2), kf };
+    return form_list(a, sp, walk_i, 4);
+}
 static bool ov_take_handoff(Elab *e, Binding *v, const Expr *const *later, uint32_t nl,
                             Expr **bodyp, bool optc, Span span) {
     OvTake h;
     if (!ov_take_check(v, later, nl, bodyp, &h)) return false;
+    /* (a spine's: every taking leaf a sub-node, its containers not v's) */
+    if (g_ov_take_spine) {
+        if (!h.dsum) return false;
+        for (uint32_t t = 0; t < h.n_part; t++)
+            if (!h.part[t].arm || !h.part[t].node) return false;
+    }
+    /* (a parameter's: every taking leaf's statements give a container binder
+     * up, and its value is none of the node's) */
+    if (g_ov_take_param) {
+        if (h.dsum) return false;
+        for (uint32_t t = 0; t < h.n_part; t++)
+            if (!h.part[t].arm || !h.part[t].kmask || h.part[t].tj != UINT32_MAX ||
+                h.part[t].node || h.part[t].binder)
+                return false;
+    }
     Binding *named = ov_drop_name_target(e, v);
     if (!named) return false;
     /* Build every drop first: a refusal leaves the body as it was. */
@@ -13365,7 +14453,8 @@ static bool ov_take_handoff(Elab *e, Binding *v, const Expr *const *later, uint3
         Span moved_at = named->moved_at;
         named->is_moved = false;
         /* (a deep sum's every node and what it holds: the walk) */
-        full[k] = elab_form(e, h.dsum ? ov_dsum_free_named(e, v->name->name, span)
+        full[k] = elab_form(e, g_ov_take_spine ? ov_spine_walk_named(e, v->name->name, NULL, span)
+                               : h.dsum ? ov_dsum_free_named(e, v->name->name, span)
                                : optc ? ov_optc_free_named(e, &v->type, v->name->name, span)
                                       : ov_csum_free_named(e, &v->type, v->name->name, 0, span));
         named->is_moved = was_moved;
@@ -13433,9 +14522,15 @@ static bool ov_take_handoff(Elab *e, Binding *v, const Expr *const *later, uint3
                 rb->is_moved = false;
                 rb->own_moved = false;
             }
-            Form *f = rb ? ov_dsum_walk_keep_named(e, v->name->name, rb->name->name, span)
-                         : ov_dsum_rest_free_named(e, &v->type, v->name->name, ar->pattern.ctor,
-                                                   h.part[t].tj, span);
+            uint32_t nkf = 0;
+            Form *f = (rb && g_ov_take_spine)
+                          ? ov_spine_walk_named(e, v->name->name, rb->name->name, span)
+                      : rb ? ov_dsum_walk_keep_named(e, v->name->name, rb->name->name, span)
+                      : h.part[t].kmask
+                          ? ov_dsum_rest_free_keep(e, &v->type, v->name->name, ar->pattern.ctor,
+                                                   h.part[t].kmask, span, &nkf)
+                          : ov_dsum_rest_free_named(e, &v->type, v->name->name, ar->pattern.ctor,
+                                                    h.part[t].tj, span);
             Expr *dc = f ? elab_form(e, f) : NULL;
             if (rb) {
                 rb->is_moved = rb_moved;
@@ -13485,7 +14580,186 @@ static bool ov_take_handoff(Elab *e, Binding *v, const Expr *const *later, uint3
         scope_free(&tmp);
         if (!okr) return false;
     }
+    /* The `else` of each `when` of a taking leaf that moves a binder
+     * (ov_take_when_els): it frees those fields of the node. */
+    Expr *eld[8];
+    for (uint32_t k = 0; k < h.n_els; k++) {
+        bool saved = g_ov_building_drop;
+        g_ov_building_drop = true;
+        bool was_moved = named->is_moved;
+        Span moved_at = named->moved_at;
+        named->is_moved = false;
+        uint32_t nkf = 0;
+        Form *f = ov_dsum_rest_free_keep(e, &v->type, v->name->name, h.els[k].arm->pattern.ctor,
+                                         ~h.els[k].mask, span, &nkf);
+        Expr *dc = (f && nkf) ? elab_form(e, f) : NULL;
+        named->is_moved = was_moved;
+        named->moved_at = moved_at;
+        g_ov_building_drop = saved;
+        if (!dc) return false;
+        if (named != v) {
+            OvRetarget r = { named, v };
+            ov_retarget_visit(dc, &r);
+        }
+        eld[k] = dc;
+    }
+    /* A parameter's statement `match` that items after it read (OvTake.
+     * end_do): no drop in its leaves, but one after the `do`'s value -- a
+     * `match` on it freeing each constructor's fields its arm did not name,
+     * then the node.  Each arm one leaf, so what it names is the arm's on
+     * every path. */
+    Expr *end_free = NULL, *end_rel = NULL;
+    /* (...or, where an arm names different fields on different paths -- an
+     * `if` whose branches are leaves, a move under `when` -- a `^mut` local
+     * each leaf sets to the mask of what it spared, and each `when`'s other
+     * branch clears its field from: the drop frees each field whose bit is
+     * clear) */
+    Expr *flag_let = NULL;
+    Expr *part_set[16], *keep_set[16], *els_set[8];
+    if (h.end_do) {
+        const Expr *mx = h.end_match;
+        const AdtDef *def = (v->type.kind == TY_ADT) ? v->type.as.adt_.def : NULL;
+        if (!g_ov_take_param || !mx || mx->kind != EX_MATCH || !def || def->n_ctors > 32)
+            return false;
+        uint32_t keeps[32];
+        bool seen[32];
+        for (uint32_t ci = 0; ci < def->n_ctors; ci++) {
+            keeps[ci] = UINT32_MAX;
+            seen[ci] = false;
+        }
+        /* (each leaf a statement part: what it names of the node, no more) */
+        for (uint32_t t = 0; t < h.n_part; t++)
+            if (h.part[t].binder || h.part[t].node || h.part[t].tj != UINT32_MAX) return false;
+        bool stat = !h.n_els && !mx->as.match_.non_exhaustive;
+        for (uint32_t k = 0; k < h.n_keep && stat; k++)
+            if (!h.karm[k]) stat = false;
+        for (uint32_t i = 0; i < mx->as.match_.n_arms && stat; i++) {
+            const MatchArm *ar = &mx->as.match_.arms[i];
+            const CtorDef *c = ar->pattern.ctor;
+            if (!c || ar->guard) { stat = false; break; }
+            uint32_t ci = 0;
+            while (ci < def->n_ctors && def->ctors[ci] != c) ci++;
+            if (ci == def->n_ctors || seen[ci]) { stat = false; break; }
+            seen[ci] = true;
+            uint32_t nleaf = 0, mask = 0;
+            for (uint32_t t = 0; t < h.n_part; t++)
+                if (h.part[t].arm == ar) {
+                    nleaf++;
+                    mask = h.part[t].kmask;
+                }
+            for (uint32_t k = 0; k < h.n_keep; k++)
+                if (h.karm[k] == ar) nleaf++;   /* (naming nothing: all of it) */
+            if (nleaf != 1) stat = false;
+            keeps[ci] = mask;
+        }
+        for (uint32_t ci = 0; ci < def->n_ctors && stat; ci++)
+            if (!seen[ci]) stat = false;
+        char flag[40];
+        snprintf(flag, sizeof flag, "__ov_tk_%u", (unsigned)(g_ov_tk_seq++));
+        Scope tmp;
+        scope_init(&tmp, e->scope);
+        Scope *saved_sc = e->scope;
+        if (!stat) {
+            /* (let [^mut __ov_tk_N -1] 0): its body is replaced below */
+            flag_let = ov_elab_mut_let(e, flag, span);
+            if (!flag_let) return false;
+            scope_add(&tmp, flag_let->as.let_.bindings[0].binding);
+            e->scope = &tmp;
+            bool okf = true;
+            for (uint32_t t = 0; t < h.n_part && okf; t++)
+                okf = (part_set[t] = ov_flag_set(e, flag, (int64_t)h.part[t].kmask, false, span)) != NULL;
+            for (uint32_t k = 0; k < h.n_keep && okf; k++)
+                okf = (keep_set[k] = ov_flag_set(e, flag, 0, false, span)) != NULL;
+            for (uint32_t k = 0; k < h.n_els && okf; k++)
+                okf = (els_set[k] = ov_flag_set(e, flag, (int64_t)h.els[k].mask, true, span)) != NULL;
+            if (!okf) {
+                e->scope = saved_sc;
+                scope_free(&tmp);
+                return false;
+            }
+        }
+        bool saved = g_ov_building_drop;
+        g_ov_building_drop = true;
+        bool was_moved = named->is_moved;
+        Span moved_at = named->moved_at;
+        named->is_moved = false;
+        uint32_t nkf = 0;
+        Form *f = stat ? ov_dsum_rest_free_keeps(e, &v->type, v->name->name, keeps, span, &nkf)
+                       : ov_dsum_rest_free_flag(e, &v->type, v->name->name, flag, span, &nkf);
+        bool okd = f != NULL;
+        if (f && nkf) okd = (end_free = elab_form(e, f)) != NULL;
+        if (okd && node) {
+            Form *ri[2] = { form_sym(e->arena, span, intern_cstr(e->st, "tur-owned-node-release")),
+                            form_sym(e->arena, span, v->name) };
+            okd = (end_rel = elab_form(e, form_list(e->arena, span, ri, 2))) != NULL;
+        }
+        named->is_moved = was_moved;
+        named->moved_at = moved_at;
+        g_ov_building_drop = saved;
+        e->scope = saved_sc;
+        scope_free(&tmp);
+        if (!okd) return false;
+        if (named != v) {
+            OvRetarget r = { named, v };
+            if (end_free) ov_retarget_visit(end_free, &r);
+            if (end_rel) ov_retarget_visit(end_rel, &r);
+        }
+    }
     experiment_warn_if_used("owned-containers");
+    if (h.end_do) {
+        /* (The node first: a `do`'s trailing drops run last to first.) */
+        Expr *ed[2];
+        uint32_t ne = 0;
+        if (end_rel) ed[ne++] = end_rel;
+        if (end_free) ed[ne++] = end_free;
+        Expr *x = h.end_do;
+        /* (flag mode: each leaf, and each `when`'s other branch, sets the
+         * flag first; the `do`'s items move under the flag's `let`) */
+        if (flag_let) {
+            for (uint32_t k = 0; k < h.n_els; k++) {
+                Expr *ifx = h.els[k].ifx;
+                Expr **br = h.els[k].fill_then ? &ifx->as.if_.then_ : &ifx->as.if_.else_or_null;
+                *br = ov_do_pair(e, els_set[k], *br ? *br
+                                     : expr_new(e->arena, EX_NIL_LIT, TYPE_NIL, ifx->span));
+            }
+            for (uint32_t t = 0; t < h.n_part; t++)
+                *h.part[t].slot = ov_do_pair(e, part_set[t], *h.part[t].slot);
+            for (uint32_t k = 0; k < h.n_keep; k++)
+                *h.keep[k] = ov_do_pair(e, keep_set[k], *h.keep[k]);
+            Expr *inner = expr_new(e->arena, EX_DO, x->type, x->span);
+            inner->as.do_.items = x->as.do_.items;
+            inner->as.do_.n = x->as.do_.n;
+            flag_let->as.let_.body = inner;
+            flag_let->type = x->type;
+            Expr **one = (Expr **)arena_alloc(e->arena, sizeof(Expr *));
+            one[0] = flag_let;
+            x->as.do_.items = one;
+            x->as.do_.n = 1;
+            x = inner;
+        }
+        Expr **items = (Expr **)arena_alloc(e->arena, (x->as.do_.n + ne) * sizeof(Expr *));
+        memcpy(items, x->as.do_.items, x->as.do_.n * sizeof(Expr *));
+        for (uint32_t q = 0; q < ne; q++) {
+            items[x->as.do_.n + q] = ov_drop_defer(e, ed[q], span);
+            ov_tent_register(e, items[x->as.do_.n + q], &h.tent);
+        }
+        x->as.do_.items = items;
+        x->as.do_.n += ne;
+        return true;
+    }
+    for (uint32_t k = 0; k < h.n_els; k++) {
+        Expr *ifx = h.els[k].ifx;
+        Expr **br = h.els[k].fill_then ? &ifx->as.if_.then_ : &ifx->as.if_.else_or_null;
+        Expr *dd = ov_drop_defer(e, eld[k], span);
+        ov_tent_register(e, dd, &h.tent);
+        Expr **items = (Expr **)arena_alloc(e->arena, 2 * sizeof(Expr *));
+        items[0] = *br ? *br : expr_new(e->arena, EX_NIL_LIT, TYPE_NIL, ifx->span);
+        items[1] = dd;
+        Expr *dw = expr_new(e->arena, EX_DO, items[0]->type, items[0]->span);
+        dw->as.do_.items = items;
+        dw->as.do_.n = 2;
+        *br = dw;
+    }
     for (uint32_t k = 0; k < h.n_keep; k++) {
         Expr *dd = ov_drop_defer(e, full[k], span);
         ov_tent_register(e, dd, &h.tent);
@@ -13521,7 +14795,8 @@ static bool ov_take_handoff(Elab *e, Binding *v, const Expr *const *later, uint3
         dw->as.do_.n = 1 + nr;
         *h.part[t].slot = dw;
     }
-    v->owned_take_handoff = true;
+    if (g_ov_take_spine) v->owned_take_spine = true;
+    else if (!g_ov_take_param) v->owned_take_handoff = true;
     /* (the drops walk every node: the base free of its box steps back) */
     if (h.dsum) v->owned_dsum_walked = true;
     return true;
@@ -13726,6 +15001,27 @@ static uint32_t ov_take_later_init(const Binding *v, const LetBinding *binds, ui
         if (!x || x->kind != EX_MATCH) continue;
         const Expr *sc = ov_peel(x->as.match_.scrutinee);
         if (!sc || sc->kind != EX_VAR || sc->as.var.binding != v) continue;
+        for (uint32_t j = m + 1; j < n_binds; j++)
+            if (ov_names_b(v, binds[j].init, false)) return UINT32_MAX;
+        return ov_names_b(v, body, false) ? UINT32_MAX : m;
+    }
+    return UINT32_MAX;
+}
+
+/* owned-unwrap-or-fresh-default-leaks: the later binding of the container
+ * local `v`'s `let` whose init is an `if`/`match` with a leaf that is `v` --
+ * `(let [d (dflt) r (match o (Some x) x (None) d)] (vec-push! r 7) r)` --
+ * when nothing after that init names `v`: its index, or UINT32_MAX.  The
+ * conditional hand-off then runs over that init as over a body: `v` is that
+ * binding's on the leaf that is it, and dropped on the others. */
+static uint32_t ov_cond_later_init(const Binding *v, const LetBinding *binds, uint32_t n_binds,
+                                   uint32_t k, const Expr *body) {
+    for (uint32_t m = k + 1; m < n_binds; m++) {
+        const Expr *x = ov_peel(binds[m].init);
+        if (!x || !ov_names_b(v, x, false)) continue;
+        if ((x->kind != EX_MATCH && x->kind != EX_IF) || !binds[m].binding ||
+            binds[m].binding->is_mut || binds[m].binding->is_mut_cell)
+            return UINT32_MAX;
         for (uint32_t j = m + 1; j < n_binds; j++)
             if (ov_names_b(v, binds[j].init, false)) return UINT32_MAX;
         return ov_names_b(v, body, false) ? UINT32_MAX : m;
@@ -14026,6 +15322,7 @@ static Expr *ov_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
 Expr *elab_owned_container_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
                                        const bool *moved_during_init, Expr *body,
                                        Span span) {
+    OV_ENTER(e);
     if (!g_opt_owned_containers || !body || n_binds == 0) return body;
     /* (A drop built below elaborates `let`s of its own.) */
     const LetBinding *slb = g_ov_scope_lb, *sll = g_ov_later_lb;
@@ -14312,9 +15609,22 @@ static unsigned ov_mixed_leaves(Expr *x, Binding *stamp, unsigned depth) {
         return ov_mixed_leaves(p->as.if_.then_, stamp, depth + 1) |
                ov_mixed_leaves(p->as.if_.else_or_null, stamp, depth + 1);
     if (p && p->kind == EX_MATCH && p->as.match_.n_arms && !p->as.match_.non_exhaustive) {
+        /* (owned-match-handoff-let-bound-leaks: over a scrutinee ov_fresh
+         * reads as handing its containers out -- a take hand-off local, `(Some
+         * w) w` -- an arm's taken binder is a fresh leaf, read in its arm) */
+        const Expr *sc = ov_peel(p->as.match_.scrutinee);
+        bool takes = sc && sc->kind == EX_VAR && sc->as.var.binding &&
+                     sc->as.var.binding->owned_take_handoff;
         unsigned r = 0;
-        for (uint32_t i = 0; i < p->as.match_.n_arms; i++)
-            r |= ov_mixed_leaves(p->as.match_.arms[i].body, stamp, depth + 1);
+        for (uint32_t i = 0; i < p->as.match_.n_arms; i++) {
+            MatchArm *arm = &p->as.match_.arms[i];
+            if (takes && arm->body && ov_arm_value_fresh(arm, arm->body, 0) > 0) {
+                if (stamp) arm->body->owned_ovf_set = stamp;
+                r |= 1;
+                continue;
+            }
+            r |= ov_mixed_leaves(arm->body, stamp, depth + 1);
+        }
         return r;
     }
     if (ov_fresh(x, 0)) {
@@ -14736,6 +16046,432 @@ static void ov_cell_own(Elab *e, LetBinding *binds, uint32_t n_binds, uint32_t k
     cb->owned_cell_desc = desc;
 }
 
+/* sum-with-container-arm-node-never-freed: the drop of the carrier sum local
+ * binds[k] (`v`) whose `let` builds its node -- a constructor call -- over
+ * containers it does not own (a local freed by hand, or shared between
+ * nodes), so the sum is not fresh: `(defer (tur-owned-node-release v))`,
+ * the node alone, when the rest of the scope only lends `v`.  The
+ * containers stay their owners'.  NULL otherwise: a leak, as before.  Not
+ * for a sum that holds a closure (the base drop's) or a sub-node. */
+/* sum-with-container-arm-node-never-freed: the drop of the deep sum local
+ * binds[k] (`v`) bound to a call of a function that builds every node of its
+ * value over containers it may not own (owned_dsum_spine_fresh) --
+ * `(let [v (vec-of 1 2 3) l (mk n v)] (total l))`:
+ * `(defer (tur-owned-spine-walk (tur-owned-sum-table (& v)) (tur-owned-sum-word
+ * (& v))))`, the nodes alone, when the rest of the scope only lends `v`.
+ * NULL otherwise: a leak, as before. */
+/* Is binds[k] a deep sum local bound to a call of a function that builds its
+ * spine fresh (owned_dsum_spine_fresh, facts final, not this function)? */
+static bool ov_spine_local(Elab *e, const LetBinding *binds, uint32_t n_binds, uint32_t k) {
+    const Binding *v = binds[k].binding;
+    if (g_interpret_mode || !v || !v->name || v->is_mut || v->is_mut_cell || v->is_global ||
+        v->is_param || n_binds - k - 1 > 64 || v->type.kind != TY_ADT)
+        return false;
+    const Expr *c = ov_peel(binds[k].init);
+    if (!c || c->kind != EX_CALL || c->as.call_.fn_expr || c->as.call_.ctor ||
+        !call_dispatch_is_static(c))
+        return false;
+    const Binding *fb = c->as.call_.fn_binding;
+    return fb && fb->is_global && fb->owned_dsum_spine_fresh && ov_facts_final(fb) &&
+           fb->name != e->current_fn_name && ov_spine_def_ok(v->type.as.adt_.def);
+}
+
+/* Is `x` a call of a function that builds its deep sum's spine fresh
+ * (owned_dsum_spine_fresh, facts final, not this function)? */
+static bool ov_spine_call(Elab *e, const Expr *x) {
+    const Expr *c = ov_peel(x);
+    if (g_interpret_mode || !c || c->kind != EX_CALL || c->as.call_.fn_expr ||
+        c->as.call_.ctor || !call_dispatch_is_static(c) || c->type.kind != TY_ADT)
+        return false;
+    const Binding *fb = c->as.call_.fn_binding;
+    return fb && fb->is_global && fb->owned_dsum_spine_fresh && ov_facts_final(fb) &&
+           fb->name != e->current_fn_name && ov_spine_def_ok(c->type.as.adt_.def);
+}
+
+/* ...and, when the rest of its scope does more than lend it, the take
+ * hand-off over its spine: a `match` arm that hands out a sub-node, `(let [l
+ * (mk n v)] (match l (Cons x r) r (Nil) (Nil)))`, frees the nodes above it
+ * (tur-owned-spine-walk's `keep`), every other leaf the whole spine. */
+static bool ov_take_handoff(Elab *e, Binding *v, const Expr *const *later, uint32_t nl,
+                            Expr **bodyp, bool optc, Span span);
+static bool ov_dsum_spine_take(Elab *e, LetBinding *binds, uint32_t n_binds, uint32_t k,
+                               Expr **bodyp, Span span) {
+    if (!ov_spine_local(e, binds, n_binds, k)) return false;
+    Binding *v = binds[k].binding;
+    const Expr *later[64];
+    uint32_t nl = 0;
+    for (uint32_t j = k + 1; j < n_binds; j++) later[nl++] = binds[j].init;
+    g_ov_cur_fn = e->current_fn_name;
+    if (ov_scope_has_tail_use_later(v, binds + k + 1, nl, *bodyp)) return false;
+    const LetBinding *slb = g_ov_later_lb;
+    uint32_t sln = g_ov_later_n;
+    g_ov_later_lb = binds + k + 1;
+    g_ov_later_n = nl;
+    bool st = g_ov_take_spine;
+    g_ov_take_spine = true;
+    bool ok = ov_take_handoff(e, v, later, nl, bodyp, false, span);
+    g_ov_take_spine = st;
+    g_ov_later_lb = slb;
+    g_ov_later_n = sln;
+    return ok;
+}
+
+static Expr *ov_dsum_spine_drop(Elab *e, LetBinding *binds, uint32_t n_binds, uint32_t k,
+                                Expr *body, Span span) {
+    if (!ov_spine_local(e, binds, n_binds, k)) return NULL;
+    Binding *v = binds[k].binding;
+    const Expr *later[64];
+    uint32_t nl = 0;
+    for (uint32_t j = k + 1; j < n_binds; j++) later[nl++] = binds[j].init;
+    g_ov_cur_fn = e->current_fn_name;
+    if (ov_scope_has_tail_use_later(v, binds + k + 1, nl, body)) return NULL;
+    OvWalk w;
+    memset(&w, 0, sizeof w);
+    w.v = v;
+    const LetBinding *slb = g_ov_later_lb;
+    uint32_t sln = g_ov_later_n;
+    g_ov_later_lb = binds + k + 1;
+    g_ov_later_n = nl;
+    OvTentSet tent;
+    tent.n = 0;
+    g_ov_tent = &tent;
+    bool freed = false;
+    bool ok = ov_scope_walk(&w, later, nl, body, /*body_value_free=*/false, &freed);
+    g_ov_tent = NULL;
+    g_ov_later_lb = slb;
+    g_ov_later_n = sln;
+    /* (a copy of it, `(let [d (Drag v n) e d] (weight e))`, is the walk's
+     * alias: it only lends what the drop frees, as for the full drop) */
+    if (!ok || freed || tent.n || w.n_sets || w.n_rets || w.n_reinit || w.n_reinit_cond ||
+        w.overflow)
+        return NULL;
+    if (ov_drop_name_target(e, v) != v) return NULL;
+    Arena *a = e->arena;
+    Form *ref_i[2] = { form_sym(a, span, intern_cstr(e->st, "&")), form_sym(a, span, v->name) };
+    Form *ref2_i[2] = { form_sym(a, span, intern_cstr(e->st, "&")), form_sym(a, span, v->name) };
+    Form *tab_i[2] = { form_sym(a, span, intern_cstr(e->st, "tur-owned-sum-table")),
+                       form_list(a, span, ref_i, 2) };
+    Form *w_i[2] = { form_sym(a, span, intern_cstr(e->st, "tur-owned-sum-word")),
+                     form_list(a, span, ref2_i, 2) };
+    Form *walk_i[4] = { form_sym(a, span, intern_cstr(e->st, "tur-owned-spine-walk")),
+                        form_list(a, span, tab_i, 2), form_list(a, span, w_i, 2),
+                        form_int(a, span, 0) };
+    bool saved = g_ov_building_drop;
+    g_ov_building_drop = true;
+    bool was_moved = v->is_moved;
+    Span moved_at = v->moved_at;
+    v->is_moved = false;
+    Expr *call = elab_form(e, form_list(a, span, walk_i, 4));
+    v->is_moved = was_moved;
+    v->moved_at = moved_at;
+    g_ov_building_drop = saved;
+    if (!call) return NULL;
+    experiment_warn_if_used("owned-containers");
+    v->owned_dsum_walked = true;
+    return ov_drop_defer(e, call, span);
+}
+
+static Expr *ov_csum_node_only_drop(Elab *e, LetBinding *binds, uint32_t n_binds, uint32_t k,
+                                    Expr *body, Span span) {
+    Binding *v = binds[k].binding;
+    if (g_interpret_mode || !v || !v->name || v->is_mut || v->is_mut_cell || v->is_global ||
+        v->is_param || n_binds - k - 1 > 64)
+        return NULL;
+    const AdtDef *def = ov_csum_def(&v->type);
+    const Expr *c = ov_peel(binds[k].init);
+    if (c && c->kind == EX_LET && ov_csum_pass_node(c)) c = ov_arg_hoist_call(c);
+    if (!def || !c || c->kind != EX_CALL || c->as.call_.fn_expr) return NULL;
+    /* (or a call that rebuilds its value from a node it is handed: that
+     * value's node is the call's own, its containers the node's or fresh --
+     * the fresh ones leak -- ov_csum_pass_node) */
+    bool ctor_of = !c->as.call_.ctor && ov_csum_pass_node(c);
+    for (uint32_t ci = 0; ci < def->n_ctors; ci++)
+        if (c->as.call_.ctor && def->ctors[ci] == c->as.call_.ctor) ctor_of = true;
+    if (!ctor_of) return NULL;
+    for (uint32_t ci = 0; ci < def->n_ctors; ci++) {
+        const CtorDef *cd = def->ctors[ci];
+        for (uint32_t fi = 0; fi < cd->n_fields; fi++) {
+            Type fty = ov_csum_field_type(&v->type, cd, fi);
+            bool bad = ov_csum_type_closure(&fty) ||
+                       (fty.kind == TY_ADT && fty.as.adt_.def == def);
+            free_struct_app_type(fty);
+            if (bad) return NULL;
+        }
+    }
+    const Expr *later[64];
+    uint32_t nl = 0;
+    for (uint32_t j = k + 1; j < n_binds; j++) later[nl++] = binds[j].init;
+    g_ov_cur_fn = e->current_fn_name;
+    if (ov_scope_has_tail_use_later(v, binds + k + 1, nl, body)) return NULL;
+    OvWalk w;
+    memset(&w, 0, sizeof w);
+    w.v = v;
+    const LetBinding *slb = g_ov_later_lb;
+    uint32_t sln = g_ov_later_n;
+    g_ov_later_lb = binds + k + 1;
+    g_ov_later_n = nl;
+    OvTentSet tent;
+    tent.n = 0;
+    g_ov_tent = &tent;
+    bool freed = false;
+    bool ok = ov_scope_walk(&w, later, nl, body, /*body_value_free=*/false, &freed);
+    g_ov_tent = NULL;
+    g_ov_later_lb = slb;
+    g_ov_later_n = sln;
+    /* (a copy of it, `(let [d (Drag v n) e d] (weight e))`, is the walk's
+     * alias: it only lends what the drop frees, as for the full drop) */
+    if (!ok || freed || tent.n || w.n_sets || w.n_rets || w.n_reinit || w.n_reinit_cond ||
+        w.overflow)
+        return NULL;
+    Binding *named = ov_drop_name_target(e, v);
+    if (named != v) return NULL;
+    Arena *a = e->arena;
+    Form *r_i[2] = { form_sym(a, span, intern_cstr(e->st, "tur-owned-node-release")),
+                     form_sym(a, span, v->name) };
+    bool saved = g_ov_building_drop;
+    g_ov_building_drop = true;
+    bool was_moved = v->is_moved;
+    Span moved_at = v->moved_at;
+    v->is_moved = false;
+    Expr *call = elab_form(e, form_list(a, span, r_i, 2));
+    v->is_moved = was_moved;
+    v->moved_at = moved_at;
+    g_ov_building_drop = saved;
+    if (!call) return NULL;
+    experiment_warn_if_used("owned-containers");
+    return ov_drop_defer(e, call, span);
+}
+
+/* sum-with-container-arm-node-never-freed: the carrier-sum local binds[j]
+ * handed whole, as a plain variable, to a parameter a later binding's call
+ * rebuilds its value from (owned_csum_pass_mask) -- `(let [d (Drag (vec-of 1
+ * 2) n) e (bump d)] (weight e))` -- lent before that binding and named
+ * nowhere after it.  The callee only reads the node and puts its containers
+ * in the value, so the node is the local's to release (alone, at scope exit:
+ * ov_csum_pass_release), and the containers the value's -- a fresh value
+ * when the local's were (ov_csum_fresh_over_locals), a node over borrowed
+ * ones otherwise (ov_csum_node_only_drop).  The index of that binding, and
+ * the argument's in *argi, or UINT32_MAX. */
+/* Is `a` a call rebuilding a node (ov_csum_pass_node) from the local `v`
+ * through a parameter its callee does not lend, or from another such call --
+ * `(bump d)`, `(bump (bump d))`, under the argument hoist's `let` -- with no
+ * other argument naming `v`?  *vocc is `v`'s occurrence. */
+static const Expr *ov_unhoist_arg(const Expr *hoist, const Expr *a);
+static bool ov_pass_chain_root(const Expr *a, const Binding *v, const Expr **vocc, int depth) {
+    const Expr *p = ov_peel(a);
+    if (!p || depth > 8) return false;
+    const Expr *hl = p->kind == EX_LET ? p : NULL;
+    const Expr *c = hl ? ov_arg_hoist_call(hl) : p;
+    if (!c || c->kind != EX_CALL || !ov_csum_pass_node(c)) return false;
+    const Binding *nfb = c->as.call_.fn_binding;
+    bool found = false;
+    for (uint32_t i = 0; i < c->as.call_.n_args; i++) {
+        const Expr *na = c->as.call_.args[i];
+        if (hl) na = ov_unhoist_arg(hl, na);
+        const Expr *pn = ov_peel(na);
+        if (!found && i < 32 && pn && ov_csum_def(&na->type) &&
+            (nfb->owned_csum_pass_mask & (1u << i)) && !ov_callee_lends_arg(nfb, i, &na->type)) {
+            if (pn->kind == EX_VAR && pn->as.var.binding == v) {
+                *vocc = pn;
+                found = true;
+                continue;
+            }
+            if (pn->kind != EX_VAR && ov_pass_chain_root(na, v, vocc, depth + 1)) {
+                found = true;
+                continue;
+            }
+        }
+        if (ov_rb_count(na, v)) return false;
+    }
+    return found;
+}
+
+/* sum-with-container-arm-node-never-freed: a later binding that hands the
+ * local to a rebuild on one path only, `e (if c (bump d) (Stop))`: the
+ * branch that names it (the others name none of it -- the caller counts the
+ * one occurrence), through nested `if`s.  The scope's release frees what of
+ * the local the value does not hold, which on the other paths is all of it
+ * (ov_csum_pass_guard_release). */
+static const Expr *ov_pass_if_branch(const Expr *c, const Binding *v) {
+    for (int d = 0; c && c->kind == EX_IF && c->as.if_.else_or_null && d < 4; d++) {
+        bool t = ov_rb_count(c->as.if_.then_, v) != 0;
+        bool f = ov_rb_count(c->as.if_.else_or_null, v) != 0;
+        /* (a test may lend it, `(> (weight d) 5)`: done before the branch) */
+        if (t == f || !ov_only_lent_read(c->as.if_.cond, v)) return NULL;
+        c = ov_peel(t ? c->as.if_.then_ : c->as.if_.else_or_null);
+    }
+    return c;
+}
+/* ...and how many times the tests on that path name it. */
+static uint32_t ov_pass_if_test_reads(const Expr *c, const Binding *v) {
+    uint32_t n = 0;
+    for (int d = 0; c && c->kind == EX_IF && c->as.if_.else_or_null && d < 4; d++) {
+        n += ov_rb_count(c->as.if_.cond, v);
+        c = ov_peel(ov_rb_count(c->as.if_.then_, v) ? c->as.if_.then_ : c->as.if_.else_or_null);
+    }
+    return n;
+}
+
+static uint32_t ov_csum_pass_later(const LetBinding *binds, uint32_t n_binds, uint32_t j,
+                                   const Expr *body, uint32_t *argi) {
+    const Binding *v = binds[j].binding;
+    if (!v || !v->name || v->is_mut || v->is_mut_cell || v->is_global || v->is_param ||
+        v->is_borrow || !ov_cp_def_ok(&v->type) || n_binds - j - 1 > 64)
+        return UINT32_MAX;
+    if (ov_rb_count(body, v)) return UINT32_MAX;
+    /* (the last binding to name it) */
+    uint32_t m = n_binds;
+    for (uint32_t q = j + 1; q < n_binds; q++)
+        if (ov_rb_count(binds[q].init, v)) m = q;
+    if (m == n_binds) return UINT32_MAX;
+    const Expr *c = ov_pass_if_branch(ov_peel(binds[m].init), v);
+    /* (or a chain of rebuilds, `e (bump (bump d))`: the outer call under the
+     * argument hoist's `let`, `d` in the inner one -- ov_pass_chain_root) */
+    const Expr *hl = c && c->kind == EX_LET ? c : NULL;
+    if (hl) c = ov_arg_hoist_call(hl);
+    if (!c || c->kind != EX_CALL || c->as.call_.fn_expr || c->as.call_.ctor ||
+        !call_dispatch_is_static(c) || c->as.call_.wants_tailcall || !ov_csum_def(&c->type))
+        return UINT32_MAX;
+    const Binding *fb = c->as.call_.fn_binding;
+    if (!fb || !fb->is_global || fb->body_is_inline_c || !ov_facts_final(fb) ||
+        ov_rb_count(binds[m].init, v) != 1 + ov_pass_if_test_reads(ov_peel(binds[m].init), v))
+        return UINT32_MAX;
+    uint32_t ai = UINT32_MAX;
+    const Expr *vocc = NULL, *aarg = NULL;
+    for (uint32_t i = 0; i < c->as.call_.n_args && i < 32; i++) {
+        const Expr *ar = c->as.call_.args[i];
+        if (hl) ar = ov_unhoist_arg(hl, ar);
+        const Expr *pa = ov_peel(ar);
+        if (pa && pa->kind == EX_VAR && pa->as.var.binding == v) {
+            ai = i;
+            vocc = pa;
+            aarg = ar;
+        } else if (pa && pa->kind != EX_VAR && ov_rb_count(ar, v)) {
+            const Expr *vo = NULL;
+            if (!ov_pass_chain_root(ar, v, &vo, 0) || !vo) return UINT32_MAX;
+            ai = i;
+            vocc = vo;
+            aarg = vo;
+        }
+    }
+    if (ai == UINT32_MAX || !vocc || !(fb->owned_csum_pass_mask & (1u << ai)) ||
+        ov_callee_lends_arg(fb, ai, &c->as.call_.args[ai]->type))
+        return UINT32_MAX;
+    /* (and only lent before it) */
+    const Expr *later[64];
+    uint32_t nl = 0;
+    for (uint32_t q = j + 1; q <= m; q++) later[nl++] = binds[q].init;
+    OvWalk w;
+    memset(&w, 0, sizeof w);
+    w.v = v;
+    w.exempt[w.n_exempt++] = vocc;
+    if (aarg != vocc) w.exempt[w.n_exempt++] = aarg;
+    const LetBinding *slb = g_ov_later_lb;
+    uint32_t sln = g_ov_later_n;
+    g_ov_later_lb = binds + j + 1;
+    g_ov_later_n = nl;
+    OvTentSet tent;
+    tent.n = 0;
+    OvTentSet *stent = g_ov_tent;
+    g_ov_tent = &tent;
+    bool freed = false;
+    bool ok = ov_scope_walk(&w, later, nl, body, /*body_value_free=*/false, &freed);
+    g_ov_tent = stent;
+    g_ov_later_lb = slb;
+    g_ov_later_n = sln;
+    /* (no copy of it either: one read after the call would read containers
+     * the value owns now) */
+    if (!ok || freed || tent.n || w.n_sets || w.n_rets || w.n_reinit || w.n_reinit_cond ||
+        w.overflow || w.n_alias)
+        return UINT32_MAX;
+    if (argi) *argi = ai;
+    return m;
+}
+
+/* The scope-exit release of a carrier-sum local's node alone,
+ * `(tur-owned-node-release v)`, or NULL. */
+static Expr *ov_csum_pass_release(Elab *e, Binding *v, Span span) {
+    if (ov_drop_name_target(e, v) != v) return NULL;
+    Arena *a = e->arena;
+    Form *r_i[2] = { form_sym(a, span, intern_cstr(e->st, "tur-owned-node-release")),
+                     form_sym(a, span, v->name) };
+    bool saved = g_ov_building_drop;
+    g_ov_building_drop = true;
+    bool was_moved = v->is_moved;
+    Span moved_at = v->moved_at;
+    v->is_moved = false;
+    Expr *call = elab_form(e, form_list(a, span, r_i, 2));
+    v->is_moved = was_moved;
+    v->moved_at = moved_at;
+    g_ov_building_drop = saved;
+    if (!call) return NULL;
+    experiment_warn_if_used("owned-containers");
+    return ov_drop_defer(e, call, span);
+}
+
+/* ...and, where the later binding `r`'s call is a clean pass-through
+ * (owned_csum_pass_clean_mask) and the local was fresh, the release that
+ * also frees each of its containers `r` does not hold --
+ * `(tur-owned-csum-pass-release ..)`, run before `r`'s own drop -- or NULL. */
+/* (each inner call of a chain, `(bump (bump d))`, clean on the argument the
+ * local comes through too: none of them frees a container of it, so the
+ * release can free what the value does not hold -- ov_pass_chain_root) */
+static bool ov_pass_chain_clean(const Expr *a, const Binding *v, int depth) {
+    const Expr *p = ov_peel(a);
+    if (!p || depth > 8) return false;
+    if (p->kind == EX_VAR) return p->as.var.binding == v;
+    const Expr *hl = p->kind == EX_LET ? p : NULL;
+    const Expr *c = hl ? ov_arg_hoist_call(hl) : p;
+    if (!c || c->kind != EX_CALL || !ov_csum_pass_node(c)) return false;
+    const Binding *nfb = c->as.call_.fn_binding;
+    for (uint32_t i = 0; i < c->as.call_.n_args && i < 32; i++) {
+        const Expr *na = c->as.call_.args[i];
+        if (hl) na = ov_unhoist_arg(hl, na);
+        if (!ov_rb_count(na, v)) continue;
+        return ov_cpass_guard_ok(nfb, i, &na->type, &c->type) &&
+               ov_pass_chain_clean(na, v, depth + 1);
+    }
+    return false;
+}
+
+static bool ov_csum_pass_guard_later_ok(const LetBinding *binds, uint32_t n_binds, uint32_t j,
+                                        uint32_t m, uint32_t ai, const Expr *body) {
+    const Binding *v = binds[j].binding, *r = binds[m].binding;
+    const Expr *c = v ? ov_pass_if_branch(ov_peel(binds[m].init), v) : NULL;
+    const Expr *hl = c && c->kind == EX_LET ? c : NULL;
+    if (hl) c = ov_arg_hoist_call(hl);
+    if (!v || !r || !r->name || r->is_mut || r->is_mut_cell || !c || c->kind != EX_CALL ||
+        c->as.call_.fn_expr || c->as.call_.ctor || !c->as.call_.fn_binding ||
+        ai >= c->as.call_.n_args)
+        return false;
+    /* (or itself a rebuild of an earlier such local, `e (tick d) z (tick
+     * e)`: what it holds is the scope's too) */
+    if (!ov_csum_fresh(binds[j].init, 0) && !ov_csum_fresh_over_locals(binds, n_binds, j, body))
+        return false;
+    const Expr *aa = c->as.call_.args[ai];
+    if (hl) aa = ov_unhoist_arg(hl, aa);
+    return ov_cpass_guard_ok(c->as.call_.fn_binding, ai, &v->type, &r->type) &&
+           ov_pass_chain_clean(aa, v, 0);
+}
+static Expr *ov_csum_pass_guard_release(Elab *e, Binding *v, Binding *r, Span span) {
+    if (ov_drop_name_target(e, v) != v || ov_drop_name_target(e, r) != r) return NULL;
+    bool saved = g_ov_building_drop;
+    g_ov_building_drop = true;
+    bool vm = v->is_moved, rm = r->is_moved;
+    Span va = v->moved_at, ra = r->moved_at;
+    v->is_moved = false;
+    r->is_moved = false;
+    Expr *call = elab_form(e, ov_csum_pass_release_named(e, v->name->name, r->name->name, span));
+    v->is_moved = vm;
+    v->moved_at = va;
+    r->is_moved = rm;
+    r->moved_at = ra;
+    g_ov_building_drop = saved;
+    if (!call) return NULL;
+    experiment_warn_if_used("owned-containers");
+    return ov_drop_defer(e, call, span);
+}
+
 static Expr *ov_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
                             const bool *moved_during_init, Expr *body, Span span) {
     /* The frees are the compiled program's and the JIT's.  The interpreter
@@ -14799,7 +16535,8 @@ static Expr *ov_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
                                   !ov_optc_fresh_over_locals(binds, n_binds, k, body)
                 : dsum_local ? !ov_dsum_fresh(binds[k].init) &&
                                    !ov_dsum_fresh_over_locals(binds, n_binds, k, body)
-                             : !ov_csum_fresh(binds[k].init, 0))
+                             : !ov_csum_fresh(binds[k].init, 0) &&
+                                   !ov_csum_fresh_over_locals(binds, n_binds, k, body))
                 continue;
             const Expr *later[64];
             uint32_t nl = 0;
@@ -14858,6 +16595,12 @@ static Expr *ov_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
     /* Which binding each drop is for (ov_owe_init_returns): the drops an
      * iteration adds are its binding's. */
     uint32_t drop_k[16];
+    /* (a drop that frees its binding whole, unconditionally, at scope exit:
+     * a release that reads the binding's value may run before it) */
+    bool drop_plain[16] = { false };
+    /* (a local handed to a later binding's clean pass-through: released
+     * after the loop, ahead of that binding's drop -- ov_csum_pass_guard_*) */
+    uint32_t pg_k[16], pg_m[16], n_pg = 0;
     uint32_t own_from = 0, k_last = 0;
     for (uint32_t k = 0; k < n_binds && n_drops < 16; k++) {
         for (; own_from < n_drops; own_from++) drop_k[own_from] = k_last;
@@ -14888,12 +16631,37 @@ static Expr *ov_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
                 if (dsum_local && !(moved_during_init && moved_during_init[k]))
                     ov_mut_dsum_local(e, binds, n_binds, k, body, drops, &n_drops, 16, span);
                 /* ...and a `^mut` optional container local likewise. */
-                else if (optc_local && !(moved_during_init && moved_during_init[k]))
+                else if ((optc_local || csum_local) &&
+                         !(moved_during_init && moved_during_init[k]))
                     ov_mut_optc_local(e, binds, n_binds, k, body, drops, &n_drops, 16, span,
                                       false);
                 continue;
             }
-            if (moved_during_init && moved_during_init[k]) {
+            /* (A node handed whole to a later binding's call that rebuilds
+             * its value from it, `e (bump d)`: its node alone, at scope exit;
+             * the containers went into the value -- ov_csum_pass_later.) */
+            uint32_t pai = UINT32_MAX;
+            uint32_t pm = csum_local ? ov_csum_pass_later(binds, n_binds, k, body, &pai)
+                                     : UINT32_MAX;
+            if (pm != UINT32_MAX) {
+                if (n_pg < 16 && ov_csum_pass_guard_later_ok(binds, n_binds, k, pm, pai, body)) {
+                    pg_k[n_pg] = k;
+                    pg_m[n_pg] = pm;
+                    n_pg++;
+                    continue;
+                }
+                Expr *nd = ov_csum_pass_release(e, v, span);
+                if (nd) drops[n_drops++] = nd;
+                continue;
+            }
+            /* (An optional container or carrier sum handed by value to a
+             * later binding's call reads as moved there, as in the body: the
+             * walk below tells a lend from a move the same way, so it goes
+             * on -- `(let [d (Drag (vec-of 1) 2) r (weight d)] r)` leaked
+             * the node and its Vec.  sum-with-container-arm-node-never-freed.
+             * A deep sum too, unless the call hands back a sub-node of it.) */
+            if (moved_during_init && moved_during_init[k] && dsum_local &&
+                ov_part_later_init(v, binds, n_binds, k, body) != UINT32_MAX) {
                 /* (moved into a later binding's call that hands back a
                  * sub-node of it: walked but for that value) */
                 if (dsum_local &&
@@ -14909,8 +16677,26 @@ static Expr *ov_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
                                   !ov_optc_fresh_over_locals(binds, n_binds, k, body)
                 : dsum_local ? !ov_dsum_fresh(binds[k].init) &&
                                    !ov_dsum_fresh_over_locals(binds, n_binds, k, body)
-                             : !ov_csum_fresh(binds[k].init, 0))
+                             : !ov_csum_fresh(binds[k].init, 0) &&
+                                   !ov_csum_fresh_over_locals(binds, n_binds, k, body)) {
+                /* ...and a deep sum a call built node by node over
+                 * containers it may not own (owned_dsum_spine_fresh): its
+                 * nodes alone. */
+                if (dsum_local && n_drops < 16) {
+                    Expr *sd = ov_dsum_spine_drop(e, binds, n_binds, k, body, span);
+                    if (sd) drops[n_drops++] = sd;
+                    else (void)ov_dsum_spine_take(e, binds, n_binds, k, &body, span);
+                }
+                /* sum-with-container-arm-node-never-freed: a carrier node
+                 * its `let` builds over containers someone else owns --
+                 * `(let [v (vec-of 1 2 3) d (Drag v 4)] (weight d)
+                 * (vec-free v))` -- frees the node alone. */
+                if (csum_local && n_drops < 16) {
+                    Expr *nd = ov_csum_node_only_drop(e, binds, n_binds, k, body, span);
+                    if (nd) drops[n_drops++] = nd;
+                }
                 continue;
+            }
             const Expr *later[64];
             uint32_t nl = 0;
             bool fits = true;
@@ -14943,6 +16729,7 @@ static Expr *ov_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
             bool sok = ov_scope_walk(&rw, later, nl, body, /*body_value_free=*/false, &freed);
             g_ov_tent = NULL;
             if (sok && rw.n_rets && (tent.n || ov_drop_name_target(e, v) != v)) sok = false;
+            bool rpay_goto = false;
             if (!sok || freed) {
                 /* An arm that hands out a container it binds: each other
                  * leaf drops it (ov_take_handoff) -- the body's, or a later
@@ -14953,6 +16740,35 @@ static Expr *ov_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
                     if (m != UINT32_MAX)
                         done = ov_take_handoff(e, v, later, m - k - 1, &binds[m].init,
                                                optc_local, span);
+                }
+                /* owned-unwrap-or-fresh-default-leaks: no take hand-off, as
+                 * the local is read again after the `match` that takes from
+                 * it -- `(let [o (maybe n) v (match o (Some w) w (None)
+                 * (vec-of 7))] (+ (vec-len v) (if (some? o) 1 0)))`.  Read
+                 * that `match` as a view of the local (g_ov_rpay_walk:
+                 * the later binding is the handle on the arm handing on its
+                 * binder, and its uses are walked as the handle's), and
+                 * drop the local at scope exit.  The binding's own drop
+                 * runs only where a fresh arm ran (ov_mixed_leaves' flag),
+                 * so the two never free the same container. */
+                if (!done && !freed && (optc_local || csum_local)) {
+                    memset(&rw, 0, sizeof rw);
+                    rw.v = v;
+                    rw.ret_hand = true;
+                    tent.n = 0;
+                    g_ov_tent = &tent;
+                    bool saved_rp = g_ov_rpay_walk;
+                    g_ov_rpay_walk = true;
+                    bool rfreed = false;
+                    bool rok = ov_scope_walk(&rw, later, nl, body, /*body_value_free=*/false,
+                                             &rfreed);
+                    g_ov_rpay_walk = saved_rp;
+                    g_ov_tent = NULL;
+                    if (rok && !rfreed && !rw.n_sets && !rw.overflow &&
+                        (!rw.n_rets || (!tent.n && ov_drop_name_target(e, v) == v))) {
+                        rpay_goto = true;
+                        goto ov_sum_local_drop;
+                    }
                 }
                 /* An optional container or carrier sum local moved on some
                  * paths only -- into an owner, or its payload taken,
@@ -14988,6 +16804,7 @@ static Expr *ov_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
                 }
                 continue;
             }
+        ov_sum_local_drop:;
             Binding *named = ov_drop_name_target(e, v);
             if (!named) continue;
             experiment_warn_if_used("owned-containers");
@@ -15016,6 +16833,8 @@ static Expr *ov_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
             }
             if (dsum_local) v->owned_dsum_walked = true;
             drops[n_drops] = ov_drop_defer(e, call, span);
+            drop_plain[n_drops] = csum_local && !rpay_goto && !tent.n && !rw.n_rets &&
+                                  named == v;
             ov_tent_register(e, drops[n_drops], &tent);
             n_drops++;
             for (uint32_t i = 0; i < rw.n_rets; i++) ov_ret_note_hand(e, rw.rets[i], v);
@@ -15204,6 +17023,15 @@ static Expr *ov_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
             if (!moved && ov_cond_handoff(e, v, later, nl, &body, kind, closures, edesc, mmbox,
                                           span))
                 continue;
+            /* ...or one leaf of a later binding's init hands on, dropped on
+             * the others (ov_cond_later_init). */
+            if (!moved) {
+                uint32_t m = ov_cond_later_init(v, binds, n_binds, k, body);
+                if (m != UINT32_MAX &&
+                    ov_cond_handoff(e, v, later, m - k - 1, &binds[m].init, kind, closures,
+                                    edesc, mmbox, span))
+                    continue;
+            }
             /* P5: a local the value hands on on every leaf, dropped by each
              * `return` that leaves without it. */
             if (!moved && ov_ret_drops(e, v, later, nl, &body, kind, closures, edesc, mmbox,
@@ -15290,6 +17118,41 @@ static Expr *ov_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
     g_ov_later_lb = NULL;
     g_ov_later_n = 0;
     for (; own_from < n_drops; own_from++) drop_k[own_from] = k_last;
+    /* sum-with-container-arm-node-never-freed: a fresh node local handed to
+     * a later binding's clean pass-through -- `(let [d (Drag (vec-of 1) n) e
+     * (tick d)] (weight e))`, `tick` dropping the Vec on a path.  Where that
+     * binding is freed whole at scope exit, or is the `let`'s value, the
+     * local's release reads it first (appended after its drop: the scope's
+     * drops run last-in first-out) and frees each container it does not
+     * hold; otherwise the node alone.  Last binding first: one that is
+     * itself such a local, `e (tick d) z (tick e)`, is released at scope
+     * exit too, after the earlier local's release reads it. */
+    uint32_t pg_from = n_drops;
+    for (uint32_t qq = n_pg; qq-- > 0 && n_drops < 16;) {
+        uint32_t q = qq;
+        uint32_t nm = 0, np = 0;
+        bool chained = false;
+        for (uint32_t i = 0; i < n_drops; i++)
+            if (drop_k[i] == pg_m[q]) {
+                if (i >= pg_from) { chained = true; continue; }
+                nm++;
+                if (drop_plain[i]) np++;
+            }
+        /* (or the binding is the `let`'s value, `(let [d .. e (tick d)] e)`:
+         * alive when the scope's drops run) */
+        const Expr *bv = ov_peel(body);
+        bool val = nm == 0 && bv && bv->kind == EX_VAR &&
+                   bv->as.var.binding == binds[pg_m[q]].binding;
+        Expr *nd = (nm == 1 && np == 1) || val || (nm == 0 && chained)
+                       ? ov_csum_pass_guard_release(e, binds[pg_k[q]].binding,
+                                                    binds[pg_m[q]].binding, span)
+                       : NULL;
+        if (!nd) nd = ov_csum_pass_release(e, binds[pg_k[q]].binding, span);
+        if (!nd) continue;
+        drops[n_drops] = nd;
+        drop_k[n_drops] = pg_k[q];
+        n_drops++;
+    }
     for (uint32_t i = 0; i < n_drops; i++)
         ov_owe_init_returns(e, binds, n_binds, drop_k[i], drops[i]);
     /* A fresh struct rebuilt right in the `let`'s value, `(spawn
@@ -15319,6 +17182,7 @@ static Expr *ov_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
  * it (ov_rebuild_leftovers).  The body as it should be stored. */
 static void ov_free_discarded(Elab *e, Expr *x, int d);
 Expr *elab_owned_fn_value_leftovers(Elab *e, const Binding *fn, Expr *body) {
+    OV_ENTER(e);
     if (!g_opt_owned_containers || g_interpret_mode || !e || !body) return body;
     g_ov_self_fn = fn;
     ov_leaf_leftovers(e, &body, 0, body->span);
@@ -15362,8 +17226,34 @@ Expr *elab_owned_fn_value_leftovers(Elab *e, const Binding *fn, Expr *body) {
  * a closure is refused. */
 static bool g_ov_note_mode;
 
+/* owned-binder-moved-out-then-sum-read: set while the reads of a value
+ * after a `match` moved one of its binders out are checked
+ * (ov_moved_part_reads): the binder, and whether the value it went into is
+ * one this check cannot follow.  Drop glue then names the value without
+ * reading the part (g_ov_pm_glue). */
+static const Binding *g_ov_pm_moved;
+static bool g_ov_pm_unknown;
+static bool g_ov_pm_glue;
+
 static void ov_r2_report(const Expr *at, const char *what, const char *why) {
     if (g_ov_note_mode) { ov_note_copier(g_ov_cur_fn); return; }
+    if (g_ov_pm_moved) {
+        const char *bn = g_ov_pm_moved->name ? g_ov_pm_moved->name->name : "a binder";
+        if (g_ov_pm_unknown)
+            diag_emit_with_code(DIAG_ERROR, at->span, TUR_E0720_ELEMENT_BORROW_KEPT,
+                                "%s had its part `%s` moved out by a `match`, into a value "
+                                "this check cannot follow, so it cannot be read after "
+                                "that move; read it before the move",
+                                what, bn);
+        else
+            diag_emit_with_code(DIAG_ERROR, at->span, TUR_E0720_ELEMENT_BORROW_KEPT,
+                                "%s had its part `%s` moved by a `match` into a container, "
+                                "which owns that part now, so %s cannot be %s; read it "
+                                "before the move, or while the container still holds the "
+                                "part",
+                                what, bn, what, why);
+        return;
+    }
     diag_emit_with_code(DIAG_ERROR, at->span, TUR_E0720_ELEMENT_BORROW_KEPT,
                         "%s borrows a container's element, so it cannot be %s; "
                         "take the element out with vec-pop!, vec-remove!, "
@@ -16237,6 +18127,9 @@ static const struct Closure *ov_g_lam_let(const OvWalk *g, const Expr *let, uint
  * the first that keeps it. */
 static bool ov_g_ok(OvWalk *g, const Expr *x, bool value_free) {
     if (!x) return true;
+    /* (a drop the hand-off placed: it frees what the value still owns, never
+     * the part moved out) */
+    if (g_ov_pm_glue && x->kind == EX_DEFER && x->as.defer_.is_drop_glue) return true;
     switch (x->kind) {
         case EX_VAR:
             if (!ov_is_v(g, x->as.var.binding) || value_free) return true;
@@ -16859,6 +18752,15 @@ static bool ov_order_visit(const Expr *c, void *ud) {
 
 static void ov_order(OvOrder *o, const Expr *x) {
     if (!x || o->failed) return;
+    /* (drop glue: a drop of the container counts, a name of the borrow in it
+     * does not -- ov_g_ok) */
+    if (g_ov_pm_glue && x->kind == EX_DEFER && x->as.defer_.is_drop_glue) {
+        OvWalk sg = o->g;
+        memset(&o->g, 0, sizeof o->g);
+        ov_order(o, x->as.defer_.body);
+        o->g = sg;
+        return;
+    }
     /* owned-get-or-default-local-leaks: the flag-guarded drop of a local
      * frees only the fresh default it may hold, never the read. */
     if (x->kind == EX_IF && x->as.if_.cond && x->as.if_.cond->kind == EX_BOOL_LIT &&
@@ -17053,6 +18955,9 @@ static void ov_order(OvOrder *o, const Expr *x) {
  * callee's facts are final (elab_owned_resolve_deferred_reads). */
 typedef struct OvPlaceRead {
     struct OvPlaceRead *next;
+    /* (a value a `match` moved a part out of: ov_moved_part_reads) */
+    const Binding      *pm_moved;
+    bool                pm_glue;
     const Binding      *lb;
     const Binding      *pb;
     const Expr        **later;
@@ -17185,6 +19090,8 @@ static bool ov_place_read_defer(const Binding *lb, const Binding *pb, const Expr
                        : NULL;
     for (uint32_t i = 0; i < n_later; i++) p->later[i] = later[i];
     p->body = body;
+    p->pm_moved = g_ov_pm_moved;
+    p->pm_glue = g_ov_pm_glue;
     p->fnb = g_ov_cur_fnb;
     p->params = g_ov_cur_params;
     p->n_params = g_ov_cur_n_params;
@@ -18656,8 +20563,12 @@ void elab_owned_resolve_deferred_reads(Elab *e) {
         g_ov_cur_fnb = q->fnb;
         g_ov_lams_n = q->n_lams;
         if (q->n_lams) memcpy(g_ov_lams, q->lams, q->n_lams * sizeof g_ov_lams[0]);
+        g_ov_pm_moved = q->pm_moved;
+        g_ov_pm_glue = q->pm_glue;
         (void)ov_place_read_run(q->lb, q->pb, (const Expr *const *)q->later, q->n_later, q->body,
                                 q->call, q->at);
+        g_ov_pm_moved = NULL;
+        g_ov_pm_glue = false;
         memcpy(g_ov_lams, slams, sizeof g_ov_lams);
         g_ov_lams_n = sln;
         g_ov_cur_params = sp;
@@ -19191,6 +21102,290 @@ void elab_owned_reinfer_forward(Elab *e, Binding *b, Binding *const *params,
         else q = &(*q)->next;
 }
 
+/* ------------------------------------------------------------------------- *
+ * owned-binder-moved-out-then-sum-read: a value read after a `match` moved a
+ * part of it out
+ * ------------------------------------------------------------------------- *
+ *
+ * `(match d (Drag v k) (vec-push! kk v) (Stop) nil)` hands `v` to `kk` (R1),
+ * but `d` still points at it: a later read of `d` reads `kk`'s element.  So
+ * what runs after the move treats `d` as R2 treats a `let`-bound read of
+ * that element (ov_check_let_read): it may only be lent, and not after the
+ * container may have dropped the element -- an operation on it, or the end
+ * of its `let`, which here is structural so that the interpreter, which has
+ * no drop glue, refuses the same programs.  A part moved into a value this
+ * cannot follow to a container leaves `d` unreadable after the move. */
+
+/* The path from `x` down to `target`: its ancestors, then `target`. */
+#define OV_PM_DEPTH 96
+typedef struct {
+    const Expr *target;
+    const Expr *path[OV_PM_DEPTH];
+    uint32_t    n;
+    bool        found;
+} OvPmPath;
+static void ov_pm_path(OvPmPath *p, const Expr *x);
+static bool ov_pm_path_visit(const Expr *c, void *ud) {
+    OvPmPath *p = (OvPmPath *)ud;
+    ov_pm_path(p, c);
+    return p->found;
+}
+static void ov_pm_path(OvPmPath *p, const Expr *x) {
+    if (!x || p->found || p->n >= OV_PM_DEPTH) return;
+    p->path[p->n++] = x;
+    if (x == p->target) { p->found = true; return; }
+    cps_visit_children(x, ov_pm_path_visit, p);
+    if (!p->found) p->n--;
+}
+
+/* What runs after the move, in evaluation order: each region whole. */
+#define OV_PM_REGIONS 128
+typedef struct {
+    const Expr *r[OV_PM_REGIONS];
+    uint32_t    n;
+    uint32_t    out_at;    /* the first region past the receiver's `let` */
+    bool        over;
+} OvPmCont;
+static void ov_pm_add(OvPmCont *c, const Expr *x) {
+    if (!x) return;
+    if (c->n == OV_PM_REGIONS) { c->over = true; return; }
+    c->r[c->n++] = x;
+}
+typedef struct { const Expr *k[64]; uint32_t n; } OvPmKids;
+static bool ov_pm_kid(const Expr *c, void *ud) {
+    OvPmKids *k = (OvPmKids *)ud;
+    if (k->n < 64) k->k[k->n++] = c;
+    return false;
+}
+/* Does `let` `x` bind `b`? */
+static bool ov_pm_binds(const Expr *x, const Binding *b) {
+    if (!b || (x->kind != EX_LET && x->kind != EX_LETREC)) return false;
+    for (uint32_t i = 0; i < x->as.let_.n; i++)
+        if (x->as.let_.bindings[i].binding == b) return true;
+    return false;
+}
+/* The regions after the move at the end of `p`, up to the `let` binding
+ * `holder` (or the body); `rb` the receiver's local, whose `let` ends its
+ * hold.  False when the move sits in a lambda or a `defer`. */
+static bool ov_pm_cont(const OvPmPath *p, const Binding *holder, const Binding *rb,
+                       OvPmCont *c) {
+    c->n = 0;
+    c->out_at = UINT32_MAX;
+    c->over = false;
+    for (uint32_t k = p->n - 1; k-- > 0;) {
+        const Expr *a = p->path[k], *ch = p->path[k + 1];
+        switch (a->kind) {
+            case EX_CLOSURE: case EX_FN: case EX_FN_DEF: case EX_DEFER:
+                return false;
+            case EX_IF:
+                if (ch == a->as.if_.cond) {
+                    ov_pm_add(c, a->as.if_.then_);
+                    ov_pm_add(c, a->as.if_.else_or_null);
+                }
+                break;
+            case EX_MATCH: {
+                bool after = ch == a->as.match_.scrutinee;
+                for (uint32_t i = 0; i < a->as.match_.n_arms; i++) {
+                    const MatchArm *ar = &a->as.match_.arms[i];
+                    if (after) {
+                        ov_pm_add(c, ar->guard);
+                        ov_pm_add(c, ar->body);
+                    } else if (ch == ar->guard) {
+                        /* (its body, or the arms after it when it fails) */
+                        ov_pm_add(c, ar->body);
+                        after = true;
+                    }
+                }
+                break;
+            }
+            case EX_WHILE:
+                /* (the next turn) */
+                if (ch == a->as.while_.cond) ov_pm_add(c, a->as.while_.body);
+                ov_pm_add(c, a->as.while_.cond);
+                ov_pm_add(c, a->as.while_.body);
+                break;
+            case EX_DO: {
+                bool after = false;
+                for (uint32_t i = 0; i < a->as.do_.n; i++) {
+                    if (after) ov_pm_add(c, a->as.do_.items[i]);
+                    else if (a->as.do_.items[i] == ch) after = true;
+                }
+                break;
+            }
+            case EX_LET:
+            case EX_LETREC: {
+                bool after = false;
+                for (uint32_t i = 0; i < a->as.let_.n; i++) {
+                    if (after) ov_pm_add(c, a->as.let_.bindings[i].init);
+                    else if (a->as.let_.bindings[i].init == ch) after = true;
+                }
+                if (after) ov_pm_add(c, a->as.let_.body);
+                break;
+            }
+            default: {
+                OvPmKids kd;
+                kd.n = 0;
+                cps_visit_children(a, ov_pm_kid, &kd);
+                bool after = false;
+                for (uint32_t i = 0; i < kd.n; i++) {
+                    if (after) ov_pm_add(c, kd.k[i]);
+                    else if (kd.k[i] == ch) after = true;
+                }
+                break;
+            }
+        }
+        if (rb && c->out_at == UINT32_MAX && ov_pm_binds(a, rb)) c->out_at = c->n;
+        if (ov_pm_binds(a, holder)) break;
+    }
+    return true;
+}
+
+/* The container the value at the end of `p` is moved into: the container
+ * argument of the store it is handed to, through the constructors that wrap
+ * it -- or NULL when it goes anywhere else. */
+static const Expr *ov_pm_receiver(const OvPmPath *p) {
+    const Expr *ch = p->path[p->n - 1];
+    for (uint32_t k = p->n - 1; k-- > 0;) {
+        const Expr *a = p->path[k];
+        if (a->kind == EX_ASCRIBE || a->kind == EX_FN_TO_FAT || a->kind == EX_POLY_WRAP ||
+            a->kind == EX_POLY_TO_FAT) {
+            ch = a;
+            continue;
+        }
+        /* (the interpreter's argument `let`: the constructor it wraps) */
+        if (a->kind == EX_LET && ch != a->as.let_.body) {
+            const Expr *lb = ov_peel(a->as.let_.body);
+            if (!lb || lb->kind != EX_CALL || !lb->as.call_.ctor || lb->as.call_.fn_expr)
+                return NULL;
+            ch = a;
+            continue;
+        }
+        if (a->kind != EX_CALL || a->as.call_.fn_expr) return NULL;
+        uint32_t ai = UINT32_MAX;
+        for (uint32_t i = 0; i < a->as.call_.n_args; i++)
+            if (a->as.call_.args[i] == ch) ai = i;
+        if (ai == UINT32_MAX) return NULL;
+        if (a->as.call_.ctor) {   /* (a node built over it, moved on in turn) */
+            ch = a;
+            continue;
+        }
+        const Binding *fb = a->as.call_.fn_binding;
+        if (!fb || !fb->is_global || ai == 0 || !a->as.call_.n_args ||
+            !ov_is_container(&ov_peel(a->as.call_.args[0])->type))
+            return NULL;
+        return a->as.call_.args[0];
+    }
+    return NULL;
+}
+
+/* Check the reads of `h` in `c` after its part `mb` moved into `recv`. */
+static bool ov_pm_check(const Binding *h, const Binding *mb, const Expr *recv,
+                        const OvPmCont *c) {
+    bool named = false;
+    for (uint32_t i = 0; i < c->n && !named; i++) named = ov_rb_count(c->r[i], h) > 0;
+    if (!named) return true;
+    g_ov_pm_moved = mb;
+    g_ov_pm_unknown = recv == NULL || c->over;
+    g_ov_pm_glue = true;
+    bool ok = true;
+    OvWalk g;
+    memset(&g, 0, sizeof g);
+    g.v = h;
+    if (!g_ov_pm_unknown)
+        for (uint32_t i = 0; i < c->n && ok; i++) ok = ov_g_ok(&g, c->r[i], false);
+    bool takes = false;
+    const Binding *pb = (ok && !g_ov_pm_unknown) ? ov_counted_place(recv, &takes) : NULL;
+    if (ok && pb) {
+        if (takes) ok = ov_place_read_check(h, pb, c->r, c->n, NULL, NULL, NULL);
+    } else if (ok) {
+        OvOrder o;
+        memset(&o, 0, sizeof o);
+        o.g.v = h;
+        const Binding *cb = g_ov_pm_unknown ? NULL : ov_container_binding(recv);
+        o.c_known = cb != NULL;
+        o.c.v = cb;
+        o.cexpr = (cb || g_ov_pm_unknown) ? NULL : recv;
+        if (!g_ov_pm_unknown) {
+            o.rootp1 = ov_held_rootp1(cb, recv);
+            o.gbit = o.rootp1 ? 0 : ov_held_gbit(recv);
+        }
+        o.dropped = g_ov_pm_unknown;
+        for (uint32_t i = 0; i < c->n && !o.failed; i++) {
+            if (i == c->out_at) o.dropped = true;
+            ov_order(&o, c->r[i]);
+        }
+        ok = !o.failed;
+    }
+    if (ok && !g_ov_pm_unknown) ok = ov_alias_read_check(h, recv, c->r, c->n, NULL, NULL, NULL);
+    g_ov_pm_moved = NULL;
+    g_ov_pm_unknown = false;
+    g_ov_pm_glue = false;
+    return ok;
+}
+
+/* Each move of a part of a `match`'s scrutinee -- an arm's binder (or a
+ * field of one) moved by R1 -- in `body`. */
+typedef struct { const Expr *body; bool ok; } OvPmWalk;
+static bool ov_pm_move(OvPmWalk *w, const Binding *h, const Binding *mb, const Expr *mv) {
+    OvPmPath p;
+    p.target = mv;
+    p.n = 0;
+    p.found = false;
+    ov_pm_path(&p, w->body);
+    if (!p.found || p.n < 2) return true;   /* (rewritten away: nothing reads it) */
+    const Expr *recv = ov_pm_receiver(&p);
+    const Binding *rb = NULL;
+    if (recv) {
+        const Expr *rv = ov_peel(recv);
+        if (rv && rv->kind == EX_VAR && rv->as.var.binding && !rv->as.var.binding->is_global &&
+            !rv->as.var.binding->is_param)
+            rb = rv->as.var.binding;
+    }
+    /* (the scrutinee, and each value it is itself a binder of: a nested
+     * `match` on a part reads the moved part through every one) */
+    for (int depth = 0; h && depth < 8; depth++) {
+        OvPmCont c;
+        if (!ov_pm_cont(&p, h, rb, &c)) return true;
+        if (!ov_pm_check(h, mb, recv, &c)) return false;
+        const Expr *sc = h->owned_binder_scrut ? ov_peel(ov_peel_fn_arg(h->owned_binder_scrut))
+                                               : NULL;
+        h = (sc && sc->kind == EX_VAR && sc->as.var.binding &&
+             !sc->as.var.binding->is_global) ? sc->as.var.binding : NULL;
+    }
+    return true;
+}
+static void ov_pm_walk(OvPmWalk *w, const Expr *x);
+static bool ov_pm_walk_visit(const Expr *c, void *ud) {
+    OvPmWalk *w = (OvPmWalk *)ud;
+    ov_pm_walk(w, c);
+    return !w->ok;
+}
+static void ov_pm_walk(OvPmWalk *w, const Expr *x) {
+    if (!x || !w->ok) return;
+    if (x->kind == EX_MATCH) {
+        const Expr *sc = ov_peel(ov_peel_fn_arg(x->as.match_.scrutinee));
+        const Binding *h = (sc && sc->kind == EX_VAR) ? sc->as.var.binding : NULL;
+        for (uint32_t i = 0; h && !h->is_global && i < x->as.match_.n_arms && w->ok; i++) {
+            const MatchPattern *pt = &x->as.match_.arms[i].pattern;
+            for (uint32_t j = 0; pt->bindings && j < pt->n_bindings && w->ok; j++) {
+                const Binding *mb = pt->bindings[j];
+                if (!mb) continue;
+                uint32_t nm = mb->owned_n_moves > 4 ? 4 : mb->owned_n_moves;
+                for (uint32_t q = 0; mb->own_moved && q < nm && w->ok; q++)
+                    w->ok = ov_pm_move(w, h, mb, mb->owned_moves[q]);
+                if (mb->owned_binder_taken && w->ok)
+                    w->ok = ov_pm_move(w, h, mb, mb->owned_binder_taken);
+            }
+        }
+    }
+    cps_visit_children(x, ov_pm_walk_visit, w);
+}
+static bool ov_moved_part_reads(const Expr *body) {
+    OvPmWalk w = { body, true };
+    ov_pm_walk(&w, body);
+    return w.ok;
+}
+
 bool elab_owned_check_reads(Elab *e, Binding *fn, Binding *const *params,
                             uint32_t n_params, const Expr *body) {
     if (!g_opt_owned_containers || !body) return true;
@@ -19252,6 +21447,8 @@ bool elab_owned_check_reads(Elab *e, Binding *fn, Binding *const *params,
     memcpy(saved_reach, g_ov_reach, sizeof g_ov_reach);
     ov_reach_walk(body);
     bool ok = ov_r2(body, rp >= 0 ? OVP_TAIL : OVP_KEEP);
+    /* (a value read after a `match` moved a part of it out) */
+    if (ok) ok = ov_moved_part_reads(body);
     /* P5/P7: the calls to check against their callees' owned_held_* facts. */
     if (fn) ov_held_calls_walk(e, body);
     memcpy(g_ov_reach, saved_reach, sizeof g_ov_reach);
@@ -20383,6 +22580,7 @@ static const char *ov_closure_owner_refusal(Expr *a) {
         if (vb->is_param) OV_CONSUMED(vb);
         OV_MOVED(vb);
         binding_mark_moved(vb, a->span);
+        if (vb->owned_binder_scrut) ov_note_move(vb, pv);   /* (ov_moved_part_reads) */
         for (Binding *r = vb->owned_alias_of; r && !r->is_global; r = r->owned_alias_of) {
             if (r->is_param && !r->owned_lambda_param) OV_CONSUMED(r);
             OV_MOVED(r);
@@ -20438,6 +22636,7 @@ void elab_owned_note_global_def(Elab *e, Binding *b, const Expr *init,
 /* `(G args...)` through a place: the call, counted (see above).  NULL when
  * `call` is not one, or must stay as written. */
 Form *elab_owned_place_rewrite_call(Elab *e, Form *call) {
+    OV_ENTER(e);
     if (!g_opt_owned_containers || g_interpret_mode || !call || call->tag != F_LIST ||
         call->as.list.len == 0 || call == g_ov_place_skip)
         return NULL;
@@ -20559,6 +22758,11 @@ static bool ov_uw_form_optc(Elab *e, const Form *o, const Form *letvec, uint32_t
     return rt && ov_optc_inner(rt, NULL);
 }
 Form *elab_owned_unwrap_or_rewrite(Elab *e, Form *call, const Form *letvec) {
+    return elab_owned_unwrap_or_rewrite_at(e, call, letvec,
+                                           letvec ? letvec->as.list.len : 0);
+}
+Form *elab_owned_unwrap_or_rewrite_at(Elab *e, Form *call, const Form *letvec, uint32_t lim) {
+    OV_ENTER(e);
     /* (on every engine: R1 asks the same freshness of the value there) */
     if (!g_opt_owned_containers || !call || call->tag != F_LIST ||
         call->as.list.len != 3)
@@ -20573,7 +22777,7 @@ Form *elab_owned_unwrap_or_rewrite(Elab *e, Form *call, const Form *letvec) {
     Form *o = call->as.list.items[1];
     bool pure = ov_uw_pure_fresh_default(e, d);
     /* (a default that builds a container says what the Option holds) */
-    if (!pure && !ov_uw_form_optc(e, o, letvec, letvec ? letvec->as.list.len : 0, 0))
+    if (!pure && !ov_uw_form_optc(e, o, letvec, letvec ? lim : 0, 0))
         return NULL;
     /* (the constructors the match names: Option's own) */
     const Symbol *some = intern_cstr(e->st, "Some"), *none = intern_cstr(e->st, "None");
@@ -20631,6 +22835,7 @@ const Form *elab_owned_place_skip_set(const Form *f) {
 
 /* `(set! G v)` on a place: store, then hand the old value to the place. */
 Form *elab_owned_place_rewrite_set(Elab *e, const Form *call, const Binding *b) {
+    OV_ENTER(e);
     if (!g_opt_owned_containers || g_interpret_mode || !b || !b->owned_place_id ||
         call->as.list.len != 3)
         return NULL;
@@ -22928,8 +25133,10 @@ static const char *ov_sv_move(OvSv *s, const Expr *pa, Span at) {
             return "one it can own, but it is a local that another field already holds";
     if (s->n_moved >= 16) return "one it can own, but it names too many locals";
     s->moved[s->n_moved++] = vb;
+    ov_binder_move_consumes(vb);
     OV_MOVED(vb);
     binding_mark_moved(vb, at);
+    if (vb->owned_binder_scrut) ov_note_move(vb, pa);   /* (ov_moved_part_reads) */
     return NULL;
 }
 
@@ -25370,6 +27577,13 @@ static bool ov_csum_fresh(const Expr *x, int d) {
             const Binding *fb = (!x->as.call_.fn_expr && call_dispatch_is_static(x))
                                     ? x->as.call_.fn_binding : NULL;
             if (fb && fb->owned_returns_fresh_sum && ov_csum_def(&x->type)) return true;
+            /* (...or an identity's, `(pass (Drag (vec-of 1) n))`: its value
+             * is the argument, fresh where that is) */
+            if (fb && ov_csum_def(&x->type)) {
+                uint32_t k = ov_identity_param(fb);
+                if (k && k - 1 < x->as.call_.n_args)
+                    return ov_csum_fresh(x->as.call_.args[k - 1], d + 1);
+            }
             /* (...or one it builds over the containers it is handed, each
              * fresh here: owned_wrap_param_mask) */
             return fb && ov_csum_def(&x->type) && ov_wrap_args_fresh(x, fb);
@@ -25377,6 +27591,15 @@ static bool ov_csum_fresh(const Expr *x, int d) {
         case EX_IF:
             return x->as.if_.else_or_null && ov_csum_fresh(x->as.if_.then_, d + 1) &&
                    ov_csum_fresh(x->as.if_.else_or_null, d + 1);
+        /* sum-with-container-arm-node-never-freed: a `match` every arm of
+         * which builds its node fresh, `(match d (Drag v k) (Drag (vec-of
+         * 7) k) (Stop) (Stop))` -- as ov_sum_fresh reads a glued sum's.  (A
+         * binder is not fresh, so an arm over one is not.) */
+        case EX_MATCH:
+            if (!x->as.match_.n_arms || x->as.match_.non_exhaustive) return false;
+            for (uint32_t i = 0; i < x->as.match_.n_arms; i++)
+                if (!ov_csum_fresh(x->as.match_.arms[i].body, d + 1)) return false;
+            return true;
         case EX_LET: case EX_LETREC: {
             if (x->owned_wrap_fresh || ov_let_wrap_tail_fresh(x, d)) return true;
             const Expr *b = ov_peel(x->as.let_.body);
@@ -25411,6 +27634,21 @@ static const char *ov_csum_local_why(const Expr *x) {
     if (vb->is_global) return "it is a global's, which keeps it";
     if (vb->is_param) return "it is a parameter, which the caller still owns";
     if (vb->is_borrow) return "it is a borrowed view, owned elsewhere";
+    /* owned-sum-place-binder-moved: a `match` binder, as one moved itself is
+     * (ov_own_arg_refusal) -- a global's or a borrowed view's is refused, and
+     * a parameter's consumes it (ov_csum_move) -- `(vec-push! kd (Drag v
+     * k))`, `(set! g2 (Drag v 0))` of a binder of `(match g ..)` put the
+     * global's container in another owner. */
+    if (vb->owned_binder_scrut) {
+        const char *bw = ov_binder_shares(vb, 0);
+        if (bw) return bw;
+        const Binding *rp = ov_binder_root_param(vb, 0);
+        if (rp && rp->is_borrow)
+            return "it is bound by a `match` on a borrowed view, owned elsewhere";
+        if (rp && rp->owned_lambda_param)
+            return "it is bound by a `match` on a lambda's parameter, which its caller still "
+                   "owns";
+    }
     return ov_local_shares(vb, 0);
 }
 
@@ -25423,7 +27661,9 @@ static void ov_csum_move(const Expr *x) {
         ov_note_move(vb, x);
     } else {
         ov_sum_local_take_built(vb, x->span, true, 0);
+        if (vb->owned_binder_scrut) ov_note_move(vb, x);   /* (ov_moved_part_reads) */
     }
+    ov_binder_move_consumes(vb);
     OV_MOVED(vb);
     binding_mark_moved(vb, x->span);
 }
@@ -26251,6 +28491,19 @@ static bool ov_ds_part(const OvDs *s, const Expr *x) {
     return false;
 }
 
+/* A `match` binder of the place's own old value, or of a node below one --
+ * `(match gl (Cons v r) (do (set! gl r) 1) ..)`, a pop in the arm: a part of
+ * it, as ov_ds_part's are.  (ov_csum_local_why refuses a global's binder,
+ * which is another global's here: owned-sum-place-binder-moved.) */
+static bool ov_ds_binder_of_g(const OvDs *s, const Binding *b) {
+    for (int k = 0; s->g && b && b->owned_binder_scrut && k < 16; k++) {
+        const Expr *sc = ov_peel(ov_peel_fn_arg(b->owned_binder_scrut));
+        if (ov_ds_is_g(s, sc)) return true;
+        b = (sc && sc->kind == EX_VAR) ? sc->as.var.binding : NULL;
+    }
+    return false;
+}
+
 static const Expr *ov_ds_let_init(const OvDs *s, const Binding *b) {
     for (uint32_t i = s->nlet; i-- > 0;)
         if (s->let_b[i] == b) return s->let_i[i];
@@ -26287,7 +28540,9 @@ static bool ov_ds_local(OvDs *s, const Expr *x, bool node, int d, int *gs) {
                     return true;
                 break;
             }
-    const char *w = ov_csum_local_why(x);
+    const char *w = (x->kind == EX_VAR && ov_ds_binder_of_g(s, x->as.var.binding))
+                        ? ov_local_shares(x->as.var.binding, 0)
+                        : ov_csum_local_why(x);
     /* (an earlier deep sum local of the same `let` built over its own
      * earlier locals -- `u (app t (mk 1))` before `w (app u (mk 2))` -- holds
      * nothing anything else in it still does: ov_dsum_fresh_over_locals) */
@@ -26447,6 +28702,11 @@ static bool ov_ds_node(OvDs *s, const Expr *v, int d, int *gs) {
             break;
         }
         case EX_VAR:
+            /* (a sub-node the take hand-off handed out of a deep sum local,
+             * under a new node of the arm's, `(Cons (vec-of 1) r)`:
+             * ov_take_ctor_over_sub) */
+            for (uint32_t i = 0; i < s->nt; i++)
+                if (s->taken[i] == v->as.var.binding) return true;
             return ov_ds_local(s, v, true, d, gs);
         default:
             break;
@@ -26768,6 +29028,11 @@ static bool ov_ds_tail(OvDs *s, const Expr *x, int k) {
             const Binding *hb = (psc && psc->kind == EX_VAR) ? psc->as.var.binding : NULL;
             bool handed = !own && hb && hb->owned_take_handoff && hb->type.kind == TY_ADT &&
                           hb->type.as.adt_.def && ov_dsum_def(&hb->type);
+            /* (...and a match on such a sub-node: what its arms bind of the
+             * def is below it, handed out the same way at any depth) */
+            for (uint32_t i = 0; !own && !handed && hb && i < s->nt; i++)
+                if (s->taken[i] == hb && hb->type.kind == TY_ADT && hb->type.as.adt_.def)
+                    handed = true;
             for (uint32_t i = 0; i < x->as.match_.n_arms; i++) {
                 const MatchPattern *pt = &x->as.match_.arms[i].pattern;
                 uint32_t saved = s->np, saved_t = s->nt;
@@ -26837,6 +29102,323 @@ static bool ov_dsum_rets_fresh(const Expr *body) {
     bool ok = true;
     (void)ov_dsret_visit(body, &ok);
     return ok;
+}
+
+/* ---- sum-with-container-arm-node-never-freed: a spine built fresh ------- *
+ *
+ * owned_dsum_spine_fresh: every node of the value is built by this call, its
+ * containers anyone's.  Strict on purpose: a node reaches the value only as a
+ * constructor or as a call of a function with the fact (this one included),
+ * never through a local, so no node of it is held anywhere else.  The def's
+ * fields are containers, values the walk leaves alone, struct boxes of the
+ * node's own, and nodes of the def itself (no other deep sum). */
+static bool ov_spine_def_ok(const AdtDef *d) {
+    if (!d) return false;
+    Type t = type_adt((AdtDef *)d);
+    if (ov_dsum_def(&t) != d) return false;
+    for (uint32_t ci = 0; ci < d->n_ctors; ci++) {
+        if (!d->ctors[ci]) return false;
+        for (uint32_t fi = 0; fi < d->ctors[ci]->n_fields; fi++) {
+            int64_t c = ov_dsum_field_code(d, ci, fi);
+            if (c == OV_DS_BAD || c == OV_DS_OTHER) return false;
+        }
+    }
+    return true;
+}
+/* Is `x` (through a `do`'s value) a binder of `arm`'s pattern at a field
+ * that is a node of `d` itself (OV_DS_SELF)? */
+static bool ov_spine_sub_binder(const AdtDef *d, const MatchArm *arm, const Expr *x, int k) {
+    x = ov_peel(x);
+    if (!x || k > 4) return false;
+    if (x->kind == EX_DO) {
+        uint32_t nv = ov_do_value_items(x);
+        return nv && ov_spine_sub_binder(d, arm, x->as.do_.items[nv - 1], k + 1);
+    }
+    const CtorDef *c = arm->pattern.ctor;
+    if (x->kind != EX_VAR || !x->as.var.binding || !c || arm->guard) return false;
+    uint32_t ci = UINT32_MAX;
+    for (uint32_t i = 0; i < d->n_ctors; i++)
+        if (d->ctors[i] == c) ci = i;
+    if (ci == UINT32_MAX) return false;
+    for (uint32_t fi = 0; fi < arm->pattern.n_bindings && fi < c->n_fields; fi++)
+        if (arm->pattern.bindings[fi] == x->as.var.binding)
+            return ov_dsum_field_code(d, ci, fi) == OV_DS_SELF;
+    return false;
+}
+/* ...or a `match` on such a binder whose every arm is one again, or a
+ * spine of its own: `(Cons x r) (match r (Cons y q) q (Nil) (Nil))`, the
+ * take hand-off freeing the nodes above whichever sub-node it hands out
+ * (ov_take_leaves' nested sub-nodes). */
+static bool ov_spine_held_arm(const Binding *self, const AdtDef *d, const MatchArm *arm,
+                              const Expr *x, int k) {
+    if (ov_spine_sub_binder(d, arm, x, 0)) return true;
+    x = ov_peel(x);
+    if (!x || k > 32 || x->kind != EX_MATCH || !x->as.match_.n_arms ||
+        x->as.match_.non_exhaustive)
+        return false;
+    const Expr *sc = ov_peel(x->as.match_.scrutinee);
+    if (!sc || sc->kind != EX_VAR || !ov_spine_sub_binder(d, arm, sc, 0)) return false;
+    for (uint32_t i = 0; i < x->as.match_.n_arms; i++) {
+        const MatchArm *ar = &x->as.match_.arms[i];
+        if (ov_spine_held_arm(self, d, ar, ar->body, k + 1)) continue;
+        if (!ov_spine_tail(self, d, ar->body, k + 1)) return false;
+    }
+    return true;
+}
+
+static bool ov_spine_tail(const Binding *self, const AdtDef *d, const Expr *x, int k) {
+    x = ov_peel(x);
+    if (!x || k > 32) return false;
+    switch (x->kind) {
+        case EX_CALL: {
+            if (x->as.call_.fn_expr) return false;
+            const CtorDef *c = x->as.call_.ctor;
+            if (c) {
+                uint32_t ci = UINT32_MAX;
+                for (uint32_t i = 0; i < d->n_ctors; i++)
+                    if (d->ctors[i] == c) ci = i;
+                if (ci == UINT32_MAX || x->as.call_.n_args != c->n_fields) return false;
+                for (uint32_t fi = 0; fi < c->n_fields; fi++)
+                    if (ov_dsum_field_code(d, ci, fi) == OV_DS_SELF &&
+                        !ov_spine_tail(self, d, x->as.call_.args[fi], k + 1))
+                        return false;
+                return true;
+            }
+            if (!call_dispatch_is_static(x)) return false;
+            const Binding *fb = x->as.call_.fn_binding;
+            if (!fb) return false;
+            if (fb == self) return true;
+            return fb->is_global && ov_facts_final(fb) &&
+                   (fb->owned_dsum_spine_fresh || fb->owned_returns_fresh_sum) &&
+                   x->type.kind == TY_ADT && x->type.as.adt_.def == d;
+        }
+        case EX_IF:
+            return x->as.if_.else_or_null && ov_spine_tail(self, d, x->as.if_.then_, k + 1) &&
+                   ov_spine_tail(self, d, x->as.if_.else_or_null, k + 1);
+        case EX_DO: {
+            uint32_t nv = ov_do_value_items(x);
+            return nv && ov_spine_tail(self, d, x->as.do_.items[nv - 1], k + 1);
+        }
+        case EX_LET:
+        case EX_LETREC:
+            return ov_spine_tail(self, d, x->as.let_.body, k + 1);
+        case EX_MATCH: {
+            if (!x->as.match_.n_arms || x->as.match_.non_exhaustive) return false;
+            /* (a match on a local bound to such a spine whose scope took
+             * the hand-off -- ov_dsum_spine_take, nothing else holding its
+             * nodes: an arm may hand out a sub-node of it, `(let [l (mk n
+             * v)] (match l (Cons x r) r (Nil) (Nil)))`, the nodes above it
+             * freed on that arm) */
+            const Expr *sc = ov_peel(x->as.match_.scrutinee);
+            const Binding *lb = (sc && sc->kind == EX_VAR) ? sc->as.var.binding : NULL;
+            bool held = lb && !lb->is_param && !lb->is_mut && !lb->is_mut_cell &&
+                        !lb->is_global && lb->owned_take_spine && lb->owned_init &&
+                        lb->type.kind == TY_ADT && lb->type.as.adt_.def == d &&
+                        ov_spine_tail(self, d, lb->owned_init, k + 1);
+            for (uint32_t i = 0; i < x->as.match_.n_arms; i++) {
+                const MatchArm *arm = &x->as.match_.arms[i];
+                if (held && ov_spine_held_arm(self, d, arm, arm->body, k + 1)) continue;
+                if (!ov_spine_tail(self, d, arm->body, k + 1)) return false;
+            }
+            return true;
+        }
+        default:
+            return false;
+    }
+}
+
+/* ---- sum-with-container-arm-node-never-freed: a node passed through ----- *
+ *
+ * owned_csum_pass_mask.  A carrier-sum parameter `p` the function reads
+ * only as a `match` scrutinee, every leaf of its value a constructor of a
+ * carrier sum over fresh containers and the container binders of that
+ * match, each binder named once in its arm, and nothing else -- never `p`,
+ * never a binder of `p` whole.  `p`'s containers then reach the caller only
+ * inside the value, and `p`'s node nowhere: the caller frees the node it
+ * handed in after the call (tur-owned-node-release) and takes the value
+ * for fresh where the node was.  A container an arm binds and does not put
+ * in the value leaks with the node released (the safe direction). */
+typedef struct {
+    const Binding *p;
+    const Binding *bnd[32];
+    uint32_t       nb;
+    bool           matched;
+    /* (the binders' mentions in the arms, and those a leaf constructor
+     * takes as a direct argument: equal, the pass-through is clean --
+     * owned_csum_pass_clean_mask) */
+    uint32_t       total, direct;
+} OvCp;
+
+static bool ov_cp_def_ok(const Type *t) {
+    const AdtDef *def = ov_csum_def(t);
+    if (!def) return false;
+    for (uint32_t ci = 0; ci < def->n_ctors; ci++) {
+        const CtorDef *cd = def->ctors[ci];
+        if (!cd) return false;
+        for (uint32_t fi = 0; fi < cd->n_fields; fi++) {
+            Type fty = ov_csum_field_type(t, cd, fi);
+            bool ok = !ov_csum_type_closure(&fty) &&
+                      !(fty.kind == TY_ADT && fty.as.adt_.def == def) &&
+                      (ov_csum_type_container(&fty) || ov_scalar_kind(fty.kind) ||
+                       fty.kind == TY_CSTR);
+            free_struct_app_type(fty);
+            if (!ok) return false;
+        }
+    }
+    return true;
+}
+
+/* sum-with-container-arm-node-never-freed: a carrier-sum constructor written
+ * as a call argument whose every container field is a variable -- `(weight
+ * (Drag v n))` -- over a def with no closure field and no node of its own.
+ * Its containers are their owners'; handed to a parameter the callee lends,
+ * the node is a temporary the call lends with them: the argument hoist binds
+ * it and releases the node alone after the call, and the walk of a handle
+ * among its fields reads the call as a lend (ov_ok). */
+static bool ov_csum_node_arg(const Expr *a) {
+    const Expr *c = ov_peel(a);
+    if (!c || c->kind != EX_CALL || c->as.call_.fn_expr || !c->as.call_.ctor ||
+        !ov_cp_def_ok(&c->type))
+        return false;
+    const AdtDef *def = ov_csum_def(&c->type);
+    bool ctor_of = false;
+    for (uint32_t ci = 0; def && ci < def->n_ctors; ci++)
+        if (def->ctors[ci] == c->as.call_.ctor) ctor_of = true;
+    if (!ctor_of || c->as.call_.n_args != c->as.call_.ctor->n_fields) return false;
+    bool any = false;
+    for (uint32_t i = 0; i < c->as.call_.n_args; i++) {
+        const Expr *pa = ov_peel(c->as.call_.args[i]);
+        if (!pa) return false;
+        if (!ov_csum_type_container(&pa->type) &&
+            !ov_csum_type_container(&c->as.call_.args[i]->type))
+            continue;
+        if (pa->kind != EX_VAR || !pa->as.var.binding) return false;
+        any = true;
+    }
+    return any;
+}
+
+/* sum-with-container-arm-node-never-freed: a static call of a function
+ * that rebuilds its value from some carrier-sum parameter
+ * (owned_csum_pass_mask, final): every leaf of its value is a constructor or
+ * a fresh call (ov_cp_value), so the value's node is the call's own, whatever
+ * its arguments -- freed alone, it frees nothing anyone else holds. */
+static bool ov_csum_pass_node(const Expr *c) {
+    /* (under the argument hoist's `let` too: `(bump (Drag v n))` binds its
+     * node argument) */
+    const Expr *hc = c && c->kind == EX_LET ? ov_arg_hoist_call(c) : NULL;
+    if (hc) c = hc;
+    if (!c || c->kind != EX_CALL || c->as.call_.fn_expr || c->as.call_.ctor ||
+        !call_dispatch_is_static(c) || !ov_cp_def_ok(&c->type))
+        return false;
+    const Binding *fb = c->as.call_.fn_binding;
+    return fb && fb->is_global && !fb->body_is_inline_c && ov_facts_final(fb) &&
+           fb->owned_csum_pass_mask;
+}
+
+static bool ov_cp_is_binder(const OvCp *c, const Binding *b) {
+    for (uint32_t i = 0; b && i < c->nb; i++)
+        if (c->bnd[i] == b) return true;
+    return false;
+}
+
+static bool ov_cp_value(OvCp *c, const Expr *x, int d) {
+    x = ov_peel(x);
+    if (!x || d > 16) return false;
+    if (x->type.kind == TY_NEVER || x->kind == EX_PANIC || x->kind == EX_PANIC_WITH) return true;
+    switch (x->kind) {
+        case EX_CALL: {
+            if (x->as.call_.ctor) {
+                if (!ov_cp_def_ok(&x->type)) return false;
+                for (uint32_t i = 0; i < x->as.call_.n_args; i++) {
+                    const Expr *a = x->as.call_.args[i];
+                    const Expr *pa = ov_peel(a);
+                    if (pa && pa->kind == EX_VAR && ov_cp_is_binder(c, pa->as.var.binding)) {
+                        c->direct++;
+                        continue;
+                    }
+                    if (ov_rb_count(a, c->p)) return false;
+                    if (ov_csum_type_container(&a->type) ||
+                        (pa && ov_csum_type_container(&pa->type))) {
+                        if (!ov_csum_arg_fresh(a, NULL)) return false;
+                    }
+                }
+                return true;
+            }
+            return !ov_rb_count(x, c->p) && ov_csum_def(&x->type) && ov_csum_fresh(x, 0);
+        }
+        case EX_IF:
+            return x->as.if_.else_or_null && !ov_rb_count(x->as.if_.cond, c->p) &&
+                   ov_cp_value(c, x->as.if_.then_, d + 1) &&
+                   ov_cp_value(c, x->as.if_.else_or_null, d + 1);
+        case EX_DO: {
+            uint32_t nv = ov_do_value_items(x);
+            if (!nv) return false;
+            for (uint32_t i = 0; i + 1 < nv; i++)
+                if (ov_rb_count(x->as.do_.items[i], c->p)) return false;
+            return ov_cp_value(c, x->as.do_.items[nv - 1], d + 1);
+        }
+        case EX_LET:
+            for (uint32_t i = 0; i < x->as.let_.n; i++)
+                if (ov_rb_count(x->as.let_.bindings[i].init, c->p)) return false;
+            return ov_cp_value(c, x->as.let_.body, d + 1);
+        case EX_MATCH: {
+            if (!x->as.match_.n_arms || x->as.match_.non_exhaustive) return false;
+            const Expr *sc = ov_peel(x->as.match_.scrutinee);
+            bool on_p = sc && sc->kind == EX_VAR && sc->as.var.binding == c->p;
+            if (on_p) {
+                if (c->matched) return false;
+                c->matched = true;
+            } else if (ov_rb_count(x->as.match_.scrutinee, c->p)) {
+                return false;
+            }
+            for (uint32_t i = 0; i < x->as.match_.n_arms; i++) {
+                const MatchArm *arm = &x->as.match_.arms[i];
+                const MatchPattern *pt = &arm->pattern;
+                uint32_t saved = c->nb;
+                if (on_p) {
+                    if (arm->guard) return false;
+                    if (pt->is_var && pt->var_binding && ov_rb_count(arm->body, pt->var_binding))
+                        return false;
+                    for (uint32_t j = 0; pt->bindings && j < pt->n_bindings; j++) {
+                        const Binding *bb = pt->bindings[j];
+                        if (!bb || !ov_csum_type_container(&bb->type)) continue;
+                        uint32_t nr = ov_rb_count(arm->body, bb);
+                        if (nr > 1 || c->nb == 32) return false;
+                        c->total += nr;
+                        c->bnd[c->nb++] = bb;
+                    }
+                }
+                bool ok = ov_cp_value(c, arm->body, d + 1);
+                c->nb = saved;
+                if (!ok) return false;
+            }
+            return true;
+        }
+        default:
+            return false;
+    }
+}
+
+static uint32_t ov_cpass_infer(const Binding *b, Binding *const *params, uint32_t n_params,
+                               const Expr *body, uint32_t *clean) {
+    *clean = 0;
+    if (!b || !body || b->body_is_inline_c) return 0;
+    uint32_t m = 0;
+    for (uint32_t i = 0; i < n_params && i < 32; i++) {
+        const Binding *p = params[i];
+        if (!p || p->is_borrow || p->is_mut || p->is_mut_cell || p->owned_lambda_param ||
+            !ov_csum_is_node(&p->type) || !ov_cp_def_ok(&p->type) || ov_rb_count(body, p) != 1)
+            continue;
+        OvCp c;
+        memset(&c, 0, sizeof c);
+        c.p = p;
+        if (ov_cp_value(&c, body, 0) && c.matched) {
+            m |= 1u << i;
+            if (c.total == c.direct) *clean |= 1u << i;
+        }
+    }
+    return m;
 }
 
 /* ---- P5: rebuild parameters (owned_dsum_own_param_mask) ----------------- *
@@ -27200,6 +29782,110 @@ static bool ov_optc_fresh_over_locals(const LetBinding *binds, uint32_t n_binds,
     return ov_scope_walk(&w, later, nl, body, false, &freed) && !freed;
 }
 
+/* P5: the carrier sum local binds[k] is a constructor whose containers
+ * are fresh or earlier bindings of its own `let` -- `(let [v (vec-of 1 2)
+ * d (Drag v 4)] ...)`: each such `v` bound fresh, not `^mut`, named there
+ * once and only lent everywhere else, as ov_optc_fresh_over_locals asks of
+ * `(Some v)`.  The sum then owns them: its scope drop frees node and
+ * containers together, and `v`'s own refuses (the constructor keeps it).
+ * Before, only a constructor over fresh containers counted, so this shape
+ * kept neither drop and leaked the node and the Vec. */
+static bool ov_csum_fresh_over_locals(const LetBinding *binds, uint32_t n_binds, uint32_t k,
+                                      const Expr *body) {
+    const Expr *c = ov_peel(binds[k].init);
+    /* (through `if`s whose other branch builds its node fresh, `e (if c
+     * (bump d) (Stop))`: the release frees all of `d` on the paths that do
+     * not hand it over -- ov_pass_if_branch) */
+    for (int dd = 0; c && c->kind == EX_IF && c->as.if_.else_or_null && dd < 4; dd++) {
+        uint32_t nt = 0, nf = 0, nc = 0;
+        for (uint32_t q = 0; q < k; q++) {
+            if (!binds[q].binding) continue;
+            nt += ov_rb_count(c->as.if_.then_, binds[q].binding);
+            nf += ov_rb_count(c->as.if_.else_or_null, binds[q].binding);
+            if (!ov_only_lent_read(c->as.if_.cond, binds[q].binding)) nc++;
+        }
+        if (nc || (nt != 0) == (nf != 0)) return false;
+        if (!ov_csum_fresh(nt ? c->as.if_.else_or_null : c->as.if_.then_, 0)) return false;
+        c = ov_peel(nt ? c->as.if_.then_ : c->as.if_.else_or_null);
+    }
+    /* (a call rebuilding its value from nodes this `let` owns whole and
+     * hands it, `e (bump d)` -- ov_csum_pass_later; each node argument it
+     * rebuilds from one of those, or fresh.  A chain of them too, `e (bump
+     * (bump d))`, the outer call under the argument hoist's `let`.) */
+    const Expr *hl = c && c->kind == EX_LET && ov_arg_hoist_call(c) ? c : NULL;
+    if (hl) c = ov_arg_hoist_call(hl);
+    if (c && c->kind == EX_CALL && !c->as.call_.ctor && !c->as.call_.fn_expr &&
+        c->as.call_.fn_binding && ov_csum_def(&c->type)) {
+        const Binding *fb = c->as.call_.fn_binding;
+        uint32_t cpm = (fb->is_global && !fb->body_is_inline_c && ov_facts_final(fb))
+                           ? fb->owned_csum_pass_mask
+                           : 0;
+        uint32_t nloc = 0;
+        for (uint32_t i = 0; cpm && i < c->as.call_.n_args && i < 32; i++) {
+            if (!(cpm & (1u << i))) continue;
+            const Expr *a = c->as.call_.args[i];
+            if (hl) a = ov_unhoist_arg(hl, a);
+            if (ov_csum_fresh(ov_peel(a), 0)) continue;
+            const Expr *pa = ov_peel(a);
+            /* (the root of a chain: the local it rebuilds from) */
+            if (pa && pa->kind != EX_VAR) {
+                const Expr *vo = NULL;
+                for (uint32_t q = 0; q < k && !vo; q++)
+                    if (binds[q].binding && ov_rb_count(a, binds[q].binding) &&
+                        !ov_pass_chain_root(a, binds[q].binding, &vo, 0))
+                        vo = NULL;
+                if (vo) pa = vo;
+            }
+            uint32_t j = 0;
+            while (pa && pa->kind == EX_VAR && j < k && binds[j].binding != pa->as.var.binding)
+                j++;
+            uint32_t ai = UINT32_MAX;
+            if (!pa || pa->kind != EX_VAR || j >= k ||
+                ov_csum_pass_later(binds, n_binds, j, body, &ai) != k || ai != i ||
+                !(ov_csum_fresh(binds[j].init, 0) ||
+                  ov_csum_fresh_over_locals(binds, n_binds, j, body)))
+                return false;
+            nloc++;
+        }
+        return nloc > 0;
+    }
+    const CtorDef *cd = (c && c->kind == EX_CALL) ? ov_call_ctor(c) : NULL;
+    if (!cd) return false;
+    const Binding *seen[8];
+    uint32_t ns = 0;
+    for (uint32_t i = 0; i < c->as.call_.n_args && i < cd->n_fields; i++) {
+        const Expr *arg = c->as.call_.args[i];
+        if (ov_csum_arg_cstruct(c, i) && !ov_csum_arg_cstruct_fresh(c, i, NULL)) return false;
+        if (ov_csum_arg_closure(c, i) && !ov_csum_arg_fresh_fn(arg, NULL)) return false;
+        if (!ov_csum_arg_container(c, i) || ov_csum_arg_fresh(arg, NULL)) continue;
+        const Expr *pa = ov_peel(arg);
+        if (!pa || pa->kind != EX_VAR || !pa->as.var.binding || ns == 8) return false;
+        const Binding *lb = pa->as.var.binding;
+        for (uint32_t q = 0; q < ns; q++)
+            if (seen[q] == lb) return false;
+        seen[ns++] = lb;
+        uint32_t j = 0;
+        while (j < k && binds[j].binding != lb) j++;
+        if (j == k || lb->is_mut || lb->is_mut_cell || lb->is_global || lb->is_param ||
+            lb->is_borrow || !ov_is_container(&lb->type) || !ov_fresh(binds[j].init, 0))
+            return false;
+        const Expr *later[64];
+        uint32_t nl = 0;
+        for (uint32_t m = j + 1; m < n_binds; m++) {
+            if (nl == 64) return false;
+            later[nl++] = binds[m].init;
+        }
+        OvWalk w;
+        memset(&w, 0, sizeof w);
+        w.v = lb;
+        w.exempt[w.n_exempt++] = pa;
+        if (arg != pa) w.exempt[w.n_exempt++] = arg;
+        bool freed = false;
+        if (!ov_scope_walk(&w, later, nl, body, false, &freed) || freed) return false;
+    }
+    return ns > 0;
+}
+
 /* P5: the same for a struct local: binds[k] is a call of a function that
  * builds its struct over what it is handed (owned_sum_param_mask), each
  * argument there fresh or an earlier binding of the `let` bound fresh, not
@@ -27529,6 +30215,7 @@ static const char *ov_clo_refusal(const Binding *g, const Expr *x, const Expr *l
             if (vb->is_param) OV_CONSUMED(vb);
             OV_MOVED(vb);
             binding_mark_moved(vb, p->span);
+            if (vb->owned_binder_scrut) ov_note_move(vb, p);   /* (ov_moved_part_reads) */
             for (Binding *r = vb->owned_alias_of; r && !r->is_global; r = r->owned_alias_of) {
                 if (r->is_param && !r->owned_lambda_param) OV_CONSUMED(r);
                 OV_MOVED(r);
@@ -28146,6 +30833,8 @@ static void ov_mut_dsum_local(Elab *e, LetBinding *binds, uint32_t n_binds, uint
     const Expr *later[64];
     uint32_t nl = 0;
     for (uint32_t j = k + 1; j < n_binds; j++) later[nl++] = binds[j].init;
+    /* (a self call is one of this function's: set before the tail test) */
+    g_ov_cur_fn = e->current_fn_name;
     if (ov_scope_has_tail_use_later(v, binds + k + 1, nl, body)) return;
     /* Where each `set!` is: the later bindings' inits, then the body, each
      * free to have one only while no later binding before it holds a view. */
@@ -28301,12 +30990,23 @@ static void ov_mut_optc_local(Elab *e, LetBinding *binds, uint32_t n_binds, uint
                               Span span, bool mark_only) {
     Binding *v = binds[k].binding;
     if (!v || !v->name || !v->is_mut || v->is_mut_cell || v->is_global || v->is_param ||
-        *n_drops >= room || n_binds - k - 1 > 64 || !ov_optc_inner(&v->type, NULL))
+        *n_drops >= room || n_binds - k - 1 > 64)
         return;
-    if (!ov_optc_fresh(binds[k].init, 0)) return;
+    /* (mut-container-sum-local-set-leaks: a carrier sum of containers --
+     * `(Result (Vec int) cstr)` -- the same way, by its own freshness and
+     * free; the scope frees the last value, and a value handed on is left
+     * as it was) */
+    bool csum = !ov_optc_inner(&v->type, NULL) && ov_csum_local_type(&v->type) &&
+                !ov_dsum_def(&v->type);
+    if (!csum && !ov_optc_inner(&v->type, NULL)) return;
+    if (csum && mark_only) return;
+    if (csum ? !ov_csum_fresh(binds[k].init, 0) : !ov_optc_fresh(binds[k].init, 0)) return;
     const Expr *later[64];
     uint32_t nl = 0;
     for (uint32_t j = k + 1; j < n_binds; j++) later[nl++] = binds[j].init;
+    /* (the function a self call names: this one, before the tail test reads
+     * it -- not whichever function the last check ran in) */
+    g_ov_cur_fn = e->current_fn_name;
     if (ov_scope_has_tail_use_later(v, binds + k + 1, nl, body)) return;
     OvMds m;
     memset(&m, 0, sizeof m);
@@ -28322,7 +31022,7 @@ static void ov_mut_optc_local(Elab *e, LetBinding *binds, uint32_t n_binds, uint
     /* Each new value fresh, and naming the local only to lend it. */
     for (uint32_t i = 0; i < m.n; i++) {
         const Expr *nv = m.sets[i]->as.set_.value;
-        if (!ov_optc_fresh(nv, 0)) return;
+        if (csum ? !ov_csum_fresh(nv, 0) : !ov_optc_fresh(nv, 0)) return;
         OvWalk vw;
         memset(&vw, 0, sizeof vw);
         vw.v = v;
@@ -28340,6 +31040,22 @@ static void ov_mut_optc_local(Elab *e, LetBinding *binds, uint32_t n_binds, uint
     g_ov_tent = &tent;
     bool freed = false;
     bool sok = ov_scope_walk(&w, later, nl, body, /*body_value_free=*/false, &freed);
+    /* (owned-unwrap-or-fresh-default-leaks: a `match` on it whose arm hands
+     * its binder on -- `(let [v (unwrap-or o (vec-of 7))] (vec-len v))` --
+     * read as a view of it, the binding walked as it: g_ov_rpay_walk, as the
+     * scope drop of a local that is not `^mut` reads it when no take
+     * hand-off applies) */
+    if (!sok && !freed) {
+        memset(&w, 0, sizeof w);
+        w.v = v;
+        for (uint32_t i = 0; i < m.n; i++) w.exempt[w.n_exempt++] = m.sets[i];
+        tent.n = 0;
+        bool saved_rp = g_ov_rpay_walk;
+        g_ov_rpay_walk = true;
+        sok = ov_scope_walk(&w, later, nl, body, /*body_value_free=*/false, &freed);
+        g_ov_rpay_walk = saved_rp;
+        if (!sok) freed = false;
+    }
     /* Handed on -- the `let`'s value, a `return` -- the scope frees nothing,
      * but each `set!` still frees what it replaces (as ov_mut_dsum_local);
      * a leaf of the value that does not hand it on frees it after its own
@@ -28375,6 +31091,7 @@ static void ov_mut_optc_local(Elab *e, LetBinding *binds, uint32_t n_binds, uint
     g_ov_later_lb = NULL;
     g_ov_later_n = 0;
     if (!sok || freed || w.overflow || w.n_alias || tent.n) return;
+    if (csum && hand) return;
     /* (the interpreter frees nothing, but a value handed on is fresh to its
      * consumer there too, so R1 decides the same on every engine) */
     if (mark_only) {
@@ -28394,7 +31111,9 @@ static void ov_mut_optc_local(Elab *e, LetBinding *binds, uint32_t n_binds, uint
     bool was_moved = named->is_moved;
     Span moved_at = named->moved_at;
     named->is_moved = false;
-    Expr *call = elab_form(e, ov_optc_free_named(e, &v->type, v->name->name, span));
+    g_ov_csum_free_local = csum;
+    Expr *call = elab_form(e, csum ? ov_csum_free_named(e, &v->type, v->name->name, 0, span)
+                                   : ov_optc_free_named(e, &v->type, v->name->name, span));
     Expr *kcalls[16];
     for (uint32_t k2 = 0; call && hand && k2 < h.n_keep && k2 < 16; k2++)
         if (!(kcalls[k2] = elab_form(e, ov_optc_free_named(e, &v->type, v->name->name, span))))
@@ -28410,7 +31129,8 @@ static void ov_mut_optc_local(Elab *e, LetBinding *binds, uint32_t n_binds, uint
         scope_add(&tmp, olds[i]);
         Scope *saved = e->scope;
         e->scope = &tmp;
-        frees[i] = elab_form(e, ov_optc_free_named(e, &v->type, "__ov_mut_old", sp));
+        frees[i] = elab_form(e, csum ? ov_csum_free_named(e, &v->type, "__ov_mut_old", 0, sp)
+                                     : ov_optc_free_named(e, &v->type, "__ov_mut_old", sp));
         e->scope = saved;
         scope_free(&tmp);
         if (!frees[i]) call = NULL;
@@ -28418,6 +31138,7 @@ static void ov_mut_optc_local(Elab *e, LetBinding *binds, uint32_t n_binds, uint
     named->is_moved = was_moved;
     named->moved_at = moved_at;
     g_ov_building_drop = sb;
+    g_ov_csum_free_local = false;
     if (!call) return;
     if (named != v) {
         OvRetarget r = { named, v };
@@ -28532,13 +31253,58 @@ static Form *ov_dsum_rest_free_named(Elab *e, const Type *t, const char *old,
  *              (C2 _) 0 ...)
  * -- each container freed by its type's free, each node walked (its own
  * table); a field it cannot free is left (a leak).  *n: the fields freed. */
+/* ...with a mask of its own for each constructor, keeps[ci] (UINT32_MAX:
+ * none of its fields freed) -- a parameter's drop after the reads that
+ * follow its statement `match` (ov_take_end_drop). */
+static Form *ov_dsum_rest_free_keeps(Elab *e, const Type *t, const char *old,
+                                     const uint32_t *keeps, Span sp, uint32_t *n);
 static Form *ov_dsum_rest_free_keep(Elab *e, const Type *t, const char *old,
                                     const CtorDef *taken, uint32_t keep, Span sp,
                                     uint32_t *n) {
+    *n = 0;
+    const AdtDef *def = (t && t->kind == TY_ADT) ? t->as.adt_.def : NULL;
+    if (!def || !taken || def->n_ctors > 32) return NULL;
+    uint32_t keeps[32];
+    for (uint32_t ci = 0; ci < def->n_ctors; ci++)
+        keeps[ci] = def->ctors[ci] == taken ? keep : UINT32_MAX;
+    return ov_dsum_rest_free_keeps(e, t, old, keeps, sp, n);
+}
+static Form *ov_dsum_rest_free_keeps_f(Elab *e, const Type *t, const char *old,
+                                       const uint32_t *keeps, const char *flag, Span sp,
+                                       uint32_t *n);
+static Form *ov_dsum_rest_free_keeps(Elab *e, const Type *t, const char *old,
+                                     const uint32_t *keeps, Span sp, uint32_t *n) {
+    return ov_dsum_rest_free_keeps_f(e, t, old, keeps, NULL, sp, n);
+}
+/* ...or, with the mask a `^mut` local holds at run time, `flag`: each field
+ * freed under `(if (= (bit-and FLAG BIT) 0) (do FREE 0) 0)` -- the drop
+ * after a parameter's statement `match` whose arms name different fields on
+ * different paths (OvTake.end_do). */
+static Form *ov_dsum_rest_free_flag(Elab *e, const Type *t, const char *old, const char *flag,
+                                    Span sp, uint32_t *n) {
+    uint32_t keeps[32];
+    for (uint32_t i = 0; i < 32; i++) keeps[i] = 0;
+    return ov_dsum_rest_free_keeps_f(e, t, old, keeps, flag, sp, n);
+}
+static Form *ov_flag_guard(Elab *e, const char *flag, uint32_t fi, Form *free_f, Span sp) {
+    Arena *a = e->arena;
+    Form *band_i[3] = { form_sym(a, sp, intern_cstr(e->st, "bit-and")),
+                        form_sym(a, sp, intern_cstr(e->st, flag)),
+                        form_int(a, sp, (int64_t)1 << fi) };
+    Form *eq_i[3] = { form_sym(a, sp, intern_cstr(e->st, "=")), form_list(a, sp, band_i, 3),
+                      form_int(a, sp, 0) };
+    Form *do_i[3] = { form_sym(a, sp, intern_cstr(e->st, "do")), free_f, form_int(a, sp, 0) };
+    Form *if_i[4] = { form_sym(a, sp, intern_cstr(e->st, "if")), form_list(a, sp, eq_i, 3),
+                      form_list(a, sp, do_i, 3), form_int(a, sp, 0) };
+    return form_list(a, sp, if_i, 4);
+}
+static Form *ov_dsum_rest_free_keeps_f(Elab *e, const Type *t, const char *old,
+                                       const uint32_t *keeps, const char *flag, Span sp,
+                                       uint32_t *n) {
     Arena *a = e->arena;
     *n = 0;
     const AdtDef *def = (t && t->kind == TY_ADT) ? t->as.adt_.def : NULL;
-    if (!def || !taken) return NULL;
+    if (!def || !keeps || def->n_ctors > 32) return NULL;
     uint32_t nm_items = 2 + 2 * def->n_ctors;
     Form **m_i = (Form **)arena_alloc(a, nm_items * sizeof(Form *));
     m_i[0] = form_sym(a, sp, intern_cstr(e->st, "match"));
@@ -28553,14 +31319,16 @@ static Form *ov_dsum_rest_free_keep(Elab *e, const Type *t, const char *old,
         pat[0] = form_sym(a, sp, intern_cstr(e->st, c->name));
         for (uint32_t fi = 0; fi < c->n_fields; fi++) {
             pat[fi + 1] = form_sym(a, sp, intern_cstr(e->st, "_"));
-            if (c != taken || fi >= 32 || (keep & (1u << fi))) continue;
+            if (fi >= 32 || (keeps[ci] & (1u << fi))) continue;
             int64_t code = ov_dsum_field_code(def, ci, fi);
             if (code == 0) continue;
             char *nm = (char *)arena_alloc(a, 24);
             snprintf(nm, 24, "__ov_cs_%u", fi);
             if (code == OV_DS_SELF || code == OV_DS_OTHER) {
                 pat[fi + 1] = form_sym(a, sp, intern_cstr(e->st, nm));
-                body[nbody++] = ov_dsum_free_named(e, nm, sp);
+                body[nbody] = ov_dsum_free_named(e, nm, sp);
+                if (flag) body[nbody] = ov_flag_guard(e, flag, fi, body[nbody], sp);
+                nbody++;
                 (*n)++;
                 continue;
             }
@@ -28579,8 +31347,10 @@ static Form *ov_dsum_rest_free_keep(Elab *e, const Type *t, const char *old,
             memset(&key, 0, sizeof key);
             (void)ov_container_kind(&fty, &val, &key);
             cl = ov_owning_type(&val);
-            body[nbody++] = ov_drop_form(e, ov_sym_target, nm, k, cl, ov_elem_desc(&fty),
-                                         ov_mm_boxed_vals(&fty), sp);
+            body[nbody] = ov_drop_form(e, ov_sym_target, nm, k, cl, ov_elem_desc(&fty),
+                                       ov_mm_boxed_vals(&fty), sp);
+            if (flag) body[nbody] = ov_flag_guard(e, flag, fi, body[nbody], sp);
+            nbody++;
             free_struct_app_type(fty);
             (*n)++;
         }
@@ -28841,6 +31611,7 @@ static bool ov_struct_place_sum_field(const Binding *g, uint32_t fi) {
  * The value is bound first, so a `set!` of G it runs frees the box before
  * the old word is read.  What it may be is elab_owned_check_field_value's. */
 Form *elab_owned_field_set_rewrite(Elab *e, const Form *call, const Form *target) {
+    OV_ENTER(e);
     if (!g_opt_owned_containers || g_interpret_mode || !call || call->tag != F_LIST ||
         call->as.list.len != 3 || !target || target->tag != F_LIST || target->as.list.len != 2)
         return NULL;
@@ -29780,6 +32551,7 @@ static void ov_add_place_id(int64_t *ids, uint32_t *n, uint32_t cap, const Bindi
 /* P7: a `match` on an optional container place binds its container in an
  * arm, so it is counted while it runs: a `set!` under it parks the free. */
 Form *elab_owned_place_rewrite_match(Elab *e, Form *m) {
+    OV_ENTER(e);
     if (!g_opt_owned_containers || g_interpret_mode || !m || m->tag != F_LIST ||
         m->as.list.len < 3 || m == g_ov_place_skip)
         return NULL;
@@ -29897,6 +32669,7 @@ static Form *ov_container_place_rewrite_call(Elab *e, Form *call) {
  * P7 N: any `let` that binds an inner container read out of a place is
  * counted too (R2 keeps the local in the `let`). */
 Form *elab_owned_place_rewrite_let(Elab *e, Form *let_form) {
+    OV_ENTER(e);
     if (!g_opt_owned_containers || g_interpret_mode || !let_form ||
         let_form->tag != F_LIST || let_form->as.list.len < 3 || let_form == g_ov_place_skip)
         return NULL;
@@ -31000,6 +33773,7 @@ static uint32_t ov_fresh_struct_fields(const Expr *x, uint32_t *out, uint32_t ro
  * (each arm's binder is the handle, as for a local's match).  The match as
  * it should be stored. */
 Expr *elab_owned_hoist_fresh_scrutinee(Elab *e, Expr *m) {
+    OV_ENTER(e);
     if (!g_opt_owned_containers || !m || m->kind != EX_MATCH) return m;
     Expr *sc = m->as.match_.scrutinee;
     const Expr *ps = ov_peel(sc);
@@ -31077,6 +33851,7 @@ static bool ov_cstemp_plain_kind(TypeKind k) {
     }
 }
 Expr *elab_bind_closure_sum_struct_temp(Elab *e, Expr *gf) {
+    OV_ENTER(e);
     if (!gf || gf->kind != EX_GET_FIELD || g_interpret_mode) return gf;
     Expr *s = gf->as.get_field_.struct_expr;
     const Expr *ps = s;
@@ -31230,6 +34005,7 @@ bool elab_rc_field_of_owned_temp(const Expr *gf) {
  * fields are plain values, and a read of one of those: a read of the rc
  * field itself is left alone. */
 Expr *elab_bind_rc_struct_temp(Elab *e, Expr *gf) {
+    OV_ENTER(e);
     if (!gf || gf->kind != EX_GET_FIELD) return gf;
     Expr *s = gf->as.get_field_.struct_expr;
     const Expr *ps = s;
@@ -31353,6 +34129,7 @@ Expr *elab_bind_rc_struct_temp(Elab *e, Expr *gf) {
  * temp does (elab_fnfield_own_arg_temp): the end-of-program walk frees them
  * when the init built them fresh.  Compiled only, as there. */
 Expr *elab_bind_fnfield_struct_temp(Elab *e, Expr *gf) {
+    OV_ENTER(e);
     if (g_interpret_mode || !gf || gf->kind != EX_GET_FIELD) return gf;
     if (!ov_cstemp_plain_kind(gf->type.kind)) return gf;
     Expr *s = gf->as.get_field_.struct_expr;
@@ -31455,6 +34232,17 @@ static bool ov_vsp_bcs_sum(const Type *t) {
         if (!c) return false;
         for (uint32_t fi = 0; fi < c->n_fields; fi++) {
             const CtorField *fld = &c->fields[fi];
+            /* generic-sum-ctor-erased-struct-field-passed-unboxed: a generic
+             * sum's monomorph keeps a concrete closure-owning struct as an
+             * erased box word (full_type NULL, erased_adt the struct) -- the
+             * same box, released the same way (emit_expr's
+             * vsp_erased_bcs_field). */
+            if (!fld->full_type && t->kind == TY_APP && def->n_type_params > 0 &&
+                fld->drop_inner_def && fld->erased_adt == fld->drop_inner_def &&
+                ov_bcs_struct(fld->drop_inner_def) && fld->drop_inner_def->needs_drop_glue) {
+                any = true;
+                continue;
+            }
             if (!fld->full_type) return false;
             Type resolved = substitute_adt_app_type_owned(fld->full_type, def, args);
             bool boxed = adt_field_is_ros_pointer_box(def, &resolved);
@@ -31502,6 +34290,7 @@ bool elab_type_is_mixed_csum(const Type *t) {
 }
 
 Expr *elab_hoist_closure_sum_scrutinee(Elab *e, Expr *m) {
+    OV_ENTER(e);
     if (!m || m->kind != EX_MATCH || g_interpret_mode) return m;
     Expr *sc = m->as.match_.scrutinee;
     Expr *ps = sc;
@@ -31564,6 +34353,7 @@ Expr *elab_hoist_closure_sum_scrutinee(Elab *e, Expr *m) {
  * part, the leaf a container or a part holding them.  The call as it should
  * be stored. */
 Expr *elab_owned_inline_chain_getter(Elab *e, Expr *x) {
+    OV_ENTER(e);
     if (!g_opt_owned_containers || !x || x->kind != EX_CALL || x->as.call_.fn_expr ||
         x->as.call_.ctor || x->as.call_.n_args != 1 || !call_dispatch_is_static(x) ||
         !x->as.call_.args[0])
@@ -31669,6 +34459,7 @@ static void ov_fsrc_parts_rehome(const Expr *from, const Expr *to) {
  * inline parts of them only (ov_cstruct_part_fields): no closure, optional or
  * sum, whose field reads are other rules'.  The read as it should be stored. */
 Expr *elab_owned_hoist_fresh_field_src(Elab *e, Expr *x) {
+    OV_ENTER(e);
     /* (the interpreter too: its scope adds no drops, but the value it hands
      * out is as fresh there, so R1 answers the same on every engine) */
     if (!g_opt_owned_containers || !x) return x;
@@ -31980,6 +34771,7 @@ static void ov_free_discarded(Elab *e, Expr *x, int d) {
  * only, and only after arguments that are names or literals, so nothing is
  * evaluated out of order. */
 bool elab_owned_view_arg_hoist(Elab *e, Expr *init, LetBinding *out) {
+    OV_ENTER(e);
     if (!g_opt_owned_containers || g_interpret_mode || !init || !out) return false;
     Expr *call = (Expr *)ov_peel_fn_arg(init);
     if (!call || call->kind != EX_CALL || call->as.call_.fn_expr || call->as.call_.ctor ||
@@ -32030,6 +34822,7 @@ bool elab_owned_view_arg_hoist(Elab *e, Expr *init, LetBinding *out) {
  * arguments that are names or literals, so nothing is evaluated out of
  * order. */
 bool elab_owned_returns_arg_hoist(Elab *e, Expr *init, LetBinding *out) {
+    OV_ENTER(e);
     if (!g_opt_owned_containers || g_interpret_mode || !init || !out) return false;
     if (!ov_is_container(&init->type) && !ov_optc_inner(&init->type, NULL)) return false;
     /* A call that is fresh itself -- the callee hands back a parameter or a
@@ -32346,6 +35139,49 @@ static const AdtDef *ov_wrap_res_def(const Type *rt, const Type *at, Type *args,
     return any ? def : NULL;
 }
 
+/* sum-with-container-arm-node-never-freed: may the argument hoist free the
+ * containers a pass-through callee drops?  Its parameter `ai` is clean
+ * (owned_csum_pass_clean_mask, final), and the argument's def and the
+ * value's both have a walk table whose fields are containers and scalars
+ * alone, so a word compare against the value's containers says what it
+ * holds. */
+static bool ov_cpass_guard_ok(const Binding *fb, uint32_t ai, const Type *at, const Type *rt) {
+    if (!fb || ai >= 32 || !ov_facts_final(fb) || !(fb->owned_csum_pass_clean_mask & (1u << ai)))
+        return false;
+    const Type *ts[2] = { at, rt };
+    for (int k = 0; k < 2; k++) {
+        if (!ts[k] || ts[k]->kind != TY_ADT) return false;
+        const AdtDef *d = ov_csum_def(ts[k]);
+        if (!d || d != ts[k]->as.adt_.def || !owned_dsum_walkable(d)) return false;
+        for (uint32_t ci = 0; ci < d->n_ctors; ci++)
+            for (uint32_t fi = 0; d->ctors[ci] && fi < d->ctors[ci]->n_fields; fi++)
+                if (ov_dsum_field_code(d, ci, fi) < 0) return false;
+    }
+    return true;
+}
+
+/* `(tur-owned-csum-pass-release (tur-owned-sum-table (& NM)) (tur-owned-sum-word
+ * (& NM)) (tur-owned-sum-table (& RES)) (tur-owned-sum-word (& RES)))`. */
+static Form *ov_csum_pass_release_named(Elab *e, const char *nm, const char *res, Span sp) {
+    Arena *a = e->arena;
+    const char *who[2] = { nm, res };
+    Form *args[5];
+    args[0] = form_sym(a, sp, intern_cstr(e->st, "tur-owned-csum-pass-release"));
+    for (int k = 0; k < 2; k++) {
+        Form *r1[2] = { form_sym(a, sp, intern_cstr(e->st, "&")),
+                        form_sym(a, sp, intern_cstr(e->st, who[k])) };
+        Form *r2[2] = { form_sym(a, sp, intern_cstr(e->st, "&")),
+                        form_sym(a, sp, intern_cstr(e->st, who[k])) };
+        Form *t_i[2] = { form_sym(a, sp, intern_cstr(e->st, "tur-owned-sum-table")),
+                         form_list(a, sp, r1, 2) };
+        Form *w_i[2] = { form_sym(a, sp, intern_cstr(e->st, "tur-owned-sum-word")),
+                         form_list(a, sp, r2, 2) };
+        args[1 + 2 * k] = form_list(a, sp, t_i, 2);
+        args[2 + 2 * k] = form_list(a, sp, w_i, 2);
+    }
+    return form_list(a, sp, args, 5);
+}
+
 /* The drop of the bound argument `ab` unless the call's value `rb` holds it:
  *   (match RB (C .. __ov_wh_ID_CI_FI ..) DROP ...)
  * each arm's DROP under one ov_guard_unless_same per field of `ab`'s type.
@@ -32488,6 +35324,7 @@ static Expr *ov_wrap_guard_drop(Elab *e, Binding *ab, Binding *rb, Span sp) {
  * when the callee may keep them, or the value is not fresh. */
 Expr *elab_owned_csarg_drop(Elab *e, const Binding *fb, uint32_t i, Binding *tb,
                             const Expr *init, Span sp) {
+    OV_ENTER(e);
     if (!g_opt_owned_containers || g_interpret_mode || !fb || !tb || !tb->name || i >= 32 ||
         !ov_csum_local_type(&tb->type) || !ov_csum_fresh(ov_peel(init), 0) ||
         !ov_callee_lends_arg(fb, i, &tb->type))
@@ -32506,6 +35343,7 @@ Expr *elab_owned_csarg_drop(Elab *e, const Binding *fb, uint32_t i, Binding *tb,
 }
 
 Expr *elab_owned_hoist_fresh_args(Elab *e, Expr *call) {
+    OV_ENTER(e);
     if (!g_opt_owned_containers || g_interpret_mode || !call || call->kind != EX_CALL ||
         call->as.call_.fn_expr || call->as.call_.ctor || !call_dispatch_is_static(call))
         return call;
@@ -32548,6 +35386,31 @@ Expr *elab_owned_hoist_fresh_args(Elab *e, Expr *call) {
     bool wrapg[32] = { false };
     uint32_t nwrap = 0;
     bool wrap_fresh = ov_facts_final(fb) && ov_wrap_args_fresh(call, fb);
+    /* owned-unwrap-or-fresh-default-leaks: an `if`/`match` fresh on some
+     * leaves only -- `(vec-len (match o (Some w) w (None) (vec-of 7)))` over
+     * a local `o` its scope frees -- handed to a parameter the callee lends:
+     * bound too, and freed after the call where a fresh leaf ran
+     * (ov_mixed_leaves' flag), as a `let` local of it is. */
+    bool mixg[32] = { false };
+    /* sum-with-container-arm-node-never-freed: a deep sum a call builds node
+     * by node over containers it may not own (owned_dsum_spine_fresh),
+     * handed to a parameter the callee lends: bound too, and its nodes
+     * freed after the call (tur-owned-spine-walk). */
+    bool spinea[32] = { false };
+    /* ...and a fresh carrier-sum node handed to a parameter the callee
+     * rebuilds its value from (owned_csum_pass_mask): bound too, its node
+     * released after the call; the value is then fresh (owned_wrap_fresh)
+     * when every such argument was. */
+    bool cpassa[32] = { false };
+    uint32_t ncpass = 0;
+    bool cpass_all = true;
+    /* (a fresh one handed to a clean pass-through, whose arms may drop a
+     * container they bind -- `(tick (Drag (vec-of 1) n))` with `(Drag v k)
+     * (Stop)`: bound with the call's value, and each of its containers that
+     * value does not hold freed with the node, owned_csum_pass_clean_mask) */
+    bool cpassg[32] = { false };
+    uint32_t ncpg = 0;
+    uint32_t cpm = (ov_facts_final(fb) && !fb->body_is_inline_c) ? fb->owned_csum_pass_mask : 0;
     for (uint32_t i = 0; i < n && i < 32; i++) {
         const Expr *a = ov_peel(call->as.call_.args[i]);
         if (!a) break;
@@ -32616,6 +35479,49 @@ Expr *elab_owned_hoist_fresh_args(Elab *e, Expr *call) {
                 part[i] = true;
                 nh++;
                 npart++;
+                continue;
+            }
+            /* (a callee that lends the node keeps the full drop below) */
+            if (!optc && !dsum && (cpm & (1u << i)) &&
+                !ov_callee_lends_arg(fb, i, &ra->type)) {
+                if (fr) {
+                    hoist[i] = true;
+                    cpassa[i] = true;
+                    nh++;
+                    ncpass++;
+                    if (ov_cpass_guard_ok(fb, i, &ra->type, &call->type)) {
+                        cpassg[i] = true;
+                        ncpg++;
+                    }
+                    continue;
+                }
+                cpass_all = false;
+                /* (a node over containers their owners keep, `(bump (Drag
+                 * v n))`, or another rebuild's value, `(bump (bump d))`:
+                 * its node released too, the value then not fresh) */
+                if (ov_facts_final(fb) && (ov_csum_node_arg(a) || ov_csum_pass_node(a))) {
+                    hoist[i] = true;
+                    cpassa[i] = true;
+                    nh++;
+                    continue;
+                }
+            }
+            /* (a node built here over containers their owners keep,
+             * `(weight (Drag v n))`, or the value of a call rebuilding one,
+             * `(weight (bump d))`: bound too, its node alone released after
+             * the call -- ov_csum_node_arg, ov_csum_pass_node) */
+            if (!fr && !optc && !dsum && ov_facts_final(fb) &&
+                (ov_csum_node_arg(a) || ov_csum_pass_node(a)) &&
+                ov_callee_lends_arg(fb, i, &ra->type)) {
+                hoist[i] = true;
+                cpassa[i] = true;
+                nh++;
+                continue;
+            }
+            if (!fr && dsum && ov_spine_call(e, a) && ov_callee_lends_arg(fb, i, &ra->type)) {
+                hoist[i] = true;
+                spinea[i] = true;
+                nh++;
                 continue;
             }
             if (!fr || !ov_callee_lends_arg(fb, i, &ra->type)) {
@@ -32730,6 +35636,14 @@ Expr *elab_owned_hoist_fresh_args(Elab *e, Expr *call) {
                 continue;
             }
         }
+        if (elig && !cl && (a->kind == EX_IF || a->kind == EX_MATCH) &&
+            ov_callee_lends(fb, i) && !ov_elem_desc(&ra->type) && !ov_mm_boxed_vals(&ra->type) &&
+            ov_mixed_leaves((Expr *)a, NULL, 0) == 3) {
+            hoist[i] = true;
+            mixg[i] = true;
+            nh++;
+            continue;
+        }
         if (!elig || !ov_fresh(a, 0) || !ov_callee_lends(fb, i)) {
             /* `(vec-len (add (vec-of 1) 2))`, `(vec-len (unwrap (maybe
              * 5)))`: a fresh argument of a callee that lends it or hands it
@@ -32784,6 +35698,10 @@ Expr *elab_owned_hoist_fresh_args(Elab *e, Expr *call) {
     bool *lpart = (bool *)arena_alloc(e->arena, nh * sizeof(bool));
     const Binding **lral = (const Binding **)arena_alloc(e->arena, nh * sizeof(Binding *));
     bool *lwrap = (bool *)arena_alloc(e->arena, nh * sizeof(bool));
+    bool *lmix = (bool *)arena_alloc(e->arena, nh * sizeof(bool));
+    bool *lspine = (bool *)arena_alloc(e->arena, nh * sizeof(bool));
+    bool *lcpass = (bool *)arena_alloc(e->arena, nh * sizeof(bool));
+    bool *lcpg = (bool *)arena_alloc(e->arena, nh * sizeof(bool));
     uint32_t nl = 0, nd = 0;
     Scope tmp;
     scope_init(&tmp, e->scope);
@@ -32801,6 +35719,10 @@ Expr *elab_owned_hoist_fresh_args(Elab *e, Expr *call) {
         lpart[nl] = i < n ? part[i] : false;
         lral[nl] = i < n ? ralias[i] : NULL;
         lwrap[nl] = i < n ? wrapg[i] : false;
+        lmix[nl] = i < n ? mixg[i] : false;
+        lspine[nl] = i < n ? spinea[i] : false;
+        lcpass[nl] = i < n ? cpassa[i] : false;
+        lcpg[nl] = i < n ? cpassg[i] : false;
         nl++;
         Expr *v = expr_new(e->arena, EX_VAR, a->type, sp);
         v->as.var.binding = tb;
@@ -32809,7 +35731,7 @@ Expr *elab_owned_hoist_fresh_args(Elab *e, Expr *call) {
     }
     /* (the call's value, which the walk of a part argument keeps) */
     Binding *rb = NULL;
-    if (npart || nwrap) {
+    if (npart || nwrap || ncpg) {
         char nm[40];
         snprintf(nm, sizeof nm, "__ov_res_%u", elab_fresh_id(e));
         rb = binding_new(e, intern_cstr(e->st, nm), call->type, false, false, sp);
@@ -32825,6 +35747,37 @@ Expr *elab_owned_hoist_fresh_args(Elab *e, Expr *call) {
             g_ov_csum_free_local = true;
             Expr *dc = elab_form(e, ov_dsum_walk_keep_named(e, ab->name->name, rb->name->name, sp));
             g_ov_csum_free_local = false;
+            g_ov_building_drop = saved_bd;
+            if (dc) {
+                ab->owned_dsum_walked = true;
+                if (nd < nh * 16) drops[nd++] = ov_drop_defer(e, dc, sp);
+            }
+            continue;
+        }
+        if (lcpass[j]) {
+            Binding *ab = lbs[j].binding;
+            Form *ri[2] = { form_sym(e->arena, sp, intern_cstr(e->st, "tur-owned-node-release")),
+                            form_sym(e->arena, sp, ab->name) };
+            Form *rf = lcpg[j] && rb ? ov_csum_pass_release_named(e, ab->name->name,
+                                                                  rb->name->name, sp)
+                                     : form_list(e->arena, sp, ri, 2);
+            bool saved_bd = g_ov_building_drop;
+            g_ov_building_drop = true;
+            bool was_moved = ab->is_moved;
+            Span moved_at = ab->moved_at;
+            ab->is_moved = false;
+            Expr *dc = elab_form(e, rf);
+            ab->is_moved = was_moved;
+            ab->moved_at = moved_at;
+            g_ov_building_drop = saved_bd;
+            if (dc && nd < nh * 16) drops[nd++] = ov_drop_defer(e, dc, sp);
+            continue;
+        }
+        if (lspine[j]) {
+            Binding *ab = lbs[j].binding;
+            bool saved_bd = g_ov_building_drop;
+            g_ov_building_drop = true;
+            Expr *dc = elab_form(e, ov_spine_walk_named(e, ab->name->name, NULL, sp));
             g_ov_building_drop = saved_bd;
             if (dc) {
                 ab->owned_dsum_walked = true;
@@ -32855,6 +35808,24 @@ Expr *elab_owned_hoist_fresh_args(Elab *e, Expr *call) {
             }
             continue;
         }
+        if (lmix[j]) {
+            Binding *ab = lbs[j].binding;
+            OvKind rk;
+            bool rcl;
+            g_ov_open_elab = e;
+            bool relig = ov_drop_eligible(&ab->type, &rk, &rcl);
+            g_ov_open_elab = NULL;
+            Expr *dc = relig && !rcl ? ov_drop_call(e, ab, NULL, rk, false, 0, false, sp) : NULL;
+            if (dc && nd < nh * 16) {
+                char fnm[40];
+                snprintf(fnm, sizeof fnm, "__ovf_%u", elab_fresh_id(e));
+                Binding *fl = binding_new(e, intern_cstr(e->st, fnm), TYPE_BOOL, false, false, sp);
+                (void)ov_mixed_leaves(lbs[j].init, fl, 0);
+                ab->owned_ovf_flag = fl;
+                drops[nd++] = ov_drop_defer(e, ov_guard_flag(e, dc, fl, sp), sp);
+            }
+            continue;
+        }
         nd += ov_bound_value_drops(e, lbs[j].binding, lbs[j].init, lwhole[j], drops + nd,
                                    nh * 16 - nd, sp);
     }
@@ -32879,6 +35850,8 @@ Expr *elab_owned_hoist_fresh_args(Elab *e, Expr *call) {
     let->as.let_.n = nl;
     let->as.let_.body = body;
     if (nwrap && wrap_fresh) let->owned_wrap_fresh = true;
+    /* (the value a pass-through callee rebuilt over fresh nodes) */
+    if (ncpass && cpass_all && ov_csum_def(&call->type)) let->owned_wrap_fresh = true;
     return let;
 }
 
@@ -33122,6 +36095,8 @@ static void ov_tco_walk(OvTcoScan *s, Expr **slot, bool tail) {
  * and every return frees the last (tco_owned_params, emit_fns.c). */
 void elab_owned_stamp_self_tail_drops(Elab *e, Binding *b, Binding *const *params,
                                       uint32_t n_params, Expr *body) {
+    /* (called once the body is done, current_fn_name already cleared: b) */
+    g_ov_cur_fn = b && b->name ? b->name : e->current_fn_name;
     if (!b) return;
     b->owned_tco_mask = 0;
     b->owned_tco_drops = NULL;
@@ -33198,6 +36173,180 @@ void elab_owned_stamp_self_tail_drops(Elab *e, Binding *b, Binding *const *param
     b->owned_tco_drops = drops;
     b->owned_tco_ret_cmp = rcont;
     experiment_warn_if_used("owned-containers");
+}
+
+/* sum-with-container-arm-node-never-freed: the self calls of `b` that hand
+ * a carrier-sum node built over containers their owners keep -- `(cnt (Drag
+ * v (- k 1)) ..)` in cnt's own arm, ov_csum_node_arg -- to a parameter the
+ * body lends.  The argument hoist frees such a node after any other call
+ * (elab_owned_hoist_fresh_args), but not after a self call: the callee's
+ * facts are this body's, not final while it is elaborated.  So every turn
+ * of the walk leaked its node.  Now that they are inferred, each such call
+ * is bound and its node released after it, `(tur-owned-node-release
+ * __ov_arg)` -- a tentative lend, checked again once every function's facts
+ * are final (elab_owned_resolve_tentative_lends), which empties the drop if
+ * a later inference cleared the bit.
+ * A self TAIL call keeps its jump: the tail grammar strips an owned drop of
+ * a backedge's own argument (tco_strip_owned_drops, emit_fns.c), and a
+ * function with a node parameter has none (its carrier word is not one the
+ * backedge reassigns). */
+typedef struct {
+    Elab          *e;
+    Binding       *b;
+    Binding *const *params;
+    uint32_t       n_params;
+    uint32_t       n;
+} OvSelfNode;
+
+static void ov_self_node_walk(OvSelfNode *s, Expr **slot, int d);
+
+static void ov_self_node_call(OvSelfNode *s, Expr **slot) {
+    Expr *c = *slot;
+    Elab *e = s->e;
+    Span sp = c->span;
+    uint32_t n = c->as.call_.n_args;
+    bool sel[32] = { false };
+    uint32_t ns = 0;
+    for (uint32_t i = 0; i < n && i < 32 && i < s->n_params; i++) {
+        const Binding *p = s->params[i];
+        Expr *a = c->as.call_.args[i];
+        if (!p || !a || !ov_csum_is_node(&p->type) ||
+            !(ov_csum_node_arg(a) || ov_csum_pass_node(ov_peel(a))) ||
+            !ov_callee_lends_arg(s->b, i, &a->type))
+            continue;
+        sel[i] = true;
+        ns++;
+    }
+    if (!ns) return;
+    LetBinding *lbs = (LetBinding *)arena_alloc(e->arena, ns * sizeof(LetBinding));
+    Expr **drops = (Expr **)arena_alloc(e->arena, ns * sizeof(Expr *));
+    uint32_t nl = 0, nd = 0;
+    Expr *cc = (Expr *)arena_alloc(e->arena, sizeof *cc);
+    *cc = *c;
+    cc->as.call_.args = (Expr **)arena_alloc(e->arena, (n ? n : 1) * sizeof(Expr *));
+    memcpy(cc->as.call_.args, c->as.call_.args, n * sizeof(Expr *));
+    Scope tmp;
+    scope_init(&tmp, e->scope);
+    for (uint32_t i = 0; i < n && i < 32; i++) {
+        if (!sel[i]) continue;
+        Expr *a = cc->as.call_.args[i];
+        char nm[40];
+        snprintf(nm, sizeof nm, "__ov_arg_%u", elab_fresh_id(e));
+        Binding *tb = binding_new(e, intern_cstr(e->st, nm), a->type, false, false, sp);
+        lbs[nl].binding = tb;
+        lbs[nl].init = a;
+        Expr *v = expr_new(e->arena, EX_VAR, a->type, sp);
+        v->as.var.binding = tb;
+        cc->as.call_.args[i] = v;
+        scope_add(&tmp, tb);
+        nl++;
+    }
+    Scope *saved = e->scope;
+    e->scope = &tmp;
+    for (uint32_t i = 0, j = 0; i < n && i < 32; i++) {
+        if (!sel[i]) continue;
+        Binding *tb = lbs[j++].binding;
+        Form *r_i[2] = { form_sym(e->arena, sp, intern_cstr(e->st, "tur-owned-node-release")),
+                         form_sym(e->arena, sp, tb->name) };
+        bool saved_bd = g_ov_building_drop;
+        g_ov_building_drop = true;
+        Expr *dc = elab_form(e, form_list(e->arena, sp, r_i, 2));
+        g_ov_building_drop = saved_bd;
+        if (!dc) continue;
+        Expr *df = ov_drop_defer(e, dc, sp);
+        /* (checked again once every function's facts are final, and emptied
+         * if the lend did not hold: elab_owned_resolve_tentative_lends) */
+        OvTentSet ts;
+        memset(&ts, 0, sizeof ts);
+        ts.t[0].callee = s->b;
+        ts.t[0].param = i;
+        ts.t[0].strict = true;
+        ts.t[0].at = lbs[j - 1].init->type;
+        ts.n = 1;
+        ov_tent_register(e, df, &ts);
+        drops[nd++] = df;
+    }
+    e->scope = saved;
+    scope_free(&tmp);
+    if (nd != nl) return;   /* (the call is left as it was: its nodes leak) */
+    Expr *body = expr_new(e->arena, EX_DO, c->type, sp);
+    body->as.do_.n = 1 + nd;
+    body->as.do_.items = (Expr **)arena_alloc(e->arena, (1 + nd) * sizeof(Expr *));
+    body->as.do_.items[0] = cc;
+    for (uint32_t j = 0; j < nd; j++) body->as.do_.items[1 + j] = drops[j];
+    Expr *let = expr_new(e->arena, EX_LET, c->type, sp);
+    let->as.let_.bindings = lbs;
+    let->as.let_.n = nl;
+    let->as.let_.body = body;
+    *slot = let;
+    s->n++;
+}
+
+static void ov_self_node_walk_n(OvSelfNode *s, Expr **xs, uint32_t n, int d) {
+    for (uint32_t i = 0; xs && i < n; i++) ov_self_node_walk(s, &xs[i], d);
+}
+
+static void ov_self_node_walk(OvSelfNode *s, Expr **slot, int d) {
+    Expr *x = slot ? *slot : NULL;
+    if (!x || d > 256) return;
+    switch (x->kind) {
+        case EX_CALL:
+            ov_self_node_walk(s, &x->as.call_.fn_expr, d + 1);
+            ov_self_node_walk_n(s, x->as.call_.args, x->as.call_.n_args, d + 1);
+            if (!x->as.call_.fn_expr && !x->as.call_.ctor && x->as.call_.fn_binding == s->b &&
+                call_dispatch_is_static(x) && !x->as.call_.wants_tailcall)
+                ov_self_node_call(s, slot);
+            return;
+        case EX_LET:
+        case EX_LETREC:
+            for (uint32_t i = 0; i < x->as.let_.n; i++)
+                ov_self_node_walk(s, &x->as.let_.bindings[i].init, d + 1);
+            ov_self_node_walk(s, &x->as.let_.body, d + 1);
+            return;
+        case EX_IF:
+            ov_self_node_walk(s, &x->as.if_.cond, d + 1);
+            ov_self_node_walk(s, &x->as.if_.then_, d + 1);
+            ov_self_node_walk(s, &x->as.if_.else_or_null, d + 1);
+            return;
+        case EX_DO:
+            ov_self_node_walk_n(s, x->as.do_.items, x->as.do_.n, d + 1);
+            return;
+        case EX_BUILTIN:
+            ov_self_node_walk_n(s, x->as.builtin.args, x->as.builtin.n, d + 1);
+            return;
+        case EX_MATCH:
+            ov_self_node_walk(s, &x->as.match_.scrutinee, d + 1);
+            for (uint32_t i = 0; i < x->as.match_.n_arms; i++) {
+                ov_self_node_walk(s, &x->as.match_.arms[i].guard, d + 1);
+                ov_self_node_walk(s, &x->as.match_.arms[i].body, d + 1);
+            }
+            return;
+        case EX_ASCRIBE: ov_self_node_walk(s, &x->as.ascribe_.inner, d + 1); return;
+        case EX_RETURN:  ov_self_node_walk(s, &x->as.return_.value, d + 1); return;
+        default:
+            /* (a lambda's body runs as its own function; the rest hide no
+             * self call this pass rewrites -- one left alone leaks, as
+             * before) */
+            return;
+    }
+}
+
+void elab_owned_self_node_args(Elab *e, Binding *b, Binding *const *params, uint32_t n_params,
+                               Expr *body) {
+    if (!g_opt_owned_containers || g_interpret_mode || !e || !b || !body || !params ||
+        n_params == 0 || n_params > 32 || !ov_fn_infers(b) || !ov_facts_final(b) ||
+        b->type.kind != TY_FN || !effect_row_is_empty(b->type.as.fn.effect_row))
+        return;
+    bool any = false;
+    for (uint32_t i = 0; i < n_params; i++)
+        if (params[i] && ov_csum_is_node(&params[i]->type) && ov_cp_def_ok(&params[i]->type))
+            any = true;
+    if (!any) return;
+    g_ov_cur_fn = b->name;
+    OvSelfNode s = { e, b, params, n_params, 0 };
+    Expr *root = body;
+    ov_self_node_walk(&s, &root, 0);
+    if (s.n) experiment_warn_if_used("owned-containers");
 }
 
 /* named-let-loop-owned-container-leaks: is the loop binding `lb` only called

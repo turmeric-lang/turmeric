@@ -1,0 +1,58 @@
+;; owned-pass-stale-current-function: each `^mut` local below ends in a tail
+;; call of the function defined just before its own, which the owned pass
+;; checked last.  The pass used to read that function as the current one
+;; when it asked whether the tail call was a self call (a back edge), so
+;; the local was declined and every container it held leaked.  Each entry
+;; point sets the current function now.  Run under ASan's leak check.
+
+(defdata L (Nil) (Cons (Vec int) L))
+
+(defn mkl [n : int] : L
+  (if (= n 0) (Nil) (Cons (vec-of n) (mkl (- n 1)))))
+
+(defn mkr [n : int] : (Result (Vec int) cstr)
+  (if (> n 0) (ok (vec-of n n)) (err "z")))
+
+;; an optional container, read by the function defined right before
+(defn ro [o : (Option (Vec int))] : int
+  (match o (Some v) (vec-len v) (None) -1))
+
+(defn opt-local [k : int] : int
+  (let [^mut o (some (vec-of k))]
+    (set! o (some (vec-of 2 2)))
+    (set! o (some (vec-of 3 3 3)))
+    (ro o)))
+
+;; a deep sum
+(defn lsum [^borrow l : L] : int
+  (match l
+    (Nil) 0
+    (Cons v r) (+ (vec-get v 0) (lsum r))))
+
+(defn deep-local [k : int] : int
+  (let [^mut acc (mkl k)]
+    (set! acc (mkl 3))
+    (set! acc (Cons (vec-of 10) acc))
+    (lsum acc)))
+
+;; a carrier sum of containers
+(defn rl [r : (Result (Vec int) cstr)] : int
+  (match r (Ok v) (vec-len v) (Err e) -1))
+
+(defn sum-local [k : int] : int
+  (let [^mut s (mkr k)]
+    (set! s (mkr -4))
+    (set! s (mkr 5))
+    (rl s)))
+
+(defn turns [i : int acc : int] : int
+  (if (< i 20)
+    (turns (+ i 1) (+ acc (opt-local i) (deep-local i) (sum-local i)))
+    acc))
+
+(defn main [] : int
+  (println (opt-local 4))
+  (println (deep-local 4))
+  (println (sum-local 4))
+  (println (turns 0 0))
+  0)

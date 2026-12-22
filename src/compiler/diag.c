@@ -3804,6 +3804,17 @@ static const DiagExplanation diag_explanations_[] = {
       "whose arms may copy the plain struct out, or lent to a function that\n"
       "only reads it: a `set!` frees the payload box it replaces.  A getter,\n"
       "`(defn selected [] : (Option Pos) sel)`, is a read of the global.\n"
+      "\n"
+      "A value a `match` moved a part out of borrows that part from the\n"
+      "container it went into, by the same rule: after\n"
+      "\n"
+      "    (match d (Drag v k) (vec-push! kk v) (Stop) nil)\n"
+      "\n"
+      "`d` may be lent, as in `(weight d)`, only while `kk` still holds `v`.\n"
+      "It may not be returned or stored, or read after `kk` may have dropped\n"
+      "`v` -- a `vec-pop!` on it, or the end of its `let`.  Read it before the\n"
+      "move instead.  A part moved into anything but a container leaves the\n"
+      "value unreadable after the move.\n"
       "See docs/upcoming/owned-containers-plan.md.\n",
     },
     /* owned-containers-plan P6 */

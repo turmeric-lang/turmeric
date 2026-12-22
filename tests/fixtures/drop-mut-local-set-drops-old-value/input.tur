@@ -1,0 +1,64 @@
+;; matched-drop-payload-of-temporary-never-dropped (`set!`): a `^mut` local
+;; that owns a Drop value -- itself, a struct's Drop field, or an Option's
+;; payload -- still owns the old value when a `set!` overwrites it (a `set!`
+;; after a move is refused), so the `set!` drops it.  It used to be
+;; overwritten with no drop: the scope exit released only the last value.
+;; The new value is computed first, so it may read the old one through a
+;; borrow, or perform.  `live` counts made minus released, and stays 0.
+(defn ctr [op : int] : int
+  ```c
+  static int64_t a = 0, f = 0;
+  if (op == 0) return ++a;
+  if (op == 1) return ++f;
+  if (op == 2) return a;
+  return f;
+  ```)
+(defopaque ^affine Res :int)
+(defn mk [k : int] : Res (ctr 0) (:: k Res))
+(defn rel [w : Res] : void (ctr 1) (:: w int) nil)
+(definstance Drop [Res] (drop [x] : void (rel x)))
+(defn peek [^borrow w : Res] : int (:: w int))
+(defstruct Box1 [r : Res n : int])
+(defeffect Tick [] : int)
+(defn live [] : int (- (ctr 2) (ctr 3)))
+(defn bump [w : Res] : Res (let [k (peek w)] (rel w) (mk (+ k 1))))
+(defn once [] : int (let [^mut r (mk 1)] (set! r (mk 2)) (peek r)))
+(defn maybe [c : bool] : int
+  (let [^mut r (mk 1)] (when c (set! r (mk 2))) (peek r)))
+(defn looped [n : int] : int
+  (let [^mut r (mk 1)
+        ^mut i 0]
+    (while (< i n) (set! r (mk i)) (set! i (+ i 1)))
+    (peek r)))
+(defn handed-on [] : int (let [^mut r (mk 1)] (set! r (bump r)) (peek r)))
+(defn from-other [] : int
+  (let [^mut r (mk 1)
+        q      (mk 7)]
+    (set! r q)
+    (peek r)))
+(defn reads-old [] : int (let [^mut r (mk 1)] (set! r (mk (+ (peek r) 10))) (peek r)))
+(defn struct-looped [n : int] : int
+  (let [^mut b (Box1 (mk 1) 0)
+        ^mut i 0]
+    (while (< i n) (set! b (Box1 (mk i) i)) (set! i (+ i 1)))
+    (.n b)))
+(defn option-set [c : bool] : int
+  (let [^mut o (Some (mk 1))]
+    (if c (set! o (None)) (set! o (Some (mk 5))))
+    0))
+(defn performs [] : int
+  (handle (let [^mut r (mk 1)] (set! r (mk (perform (Tick)))) (peek r))
+    (Tick [] k) (resume k 9)))
+(defn main [] : int
+  (println (once)) (println (live))
+  (println (maybe true)) (println (live))
+  (println (maybe false)) (println (live))
+  (println (looped 4)) (println (live))
+  (println (handed-on)) (println (live))
+  (println (from-other)) (println (live))
+  (println (reads-old)) (println (live))
+  (println (struct-looped 3)) (println (live))
+  (println (option-set true)) (println (live))
+  (println (option-set false)) (println (live))
+  (println (performs)) (println (live))
+  0)

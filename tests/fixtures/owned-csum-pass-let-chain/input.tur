@@ -1,0 +1,56 @@
+;; sum-with-container-arm-node-never-freed: a chain of rebuilds through a
+;; `let`'s bindings -- `d (Drag ..) e (tick d) z (tick e)` -- each of which
+;; may leave the Vec for its caller (`tick` answers `Stop` past 100) leaked
+;; that Vec: only the last binding was freed whole, so `d` and `e` were
+;; released node-only.  Each binding handed to the next is released at
+;; scope exit by a release that first frees what the next one does not
+;; hold, last binding first: two steps, three steps, a step behind an `if`,
+;; and the last binding as the function's value.
+(defdata D (Drag (Vec int) int) (Stop))
+
+(defn weight [^borrow d : D] : int
+  (match d
+    (Drag v k) (+ (vec-len v) k)
+    (Stop)     0))
+(defn tick [d : D] : D
+  (match d
+    (Drag v k) (if (> k 100) (Stop) (Drag v (+ k 1)))
+    (Stop)     (Stop)))
+
+(defn two [n : int] : int
+  (let [d (Drag (vec-of 1 2) (* n 10))
+        e (tick d)
+        z (tick e)]
+    (weight z)))
+
+(defn three [n : int] : int
+  (let [d (Drag (vec-of 1 2) (* n 10))
+        e (tick d)
+        z (tick e)
+        y (tick z)]
+    (weight y)))
+
+(defn behind-if [n : int] : int
+  (let [d (Drag (vec-of 1 2) (* n 10))
+        e (if (> n 3) (tick d) (Stop))
+        z (tick e)]
+    (weight z)))
+
+(defn made [n : int] : D
+  (let [d (Drag (vec-of 1 2) (* n 10))
+        e (tick d)
+        z (tick e)]
+    z))
+
+(defn step [n : int] : int
+  (let [r (made n)]
+    (+ (two n) (three n) (behind-if n) (weight r))))
+
+(defn lp [i : int acc : int] : int
+  (if (< i 20) (lp (+ i 1) (+ acc (step i))) acc))
+
+(defn main [] : int
+  (println (step 2))
+  (println (step 10))
+  (println (lp 0 0))
+  0)

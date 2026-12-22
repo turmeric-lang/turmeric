@@ -1,0 +1,57 @@
+;; sum-with-container-arm-node-never-freed, flag on: a take hand-off leaf
+;; whose statements name a field beside the sub-node it hands out --
+;; `(match l (Cons x r) (do (vec-push! keep x) r) ..)`, a stack pop.  The
+;; statements move the head out (or lend it, which keeps it the walk's), and
+;; the drop after the leaf frees the fields they did not name, then the node
+;; (ov_take_stmt_binders).  Leak-checked.  (A push under `when` keeps the
+;; head from the free on both paths, a safe leak on the path that does not
+;; push, so it is not here.)
+
+(defdata L (Nil) (Cons (Vec int) L))
+
+(defn mkf [n : int] : L
+  (if (= n 0) (Nil) (Cons (vec-of n) (mkf (- n 1)))))
+
+(defn total [^borrow l : L] : int
+  (match l
+    (Nil)      0
+    (Cons v r) (+ (vec-len v) (total r))))
+
+(def ^mut keep : (Vec (Vec int)) (vec-new))
+(def ^mut keepl : (Vec L) (vec-new))
+
+;; the head moved out, the tail handed back
+(defn pop1 [n : int] : L
+  (let [l (mkf n)]
+    (match l
+      (Cons x r) (do (vec-push! keep x) r)
+      (Nil)      (Nil))))
+
+;; the head only read: a lend, so the drop frees it
+(defn peek [n : int] : L
+  (let [l (mkf n)]
+    (match l
+      (Cons x r) (do (println (vec-len x)) r)
+      (Nil)      (Nil))))
+
+;; both fields moved out, a fresh value handed back
+(defn pop2 [n : int] : L
+  (let [l (mkf n)]
+    (match l
+      (Cons x r) (do (vec-push! keep x) (vec-push! keepl r) (Nil))
+      (Nil)      (Nil))))
+
+(defn f [n : int] : int
+  (+ (total (pop1 (+ n 2)))
+     (total (peek (+ n 2)))
+     (total (pop2 (+ n 2)))
+     (vec-len keep)
+     (vec-len keepl)))
+
+(defn lp [i : int acc : int] : int
+  (if (< i 20) (lp (+ i 1) (+ acc (f i))) acc))
+
+(defn main [] : int
+  (println (f 2))
+  (println (lp 0 0))
+  0)

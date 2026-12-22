@@ -1,0 +1,92 @@
+;; cps-closure-sum-across-signature-leaks: a sum of closures held in a `let`
+;; local is dropped when the local is aliased (`p o`), captured by a lambda
+;; the `let` only calls, or a `^mut` local every `set!` of which stores a
+;; fresh value -- each store frees the closure it replaces.  Both the direct
+;; path (scope-exit drop) and a performing function (the entry boundary's
+;; reap list), under a one-shot and a multi-shot resume.  Leak-checked.
+(defeffect Ask [] : int)
+(defdata Box (B (fn [int] int)) (E))
+(defn mk [k : int] : Box (B (fn [x : int] : int (- x k))))
+;; --- direct path ---
+(defn d-alias [k : int] : int
+  (let [o (B (fn [x : int] : int (+ x k)))
+        p o]
+    (match p (B h) (h 1) (E) 0)))
+(defn d-alias-nested [k : int] : int
+  (let [o (some (fn [x : int] : int (+ x k)))]
+    (let [p o]
+      (+ (match p (Some h) (h 1) (None) 0)
+         (match o (Some h) (h 2) (None) 0)))))
+(defn d-capt [k : int] : int
+  (let [o (B (fn [x : int] : int (+ x k)))
+        g (fn [y : int] : int (match o (B h) (h y) (E) 0))]
+    (+ (g 1) (g 2))))
+(defn d-capt-chain [k : int] : int
+  (let [o (some (fn [x : int] : int (* x k)))
+        g (fn [y : int] : int (match o (Some h) (h y) (None) 0))
+        g2 (fn [] : int (+ 1 (g 3)))]
+    (g2)))
+(defn d-mut-loop [k : int] : int
+  (let [^mut o (B (fn [x : int] : int (+ x k)))
+        ^mut i 0]
+    (while (< i 3)
+      (let [v i]
+        (set! o (B (fn [x : int] : int (+ x k v)))))
+      (set! i (+ i 1)))
+    (match o (B h) (h 100) (E) 0)))
+(defn d-mut-shapes [k : int] : int
+  (let [^mut o (B (fn [x : int] : int (+ x k)))]
+    (set! o (E))
+    (set! o (if (> k 2) (B (fn [x : int] : int (* x k))) (E)))
+    (set! o (mk k))
+    (match o
+      (E) (set! o (B (fn [x : int] : int (+ x 1))))
+      (B h) (set! o (B (fn [x : int] : int (+ x 2)))))
+    (match o (B h) (h 40) (E) -1)))
+;; --- CPS path ---
+(defn c-alias [k : int] : int
+  (let [o (B (fn [x : int] : int (+ x k)))
+        p o
+        j (perform (Ask))]
+    (match p (B h) (h j) (E) 0)))
+(defn c-capt [k : int] : int
+  (let [o (some (fn [x : int] : int (+ x k)))
+        g (fn [y : int] : int (match o (Some h) (h y) (None) 0))
+        j (perform (Ask))]
+    (g j)))
+(defn c-mut [k : int] : int
+  (let [^mut o (B (fn [x : int] : int (+ x k)))
+        j (perform (Ask))]
+    (set! o (B (fn [x : int] : int (* x k j))))
+    (set! o (mk j))
+    (match o (B h) (h 1) (E) 0)))
+(defn c-mut-loop [k : int] : int
+  (let [^mut o (B (fn [x : int] : int (+ x k)))
+        ^mut i 0]
+    (while (< i 3)
+      (let [a (perform (Ask))
+            v i]
+        (set! o (B (fn [x : int] : int (+ x a v)))))
+      (set! i (+ i 1)))
+    (match o (B h) (h 100) (E) 0)))
+(defn main [] : int
+  (let [^mut n 0 ^mut acc 0]
+    (while (< n 50)
+      (set! acc (+ acc (d-alias n) (d-alias-nested n) (d-capt n) (d-capt-chain n)
+                   (d-mut-loop n) (d-mut-shapes n)))
+      (set! n (+ n 1)))
+    (println acc))
+  (println (d-alias 3))          ;; 4
+  (println (d-alias-nested 3))   ;; 4 + 5 = 9
+  (println (d-capt 3))           ;; 4 + 5 = 9
+  (println (d-capt-chain 3))     ;; 10
+  (println (d-mut-loop 3))       ;; 105
+  (println (d-mut-shapes 3))     ;; mk 3 -> B, so arm (B h) -> +2: 42
+  (println (handle (c-alias 5) (Ask [] k) (resume k 10)))     ;; 15
+  (println (handle (c-capt 5) (Ask [] k) (resume k 10)))      ;; 15
+  (println (handle (c-mut 5) (Ask [] k) (resume k 10)))       ;; 1 - 10 = -9
+  (println (handle (c-mut-loop 5) (Ask [] k) (resume k 10)))  ;; 100 + 10 + 2 = 112
+  (println (handle (c-alias 5) (Ask [] ^multishot k) (+ (k 1) (k 2))))   ;; 6 + 7 = 13
+  (println (handle (c-capt 5) (Ask [] ^multishot k) (+ (k 1) (k 2))))    ;; 13
+  (println (handle (c-mut 5) (Ask [] ^multishot k) (+ (k 1) (k 2))))     ;; 0 + -1 = -1
+  0)

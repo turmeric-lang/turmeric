@@ -1,0 +1,40 @@
+;; fnfield-struct-handed-on-still-leaks (a3): a struct local that owns its
+;; closure, passed through a generic identity, `p (idg o)`, leaked the
+;; closure's env: the freshness walk did not see a function returning a type
+;; variable hand back the parameter it was given, so neither `o` (moved into
+;; the call) nor `p` owned it.  A generic whose result is a type variable now
+;; carries the parameters of that variable it returns, as a fresh-through-
+;; parameter mask -- intersected, at the call, with the ones it keeps nowhere
+;; but its result, because a generic body is not move-checked at its type
+;; variable.  `p` then frees the closure, on the direct path and the CPS one
+;; (a3-perf, under a multi-shot resume too).  keep-id stores the struct in a
+;; global Vec before returning it, so nothing frees it and the Vec's copy is
+;; still callable.
+;; requires.leak-check holds it leak-clean.
+(defeffect Ask [] : int)
+(defstruct Only [g : (fn [int] int)])
+(def gv (:: (vec-new) (Vec Only)))
+
+(defn idg [A] [x : A] : A x)
+(defn keep-id [A] [v : (Vec A) x : A] : A (do (vec-push! v x) x))
+
+(defn a3 [k : int] : int
+  (let [o (Only (fn [x : int] : int (+ x k))) p (idg o)] ((. p g) 1)))
+(defn a3-perf [k : int] : int
+  (let [o (Only (fn [x : int] : int (+ x k 9)))
+        p (idg o)
+        j (perform (Ask))]
+    ((. p g) j)))
+(defn kept [k : int] : int
+  (let [o (Only (fn [x : int] : int (+ x k 20))) p (keep-id gv o)] ((. p g) 1)))
+
+(defn sum-to [f : (fn [int] int) i : int acc : int] : int
+  (if (= i 10) acc (sum-to f (+ i 1) (+ acc (f i)))))
+
+(defn main [] : int
+  (println (sum-to a3 0 0))
+  (println (handle (a3-perf 1) (Ask [] k) (resume k 100)))
+  (println (handle (a3-perf 2) (Ask [] ^multishot k) (+ (resume k 1) (resume k 2))))
+  (println (kept 3))
+  (println ((. (vec-get gv 0) g) 2))
+  0)

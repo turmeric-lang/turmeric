@@ -1,7 +1,7 @@
 # mut-glued-sum-local-set-leaks
 
 Severity: low (a leak, flag or no flag, never an early free). Narrowed
-2026-12-06; what is left is below.
+2026-12-06, 2026-12-10 and 2026-12-13; what is left is below.
 
 A `^mut` local of a sum whose payload is a boxed struct -- `(Option Pos)`,
 `(Result Pos E)`, a defdata over a plain struct -- leaked every payload box
@@ -49,11 +49,41 @@ Fixture `mut-glued-sum-local-set-frees-replaced` (leak-checked).
 2. A local any use of which keeps it -- an alias `(let [q out] ...)`, a push
    into a container, a struct field, a capturing lambda: declined whole, as
    before (freeing the replaced box would free the alias).
-3. A function that performs an effect: the CPS emitter lowers its `let`s
-   itself and never registers the local, so its stores free nothing.
+3. ~~A function that performs an effect: the CPS emitter lowers its `let`s
+   itself and never registers the local, so its stores free nothing.~~
+   **Fixed 2026-12-13:** the entry boundary's reap list owns the boxes
+   there, as it does for a sum-of-closures local.  When the init and every
+   `set!` store a fresh sum and nothing keeps the local (the direct walk,
+   with a `perform` no escape), the init's box is reaped where the `let`
+   binds it and each store's new box is registered at the store
+   (`emit_let_binding_vsp_mut_reapable`, `src/compiler/emit_expr.c`; kind 3
+   of the store registry, `emit_scp_set_reap_store`).  Nothing is freed
+   before every resume has run.  The function's locals are registered before
+   it renders (`emit_vsp_mut_reap_preregister`, from `emit_cps_ir_try_fn`),
+   because an init that needs no box (`(None)`) never reaches the init's
+   reap.  A perform-free inner `let` that the direct emitter lowers keeps
+   its own frees: its registration shadows the reap entry.  Fixture
+   `mut-glued-sum-local-set-cps-freed` (leak-checked; 4064 B in 254
+   allocations before, 0 now).  A local handed out as the function's value,
+   aliased, or stored from a value something else owns keeps its box, as on
+   the direct path: `mut-glued-sum-local-set-cps-kept`.  A payload struct of
+   closures is reaped through its glue when item 4's test passes with the
+   reap's walk (`emit_let_binding_vsp_mut_reap_glue`): fixture
+   `mut-glued-sum-local-closure-struct-cps-freed`, 5752 B in 270
+   allocations before, 0 now.  A store that reuses the old value's closure
+   reaps the boxes alone, as on the direct path (in the kept fixture).
 4. A struct of closures as the payload: the box is freed without the
    struct's glue (`vsp_free_glue` stays off for a reassigned local), so the
-   closures in it still leak.
+   closures in it still leak.  (**Fixed 2026-12-13:** when the init and every
+   stored value build their closures right there -- a closure literal or a
+   named function, through `if` / `match` tails -- and no use of the local
+   keeps them, each `set!` and the scope's free of the last box run the
+   struct's glue (`let_binding_vsp_mut_glue`, the registration's
+   `g_vsp_set_glue`); fixture `mut-glued-sum-local-closure-struct-freed`,
+   216 B in 9 allocations before.  A store that reuses the old value's
+   closure, a struct something keeps, and a local handed out (mode 2) still
+   release the box alone, or nothing, as before:
+   `mut-glued-sum-local-closure-struct-kept`.)
 
 Found probing realistic programs under owned-containers-plan P7
 (2026-12-06).

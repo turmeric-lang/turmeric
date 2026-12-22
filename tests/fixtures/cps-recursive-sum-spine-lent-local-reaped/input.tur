@@ -1,0 +1,79 @@
+;; cps-recursive-sum-spine-never-dropped (a local lent to a performing
+;; callee): `(let [s (build 3)] (handle (sum-ticks s) ..))` leaked the
+;; spine.  The callee performs, so the direct lend mask leaves its parameter
+;; out, and the hand-off read as a move.  The CPS backend now asks the
+;; confinement walk again with each callee's CPS lend mask counted as a lend
+;; and reaps the spine at the entry boundary.  Also covered: a two-shot
+;; resume, a callee whose match runs before its perform, a continuation a
+;; handler stores in a global and resumes after the entry has exited (the
+;; reap list is parked meanwhile), and a loop.  Leak-checked.
+(defeffect Tick [] : int)
+(defeffect Ask [] : int)
+(defdata St (SNil) (SCons :int :St))
+(defn total [xs : St] : int
+  (match xs (SCons v rest) (+ v (total rest)) _ 0))
+(defn build [n : int] : St (if (= n 0) (SNil) (SCons n (build (- n 1)))))
+(defn sum-ticks [xs : St] : int
+  (match xs (SCons v rest) (+ v (+ (perform (Tick)) (sum-ticks rest))) _ 0))
+;; the match runs before the perform, its tail binder unused
+(defn head-then-tick [xs : St] : int
+  (let [r (match xs (SCons v rest) v _ 0)
+        t (perform (Tick))]
+    (+ r t)))
+(defn tl [xs : St] : St (match xs (SCons v rest) rest _ (SNil)))
+(defn second-after-tick [xs : St] : int
+  (let [t (perform (Tick))
+        r (tl xs)]
+    (match r (SCons v rest) (+ t v) _ t)))
+(defn ask-total [xs : St] : int (let [t (perform (Ask))] (+ t (total xs))))
+
+;; lent under a handle
+(defn lent-h [n : int] : int
+  (let [s (build n)]
+    (handle (sum-ticks s) (Tick [] k) (resume k 1))))
+;; lent by a performing caller
+(defn lent-p [n : int] : int
+  (let [s (build n)]
+    (+ n (sum-ticks s))))
+(defn lent-head [n : int] : int
+  (let [s (build n)]
+    (handle (head-then-tick s) (Tick [] k) (resume k 1))))
+(defn lent-head-twice [n : int] : int
+  (let [s (build n)]
+    (handle (head-then-tick s) (Tick [] ^multishot k) (+ (resume k 1) (resume k 2)))))
+(defn lent-second [n : int] : int
+  (let [s (build n)]
+    (handle (second-after-tick s) (Tick [] k) (resume k 1))))
+;; a performing loop, one local per turn
+(defn lent-loop [n : int] : int
+  (let [^mut i 0 ^mut acc 0]
+    (while (< i n)
+      (let [s (build 3)]
+        (set! acc (+ acc (sum-ticks s))))
+      (set! i (+ i 1)))
+    acc))
+;; a continuation stored past its handle, resumed later
+(def ^mut saved 0)
+(defn lent-stored [] : int
+  (let [s (build 3)]
+    (handle (ask-total s) (Ask [] k) (do (set! saved k) 0))))
+
+(defn main [] : int
+  (let [^mut i 0 ^mut acc 0]
+    (while (< i 20)
+      (set! acc (+ acc (lent-h 3)
+                   (handle (lent-p 2) (Tick [] k) (resume k 5))
+                   (lent-head 3) (lent-head-twice 3) (lent-second 3)
+                   (handle (lent-loop 2) (Tick [] k) (resume k 1))))
+      (set! i (+ i 1)))
+    (println acc))
+  (println (lent-h 3))
+  (println (handle (lent-p 2) (Tick [] k) (resume k 5)))
+  (println (lent-head 3))
+  (println (lent-head-twice 3))
+  (println (lent-second 3))
+  (println (handle (lent-loop 4) (Tick [] k) (resume k 1)))
+  (println (lent-stored))
+  (println (total (build 6)))
+  (println (resume saved 100))
+  0)

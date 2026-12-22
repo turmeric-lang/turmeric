@@ -308,6 +308,12 @@ struct Binding {
      * still finds it.  The direct emitter's scope-exit drop keeps reading
      * drops_local_owned. */
     bool          drops_local_owned_reaped;
+    /* cps-recursive-sum-spine-never-dropped (a local lent to a performing
+     * callee): the walk above still failed, so neither flag is set, but every
+     * other guard of the drop passed.  The CPS backend asks the walk once more
+     * at emit time with each callee's own_cps_lend_mask counted as a lend
+     * (emit_let_spine_reapable_cps_lend) -- a mask only final there. */
+    bool          spine_reap_cps_lend;
     /* byvalue-recursive-shared-copies-leak: this binding is a SHARED VIEW -- a
      * by-value copy whose owning fields still belong to someone else.  Set on a
      * match binder whose scrutinee is one (a ^borrow, a global, a container
@@ -516,6 +522,13 @@ struct Binding {
      * binds -- `(match r (Ok p) (.toks p) ...)` -- and drops it on every
      * other leaf (ov_take_handoff), so such an arm's value is fresh. */
     bool          owned_take_handoff;
+    /* sum-with-container-arm-node-never-freed: the same hand-off over a
+     * deep sum local whose spine alone is its own (ov_dsum_spine_take): its
+     * nodes are freed around a sub-node an arm hands out, never its
+     * containers, so the arm's value is a spine (ov_spine_tail), not
+     * fresh.  Kept apart from owned_take_handoff, which the fresh readers
+     * take for a whole value handed on. */
+    bool          owned_take_spine;
     /* An optional container or carrier sum local the scope hands to the
      * `let`'s value on some leaves and drops on the others (ov_cond_handoff,
      * ov_ret_drops): such a leaf owns it. */
@@ -710,6 +723,12 @@ struct Binding {
      * let that binds it may free it at scope exit once every capturing closure
      * is provably dead by then (mut_cell_escapes, emit_expr.c). */
     bool          is_mut_cell;
+    /* aggregate-mut-captured-by-lambda-copied-compiled: this `^mut` cell
+     * holds a `ref` box and every use of it is a `deref` / `set-deref!` read
+     * or a `set!` of a fresh `(ref ...)` (elab_ref_cell_lent_only), so
+     * nothing holds a box the cell lets go of: its `set!` frees the box it
+     * replaces and its free the last one.  Otherwise both leak. */
+    bool          ref_cell_frees;
     /* async-capturing-body-env-never-freed (shared env): this `^mut` cell is
      * freed by the share glue of the one closure that captures it
      * (Binding.spawn_share_closure) when its last reference goes, not by its
@@ -834,11 +853,22 @@ struct Binding {
      * (elab_stamp_fnfield_param_mask) and decided again for the whole program
      * at the end (elab_fnfield_resolve_pending). */
     uint32_t      nonretain_fnfield_param_mask;
+    /* fnfield-struct-handed-on-still-leaks: the same question with a `perform`
+     * in the body not counted as an escape (fnfield_struct_escapes_reaped),
+     * for an owner that frees at the DK entry boundary, after every resume
+     * (Binding.drops_fn_fields_reaped) -- read only by that reaped walk.  A
+     * superset of the mask above. */
+    uint32_t      nonretain_fnfield_reaped_param_mask;
     /* ...and bit i when the body keeps that parameter nowhere but its result
      * (`(defn pick [h g n] (if (> n 0) h g))`, `(defn ident [x] x)`): a
      * caller's walk treats the call's result as another name for the struct
      * it passed.  A superset of the mask above. */
     uint32_t      resalias_fnfield_param_mask;
+    /* fnfield-struct-handed-on-still-leaks (`pickp`): ...with a `perform` in
+     * the body not counted as an escape (fnfield_struct_leaves_only_as_result),
+     * for the CPS reap's freshness question only (elab_fnfield_init_is_fresh_
+     * reaped -> drops_fn_fields_reaped).  A superset of the mask above. */
+    uint32_t      resalias_fnfield_reaped_param_mask;
     /* fnfield-struct-binder-frees-borrowed-closure: this let local's INIT gave
      * it the closures in its boxed fn fields (elab_fnfield_init_is_fresh).  The
      * precondition for drops_fn_fields; also read when the local is moved on or
@@ -860,6 +890,17 @@ struct Binding {
      * by-value struct local whose rc / ref fields the env's drop glue
      * releases, as the local's scope exit would have (elab_byval_env_take). */
     bool          owned_env_byval_fields;
+    /* closure-sum-field-handed-out-leaks (`cap`): a sum-of-closures local,
+     * or a struct local with closure-sum fields, captured by the lambda that
+     * is its `let`'s value (scp_env_lam; binding scp_env_idx of scp_env_let)
+     * and named nowhere else there.  Whether that lambda's env owns it -- its
+     * glue drops the closures -- is decided once, at emit time, when the
+     * closures' effect rows are known (emit_scp_env_owned; scp_env_memo:
+     * 0 not asked, 1 owned, 2 not). */
+    const Expr   *scp_env_let;
+    const Expr   *scp_env_lam;
+    uint32_t      scp_env_idx;
+    int8_t        scp_env_memo;
     /* class-defn-constraint-not-discharged-at-call-site: backlink to the owning
      * FnDef's typeclass constraint set (`^Encode T`, or the `[(Encode T)]`
      * middle-vector form), or NULL for a binding with no constraints.  Stamped
@@ -1172,6 +1213,15 @@ struct Binding {
      * the function's own result is a non-pointer scalar, so it cannot carry
      * the param or its arm back out. */
     uint32_t            nonretain_sum_param_mask;
+    /* generic-sum-wide-struct-box-has-no-owner (a local lent to a callee):
+     * the same inference for a parameter of a user generic defdata
+     * application, `(Hold int)`, whose by-value monomorph boxes a wide struct
+     * field.  Read only by the scope-exit free of a caller's `let` local
+     * (vsp_box_binding_escapes) and only for a sum of plain data
+     * (g_esc_vsp_plain), where a match binder is a copy and the box is all
+     * the callee could keep.  Kept apart from the mask above so its other
+     * consumers (the drop-after stamp, ...) see no new bits. */
+    uint32_t            nonretain_vsp_param_mask;
     /* byvalue-recursive-shared-copies-leak: bit i set when parameter i is a
      * `^borrow` by-value RECURSIVE ADT that the body keeps nowhere but its
      * RESULT -- every use is confined except that the value it returns may
@@ -1391,6 +1441,28 @@ struct Binding {
      * the call's value (elab_owned_hoist_fresh_args), and the call is fresh
      * where that argument is. */
     uint32_t            owned_dsum_part_param_mask;
+    /* sum-with-container-arm-node-never-freed: this function returns, on
+     * every path, a deep sum each of whose nodes it built -- a constructor
+     * whose sub-nodes are such constructors or calls of such functions, its
+     * own included -- over containers it may not own (`(Cons v (mk (- n 1)
+     * v))`).  A caller that binds a call of it and only lends the local frees
+     * the nodes alone (tur-owned-spine-walk). */
+    bool                owned_dsum_spine_fresh;
+    /* sum-with-container-arm-node-never-freed: bit i set when carrier-sum
+     * parameter i is named only as the scrutinee of a `match` whose arms
+     * build the value over the containers they bind, each named once --
+     * `(defn bump [d : D] : D (match d (Drag v k) (Drag v (+ k 1)) (Stop)
+     * (Stop)))`.  The node itself is never the value.  A caller that hands
+     * in a fresh node releases that node alone after the call, and the
+     * call's value is fresh (ov_cpass_infer). */
+    uint32_t            owned_csum_pass_mask;
+    /* ...and of those, bit i set when each container binder of that match
+     * is named only as a direct argument of a leaf constructor, or nowhere on
+     * a path -- `(Drag v k) (if (> k 3) (Stop) (Drag v (+ k 1)))`.  A binder
+     * no leaf takes is dropped: a caller that handed in a fresh node frees
+     * each container of it the value does not hold, then the node
+     * (tur-owned-csum-pass-release). */
+    uint32_t            owned_csum_pass_clean_mask;
     /* owned-containers-plan P5: the deep sum parameters this function
      * rebuilds its value from -- `(defn app [a : L b : L] : L (match a (Nil)
      * b (Cons v r) (Cons v (app r b))))`: taking each for fresh, and what a
@@ -1476,6 +1548,15 @@ struct Binding {
      * goes; the env's glue does not own it.  A fresh closure passed there dies
      * with the env (hoist_borrowed_closure_args). */
     uint32_t            fresh_closure_captured_params;
+    /* fnfield-struct-handed-on-still-leaks (a7): the same for a parameter
+     * that is a closure-owning by-value struct the closure captures and only
+     * reads -- `(defn wrap [o : Only] (fn [x] ((. o g) x)))`.  The env holds
+     * a copy whose closures it does not own (its glue frees the box alone),
+     * so a caller's owner struct handed there lives as long as the result
+     * does, and is the caller's to free once that is dead.  Read only by the
+     * escape walk (esc_factory_call_args); kept apart from the closure mask,
+     * whose other readers hoist or take over closure arguments. */
+    uint32_t            fresh_closure_captured_struct_params;
     /* ...and on a hoisted `__borrowc` temp passed at such a position: the
      * combinator whose result env holds it.  Handing it to that combinator is
      * not an escape -- the call's result is itself a hoisted temp a
@@ -1873,6 +1954,20 @@ struct FnDef {
      * 2 every value the function returns is a sum it builds right there over
      * fresh closure literals (fn_returns_fresh_sum_closure), 3 not. */
     uint8_t        sumcl_fresh;
+    /* cps-closure-sum-across-signature-leaks: the same three answers for the
+     * CPS emitter's entry-boundary reap (g_scp_reap_mode), which takes a body
+     * that performs or may suspend: the reap waits for every resume. */
+    uint32_t       sumcl_known_cps;
+    uint32_t       sumcl_nonretain_cps;
+    uint8_t        sumcl_fresh_cps;
+    /* ...and, per parameter (bit i), the same question of a by-value struct
+     * parameter whose fields hold sums of closures: the body keeps none of
+     * those closures (fn_param_keeps_no_struct_closure in emit_expr.c).  One
+     * pair per mode, as above. */
+    uint32_t       stcl_known;
+    uint32_t       stcl_nonretain;
+    uint32_t       stcl_known_cps;
+    uint32_t       stcl_nonretain_cps;
     /* closure-sum-field-handed-out-leaks: per struct field (bit fi), whether
      * every value the function returns is a struct whose field fi is a
      * closure sum built fresh for it alone (fn_returns_fresh_struct_field in
@@ -2133,6 +2228,11 @@ struct Closure {
      * capture's binding carries owned_by_capture so its own free stays off.
      * Decided at the end of elaboration (elab_fnfield_resolve_pending). */
     uint32_t       owned_capture_mask;
+    /* closure-consuming-drop-capture-released-again: the body hands an
+     * owning capture on -- to a consuming parameter, a constructor, its
+     * result (the capture_consumes_* of elab_fn).  After a call the env no
+     * longer owns it, so its glue must not run then. */
+    bool           consumes_capture;
 };
 
 typedef struct LetBinding {
@@ -2469,7 +2569,11 @@ struct Expr {
          * hand-managed (moved, or explicitly dropped/consumed somewhere in the
          * body) -- there the auto-drop is suppressed too, and releasing here
          * would double-free.  See emit_set_stmt for the ordering. */
-        struct { Binding *target; Expr *value; bool release_old; }          set_;
+        /* hoisted_from: the value cps_ir's set_value_hoisted bound to the
+         * binder `value` now names (NULL otherwise) -- what the store
+         * really holds, for emit_scp_set_reap_store's freshness question. */
+        struct { Binding *target; Expr *value; bool release_old;
+                 const Expr *hoisted_from; }                              set_;
         struct { Binding *binding; Expr *init; }                           def_;
         struct { const BuiltinSpec *spec; Expr **args; uint32_t n; }       builtin;
 
@@ -2611,6 +2715,12 @@ struct Expr {
              * could run twice; cps_color_program strips these from every
              * colored body (the container leaks there, as before). */
             bool owned_container_drop;
+            /* struct-temporary-with-owning-field-passed-by-value-leaks: the
+             * release of a struct temporary handed to a callee that may
+             * perform (elab_rc_release_fresh_operand).  Kept in a colored body
+             * only when no continuation of the program resumes twice
+             * (cps_program_resumes_once); stripped otherwise, as above. */
+            bool resume_once_drop;
         } defer_;
         /* Phase 3/4: (return) or (return expr) - early return with defer firing */
         struct {
@@ -3185,6 +3295,10 @@ const struct FnDef *elab_fresh_pin_clone_set(const struct FnDef *clone);
  * per-spec re-resolution of a dictionary dispatch hands in the instance
  * method that actually runs. */
 bool call_returns_fresh_sum_box_as(const Expr *call, const Binding *fb);
+/* await-of-boxed-sum-payload-inner-box-leaks: is `aw` an `(await (async
+ * THUNK))` whose thunk mints the sum it returns, so the awaited value's boxes
+ * have no other holder?  Defined in elab_fns.c. */
+bool await_returns_fresh_sum_box(const Expr *aw);
 
 /* Is this call's callee the function its fn_binding names?  An ordinary call,
  * yes.  A typeclass dispatch (dict_arg set) carries the RESOLVED instance

@@ -1,0 +1,61 @@
+;; sum-with-container-arm-node-never-freed, flag on: a take hand-off leaf
+;; that builds a new node over the sub-node it hands out --
+;; `(match l (Cons x r) (Cons (vec-of 1) r) ..)` -- at one level and under a
+;; nested `match`.  The leaf builds its value first and the keep walk frees
+;; the rest of the tree after it (ov_take_ctor_over_sub), so a plain field
+;; may read what it frees; the value is fresh, the sub-node in it taken
+;; (ov_ds_node).  Leak-checked.
+
+(defdata L (Nil) (Cons (Vec int) L))
+
+(defn mkf [n : int] : L
+  (if (= n 0) (Nil) (Cons (vec-of n) (mkf (- n 1)))))
+
+(defn total [^borrow l : L] : int
+  (match l
+    (Nil)      0
+    (Cons v r) (+ (vec-len v) (total r))))
+
+;; a new head
+(defn rehead [n : int] : L
+  (let [l (mkf n)]
+    (match l
+      (Cons x r) (Cons (vec-of 1) r)
+      (Nil)      (Nil))))
+
+;; ...on one path, the tail itself on the other
+(defn maybe-rehead [n : int] : L
+  (let [l (mkf n)]
+    (match l
+      (Cons x r) (if (> n 3) (Cons (vec-of 1) r) r)
+      (Nil)      (Nil))))
+
+;; ...whose new Vec reads the old head
+(defn copy-head-len [n : int] : L
+  (let [l (mkf n)]
+    (match l
+      (Cons x r) (Cons (vec-of (vec-len x) 0) r)
+      (Nil)      (Nil))))
+
+;; ...over a sub-node two levels down
+(defn rehead-second [n : int] : L
+  (let [l (mkf n)]
+    (match l
+      (Cons x r) (match r
+                   (Cons y q) (Cons (vec-of 3) q)
+                   (Nil)      (Nil))
+      (Nil)      (Nil))))
+
+(defn go [n : int] : int
+  (+ (total (rehead (+ n 2)))
+     (total (maybe-rehead (+ n 2)))
+     (total (copy-head-len (+ n 2)))
+     (total (rehead-second (+ n 3)))))
+
+(defn run [f : (fn [int] int) i : int acc : int] : int
+  (if (< i 20) (run f (+ i 1) (+ acc (f (mod i 5)))) acc))
+
+(defn main [] : int
+  (println (go 2))
+  (println (run go 0 0))
+  0)

@@ -1,0 +1,21 @@
+;; fnfield-struct-handed-on-still-leaks (`pickp`): a generic that performs
+;; before it hands back the closure-owning struct it was given was no owner
+;; for the CPS backend, so the `let` binding its result reaped nothing and
+;; leaked the closure (24 B a call).  A `perform` is no escape for the reap,
+;; which runs after every resume, so the binder now owns it there -- once,
+;; under a multishot resume too.  The shapes that hand it out are in -kept.
+(defeffect Pick [] : int)
+(defstruct Only [g : (fn [int] int)])
+(defn pickp [A] [a : A b : Only] : A (do ((. b g) (perform (Pick))) a))
+(defn f1 [k : int] : int
+  (let [o1 (Only (fn [x : int] : int (+ x k)))
+        o2 (Only (fn [x : int] : int (* x k)))
+        p  (pickp o1 o2)]
+    ((. p g) 1)))
+(defn loop [i : int acc : int] : int
+  (if (= i 0) acc (loop (- i 1) (+ acc (f1 i)))))
+(defn main [] : int
+  (println (handle (f1 4) (Pick [] ^multishot k) (+ (resume k 1) (resume k 2))))
+  (println (handle (+ (f1 2) (f1 3)) (Pick [] ^multishot k) (+ (resume k 1) (resume k 2))))
+  (println (handle (loop 5 0) (Pick [] k) (resume k 3)))
+  0)

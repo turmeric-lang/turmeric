@@ -1,0 +1,46 @@
+;; take-of-nested-sum-element-box-leaks: a take of an element whose type is a
+;; sum nesting a sum frees the element's box.  The box holds the by-value
+;; layout (the inner sum inline), not an inline-C builder's, so the bridge
+;; copies it with the plain deref and then frees it.
+
+(defn nested [k : int] : int
+  (let [v (vec-new)]
+    (vec-push! v (some (some k)))
+    (let [a (vec-pop! v)]
+      (match a (Some i) (match i (Some x) x (None) 50) (None) 60))))
+
+(defn direct [k : int] : int
+  (let [v (vec-new)]
+    (vec-push! v (some (some k)))
+    (match (vec-pop! v) (Some i) (match i (Some x) x (None) 50) (None) 60)))
+
+(defn inner-none [k : int] : int
+  (let [v (:: (vec-new) (Vec (Option (Option int))))]
+    (vec-push! v (some (none)))
+    (vec-push! v (some (some k)))
+    (let [a (vec-pop! v)
+          b (vec-pop! v)]
+      (+ (match a (Some i) (match i (Some x) x (None) 50) (None) 60)
+         (match b (Some i) (match i (Some x) x (None) 50) (None) 60)))))
+
+(defn res-of-opt [k : int] : int
+  (let [v (:: (vec-new) (Vec (Result (Option int) int)))]
+    (vec-push! v (ok (some k)))
+    (vec-push! v (err 7))
+    (let [a (vec-pop! v)
+          b (vec-pop! v)]
+      (+ (match a (Ok i) (match i (Some x) x (None) 50) (Err e) e)
+         (match b (Ok i) (match i (Some x) x (None) 50) (Err e) e)))))
+
+(defn sum-all [i : int acc : int] : int
+  (if (< i 20)
+    (sum-all (+ i 1) (+ acc (nested i) (direct i) (inner-none i) (res-of-opt i)))
+    acc))
+
+(defn main [] : int
+  (println (nested 3))
+  (println (direct 4))
+  (println (inner-none 5))
+  (println (res-of-opt 6))
+  (println (sum-all 0 0))
+  0)

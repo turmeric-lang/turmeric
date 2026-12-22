@@ -47,7 +47,7 @@
 >
 > Not covered: a direct caller passing a closure to a callee that itself
 > performs (and handles it). Filed as
-> [closure-arg-to-self-handling-callee-kept](../reported/closure-arg-to-self-handling-callee-kept.md).
+> [closure-arg-to-self-handling-callee-kept](closure-arg-to-self-handling-callee-kept.md).
 
 **Severity: low (leak, 24 B per call).** If a function performs an effect, a
 named defn passed to one of its `^fat` parameters leaks the `{ shim, fn }` box

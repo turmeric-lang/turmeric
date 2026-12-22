@@ -1,0 +1,86 @@
+;; sum-with-container-arm-node-never-freed: a taking leaf that moves a
+;; binder under a `when` -- `(do (when (keep? x) (vec-push! keep x)) r)` --
+;; kept that field from the free on both paths, so the path that skips the
+;; push leaked it.  The `if` gets an `else` that frees the field: for a
+;; `let` local of a deep sum and of a carrier sum node, for a consumed
+;; parameter (its `match` a statement too), for an `unless`, for two `when`s
+;; over two fields, and for nested `when`s.
+(defdata D (Drag (Vec int) int) (Stop))
+(defdata E (Two (Vec int) (Vec int)) (No))
+(defdata L (Cons (Vec int) L) (Nil))
+(def ^mut keep : (Vec (Vec int)) (vec-new))
+(def ^mut kd : (Vec D) (vec-new))
+
+(defn mkf [n : int] : L (if (= n 0) (Nil) (Cons (vec-of n) (mkf (- n 1)))))
+(defn total [^borrow l : L] : int
+  (match l
+    (Nil)      0
+    (Cons v r) (+ (vec-len v) (total r))))
+
+;; A deep sum local: the head's Vec kept on one path, the rest lent.
+(defn head-when [n : int] : int
+  (let [l (mkf 3)]
+    (match l
+      (Cons x r) (do (when (> n 5) (vec-push! keep x)) (total r))
+      (Nil)      0)))
+
+;; A carrier sum node local, the test reading the binder.
+(defn drag-when [n : int] : int
+  (let [d (Drag (vec-of 1 2) n)]
+    (match d
+      (Drag v k) (do (when (> (+ (vec-len v) k) 7) (vec-push! keep v)) k)
+      (Stop)     0)))
+
+;; A consumed parameter, its `match` a statement of the body's `let`.
+(defn param-when [d : D] : int
+  (let [kk (:: (vec-new) (Vec (Vec int)))]
+    (match d
+      (Drag v k) (when (> k 3) (vec-push! kk v))
+      (Stop)     nil)
+    (vec-len kk)))
+
+;; A new node over the binder, under a `when`.
+(defn node-when [d : D] : int
+  (match d
+    (Drag v k) (do (when (> k 3) (vec-push! kd (Drag v k))) k)
+    (Stop)     0))
+
+;; Two `when`s, one field each.
+(defn two-when [n : int] : int
+  (let [e (Two (vec-of n) (vec-of 1 n))]
+    (match e
+      (Two a b) (do (when (> n 5) (vec-push! keep a))
+                    (when (> n 10) (vec-push! keep b))
+                    n)
+      (No)      0)))
+
+;; Nested `when`s, and an `unless`.
+(defn nested-when [n : int] : int
+  (let [l (mkf 3)]
+    (match l
+      (Cons x r) (do (when (> n 3) (when (> n 9) (vec-push! keep x))) (total r))
+      (Nil)      0)))
+(defn unless-push [n : int] : int
+  (let [d (Drag (vec-of 1 2) n)]
+    (match d
+      (Drag v k) (do (unless (> n 5) (vec-push! keep v)) k)
+      (Stop)     0)))
+
+(defn step [n : int] : int
+  (+ (head-when n)
+     (drag-when n)
+     (param-when (Drag (vec-of 1 2) n))
+     (node-when (Drag (vec-of 3) n))
+     (two-when n)
+     (nested-when n)
+     (unless-push n)))
+
+(defn lp [i : int acc : int] : int
+  (if (< i 20) (lp (+ i 1) (+ acc (step i))) acc))
+
+(defn main [] : int
+  (println (step 2))
+  (println (lp 0 0))
+  (println (vec-len keep))
+  (println (vec-len kd))
+  0)

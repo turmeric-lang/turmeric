@@ -1,0 +1,85 @@
+;;; await-of-boxed-sum-payload-inner-box-leaks: a `match` on `(await (async
+;;; THUNK))` owns the awaited sum when the thunk mints it, so it frees the box a
+;;; wide record payload rides in -- `(Option Pt)`, `(Result Big cstr)` -- as a
+;;; match on a fresh call does.  The await owns a spawn written at it, and the
+;;; value it copies out is the thunk's result and no one else's.
+;;;
+;;; - nested    -- a lambda that builds the sum (the report's repro)
+;;; - via-call  -- a lambda whose body is a fresh producer's call
+;;; - named     -- a named thunk flagged fresh
+;;; - wide-res  -- a five-field record in a Result (rides the sret ABI)
+;;; - two       -- two awaits in a row (the second runs in a lifted continuation)
+;;; - rec       -- a recursive await, which the direct emitter keeps
+;;; - from-global -- a thunk handing back a global's sum is NOT fresh: the
+;;;   global keeps its box, and reading it afterwards must still work.
+;;;
+;;; Leak-checked: every box above is freed (or, for the global, kept).
+
+(defstruct Pt [x : int y : int])
+(defstruct Big [a : int b : float c : int d : int e : float])
+
+(defn mk [k : int] : Big (Big k 1.5 (* k 2) (* k 3) 2.25))
+(defn mko [k : int] : (Option Pt) (if (> k 0) (Some (Pt k (* k 10))) (None)))
+(defn some-pt [] : (Option Pt) (Some (Pt 4 5)))
+(def gpt : (Option Pt) (Some (Pt 7 8)))
+
+(defn nested [k : int] : int
+  (match (await (async (fn [] : (Option Pt) (if (> k 0) (Some (Pt k (* k 10))) (None)))))
+    (Some p) (+ (.x p) (.y p))
+    (None)   -1))
+
+(defn via-call [k : int] : int
+  (match (await (async (fn [] : (Option Pt) (mko k))))
+    (Some p) (+ (.x p) (.y p))
+    (None)   -1))
+
+(defn named [] : int
+  (match (await (async some-pt))
+    (Some p) (+ (.x p) (.y p))
+    (None)   -1))
+
+(defn wide-res [k : int] : int
+  (match (await (async (fn [] : (Result Big cstr) (if (> k 0) (Ok (mk k)) (Err "no")))))
+    (Ok b)  (.d b)
+    (Err e) -1))
+
+(defn two [k : int] : int
+  (let [a (match (await (async (fn [] : (Option Pt) (mko k))))
+            (Some p) (.x p)
+            (None)   0)]
+    (+ a (match (await (async (fn [] : (Option Pt) (mko (+ k 1)))))
+           (Some p) (.y p)
+           (None)   0))))
+
+(defn rec [k : int] : int
+  (if (<= k 0)
+    0
+    (+ (match (await (async (fn [] : (Option Pt) (if (> k 2) (Some (Pt k (* k 10))) (None)))))
+         (Some p) (+ (.x p) (.y p))
+         (None)   -1)
+       (rec (- k 1)))))
+
+(defn from-global [] : int
+  (+ (match (await (async (fn [] : (Option Pt) gpt)))
+       (Some p) (.x p)
+       (None)   -1)
+     (match gpt (Some p) (.y p) (None) 0)))
+
+(defn main [] : int
+  (let [^mut i   0
+        ^mut acc 0]
+    (while (< i 50)
+      (set! acc (+ acc (nested i) (via-call i) (named) (wide-res (- i 25))
+                   (two i) (from-global)))
+      (set! i (+ i 1)))
+    (println acc))                 ; 42997
+  (println (nested 3))             ; 33
+  (println (nested 0))             ; -1
+  (println (via-call 2))           ; 22
+  (println (named))                ; 9
+  (println (wide-res 4))           ; 12
+  (println (wide-res 0))           ; -1
+  (println (two 5))                ; 65
+  (println (rec 6))                ; 196
+  (println (from-global))          ; 15
+  0)

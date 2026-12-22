@@ -35,7 +35,13 @@ Under `--enable=owned-containers` with the leak check:
 
 - `mutl` leaks every value `s` held: a `^mut` local of this type is not an
   owned local (`ov_mut_optc_local` covers an `(Option C)` only), and the
-  base drop skips a `^mut` sum.
+  base drop skips a `^mut` sum. **Narrowed 2026-12-16:** `ov_mut_optc_local`
+  takes a `^mut` carrier sum of containers too, so each `set!` frees the
+  containers of the value it replaces and the scope frees the last
+  (`owned-mut-container-sum-local-set`). A sum of containers only, such as
+  `(Result (Vec int) cstr)`, is fully freed now. Here only the closures
+  still leak, since the base drop still skips a `^mut` sum: 2296 B -> 528 B
+  over 21 calls of `mutl`.
 - `early` leaks the closures. Its containers are freed on both paths
   (the scope-exit drop is pushed after the `return`, which hands the local
   on). In a CPS-coloured `early` -- one that calls a closure, as `rd` here

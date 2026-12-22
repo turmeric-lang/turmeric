@@ -116,7 +116,8 @@ binding can carry the obligation, and a parameter can too.
 
 What is still open:
 
-- **Cost 2, the box.** A bound call-once lambda that is called has moved its
+- **Cost 2, the box.** (Mostly fixed 2026-12-15, see the last section.)
+  A bound call-once lambda that is called has moved its
   capture out through the result, so the let keeps the 24 B env box rather
   than run its glue; one never called (or called on one `if` arm only) keeps
   box and capture alike, a leak of the capture's resource. The elaborator now
@@ -125,8 +126,77 @@ What is still open:
   needs. `closure-affine-capture-call-once` leaks 72 B for its three called
   shapes, so it is not leak-checked.
 - **Cost 3, the spawn.** `(async (fn [] : Res w))` is accepted, as before;
-  the spawn still does not own the box.
+  the spawn still does not own the box. (A let-bound lambda spawned once is
+  owned by its spawn since 2026-12-15, see the last section.)
 - **Positions.** The rule is positional: an `if` / `match` arm or a `do`
   tail that a `let` binds is refused although the binding would carry the
   obligation, and so is a stdlib higher-order function whose parameter is not
   marked. Only `with-region` and `session-spawn` were audited.
+
+## A capture the body releases was released again by the env -- fixed 2026-12-15
+
+The first step types a lambda by the capture's *qualifier*. A capture that
+owns a Drop instance without being `^affine` at that point -- a `match`
+binder of a sum payload, a parameter, a plain Drop opaque -- slipped past
+it, and so did its consumption: the body released the value, the call
+returned a scalar, and `closure_env_drop_ok_under_scalar_result` let the
+let's env glue release it a second time (live -1, on the v0.73.0 compiler as
+well):
+
+```turmeric
+(match o
+  (Some r) (let [f (fn [] : int (do (rel r) 1))]
+             (f))                 ; r released by the call, then by the glue
+  (None)   0)
+```
+
+`Closure.consumes_capture` (`src/compiler/expr.h`) now records that the
+body moved or used up a capture that owns a Drop value, directly or through
+a sum payload or struct field (`elab_fns.c`, the widened `lin_snap`; a
+`^heap` sum handed to a plain parameter is only lent, and a `^linear`
+capture is never released by the glue). A consuming closure's env is never dropped under a scalar
+result, and a let that names it -- by a call through the binding
+(`call_.fn_binding`), a mention, or a capture -- keeps the box
+(`let_names_binding`, `emit_expr.c`). Fixture
+`closure-consuming-drop-capture-released-once` covers the applied, bound,
+one-branch, binder and parameter shapes on all three engines.
+
+Such a lambda is also typed unique now, as one using an `^affine` capture
+is, so a second call `(+ (f) (f))` is TUR-E0201, and so is handing it to a
+plain `(fn ...)` parameter (fixture
+`errors/closure-releasing-binder-capture-called-twice`). Still open from
+this shape: the kept box leaks (24 B) as in cost 2 -- fixed the same day,
+below.
+
+## Cost 2, the box: freed alone after a let's calls -- 2026-12-15
+
+A let-bound lambda that spends a capture is now freed box-only at the
+let's exit (`free` of the base allocation, no glue;
+`let_binding_spent_env_freeable`, `src/compiler/emit_expr.c`) when every
+mention of the binding is the head of a call through it and nothing the
+call returns can point into the box: a scalar or plain result
+(`closure_result_free_of_env`, `emit_core.c`) or an opaque word, which is a
+copy of the slot -- `(fn [] : Res w)`. Lambdas applied where they are
+written are hoisted into such a let, so they are covered too.
+`closure-consuming-drop-capture-released-once` is leak-checked now, and
+`closure-affine-capture-call-once` leaks only its `viaparam` shape (24 B,
+was 72 B).
+
+A path that never calls the lambda (fixed the same day): the lambda's
+direct-style thunk clears its env's glue header on entry
+(`closure_thunk_clears_header`, `emit_core.c`; the prologue in
+`emit_fns.c`), and a NULL header is `tur_closure_drop`'s "free the base".
+So the let's drop is a plain `TUR_CLOSURE_DROP`: after a call it frees the
+box alone, and on a path without one it runs the full glue, which releases
+the capture. Fixture `closure-consuming-capture-uncalled-path-released`
+(leak-checked; compiled only -- the interpreter never frees a closure). A
+colored body, which the CPS backend may lower, keeps the box-only free.
+
+Cost 3 (the same day): a let-bound such lambda whose one use is an `async`
+spawn is owned by the spawn now (`let_sole_use_is_spawn`), whose drop after
+the run frees the box alone. `closure-returning-affine-capture-once` is
+leak-clean and no longer a known leak.
+
+Still open: a lambda handed to a `^unique` parameter -- the callee does not
+own the box (`viaparam` in `closure-affine-capture-call-once`, 24 B) -- and
+an `async` of a lambda written at the spawn rather than bound by a `let`.

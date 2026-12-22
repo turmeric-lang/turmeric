@@ -1,0 +1,168 @@
+;; generic-sum-wide-struct-box-has-no-owner (a local lent to a callee): a
+;; generic sum's by-value struct payload is boxed, and the let local bound to
+;; the fresh value owns the box.  Lending the local to a callee that keeps
+;; none of it -- inferred from the callee's body, as for Option/Result
+;; (nonretain_vsp_param_mask) -- is a read: the local's scope exit frees the
+;; box.  A callee that stores or returns the value keeps it.
+(defeffect Ask [] : int)
+(defstruct Pos [x : int y : int])
+(defstruct P3 [x : int y : int z : int])
+(defdata Hold [A] (Has Pos A) (Gone))
+(defdata H3 [A] (Has3 P3 A) (Gone3))
+(def ^mut g1 : (Hold int) (Gone))
+(def ^mut g2 : (Hold int) (Gone))
+(def ^mut gp : P3 (P3 0 0 0))
+(def ^mut gf : (fn [] int) (fn [] : int 0))
+(def ^mut g3 : (Hold int) (Gone))
+(def ^mut gq : Pos (Pos 0 0))
+
+(defn rd [h : (Hold int)] : int
+  (match h
+    (Has p v) (+ (. p x) v)
+    (Gone)    0))
+
+;; Lends on to another reader.
+(defn rd2 [h : (Hold int)] : int
+  (+ (rd h) 1))
+
+;; A generic reader.
+(defn rdg [A] [h : (Hold A) d : A] : A
+  (match h
+    (Has p v) v
+    (Gone)    d))
+
+;; Keeps a copy of the payload struct, not the box.
+(defn keep-p3 [h : (H3 int)] : int
+  (match h
+    (Has3 p v) (do (set! gp p)
+                   v)
+    (Gone3)    0))
+
+;; A stored lambda over the payload struct: the capture is a copy.
+(defn keep-fn [h : (H3 int)] : int
+  (match h
+    (Has3 p v) (do (set! gf (fn [] : int (. p z)))
+                   v)
+    (Gone3)    0))
+
+(defn rd3 [h : (H3 int)] : int
+  (match h
+    (Has3 p v) (+ (. p x) v)
+    (Gone3)    0))
+
+;; Kept: stores the whole value.
+(defn stash [h : (Hold int)] : int
+  (do (set! g1 h)
+      1))
+
+;; Kept: hands the value back.
+(defn ident [h : (Hold int)] : (Hold int)
+  h)
+
+(defn lend [k : int] : int
+  (let [h (Has (Pos k 4) 5)]
+    (rd h)))
+
+(defn lend-twice [k : int] : int
+  (let [h (Has (Pos k 4) 5)
+        n (rd2 h)]
+    (+ n (rd h))))
+
+(defn lend-generic [k : int] : int
+  (let [h (Has (Pos k 4) 5)]
+    (rdg h 0)))
+
+(defn lend-wide [k : int] : int
+  (let [h (Has3 (P3 k 2 3) 5)]
+    (+ (keep-p3 h) (rd3 h))))
+
+(defn lend-capture [k : int] : int
+  (let [h (Has3 (P3 k 2 3) 5)]
+    (keep-fn h)))
+
+(defn lend-perform [k : int] : int
+  (let [h (Has (Pos k 4) 5)
+        q (perform (Ask))]
+    (+ q (rd h))))
+
+(defn lend-copy [k : int] : int
+  (let [h (Has (Pos k 4) 5)
+        j h]
+    (rd j)))
+
+(defn kept-stash [k : int] : int
+  (let [h (Has (Pos k 4) 5)]
+    (stash h)))
+
+(defn kept-ident [k : int] : int
+  (let [h (Has (Pos k 4) 5)]
+    (do (set! g2 (ident h))
+        0)))
+
+;; A producer that lends its local, or matches it, before returning it
+;; hands its caller the only box: the caller's local frees it.
+(defn lend-then-return [k : int] : (Hold int)
+  (let [h (Has (Pos k 4) 5)]
+    (do (rd h)
+        h)))
+
+(defn match-then-return [k : int] : (Hold int)
+  (let [h (Has (Pos k 4) 5)]
+    (do (match h
+          (Has p v) (set! gq p)
+          (Gone)    nil)
+        h)))
+
+;; Kept: stores it before returning it.
+(defn stash-then-return [k : int] : (Hold int)
+  (let [h (Has (Pos k 4) 5)]
+    (do (set! g3 h)
+        h)))
+
+(defn churn-returned [n : int acc : int] : int
+  (if (= n 0)
+    acc
+    (churn-returned (- n 1)
+                    (+ acc (+ (let [a (lend-then-return n)] (rd a))
+                              (let [b (match-then-return n)] (rd b)))))))
+
+(defn churn [n : int acc : int] : int
+  (if (= n 0)
+    acc
+    (churn (- n 1)
+           (+ acc (+ (lend n)
+                     (+ (lend-twice n)
+                        (+ (lend-generic n)
+                           (+ (lend-wide n) (lend-copy n)))))))))
+
+(defn perform-loop [n : int acc : int] : int
+  (if (= n 0)
+    acc
+    (perform-loop (- n 1)
+                  (+ acc (handle (lend-perform n)
+                           (Ask [] ^multishot k) (+ (resume k 1) (resume k 2)))))))
+
+(defn main [] : int
+  (println (lend 1))
+  (println (lend-twice 2))
+  (println (lend-generic 3))
+  (println (lend-wide 4))
+  (println (. gp x))
+  (println (lend-capture 5))
+  (println (gf))
+  (println (handle (lend-perform 6)
+             (Ask [] ^multishot k) (+ (resume k 1) (resume k 2))))
+  (println (lend-copy 7))
+  (println (kept-stash 8))
+  (println (rd g1))
+  (println (kept-ident 9))
+  (println (rd g2))
+  (println (churn 100 0))
+  (println (perform-loop 50 0))
+  (println (let [a (lend-then-return 10)] (rd a)))
+  (println (let [a (match-then-return 11)] (rd a)))
+  (println (. gq x))
+  (println (let [a (stash-then-return 12)] (rd a)))
+  (println (rd g3))
+  (println (churn-returned 100 0))
+  0)

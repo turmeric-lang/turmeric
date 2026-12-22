@@ -1,0 +1,78 @@
+;; owned-sum-place-binder-moved: a `match` binder of a `^mut` global's sum
+;; (a place) is a view of what the global owns.  Moving it into another
+;; owner -- the same global's `set!`, another global, a Vec, a new node --
+;; left the global holding what that owner frees: a use-after-free.  Each
+;; route is refused with TUR-E0719.
+(defdata D (Drag (Vec int) int) (Stop))
+(defdata L (Cons (Vec int) L) (Nil))
+(defstruct H [m : D n : int])
+(def ^mut gd : D (Drag (vec-of 1 2) 3))
+(def ^mut go : (Option (Vec int)) (Some (vec-of 4)))
+(def ^mut gl : L (Cons (vec-of 5 6) (Nil)))
+(def ^mut hd : H (H (Drag (vec-of 7) 8) 0))
+(def ^mut gd2 : D (Stop))
+(def ^mut gv : (Vec int) (vec-new))
+(def ^mut h : H (H (Stop) 0))
+
+;; The binder into a `^mut` Vec global.
+(defn into-global [] : int
+  (match gd
+    (Drag v k) (do (set! gv v) k)
+    (Stop)     0))
+
+;; An optional container place's binder.
+(defn from-option [] : int
+  (match go
+    (Some v) (do (set! gv v) 1)
+    (None)   0))
+
+;; A deep-sum place's binder.
+(defn from-list [] : int
+  (match gl
+    (Cons v r) (do (set! gv v) 1)
+    (Nil)      0))
+
+;; A binder of a struct place's sum field.
+(defn from-field [] : int
+  (match (. hd m)
+    (Drag v k) (do (set! gv v) k)
+    (Stop)     0))
+
+;; The binder pushed into a local Vec.
+(defn into-vec [] : int
+  (let [kk (:: (vec-new) (Vec (Vec int)))]
+    (match gd
+      (Drag v k) (vec-push! kk v)
+      (Stop)     nil)
+    (vec-len kk)))
+
+;; A new node over the binder, into another global.
+(defn new-node-global [] : int
+  (match gd
+    (Drag v k) (do (set! gd2 (Drag v 0)) k)
+    (Stop)     0))
+
+;; A new node over the binder, pushed into a local Vec.
+(defn new-node-vec [] : int
+  (let [kd (:: (vec-new) (Vec D))]
+    (match gd
+      (Drag v k) (vec-push! kd (Drag v k))
+      (Stop)     nil)
+    (vec-len kd)))
+
+;; A new node over the binder, as a struct global's field.
+(defn new-node-field [] : int
+  (match gd
+    (Drag v k) (do (set! h (H (Drag v 0) 1)) k)
+    (Stop)     0))
+
+(defn main [] : int
+  (println (into-global))
+  (println (from-option))
+  (println (from-list))
+  (println (from-field))
+  (println (into-vec))
+  (println (new-node-global))
+  (println (new-node-vec))
+  (println (new-node-field))
+  0)

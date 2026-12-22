@@ -1,0 +1,24 @@
+;; defer-captures-pass-by-pointer-param: a `defer` that reads a by-value
+;; aggregate parameter -- a wide struct, a by-value sum -- copied the
+;; parameter into its env as the pointer it arrives as (`const T *`), so the
+;; deferred body read garbage.  cc only warned (-Wint-conversion).
+(defstruct P [a : int b : int c : int d : int e : int])
+(defdata E (Two int int) (No))
+
+(defn size [e : E] : int
+  (match e
+    (Two a b) (+ a b)
+    (No)      0))
+
+(defn wide [p : P] : int
+  (do (defer (println (.a p)))
+      (.b p)))
+
+(defn sum [e : E] : int
+  (do (defer (println (size e)))
+      1))
+
+(defn main [] : int
+  (println (wide (P 7 8 9 10 11)))
+  (println (sum (Two 3 4)))
+  0)

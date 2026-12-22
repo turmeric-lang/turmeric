@@ -1,0 +1,92 @@
+;; A callee that stores its sum parameter keeps the payload box, so its
+;; caller must not free it.  Two shapes the non-retaining inference used to
+;; miss or the emitter refused:
+;;   - a binder of the WHOLE scrutinee, `(match o q (set! g q))`, is the
+;;     parameter itself; the inference did not follow it, stamped the callee
+;;     non-retaining, and the caller freed what the global still held
+;;     (heap-use-after-free);
+;;   - a generic sum parameter passed by pointer, handed to a constructor,
+;;     `(Some h)` / `(Box1 h)`, fed the constructor the pointer (a cc error).
+;; Same-size boxes are allocated and freed before each read back, so a box
+;; freed early shows up as a wrong value even without a sanitizer.
+(defstruct Pt [x : int y : int])
+(defstruct Pos [x : int y : int])
+(defdata Hold [A] (Has Pos A) (Gone))
+(defstruct Box1 [h : (Hold int)])
+(def ^mut go : (Option Pt) (None))
+(def ^mut gh : (Hold int) (Gone))
+(def ^mut gb : Box1 (Box1 (Gone)))
+(def ^mut gs : (Option (Hold int)) (None))
+(def ^mut junk : int 0)
+
+(defn rd [h : (Hold int)] : int
+  (match h
+    (Has p v) (+ (. p x) v)
+    (Gone)    0))
+
+(defn keep-opt [o : (Option Pt)] : int
+  (match o
+    q (do (set! go q)
+          1)))
+
+(defn keep-hold [h : (Hold int)] : int
+  (match h
+    q (do (set! gh q)
+          2)))
+
+(defn keep-box [h : (Hold int)] : int
+  (do (set! gb (Box1 h))
+      3))
+
+(defn keep-some [h : (Hold int)] : int
+  (do (set! gs (Some h))
+      4))
+
+(defn mk [k : int] : (Option Pt)
+  (Some (Pt k 2)))
+
+;; Allocate and free boxes of the same size, so a freed one is reused.
+(defn scribble [n : int] : int
+  (if (= n 0)
+    junk
+    (let [o (mk 99)
+          h (Has (Pos 99 99) 0)]
+      (do (set! junk (+ junk (+ (match o (Some p) (. p x) (None) 0) (rd h))))
+          (scribble (- n 1))))))
+
+(defn c1 [k : int] : int
+  (let [o (Some (Pt k 2))]
+    (keep-opt o)))
+
+(defn c2 [k : int] : int
+  (keep-opt (mk k)))
+
+(defn c3 [k : int] : int
+  (let [h (Has (Pos k 4) 5)]
+    (keep-hold h)))
+
+(defn c4 [k : int] : int
+  (let [h (Has (Pos k 4) 5)]
+    (keep-box h)))
+
+(defn c5 [k : int] : int
+  (let [h (Has (Pos k 4) 5)]
+    (keep-some h)))
+
+(defn main [] : int
+  (println (c1 5))
+  (println (scribble 8))
+  (println (match go (Some p) (. p x) (None) 0))
+  (println (c2 6))
+  (println (scribble 8))
+  (println (match go (Some p) (. p x) (None) 0))
+  (println (c3 7))
+  (println (scribble 8))
+  (println (rd gh))
+  (println (c4 8))
+  (println (scribble 8))
+  (println (rd (. gb h)))
+  (println (c5 9))
+  (println (scribble 8))
+  (println (match gs (Some q) (rd q) (None) 0))
+  0)

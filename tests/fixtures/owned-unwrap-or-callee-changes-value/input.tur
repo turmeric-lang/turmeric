@@ -1,0 +1,64 @@
+;; owned-unwrap-or-fresh-default-leaks (--enable=owned-containers): a
+;; function that unwraps its Option parameter with a default, changes the
+;; value and hands it back -- `(let [v (unwrap-or o (dflt))] (vec-push! v
+;; k) v)`, or the same with a hand `match` -- leaked on every call: the
+;; default when `o` is `Some`, inside the function, and the value in every
+;; caller, which did not read it as the payload or a fresh container.
+;; Now the default is dropped on the arm that takes the payload
+;; (ov_cond_later_init), the value is read as fresh through the binding
+;; (ov_let_cond_init_fresh), the parameter's return mask follows the
+;; `match` on it (g_ov_rpay_walk), and `unwrap-or` over a parameter bound
+;; by a vector name is spliced into the vector as that `match`.
+;; Each runs in a loop inside a function, so a leak is not hidden by a
+;; reachable local of `main`.
+
+(defn maybe-vec [n : int] : (Option (Vec int))
+  (if (< n 0) (None) (Some (vec-of n n))))
+
+(defn dflt [] : (Vec int)
+  (vec-of 1 2 3))
+
+;; unwrap-or, then a push.
+(defn grow [k : int o : (Option (Vec int))] : (Vec int)
+  (let [v (unwrap-or o (dflt))]
+    (vec-push! v k)
+    v))
+
+;; The hand-written match.
+(defn grow-match [o : (Option (Vec int))] : (Vec int)
+  (let [d (dflt)
+        v (match o (Some x) x (None) d)]
+    (vec-push! v 7)
+    v))
+
+(defn fresh-arg [n : int] : int
+  (+ (vec-len (grow n (maybe-vec n)))
+     (vec-len (grow-match (maybe-vec n)))))
+
+(defn local-arg [n : int] : int
+  (let [o (maybe-vec n)
+        r (grow n o)]
+    (vec-len r)))
+
+(defn some-of-local [n : int] : int
+  (let [v (vec-of n 1)]
+    (vec-len (grow n (Some v)))))
+
+(defn run-all [n : int] : int
+  (+ (fresh-arg n)
+     (local-arg n)
+     (some-of-local n)))
+
+(defn main [] : int
+  (println (fresh-arg 2))
+  (println (fresh-arg -2))
+  (println (local-arg 2))
+  (println (local-arg -2))
+  (println (some-of-local 2))
+  (let [^mut i 0
+        ^mut acc 0]
+    (while (< i 20)
+      (set! acc (+ acc (run-all i) (run-all (- 0 i))))
+      (set! i (+ i 1)))
+    (println acc))
+  0)

@@ -1,0 +1,52 @@
+;; closure-sum-field-handed-out-leaks: a struct local whose field is a sum of
+;; closures, lent WHOLE to a callee, `(let [w (W (Some (fn ..)) 3)] (usew w))`,
+;; leaked the closure on both paths: a bare use of the struct read as an
+;; escape.  A callee whose by-value parameter of that struct lets none of the
+;; closure-sum fields' closures out -- it matches the field and only calls the
+;; binder, or hands the struct on to such a callee -- keeps nothing, so the
+;; local's scope drop (the entry-boundary reap on the CPS path, where the
+;; callee may perform) frees them.  keepw stores the closure in a global,
+;; which stays live and is called afterwards.  (A callee that hands the field
+;; back, `(.b w)`, keeps it too; struct-field-closure-sum-kept has that.)
+;; requires.leak-check holds it leak-clean.
+(defeffect Ask [] : int)
+(defdata Box (B (fn [int] int)) (E))
+(defstruct W [b : (Option (fn [int] int)) n : int])
+(defstruct V [b : Box n : int])
+
+(defn usew [w : W] : int
+  (match (.b w) (Some h) (+ (h 4) (.n w)) (None) 0))
+(defn passw [w : W] : int (+ 1 (usew w)))
+(defn usev [v : V] : int
+  (match (.b v) (B h) (h 5) (E) -1))
+(defn usew-perf [w : W] : int
+  (let [j (perform (Ask))]
+    (match (.b w) (Some h) (h j) (None) 0)))
+
+(def ^mut kept (:: (None) (Option (fn [int] int))))
+(defn keepw [w : W] : int
+  (match (.b w) (Some h) (do (set! kept (Some h)) 1) (None) 0))
+
+(defn d1 [k : int] : int
+  (let [w (W (Some (fn [x : int] : int (* x k))) 3)] (usew w)))
+(defn d2 [k : int] : int
+  (let [w (W (Some (fn [x : int] : int (+ x k))) 2)] (passw w)))
+(defn d3 [k : int] : int
+  (let [v (V (B (fn [x : int] : int (- x k))) 0)] (+ 1 (usev v))))
+(defn p1 [k : int] : int
+  (let [w (W (Some (fn [x : int] : int (* x k))) 3)] (usew-perf w)))
+(defn k1 [k : int] : int
+  (let [w (W (Some (fn [x : int] : int (+ x k 1000))) 3)] (keepw w)))
+
+(defn sum-to [f : (fn [int] int) i : int acc : int] : int
+  (if (= i 10) acc (sum-to f (+ i 1) (+ acc (f i)))))
+
+(defn main [] : int
+  (println (sum-to d1 0 0))
+  (println (sum-to d2 0 0))
+  (println (sum-to d3 0 0))
+  (println (sum-to (fn [i : int] : int (handle (p1 i) (Ask [] k) (resume k 4))) 0 0))
+  (println (handle (p1 7) (Ask [] ^multishot k) (+ (resume k 1) (resume k 2))))
+  (println (k1 5))
+  (println (match kept (Some h) (h 1) (None) -1))
+  0)

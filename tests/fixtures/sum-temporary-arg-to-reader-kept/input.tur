@@ -1,0 +1,30 @@
+;; sum-temporary-arg-to-reader-freed's declined shapes: a fresh sum handed
+;; to a callee that stores it or returns it keeps its box -- the caller must
+;; not free what the global or the result still holds.
+(defstruct Pos [x : int y : int])
+(defdata Hold [A] (Has Pos A) (Gone))
+(def ^mut keep : (Hold int) (Gone))
+
+(defn use [r : (Hold int)] : int
+  (match r
+    (Has p v) (+ (. p x) v)
+    (Gone)    0))
+
+(defn keep-it [r : (Hold int)] : int
+  (do (set! keep r) 1))
+
+(defn idh [r : (Hold int)] : (Hold int) r)
+
+(defn drive [i : int acc : int] : int
+  (if (= i 0)
+    acc
+    (drive (- i 1)
+           (+ acc
+              (keep-it (Has (Pos i 9) 9))
+              (use keep)
+              (use (idh (Has (Pos i 4) 4)))))))
+
+(defn main [] : int
+  (println (drive 6 0))
+  (println (use keep))
+  0)

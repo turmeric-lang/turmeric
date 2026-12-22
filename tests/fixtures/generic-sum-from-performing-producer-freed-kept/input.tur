@@ -1,0 +1,22 @@
+;; generic-sum-wide-struct-box-has-no-owner, the shape -freed leaves: a
+;; performing function that hands the producer's value on as its own
+;; result.  Its caller cannot take the box (a performing function's result
+;; is no fresh box), so the box is kept -- never freed early.
+(defeffect Ask [] : int)
+(defstruct Pos [x : int y : int])
+(defdata Hold [A] (Has Pos A) (Gone))
+(defn mkp [k : int] : (Hold int)
+  (let [h (Has (Pos k 4) 5)
+        j (perform (Ask))]
+    h))
+(defn rd [h : (Hold int)] : int
+  (match h
+    (Has p v) (+ (. p y) (+ v (. p x)))
+    (Gone)    0))
+(defn passp [k : int] : (Hold int)
+  (let [h (mkp k)]
+    h))
+(defn main [] : int
+  (println (rd (handle (passp 4) (Ask [] k) (resume k 1))))
+  (println (handle (rd (passp 6)) (Ask [] ^multishot k) (+ (resume k 1) (resume k 2))))
+  0)

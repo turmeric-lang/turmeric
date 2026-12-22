@@ -3347,6 +3347,11 @@ typedef enum {
     OWN_CARRY_REJECT = 0,
     OWN_CARRY_BORROW,
     OWN_CARRY_RETAIN,
+    /* aggregate-mut-captured-by-lambda-copied-compiled: the `^mut` cell's
+     * constructor.  A BORROW for an rc, and the one crossing a `ref` box may
+     * make: the local's box moves into the cell, which frees it
+     * (emit_mut_cell_box_free). */
+    OWN_CARRY_CELL,
 } OwnCarry;
 
 static OwnCarry own_carry_for_arg(const char *fn, uint32_t idx) {
@@ -3387,7 +3392,7 @@ static OwnCarry own_carry_for_arg(const char *fn, uint32_t idx) {
     /* aggregate-mut-captured-by-lambda-copied-compiled: a captured `^mut`
      * rc local moves into its shared cell, which owns the count from then on
      * (the cell's set! releases what it replaces, its free the last). */
-    if (strcmp(fn, "TurMutCell") == 0 && idx == 0) return OWN_CARRY_BORROW;
+    if (strcmp(fn, "TurMutCell") == 0 && idx == 0) return OWN_CARRY_CELL;
     if (strcmp(fn, "some") == 0 && idx == 0) return OWN_CARRY_BORROW;
     if (strcmp(fn, "ok")   == 0 && idx == 0) return OWN_CARRY_BORROW;
     if (strcmp(fn, "err")  == 0 && idx == 0) return OWN_CARRY_BORROW;
@@ -3476,8 +3481,9 @@ static Expr *call_wrap_reinterpret_owning(Elab *e, Expr *inner, TypeKind target_
         /* Only rc<T> is refcount-accounted today.  A weak/ref crossing has no
          * count to take, so it would be a bare pointer in a slot nobody owns --
          * still the leak/double-free the diagnostic above describes. */
-        if ((owning_src && source_kind != TY_RC) ||
-            (owning_dst && target_kind != TY_RC)) {
+        bool cell_ref = carry == OWN_CARRY_CELL && source_kind == TY_REF;
+        if (!cell_ref && ((owning_src && source_kind != TY_RC) ||
+                          (owning_dst && target_kind != TY_RC))) {
             diag_emit(DIAG_ERROR, span,
                       "cannot store an owning value (%s) in a collection: only "
                       "rc<T> elements are reference-counted through the int64 "
@@ -9159,6 +9165,7 @@ static Expr *elab_partial_apply(Elab *e, const Form *call, Binding *fn_binding,
     struct Closure *pap_closure = (struct Closure *)arena_alloc(e->arena, sizeof(struct Closure));
     pap_closure->fn = pap_fd;
     pap_closure->owned_capture_mask = 0;   /* arena mem is not zeroed */
+    pap_closure->consumes_capture = false;
     pap_closure->emit_state = (struct ClosureEmitState *)arena_alloc(e->arena, sizeof(struct ClosureEmitState));
     pap_closure->emit_state->spawn_shared = false;
     pap_closure->emit_state->alloc_emitted = false;
@@ -9946,6 +9953,7 @@ static bool call_takes_elem(const Expr *a) {
                  strcmp(n, "vec-replace!") == 0 || strcmp(n, "mutmap-take!") == 0);
 }
 
+bool sum_type_plain_data(Type rt);   /* emit_core.c */
 static void stamp_fresh_sum_arg(Expr *arg) {
     Expr *a = arg;
     while (a && a->kind == EX_ASCRIBE) a = a->as.ascribe_.inner;
@@ -10300,7 +10308,7 @@ static bool byval_owning_operand_is_fresh(const Expr *a) {
 
 /* The scope-exit release of each owning field of the struct bound to `tb`:
  * `(rc/drop (.f tb))` / `(drop! (.f tb))`, as a `let` local's. */
-static Expr *byval_owning_fields_drop(Elab *e, Binding *tb, Span sp) {
+static Expr *byval_owning_fields_drop(Elab *e, Binding *tb, Span sp, bool ref_only) {
     const AdtDef *ad = tb->type.as.adt_.def;
     const CtorDef *ctor = ad->ctors[0];
     uint32_t n = 0;
@@ -10308,6 +10316,7 @@ static Expr *byval_owning_fields_drop(Elab *e, Binding *tb, Span sp) {
     for (uint32_t fi = 0; fi < ctor->n_fields; fi++) {
         TypeKind fk = ctor->fields[fi].kind;
         if (fk != TY_RC && fk != TY_REF && fk != TY_LREF) continue;
+        if (ref_only && fk == TY_RC) return NULL;
         Type fld_ty = ctor->fields[fi].full_type ? *ctor->fields[fi].full_type
                                                  : type_from_kind(fk);
         Expr *v = expr_new(e->arena, EX_VAR, tb->type, sp);
@@ -10389,12 +10398,15 @@ void elab_rc_release_fresh_operand(Elab *e, Expr *node, Expr **slot) {
     if (!e || !node || !slot || !*slot) return;
     bool byval = !elab_rc_operand_is_fresh(*slot);
     if (byval && !byval_owning_operand_is_fresh(*slot)) return;
+    if (byval && (node->kind != EX_CALL || node->as.call_.fn_expr)) return;
     /* A callee that may perform: the `let` made here is inside whatever
      * `handle` answers it, so a ^multishot resume would run its release once
-     * per run (TUR-E0500 refuses it).  The temporary keeps the old answer. */
-    if (byval && (node->kind != EX_CALL || node->as.call_.fn_expr ||
-                  byval_fn_may_perform(node->as.call_.fn_binding, 0)))
-        return;
+     * per run.  The release is then a resume_once_drop, which the CPS pass
+     * keeps only in a program no continuation of which resumes twice
+     * (cps_color_program) -- the struct leaks otherwise, as before -- and
+     * TUR-E0500 passes over.  Only `ref` fields: `drop!` is a no-op in the
+     * interpreter, which resumes as it likes, an `rc/drop` is not. */
+    bool resume_once = byval && byval_fn_may_perform(node->as.call_.fn_binding, 0);
     switch (node->type.kind) {
     case TY_INT: case TY_INT64: case TY_FLOAT: case TY_FLOAT64:
     case TY_FLOAT32: case TY_BOOL: case TY_NIL:
@@ -10418,7 +10430,7 @@ void elab_rc_release_fresh_operand(Elab *e, Expr *node, Expr **slot) {
     *inner = *node;
     Expr *drop;
     if (byval) {
-        drop = byval_owning_fields_drop(e, tb, sp);
+        drop = byval_owning_fields_drop(e, tb, sp, resume_once);
         if (!drop) { *slot = a; return; }
     } else {
         Expr *dv = expr_new(e->arena, EX_VAR, a->type, sp);
@@ -10433,6 +10445,7 @@ void elab_rc_release_fresh_operand(Elab *e, Expr *node, Expr **slot) {
     d->as.defer_.captures = caps;
     d->as.defer_.n_captures = 1;
     d->as.defer_.is_drop_glue = true;
+    d->as.defer_.resume_once_drop = resume_once;
     Expr **items = (Expr **)arena_alloc(e->arena, 2 * sizeof(Expr *));
     items[0] = inner;
     items[1] = d;
@@ -10448,6 +10461,28 @@ void elab_rc_release_fresh_operand(Elab *e, Expr *node, Expr **slot) {
     node->as.let_.bindings = lb;
     node->as.let_.n = 1;
     node->as.let_.body = body;
+}
+
+/* ...and a field read through a fresh rc's payload -- `(.tag @(rc/clone r))`,
+ * `(.y (.p @(mk)))`, `(.tag (rc/clone r))` -- whose result is a plain scalar
+ * (elab_rc_release_fresh_operand checks): the read copies the scalar out of
+ * the block, so the operand's count is released after it. */
+void elab_rc_release_fresh_field_read(Elab *e, Expr *node) {
+    if (!e || !node || node->kind != EX_GET_FIELD) return;
+    Expr **slot = &node->as.get_field_.struct_expr;
+    while (*slot) {
+        Expr *s = *slot;
+        if (s->kind == EX_GET_FIELD && s->type.kind != TY_RC) {
+            slot = &s->as.get_field_.struct_expr;
+            continue;
+        }
+        if (s->kind == EX_DEREF && s->as.deref_.expr &&
+            s->as.deref_.expr->type.kind == TY_RC)
+            slot = &s->as.deref_.expr;
+        break;
+    }
+    if (!*slot || !elab_rc_operand_is_fresh(*slot)) return;
+    elab_rc_release_fresh_operand(e, node, slot);
 }
 
 /* Does `fb` only read its parameter `i` (rc_read_param_mask)?  -1 when it is
@@ -10473,6 +10508,13 @@ static void call_release_fresh_rc_args(Elab *e, Expr *r, Binding *fb, uint32_t n
         if (!elab_rc_operand_is_fresh(*slot) && !byval_owning_operand_is_fresh(*slot))
             continue;
         int rd = rc_fresh_slot_read(fb, i);
+        /* cps-struct-temporary-arg-to-performing-fn-refused: a `^borrow`
+         * parameter never keeps what it is lent. */
+        if (rd != 1 && byval_owning_operand_is_fresh(*slot) && fb &&
+            fb->is_global && !fb->closure_fn_binding && !fb->is_extern_c &&
+            fb->source_fn_def && i < fb->source_fn_def->n_params &&
+            fb->source_fn_def->params[i] && fb->source_fn_def->params[i]->is_borrow)
+            rd = 1;
         if (rd == 1) {
             elab_rc_release_fresh_operand(e, r, slot);
             return;   /* r is a `let` now; one operand per call */
@@ -12908,7 +12950,14 @@ static Expr *elab_call_fn_inner(Elab *e, const Form *call, Binding *fn_binding) 
               * parameter (and whose result cannot carry it out) -- the same
               * fact the name allowlist asserts, checked instead of trusted.
               * Zero for inline-C bodies and dictionary-dispatched methods. */
-             (i < 32 && (fn_binding->nonretain_sum_param_mask & (1u << i))))) {
+             (i < 32 && (fn_binding->nonretain_sum_param_mask & (1u << i))) ||
+             /* generic-sum-wide-struct-box-has-no-owner: a user generic sum
+              * of plain data, `(use (Has (Pos i 4) 5))`, handed to a callee
+              * that keeps none of it (nonretain_vsp_param_mask, the question
+              * a `let` local's lend asks).  The emitter's by-value twin frees
+              * the payload box after the call (vsp_pending_push). */
+             (i < 32 && (fn_binding->nonretain_vsp_param_mask & (1u << i)) &&
+              sum_type_plain_data(args[i]->type)))) {
             stamp_fresh_sum_arg(args[i]);
         }
 
@@ -16198,6 +16247,7 @@ static bool convert_mapper_to_dict_closure(Elab *e, Expr *pw, FnDef *M,
     clo->emit_state->spawn_shared = false;
     clo->emit_state->alloc_emitted = false;
     clo->owned_capture_mask = 0;
+    clo->consumes_capture = false;
     Binding **caps = (Binding **)arena_alloc(e->arena, n_cap * sizeof(Binding *));
     for (uint8_t k = 0; k < n_cap; k++) caps[k] = cap_dicts[k];
     clo->captures = caps;

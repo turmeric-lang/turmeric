@@ -1,0 +1,21 @@
+;; A fn-typed `match` whose every arm is a captureless lambda: each arm is
+;; boxed as the fat { shim, fn } value the fn result carries, but the match's
+;; merge temp was declared with the thin spelling (`int64_t`), so each arm's
+;; store was an int-conversion -- a warning under GCC 13, a hard error under
+;; GCC >= 14.  The temp is the box's `void *` now, as an `if` of the same arms
+;; already declared it.  Both a constructor match and a literal match.
+(defdata Two (T2 int) (T0))
+(defn pick [o : Two] : (fn [int] int)
+  (match o (T0) (fn [x : int] : int x) _ (fn [x : int] : int (+ x 1))))
+(defn pick-ctor [o : Two] : (fn [int] int)
+  (match o (T2 n) (fn [x : int] : int (* x 2)) (T0) (fn [x : int] : int (- x 1))))
+(defn pick-lit [n : int] : (fn [int] int)
+  (match n 0 (fn [x : int] : int x) _ (fn [x : int] : int (+ x 10))))
+(defn main [] : int
+  (println ((pick (T2 1)) 5))      ; 6
+  (println ((pick (T0)) 5))        ; 5
+  (println ((pick-ctor (T2 1)) 5)) ; 10
+  (println ((pick-ctor (T0)) 5))   ; 4
+  (println ((pick-lit 0) 5))       ; 5
+  (println ((pick-lit 3) 5))       ; 15
+  0)

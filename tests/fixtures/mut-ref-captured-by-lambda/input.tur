@@ -1,0 +1,42 @@
+;; aggregate-mut-captured-by-lambda-copied-compiled, the `ref` case: a lambda
+;; over a `^mut` local holding a `ref` box derefs the box the local holds NOW,
+;; on every engine.  Compiled, it used to capture a copy of the box made when
+;; the lambda was built (`bare` printed n, the interpreter n+1).  The box
+;; moves into the shared cell; while every use of the cell is a `deref` or a
+;; `set!` of a fresh `(ref ...)`, the cell frees the box a `set!` replaces and
+;; its last box, so this program is LeakSanitizer-clean.
+
+(defn twice [h : (fn [] int)] : int (+ (h) (h)))
+
+;; the let's `set!` after the lambda is built
+(defn bare [n : int] : int
+  (let [^mut r (ref n)
+        f      (fn [] : int (deref r))]
+    (set! r (ref (+ n 1)))
+    (f)))
+
+;; the lambda's own `set!`, reading the box it replaces
+(defn inner [n : int] : int
+  (let [^mut r (ref n)
+        f      (fn [] : int (do (set! r (ref (+ (deref r) 1))) (deref r)))]
+    (twice f)))
+
+;; a `defer` reads the last box
+(defn deferred [n : int] : int
+  (let [^mut r   (ref n)
+        ^mut out 0]
+    (defer (set! out (deref r)))
+    (set! r (ref (+ n 5)))
+    (deref r)))
+
+(defn main [] : int
+  (println (bare 1))       ; 2
+  (println (inner 1))      ; 2 + 3 = 5
+  (println (deferred 1))   ; 6
+  (let [^mut i   0
+        ^mut acc 0]
+    (while (< i 100)
+      (set! acc (+ acc (bare i) (inner i) (deferred i)))
+      (set! i (+ i 1)))
+    (println acc))         ; 20700
+  0)

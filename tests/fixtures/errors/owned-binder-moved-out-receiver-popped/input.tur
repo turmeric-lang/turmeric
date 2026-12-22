@@ -1,0 +1,20 @@
+;; owned-binder-moved-out-then-sum-read: `kk` is alive when `weight` reads
+;; `d`, but the `vec-pop!` before it dropped the element that was `d`'s `v`.
+(defdata D (Drag (Vec int) int) (Stop))
+
+(defn weight [^borrow d : D] : int
+  (match d
+    (Drag v k) (+ (vec-len v) k)
+    (Stop)     0))
+
+(defn g [d : D] : int
+  (let [kk (:: (vec-new) (Vec (Vec int)))]
+    (match d
+      (Drag v k) (vec-push! kk v)
+      (Stop)     nil)
+    (vec-pop! kk)
+    (weight d)))
+
+(defn main [] : int
+  (println (g (Drag (vec-of 1 2 3) 2)))
+  0)

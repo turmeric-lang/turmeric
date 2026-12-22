@@ -80,7 +80,7 @@
 >   ([returned-sum-closure-payload-never-dropped](returned-sum-closure-payload-never-dropped.md)).
 > - A function returning a captureless lambda from a `let` / `do` tail leaks
 >   its shim box
->   ([returned-captureless-lambda-shim-leaks-through-let-or-do](../reported/returned-captureless-lambda-shim-leaks-through-let-or-do.md)).
+>   ([returned-captureless-lambda-shim-leaks-through-let-or-do](returned-captureless-lambda-shim-leaks-through-let-or-do.md)).
 >
 > Pinned by `fn-value-through-if-or-match` (every row below, both arms, plus
 > float, cstr, two-argument, nested, diverging and ADT-`match` shapes),

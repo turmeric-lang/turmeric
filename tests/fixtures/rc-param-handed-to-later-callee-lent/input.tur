@@ -1,0 +1,51 @@
+;; A function that hands its `rc` parameter (or a struct one with an `rc`
+;; field) on to a function defined AFTER it only lends it, when that one only
+;; reads it: callers are elaborated after both, so a fresh argument is
+;; released after the call, a global is not cloned and a local keeps its
+;; count.  Two (or three) that hand it round a cycle are solved together; one
+;; that stores it keeps it.  rc-count-kept-by-fresh-arg-and-global-set.
+(defstruct ^move Blob [tag : int])
+(defstruct Wrap [b : rc<Blob> n : int])
+(def ^mut r : rc<Blob> (rc/of (make-struct Blob 7)))
+(def ^mut g : rc<Blob> (rc/of (make-struct Blob 1)))
+(defn later [x : rc<Blob>] : int (fwd x))
+(defn later-w [w : Wrap] : int (fwd-w w))
+(defn twice [x : rc<Blob>] : int (+ (later x) (later x)))
+(defn ping [x : rc<Blob> n : int] : int
+  (if (= n 0) (rc/strong-count x) (pong x (- n 1))))
+(defn ping3 [x : rc<Blob> n : int] : int
+  (if (= n 0) (rc/strong-count x) (pong3 x (- n 1))))
+(defn keep [x : rc<Blob> n : int] : int
+  (if (= n 0) (do (set! g x) 0) (keep2 x (- n 1))))
+(defn main [] : int
+  (println (later (rc/clone r)))
+  (println (rc/strong-count r))
+  (println (later r))
+  (println (rc/strong-count r))
+  (let [t (rc/clone r)]
+    (println (later t))
+    (println (rc/strong-count r)))
+  (println (rc/strong-count r))
+  (println (twice (rc/clone r)))
+  (println (rc/strong-count r))
+  (let [w (make-struct Wrap (rc/clone r) 3)]
+    (println (later-w w))
+    (println (rc/strong-count r)))
+  (println (rc/strong-count r))
+  (println (ping (rc/clone r) 3))
+  (println (rc/strong-count r))
+  (let [t (rc/clone r)]
+    (println (ping3 t 2))
+    (println (rc/strong-count t)))
+  (println (rc/strong-count r))
+  (println (keep (rc/clone r) 3))
+  (println (rc/strong-count r))
+  (set! g (rc/of (make-struct Blob 2)))
+  (println (rc/strong-count r))
+  0)
+(defn fwd [x : rc<Blob>] : int (rc/strong-count x))
+(defn fwd-w [w : Wrap] : int (+ (.n w) (rc/strong-count (.b w))))
+(defn pong [x : rc<Blob> n : int] : int (ping x n))
+(defn pong3 [x : rc<Blob> n : int] : int (pong3b x n))
+(defn pong3b [x : rc<Blob> n : int] : int (ping3 x n))
+(defn keep2 [x : rc<Blob> n : int] : int (keep x n))

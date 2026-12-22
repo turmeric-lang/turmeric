@@ -72,6 +72,80 @@ Still leaking:
 - `o` read again after the call (its payload handed on), `o` unwrapped twice,
   or `o` a `^mut` local.
 
+## Status (2026-12-16): the let and `(Some v)` items closed
+
+These are freed now, under the flag:
+
+- The first item above: `(let [o (maybe n)] (vec-len (unwrap-or o
+  (dflt))))` and `(let [o (maybe n) v (unwrap-or o (vec-of k))] (vec-len
+  v))`. The fix landed with
+  [owned-match-handoff-let-bound-leaks](../archive/owned-match-handoff-let-bound-leaks.md).
+- `(f (Some v))` over a local `v` of the caller's `let`: `(let [v (vec-of
+  n)] (vec-len (f (Some v))))`, `r (f (Some v))`, through `some`, under an
+  arithmetic operator, and with `v` read again after the call. The let
+  pre-rewrite binds such an argument first, `__ov_so_N (Some v)`
+  (`elab_ov_lift_some`, `src/compiler/elab_forms.c`). That is an optional
+  container local over an earlier local of its own `let`
+  (`ov_optc_fresh_over_locals`), and a call over it was already freed.
+- A function valued `(let [v (unwrap-or o D)] v)`: a one-binding `let`
+  valued its binding is that init.
+
+Fixture `owned-unwrap-or-some-of-local` (leak-checked).
+
+Still leaking:
+
+- `(Some r)` of a value that may be `o`'s own payload, `(let [o (maybe n) r
+  (f o) p (Some r)] ..)`. `r` is dropped only where its word differs from
+  `o`'s payload, so an owner over it would double-free on the other path.
+- `o` read again after the call, `o` unwrapped twice, or `o` a `^mut`
+  local. (Mostly closed: see the later 2026-12-16 status.)
+
+Also freed since 2026-12-16: a function that binds the unwrapped value and
+changes it before handing it back, `(let [v (unwrap-or o D)] (vec-push! v k)
+v)` or the same with a hand `match`. Before, the default leaked inside it on
+the `Some` path and every caller leaked the value. The fix has four parts:
+
+- The default is dropped on the arm that takes the payload. This is the
+  conditional hand-off over a later binding's init, `ov_cond_later_init`.
+- The value is read as fresh through that binding
+  (`ov_let_cond_init_fresh`).
+- The parameter's return mask follows a `match` on the parameter whose arm
+  hands on its binder (`g_ov_rpay_walk`, only in that inference walk).
+- `unwrap-or` over a parameter, bound by a vector name, is spliced into the
+  vector.
+
+Fixture `owned-unwrap-or-callee-changes-value`.
+
+## Status (2026-12-16, later): `o` read again, unwrapped twice, `^mut`
+
+Freed now, under the flag:
+
+- `o` read again after the call, `(let [o (maybe n) v (unwrap-or o (vec-of
+  7))] (+ (vec-len v) (if (some? o) 1 0)))`, and `o` unwrapped twice. No
+  take hand-off applies there, so the scope drop of an optional container
+  or carrier sum local now walks again, this time reading the `match` as a
+  view of `o` (`g_ov_rpay_walk`, which only the return-mask inference used
+  before). If that walk passes, `o` is dropped at scope exit. The value
+  bound to the `match` was already freed only where its fresh arm ran
+  (`ov_mixed_leaves`' flag), so the two drops never free the same Vec.
+- The same `match` or `if`, handed straight to a reader, `(vec-len
+  (unwrap-or o (vec-of 7)))` with `o` read again or `^mut`, and `(vec-len
+  (if c v (vec-of 7)))` over a local `v`. The fresh-argument hoist binds such
+  an argument (`mixg`, `elab_owned_hoist_fresh_args`) and frees it after the
+  call where a fresh leaf ran, as a `let` local of it is freed.
+- A `^mut` local unwrapped in an inner `let`, `(set! o ..) (let [v
+  (unwrap-or o (vec-of 7))] (vec-len v))`. `ov_mut_optc_local` runs the
+  same retry with the view reading.
+
+Fixture `owned-unwrap-or-option-read-again` (leak-checked; the interpreter
+prints the same lines; 7224 B in 258 allocations before).
+
+Still leaking (declined, never freed early): a `^mut` local `set!` while a
+value unwrapped from it is still in use, `(let [v (unwrap-or o (vec-of 7))]
+(set! o (maybe 9)) (vec-len v))`. Freeing what the `set!` replaces would
+free `v`'s Vec. Also still leaking: a `let` whose value is the bound value,
+`(let [o (maybe n) v (match o ..)] (if (some? o) v v))`.
+
 ## Cause
 
 `unwrap-or` (`stdlib/option.tur`) is generic: `(match o (Some v) v (None)

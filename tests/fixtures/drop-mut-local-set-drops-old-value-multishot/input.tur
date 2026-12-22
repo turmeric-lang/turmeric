@@ -1,0 +1,29 @@
+;; drop-mut-local-set-drops-old-value under a ^multishot handler: the drop a
+;; `set!` makes of the old value would run once per resume over the one value
+;; the runs share, so it holds only for a program that resumes once -- CPS
+;; strips it and the interpreter skips it after a multi-shot resume: the
+;; old value leaks (live 1), as it did before the drop existed, and nothing
+;; is released twice.  The `set!` after the perform gives `r` a value each run
+;; makes for itself, so TUR-E0500 does not refuse the program.
+(defn ctr [op : int] : int
+  ```c
+  static int64_t a = 0, f = 0;
+  if (op == 0) return ++a;
+  if (op == 1) return ++f;
+  if (op == 2) return a;
+  return f;
+  ```)
+(defopaque ^affine Res :int)
+(defn mk [k : int] : Res (ctr 0) (:: k Res))
+(defn rel [w : Res] : void (ctr 1) (:: w int) nil)
+(definstance Drop [Res] (drop [x] : void (rel x)))
+(defn peek [^borrow w : Res] : int (:: w int))
+(defeffect Tick [] : int)
+(defn live [] : int (- (ctr 2) (ctr 3)))
+(defn performs [] : int
+  (handle (let [^mut r (mk 1)] (set! r (mk (perform (Tick)))) (peek r))
+    (Tick [] ^multishot k) (+ (resume k 1) (resume k 2))))
+(defn main [] : int
+  (println (performs))
+  (println (live))
+  0)

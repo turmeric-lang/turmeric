@@ -1,0 +1,49 @@
+;; mut-glued-sum-local-set-leaks (3 + 4): a `^mut (Option Handler)` local of
+;; a performing function, the struct owning a closure and every store a
+;; fresh sum built over a closure literal or a named function.  The entry
+;; boundary's reap list releases the init's box and each stored one through
+;; the struct's drop glue, so the closures go too.  Leak-checked.
+(defstruct Handler [f : (fn [int] int) n : int])
+(defeffect Ask [] : int)
+(defn add7 [x : int] : int (+ x 7))
+
+;; the search loop
+(defn find [k : int] : int
+  (let [^mut out (None)
+        ^mut i   0
+        j        (perform (Ask))]
+    (while (< i 5)
+      (when (= i k) (set! out (Some (Handler add7 (+ i j)))))
+      (set! i (+ i 1)))
+    (match out (Some h) (+ ((. h f) 100) (. h n)) (None) -1)))
+
+;; replaced twice, the last from an `if`
+(defn twice [k : int] : int
+  (let [^mut out (Some (Handler (fn [x : int] : int (* x k)) 1))
+        j        (perform (Ask))]
+    (set! out (Some (Handler (fn [x : int] : int (+ x k j)) 2)))
+    (set! out (if (> k 3) (Some (Handler (fn [x : int] : int (- x k)) 3)) (None)))
+    (match out (Some h) (+ ((. h f) 10) (. h n)) (None) -1)))
+
+;; a named function's box beside closure literals
+(defn named [k : int] : int
+  (let [^mut out (Some (Handler add7 1))
+        j        (perform (Ask))]
+    (set! out (Some (Handler (fn [x : int] : int (+ x k j)) 2)))
+    (set! out (Some (Handler add7 3)))
+    (match out (Some h) ((. h f) k) (None) -1)))
+
+(defn run [k : int] : int
+  (handle (+ (find k) (+ (twice k) (named k)))
+    (Ask [] r) (resume r 10)))
+
+(defn main [] : int
+  (println (run 2))    ; 119 + -1 + 9
+  (println (run 5))    ; -1 + 8 + 12
+  (let [^mut n   0
+        ^mut acc 0]
+    (while (< n 20)
+      (set! acc (+ acc (run (mod n 6))))
+      (set! n (+ n 1)))
+    (println acc))
+  0)

@@ -1,0 +1,25 @@
+;; A match whose scrutinee is a `let` -- `(match (let [w (V (B (fn ..)) 3)]
+;; (.b w)) (B h) (h 1) ..)` -- matches inside that `let`, so the closure the
+;; scrutinee hands to the arm is freed by the `let`'s locals; it leaked 24 B a
+;; call.  An arm that hands the binder out hands it to the caller, which
+;; frees it.  closure-sum-field-handed-out-leaks.
+(defdata Box (B (fn [int] int)) (E))
+(defstruct V [b : Box n : int])
+(defn m1 [k : int] : int
+  (match (let [w (V (B (fn [x : int] : int (+ x k))) 3)] (.b w))
+    (B h) (h 1)
+    (E) 0))
+(defn m2 [k : int] : int
+  (match (let [o (B (fn [x : int] : int (* x k)))] o)
+    (B h) (h 2)
+    (E) 0))
+(defn m3 [k : int] : (fn [int] int)
+  (match (let [w (V (B (fn [x : int] : int (+ x k))) 3)] (.b w))
+    (B h) h
+    (E) (fn [x : int] : int x)))
+(defn drive [i : int acc : int] : int
+  (if (= i 0) acc (drive (- i 1) (+ acc (+ (m1 i) (m2 i))))))
+(defn main [] : int
+  (println (drive 20 0))
+  (let [f (m3 2)] (println (f 5)))
+  0)

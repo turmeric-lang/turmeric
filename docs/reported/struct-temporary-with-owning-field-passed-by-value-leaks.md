@@ -6,10 +6,14 @@ slot the callee only reads is bound around the call and its fields freed
 after it, as a fresh bare `rc` operand already was
 (`elab_rc_release_fresh_operand`, `elab_call.c`). Fixture
 `struct-temporary-with-owning-field-arg-released` (leak-checked). **Left:**
-the same temporary handed to a callee that may perform (the `let` would sit
-inside the `handle` that answers it, where a `^multishot` resume runs its
-release once per run, so it keeps the leak), and what the escaping-lambda
-shape below still leaves.
+what the escaping-lambda shape below still leaves, and a temporary handed to
+a callee that may perform when the struct has an `rc` field, or the program
+has a `^multishot` handler. **Fixed 2026-12-14:** with `ref` fields only, in
+a program whose continuations resume once, the temporary handed to a callee
+that may perform is bound and released too (a `resume_once_drop`, see
+[cps-struct-temporary-arg-to-performing-fn-refused](cps-struct-temporary-arg-to-performing-fn-refused.md));
+so is one lent to a `^borrow` parameter. Fixture
+`struct-temporary-with-ref-field-to-performing-callee` (leak-checked).
 
 **Severity: low (leak, one box per call).** Filed 2026-12-11 while fixing
 [ref-field-moved-out-of-struct-local-freed-twice](../archive/ref-field-moved-out-of-struct-local-freed-twice.md).
@@ -57,11 +61,21 @@ glue releases the rc / ref fields (`emit_owned_capture_release`,
 handler (`cps_program_resumes_once`), as owned containers. Fixture
 `byval-struct-captured-by-escaping-lambda`, now leak-checked.
 
+**Fixed 2026-12-14: the let-aliased lambda handed back**, `(let [h (Hold
+1 (ref k)) f (fn [] ..h..)] f)`. The factory was not marked as returning a
+fresh closure (`returns_fresh_closure`, `elab_fns.c`), whose tail walk
+stopped at the name `f`, so no caller freed the env -- nor, through its
+glue, the struct's `ref`. The walk now follows a tail that names a lambda
+the innermost `let` binds, through the `do` a struct-dropping `let` wraps its
+body in, when the local is named nowhere else and nothing after it can
+suspend. A second mention (a call, a sibling lambda capturing it) still
+declines. Fixtures `let-aliased-lambda-env-freed` (leak-checked; 400 B in 20
+allocations before) and `let-aliased-lambda-env-kept`.
+
 **Still leaking (never a use-after-free):** a struct two lambdas capture, or
-one made in a loop; a struct with closure fields (fnfield owns those); a
-`^mut` local; and anything where the lambda's own env is never freed (a
-let-aliased lambda handed back, `(let [h .. f (fn ..)] f)`, leaks its env
-whatever it captures).
+one made in a loop, or one named again after the lambda is made (`(println
+(.n h))`: the env is freed but not the field); a struct with closure fields
+(fnfield owns those); and a `^mut` local.
 
 ## Fix directions
 

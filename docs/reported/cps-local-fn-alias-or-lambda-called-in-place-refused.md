@@ -16,7 +16,7 @@ took other routes and ran. Pinned by
 perform after and before the call, a chain of two helpers, and a
 `^multishot` handler resuming twice; every line equals `tur --interpret`,
 which needed its own fix -- see
-[aggregate-mut-captured-by-lambda-copied-compiled](aggregate-mut-captured-by-lambda-copied-compiled.md)).
+[aggregate-mut-captured-by-lambda-copied-compiled](../archive/aggregate-mut-captured-by-lambda-copied-compiled.md)).
 
 **Narrowed a sixth time 2026-11-07: a capturing `letrec` of SEVERAL members
 runs** -- `(letrec [ev (fn [i] ... (perform (Ask)) ... (od ...)) od (fn [i]

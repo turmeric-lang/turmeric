@@ -24,9 +24,81 @@ owned-containers-plan P7.
 >   `sum-local-of-closure-struct-option-kept` (struct passed on, stored in a
 >   global, returned, its closure bound by a `let`: nothing freed early).
 >
-> Still leaking: the same local in a performing function, where the CPS reap
-> (`g_scp_reap_mode`) takes only a sum's direct closure fields -- the box may
-> be region memory there, and the reap list's kind 0 frees with `free`.
+> **Fixed 2026-12-13: the same local in a performing function.** The CPS
+> reap (`g_scp_reap_mode`) freed the `(Option Handler)` payload box with a
+> plain `free` (reap kind 0), leaving the closure. It now registers the box
+> with its drop glue instead (`emit_let_binding_vsp_glue_reapable`,
+> `__dk_reap_glue_once`: a kind-5 block holding the glue and the box, once per
+> box, so a multi-shot resume does not release it twice). Fixture
+> `sum-local-of-closure-struct-option-performing` (one-shot, multi-shot, a
+> perform inside the reading arm, a `Result`, a loop, and a struct stored into
+> a global, which is kept): 2616 B in 108 allocations before, clean now.
+>
+> **Fixed 2026-12-13: a sum local whose init is an `if` / `match`** with a
+> fresh sum in every tail, `(let [s (if c (Some (Handler ..)) (None))] ..)`.
+> It leaked on either path, and not only this report's closure: the box gate
+> (`emit_init_owns_fresh_sum`) took only a call, so a plain `(Option Pt)`
+> built that way leaked its 16 B box too. The let's box gate now walks the
+> tails the way a `set!`'s stored value is walked (`vsp_value_tails_fresh`),
+> the glue gate the way a callee's body is (`bcs_tail_fresh`), and in a
+> performing function the join the `if` lowers to names the `let`
+> (`letcont.sum_let`), so its landing pad registers the reap. A tail that is
+> a parameter or another local is not fresh and frees nothing, as before.
+> Fixture `sum-local-built-by-if-freed` (1016 B in 62 allocations before).
+>
+> **Fixed 2026-12-14: an unascribed `(let [r (Ok (Handler ..))] ..)`** whose
+> error type nothing fixes. It takes the erased carrier, a heap
+> `tur_adt_Result` node with the struct boxed in it, and the carrier's scope
+> drop (`let_binding_sum_box_freeable`) counted a `match` on the local as an
+> escape -- so it leaked the node with ANY payload, `(let [r (Ok k)] (match r
+> ..))` included (16 B), not only this report's closure. A copying match is a
+> read now (`vsp_box_binding_escapes`): each binder copies a word of the node,
+> or a struct payload whose box the drop frees, so the drop frees nothing a
+> binder holds. The deep free runs the struct's glue under the same
+> conditions as the by-value monomorph's (`let_binding_sum_box_glue`;
+> `carrier_bcs_ok` lets the open `E` field through), so the closure goes too.
+> Under `--enable=owned-containers` a sum holding a container keeps the old
+> answer: it is a node the owned analysis frees in the arm that takes from it
+> (`carrier_holds_container`). Fixture `unascribed-result-local-node-freed`
+> (leak-checked, both arms): 12976 B in 760 allocations before.
+>
+> **Fixed 2026-12-14: a sum local whose init is a `match` over a call**,
+> `(let [s (match (mk k) (Some p) (Some (Handler (fn ..) (.n p))) (None)
+> (None))] ..)`, on either path. The elaborator binds the scrutinee, so the
+> init is `(let [__sc_N (mk k)] (match __sc_N ..))`, and that `let` hid the
+> fresh arms: the box gate (`vsp_value_tails_fresh`) read a `let` as not
+> fresh, and in a performing function the CPS builder named the binding's
+> `let` (`letraw.sum_let` / `letcont.sum_let`) only for an init that IS the
+> `if` / `match` / `do` (`cps_ir.c`). Both look through the `let` now. The
+> scrutinee's own box was already reaped. An arm that hands the scrutinee's
+> struct on -- `(Some p)`, `(Some (Handler (.f p) 5))`, the scrutinee local
+> itself -- shares its closure and is still declined (it leaks, but nothing is
+> freed twice). Fixture `sum-local-match-init-over-call-freed` (leak-checked,
+> both arms): 1600 B in 80 allocations before.
+>
+> Still leaking:
+>
+> - an `if` whose arm performs: it lowers to a heap join, which registers no
+>   reap.
+> - a `match` init whose arm re-wraps the scrutinee's struct (above).
+> - a getter that hands the payload struct out, `(geth (mk 3))` returning
+>   `h`: the sum's box and the struct's closure (40 B per call). An identity
+>   that hands the sum back, `(idb (mk 2))`, the same. Both decline rather
+>   than free (`generic-sum-closure-struct-payload-kept`).
+>
+> **Fixed 2026-12-14: `(defdata Slot (Full Handler))` in a performing
+> function.** The CPS backend evicted the function, so the program did not
+> build. It builds now, and its fresh `let` local is reaped through the
+> glue
+> ([cps-sum-of-closure-struct-in-performing-fn-refused](../archive/cps-sum-of-closure-struct-in-performing-fn-refused.md);
+> fixture `cps-sum-of-closure-struct-in-performing-fn`).
+>
+> **Fixed 2026-12-14: a generic defdata over such a struct**, `(defdata BoxF
+> [A] (BF Fn1 A) (EF))`. It did not compile at all
+> ([generic-sum-ctor-erased-struct-field-passed-unboxed](../archive/generic-sum-ctor-erased-struct-field-passed-unboxed.md)).
+> Its monomorph now boxes the struct and drops it through the glue: a `let`
+> local, a local lent to a reader, a temporary handed straight to one
+> (`generic-sum-closure-struct-payload-freed`).
 
 ## Repro
 

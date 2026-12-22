@@ -1,0 +1,114 @@
+;; sum-with-container-arm-node-never-freed, flag on: the carrier-sum node
+;; shapes left over after the node-only drop.  Leak-checked.
+;;
+;;   copied    -- a node copied to another local, `(let [d (Drag v n) e d]
+;;                (weight e))`: the copy is the walk's alias, so the node-only
+;;                drop still applies.
+;;   bumped    -- a rebuild over a fresh node, `(bump (Drag (vec-of 1 2) n))`:
+;;                bump puts the Vec it binds into a new node and never hands
+;;                out the old one (owned_csum_pass_mask), so the caller frees
+;;                the old node alone and takes the value for fresh.
+;;   renewed   -- a function whose value is a `match` of fresh constructors
+;;                returns a fresh node (ov_csum_fresh's match case).
+;;   unnamed   -- a node built as a call argument over containers their owners
+;;                keep, `(weight (Drag v n))`: bound and released after the
+;;                call, the Vec lent to it (ov_csum_node_arg).
+;;   stepped   -- a node over the Vec a parameter's node holds, read inside
+;;                an arm, `(let [e (Drag v (+ k 1))] (weight e))`: the
+;;                parameter is lent (ov_csum_holder).
+;;   counted   -- a node stepped through a self-recursive call, `(cnt (Drag v
+;;                (- k 1)) ..)`: each turn's node is released after the call
+;;                (elab_owned_self_node_args), and the caller frees the first.
+
+(defdata D (Drag (Vec int) int) (Stop))
+
+(defn weight [^borrow d : D] : int
+  (match d
+    (Drag v k) (+ (vec-len v) k)
+    (Stop)     0))
+
+;; a node copied to another local
+(defn copied-param [v : (Vec int) n : int] : int
+  (let [d (Drag v n)
+        e d]
+    (weight e)))
+
+(defn copied [n : int] : int
+  (let [d (Drag (vec-of 1 2) n)
+        e d]
+    (+ (weight e) (copied-param (vec-of 1 2 3) n))))
+
+;; a rebuild of a non-recursive node
+(defn bump [d : D] : D
+  (match d
+    (Drag v k) (Drag v (+ k 1))
+    (Stop)     (Stop)))
+
+(defn bumped [n : int] : int
+  (let [e (bump (Drag (vec-of 1 2) n))]
+    (+ (weight e)
+       (weight (bump (bump (Drag (vec-of 3) n)))))))
+
+;; a match of fresh constructors
+(defn renew [d : D] : D
+  (match d
+    (Drag v k) (Drag (vec-of 7) k)
+    (Stop)     (Stop)))
+
+(defn renewed [n : int] : int
+  (let [e (renew (Drag (vec-of 1 2) n))]
+    (+ (weight e) (weight (renew (Stop))))))
+
+;; a node built as a call argument
+(defn unnamed-param [v : (Vec int) n : int] : int
+  (+ (weight (Drag v n)) (vec-len v)))
+
+(defn unnamed [n : int] : int
+  (let [v (vec-of 1 2)]
+    (+ (weight (Drag v n)) (unnamed-param (vec-of 4 5 6) n))))
+
+;; a node over the Vec of a parameter's node
+(defn step [d : D] : int
+  (match d
+    (Drag v k) (let [e (Drag v (+ k 1))
+                     r (weight e)]
+                 (+ r (vec-len v)))
+    (Stop)     0))
+
+(defn stepped [n : int] : int
+  (step (Drag (vec-of 1 2) n)))
+
+;; a node stepped through a self-recursive call
+(defn cnt [d : D acc : int] : int
+  (match d
+    (Drag v k) (if (> k 0) (cnt (Drag v (- k 1)) (+ acc (vec-len v))) acc)
+    (Stop)     acc))
+
+;; ...and one that does work after the call
+(defn depth [d : D] : int
+  (match d
+    (Drag v k) (if (> k 0) (+ 1 (depth (Drag v (- k 1)))) (vec-len v))
+    (Stop)     0))
+
+(defn counted [n : int] : int
+  (let [v (vec-of 1 2 3)
+        a (depth (Drag v n))]
+    (+ a (cnt (Drag (vec-of 1 2) n) 0) (vec-len v))))
+
+(defn run [f : (fn [int] int) i : int acc : int] : int
+  (if (< i 20) (run f (+ i 1) (+ acc (f (mod i 5)))) acc))
+
+(defn main [] : int
+  (println (copied 2))
+  (println (run copied 0 0))
+  (println (bumped 2))
+  (println (run bumped 0 0))
+  (println (renewed 2))
+  (println (run renewed 0 0))
+  (println (unnamed 2))
+  (println (run unnamed 0 0))
+  (println (stepped 2))
+  (println (run stepped 0 0))
+  (println (counted 2))
+  (println (run counted 0 0))
+  0)

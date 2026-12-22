@@ -1,0 +1,27 @@
+;; cps-struct-temporary-arg-to-performing-fn-refused: a fresh struct with a
+;; `ref` field, handed straight to a function that performs, was refused by
+;; the CPS backend ("no lowering here") -- the temporary had no binding the
+;; frame owned -- and leaked its `ref` box on the interpreter's terms.  The
+;; temporary is bound around the call now and its field released after it,
+;; as for a callee that does not perform; that release runs once per resume,
+;; so it is kept only in a program whose continuations resume once.  A
+;; `^borrow` parameter lends the same way.  The multi-shot program is in
+;; ...-multishot.
+(defeffect Ask [] : int)
+(defstruct Hold [n : int r : ref<int>])
+(defn straightp [h : Hold] : int
+  (let [v (perform (Ask))]
+    (+ (.n h) (+ v (deref (.r h))))))
+(defn borrowp [^borrow h : Hold] : int
+  (let [v (perform (Ask))]
+    (+ (.n h) (* v (deref (.r h))))))
+(defn borrow-plain [^borrow h : Hold] : int (+ (.n h) (deref (.r h))))
+(defn outer [k : int] : int (+ (straightp (Hold k (ref 100))) (borrowp (Hold k (ref 2)))))
+(defn loop [i : int acc : int] : int
+  (if (= i 0) acc (loop (- i 1) (+ acc (outer i)))))
+(defn main [] : int
+  (println (handle (straightp (Hold 1 (ref 100))) (Ask [] k) (resume k 3)))   ; 104
+  (println (handle (borrowp (Hold 2 (ref 5))) (Ask [] k) (resume k 3)))       ; 17
+  (println (handle (loop 4 0) (Ask [] k) (resume k 3)))
+  (println (borrow-plain (Hold 7 (ref 8))))                                    ; 15
+  0)

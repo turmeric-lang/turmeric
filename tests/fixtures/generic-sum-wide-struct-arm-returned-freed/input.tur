@@ -1,0 +1,68 @@
+;; A producer that hands out its generic-sum local from inside an `if` or
+;; `match` arm, every other arm building a fresh value, gives its caller the
+;; only reference to the box: the caller frees it.  Before, freshness looked
+;; only at a bare-variable tail, so `(let [h (Has ..)] (if c h (Gone)))`
+;; left the box with no owner.  Every call here takes an arm that returns
+;; the local (generic-sum-wide-struct-handout-freed takes the other arms).
+(defstruct Pos [x : int y : int])
+(defdata Hold [A] (Has Pos A) (Gone))
+
+(defn rd [h : (Hold int)] : int
+  (match h
+    (Has p v) (+ (. p x) v)
+    (Gone)    0))
+
+;; one arm returns the local, the other a fresh constructor
+(defn a1 [k : int] : (Hold int)
+  (let [h (Has (Pos k 4) 5)]
+    (if (> (rd h) 3) h (Gone))))
+
+;; both arms return it, one after a read
+(defn a2 [k : int] : (Hold int)
+  (let [h (Has (Pos k 4) 5)]
+    (if (> k 3)
+      h
+      (do (rd h)
+          h))))
+
+;; a match on the local itself, an `if` nested in its arm
+(defn a3 [k : int] : (Hold int)
+  (let [h (Has (Pos k 4) 5)]
+    (match h
+      (Has p v) (if (> (. p x) 0) h (Has (Pos 7 7) 7))
+      (Gone)    (Gone))))
+
+;; a match on something else
+(defn a4 [k : int] : (Hold int)
+  (let [h (Has (Pos k 4) 5)]
+    (match (> k 0)
+      true  h
+      false (Has (Pos 1 1) 1))))
+
+;; a let after the local, the arm in a `do`
+(defn a5 [k : int] : (Hold int)
+  (let [h (Has (Pos k 4) 5)
+        n (rd h)]
+    (do (rd h)
+        (if (> n 0) h (Gone)))))
+
+(defn use [k : int] : int
+  (let [b1 (a1 k)
+        b2 (a2 k)
+        b3 (a3 k)
+        b4 (a4 k)
+        b5 (a5 k)]
+    (+ (rd b1) (+ (rd b2) (+ (rd b3) (+ (rd b4) (rd b5)))))))
+
+(defn churn [n : int acc : int] : int
+  (if (= n 0)
+    acc
+    (churn (- n 1) (+ acc (use n)))))
+
+(defn main [] : int
+  (println (use 1))
+  (println (use 5))
+  (println (match (a1 2) (Has p v) (+ (. p y) v) (Gone) 0))
+  (println (match (a3 3) (Has p v) (* (. p x) v) (Gone) 0))
+  (println (churn 200 0))
+  0)

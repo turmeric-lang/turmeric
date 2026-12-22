@@ -4,8 +4,7 @@
 ;; its resume, so serial-resume-owned resumes and releases in one step,
 ;; serial-cont-free drops one that is never resumed, and serial-bytes-free
 ;; releases the buffer.  requires.leak-check holds both round trips leak-clean.
-;; (An int-env context frame: a rebuilt cstr-env frame's string is deliberately
-;; left allocated, since a resumed run may have kept it.)
+;; (An int-env context frame; serial-cont-cstr-env-freed covers a cstr env.)
 (load "stdlib/serial.tur")
 
 (defn page [n : int hole : int] : int (+ hole n))

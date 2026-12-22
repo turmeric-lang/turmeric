@@ -1,0 +1,40 @@
+;; let-aliased-lambda-env-freed's declined shapes: a factory whose tail
+;; names the lambda its `let` binds frees nothing when something else may
+;; hold the lambda -- a second mention, a sibling lambda that captures it, a
+;; statement naming it.  The caller must not free the env these hand back.
+(defstruct Hold [n : int r : ref<int>])
+(def ^mut keep : (fn [] int) (fn [] : int 0))
+(def ^mut tally : int 0)
+
+;; Called before it is handed back.
+(defn called-first [k : int] : (fn [] int)
+  (let [f (fn [] : int (* k 3))
+        x (f)]
+    f))
+
+;; A sibling captures it and is stored in a global.
+(defn sibling-keeps [k : int] : (fn [] int)
+  (let [h (Hold 1 (ref k))
+        f (fn [] : int (deref (.r h)))
+        g (fn [] : int (+ 1 (f)))]
+    (set! keep g)
+    f))
+
+;; A statement calls it.
+(defn stmt-calls [k : int] : (fn [] int)
+  (let [h (Hold 1 (ref k))
+        f (fn [] : int (deref (.r h)))]
+    (set! tally (+ tally (f)))
+    f))
+
+(defn drive [i : int acc : int] : int
+  (if (= i 0)
+    acc
+    (drive (- i 1)
+           (+ acc ((called-first i)) ((sibling-keeps i)) (keep) ((stmt-calls i))))))
+
+(defn main [] : int
+  (println (drive 5 0))
+  (println (keep))
+  (println tally)
+  0)

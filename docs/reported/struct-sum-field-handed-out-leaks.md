@@ -69,5 +69,24 @@ the Vec it builds (the first two no longer do):
 2. Admit an `(Option S)` whose payload is an `ov_vcsum_elem` sum as an
    element kind: kind-5 glue over the Some's payload box.
 
+   Tried 2026-12-16 as an element-only kind (`ov_optvc_elem`, added to
+   `ov_glue_type`, the element-kind lists, `ov_match_on_node`, and the glue
+   dispatch recursing into the inline sum under `Some`). The glue half works:
+   `opt-elem` and a Vec of `(some (mk k))`, `(none)` and a `vec-set!` free
+   every container (16800 B -> 1176 B over the probe, the rest being a
+   take's). It was reverted because the kind brings refusals with it that
+   the rest of the pass cannot yet answer:
+   - `(ko (vec-get w 0))`, a borrowed read handed to a by-value reader of
+     the Option, is refused (TUR-E0720). No lend fact is inferred for an
+     `(Option S)` parameter (`ov_param_candidate`), and inferring one needs
+     the scope walk to take a `Some` binder of a container sum for the
+     handle. Without that, a callee that stores the binder would read as a
+     lender, which is a double free.
+   - `(vec-push! w (some r))` over a sum local `r` would have to be refused
+     or proved a move through the constructor.
+   - A take, `(match (vec-pop! w) (Some r) (rl r) ..)`, still leaks the
+     inner Vec: nothing drops the binder of a fresh Option of a container
+     sum.
+
 Found finishing the struct-with-a-`(Result C E)`-field element kind
 (owned-containers-plan P7, 2026-12-06).

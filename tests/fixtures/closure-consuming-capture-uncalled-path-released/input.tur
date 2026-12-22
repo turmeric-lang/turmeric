@@ -1,0 +1,43 @@
+;; call-once-closures-missing: a let-bound lambda that spends a capture is
+;; called on one path only.  Its thunk clears the env's glue header when it
+;; runs, so the let's drop frees the box alone after a call and runs the full
+;; glue -- releasing the capture -- on a path that never called it.  `live`
+;; stays 0 on every path, and the program is leak-checked.
+;;
+;; requires.compiled: the interpreter never frees a closure, so there an
+;; uncalled lambda keeps its capture.
+(defn ctr [op : int] : int
+  ```c
+  static int64_t a = 0, f = 0;
+  if (op == 0) return ++a;
+  if (op == 1) return ++f;
+  if (op == 2) return a;
+  return f;
+  ```)
+(defopaque ^affine Res :int)
+(defn mk [k : int] : Res (ctr 0) (:: k Res))
+(defn rel [w : Res] : void (ctr 1) (:: w int) nil)
+(definstance Drop [Res] (drop [x] : void (rel x)))
+(defn peek [^borrow w : Res] : int (:: w int))
+(defn live [] : int (- (ctr 2) (ctr 3)))
+(defn on-one-branch [c : bool] : int
+  (let [r (mk 3)
+        f (fn [] : int (do (rel r) 1))]
+    (if c (f) 0)))
+(defn binder-branch [c : bool] : int
+  (let [o (Some (mk 3))]
+    (match o
+      (Some r) (let [f (fn [] : int (do (rel r) 1))] (if c (f) 7))
+      (None)   0)))
+(defn hand-out [c : bool] : int
+  (let [w (mk 5)
+        g (fn [] : Res w)]
+    (if c (let [x (g)] (do (rel x) 1)) 2)))
+(defn main [] : int
+  (println (on-one-branch true)) (println (live))
+  (println (on-one-branch false)) (println (live))
+  (println (binder-branch true)) (println (live))
+  (println (binder-branch false)) (println (live))
+  (println (hand-out true)) (println (live))
+  (println (hand-out false)) (println (live))
+  0)

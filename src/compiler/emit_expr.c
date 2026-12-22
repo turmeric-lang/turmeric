@@ -10,6 +10,42 @@
 #include "async_payload.h" /* await-of-spawn-returning-option-segfaults */
 #include "drop_glue_exits.h" /* emit_let_rc_cell_released, shared with turi */
 
+
+bool elab_body_returns_fresh_sum_box(const Expr *e);
+static bool await_open_thunk_hands_capture_box(EmitCtx *ctx, const Expr *aw);
+/* Does a spawned thunk's body mint the sum it returns -- a lambda, or a
+ * `fn` or the name one was hoisted to, whose tail is a constructor or a
+ * fresh producer's call? */
+static bool async_thunk_mints_sum(const Expr *f) {
+    while (f) {
+        if (f->kind == EX_ASCRIBE) f = f->as.ascribe_.inner;
+        else if (f->kind == EX_FN_TO_FAT) f = f->as.fn_to_fat_.inner;
+        else break;
+    }
+    if (!f) return false;
+    if (f->kind == EX_CLOSURE) {
+        const struct Closure *c = f->as.closure_.closure;
+        return c && c->fn && c->fn->body && elab_body_returns_fresh_sum_box(c->fn->body);
+    }
+    if (f->kind == EX_FN) {
+        const FnDef *fd = f->as.fn_.fn;
+        return fd && fd->body && elab_body_returns_fresh_sum_box(fd->body);
+    }
+    /* A non-capturing lambda reaches the spawn as the name it was hoisted
+     * to; a defn so flagged, or a let-bound lambda whose fn binding is (as
+     * call_returns_fresh_sum_box_as reads it).  A parameter or a `^mut` cell
+     * may hold any function, so it is not read. */
+    if (f->kind == EX_VAR) {
+        const Binding *vb = f->as.var.binding;
+        if (!vb || vb->is_param || vb->is_mut || vb->is_mut_cell) return false;
+        return vb->returns_fresh_sum_box ||
+               (vb->closure_fn_binding && vb->closure_fn_binding->returns_fresh_sum_box) ||
+               (vb->hoist_closure_fn_binding &&
+                vb->hoist_closure_fn_binding->returns_fresh_sum_box);
+    }
+    return false;
+}
+
 /* elab_owned.c: the descriptor a persistent Map's container value is freed
  * by (owned-containers-plan P7 N). */
 int64_t elab_owned_value_desc(const Type *t);
@@ -308,6 +344,8 @@ void emit_closure_env_struct_and_glue(EmitCtx *ctx, Buf *out,
                 free(dm); free(cf);
             } else if (cap && i < 32 && (closure->owned_capture_mask & (1u << i))) {
                 emit_owned_capture_release(out, cap);
+            } else if (cap && cap->scp_env_lam) {
+                emit_owned_capture_release_scp(ctx, out, closure, cap);
             }
         }
         buf_puts(out,
@@ -2513,7 +2551,14 @@ static bool merge_temp_fn_is_fat(EmitCtx *ctx, Type type) {
  * match result temp.  A result a spec binds to `nil` (`ok-val` at
  * `(Result nil E)`) c-names to `void`, which no variable can be; it rides the
  * int64 slot a nil payload already uses (adt_field_c_type). */
-static const char *match_temp_word_ctype(Type t) {
+static const char *match_temp_word_ctype(EmitCtx *ctx, Type t) {
+    /* match-of-captureless-lambdas-temp-declared-thin: a fn result every arm
+     * yields as the fat box -- `(match n 0 (fn [x] x) _ (fn [x] (+ x 1)))`,
+     * each captureless lambda boxed for the fn result -- is that box's
+     * `void *`, as emit_control_result_temp_decl spells the `if`'s.  The thin
+     * spelling made each arm's store an int-conversion (an error under
+     * GCC >= 14). */
+    if (merge_temp_fn_is_fat(ctx, t)) return "void *";
     const char *cn = type_c_name(t);
     return (cn && strcmp(cn, "void") == 0) ? "int64_t" : cn;
 }
@@ -3156,6 +3201,31 @@ static bool fn_join_leaves_fresh(const Expr *x, const Binding *b, int depth,
     }
 }
 
+bool elab_tail_match_hands_out_payload(const Expr *x);  /* elab_fns.c */
+/* Does the `let` `e` name `b` anywhere past its own binding -- its body, a
+ * sibling's init, a lambda's captures? */
+static bool let_names_binding_visit(const Expr *x, void *ud) {
+    const Binding *b = (const Binding *)ud;
+    if (!x) return false;
+    if (x->kind == EX_VAR) return x->as.var.binding == b;
+    if (x->kind == EX_CALL && x->as.call_.fn_binding == b) return true;
+    if (x->kind == EX_CLOSURE && x->as.closure_.closure) {
+        const struct Closure *c = x->as.closure_.closure;
+        for (uint32_t i = 0; i < c->n_captures; i++)
+            if (c->captures[i] == b) return true;
+        return false;
+    }
+    return cps_visit_children(x, let_names_binding_visit, ud);
+}
+static bool let_names_binding(const Expr *e, const Binding *b) {
+    if (let_names_binding_visit(e->as.let_.body, (void *)b)) return true;
+    for (uint32_t k = 0; k < e->as.let_.n; k++)
+        if (e->as.let_.bindings[k].binding != b &&
+            let_names_binding_visit(e->as.let_.bindings[k].init, (void *)b))
+            return true;
+    return false;
+}
+
 static bool let_binding_env_freeable(const Expr *e, uint32_t idx) {
     const Expr *init = e->as.let_.bindings[idx].init;
     const Binding *b = e->as.let_.bindings[idx].binding;
@@ -3182,6 +3252,34 @@ static bool let_binding_env_freeable(const Expr *e, uint32_t idx) {
                   j->kind == EX_LET) &&
             e->kind == EX_LET && b->type.kind == TY_FN && b->type.as.fn.boxed &&
             fn_join_leaves_fresh(j, b, 0, &any_box) && any_box) {
+            if (closure_binding_escapes(e->as.let_.body, b)) return false;
+            for (uint32_t k = 0; k < e->as.let_.n; k++) {
+                if (k == idx) continue;
+                if (closure_binding_escapes(e->as.let_.bindings[k].init, b))
+                    return false;
+            }
+            return true;
+        }
+    }
+    /* closure-sum-field-handed-out-leaks (`get-local`): an init that builds a
+     * sum of lambdas in place and hands one payload out of its tail `match`,
+     *
+     *   (let [h (let [o (T2 (fn ..) (fn ..))] (match o (T2 f g) g (T0) (fn [x] x)))]
+     *     (h 3))
+     *
+     * yields a lambda the constructor made, which nothing but `h` holds: the
+     * sum local named only by the scrutinee drops the closures it did not hand
+     * out (sum_scp_match_handout) and never the one that went out.  The same
+     * test that lets a caller own a function's handed-out payload
+     * (fn_tail_match_hands_out_payload in elab_fns.c); every other arm yields
+     * a lambda of its own, a captureless one boxed static (its glue keeps it). */
+    {
+        const Expr *j = init;
+        while (j && j->kind == EX_ASCRIBE) j = j->as.ascribe_.inner;
+        if (j && (j->kind == EX_LET || j->kind == EX_DO) && e->kind == EX_LET &&
+            b->type.kind == TY_FN && !b->is_mut && !b->is_mut_cell &&
+            !b->owned_by_capture && !b->fnfield_moved_into &&
+            elab_tail_match_hands_out_payload(j)) {
             if (closure_binding_escapes(e->as.let_.body, b)) return false;
             for (uint32_t k = 0; k < e->as.let_.n; k++) {
                 if (k == idx) continue;
@@ -3271,6 +3369,15 @@ static bool let_binding_env_freeable(const Expr *e, uint32_t idx) {
          * is. */
         {
             const struct Closure *c = init->as.closure_.closure;
+            /* closure-consuming-drop-capture-released-again: a lambda whose
+             * body hands a capture on -- `(fn [] (rel r))` -- spent it at the
+             * call, so once the binding has been used its glue would release
+             * it again.  Keep the env then (the box leaks); a closure the
+             * `let` never names is never called, still owns the capture, and
+             * its glue releases it.  (Whether a named one was called on the
+             * path is not something the binding's state says reliably.) */
+            if (c && c->consumes_capture && let_names_binding(e, b))
+                return false;
             if (c && c->fn && !closure_env_drop_is_shallow(c) &&
                 !closure_env_drop_frees_box_only(c) &&
                 !closure_env_drop_ok_under_scalar_result(c) &&
@@ -3282,6 +3389,81 @@ static bool let_binding_env_freeable(const Expr *e, uint32_t idx) {
         }
     }
     return !closure_let_binding_escapes(e, idx);
+}
+
+/* call-once-closures-missing: once a lambda that spends a capture has been
+ * called, may its box go while the call's result lives?  A scalar or plain
+ * result (closure_result_free_of_env), or an opaque word -- `(fn [] : Res
+ * w)` handing the capture out is a copy of the slot, never a pointer into
+ * the box. */
+static bool closure_spent_result_free_of_box(const struct Closure *c) {
+    if (!c || !c->fn) return false;
+    if (closure_result_free_of_env(c)) return true;
+    const Type *rt = c->fn->body ? &c->fn->body->type : &c->fn->return_type;
+    return rt->kind == TY_ADT && rt->as.adt_.def && rt->as.adt_.def->is_opaque &&
+           !rt->as.adt_.def->opaque_base_is_ptr && c->n_captures > 0 &&
+           !c->is_shift_receiver && !c->is_effect_payload &&
+           !closure_body_inline_c_touches_env(c);
+}
+
+/* call-once-closures-missing cost 2: is every mention of `b` in `x` the head
+ * of a call through it?  No alias, no argument, no capture, no spawn. */
+typedef struct { const Binding *b; bool bad; } OnlyCalledUd;
+static bool only_called_visit(const Expr *x, void *ud);
+static void only_called_walk(const Expr *x, OnlyCalledUd *u) {
+    if (!x || u->bad) return;
+    switch (x->kind) {
+    case EX_VAR:
+        if (x->as.var.binding == u->b) u->bad = true;
+        return;
+    case EX_CALL:
+        if (x->as.call_.fn_binding == u->b) {
+            for (uint32_t i = 0; i < x->as.call_.n_args; i++)
+                only_called_walk(x->as.call_.args[i], u);
+            return;
+        }
+        break;
+    case EX_CLOSURE: {
+        const struct Closure *c = x->as.closure_.closure;
+        for (uint32_t i = 0; c && i < c->n_captures; i++)
+            if (c->captures[i] == u->b) { u->bad = true; return; }
+        break;
+    }
+    default:
+        break;
+    }
+    cps_visit_children(x, only_called_visit, u);
+}
+static bool only_called_visit(const Expr *x, void *ud) {
+    only_called_walk(x, (OnlyCalledUd *)ud);
+    return false;
+}
+
+/* closure-consuming-drop-capture-released-again / call-once-closures-missing
+ * cost 2: a let-bound lambda whose body spends a capture keeps its env (the
+ * glue would release the capture again).  When the let only ever calls it
+ * through the binding -- the binding is unique, so at most once a path --
+ * and nothing the call returns can point into the box, the box itself may
+ * go at the let's exit: `free` of the base allocation, no glue.  A path that
+ * never calls it leaks the capture, as keeping the whole env did. */
+static bool let_binding_spent_env_freeable(const Expr *e, uint32_t idx) {
+    if (e->kind != EX_LET) return false;
+    const Binding *b = e->as.let_.bindings[idx].binding;
+    const Expr *init = e->as.let_.bindings[idx].init;
+    while (init && init->kind == EX_ASCRIBE) init = init->as.ascribe_.inner;
+    if (!b || !init || init->kind != EX_CLOSURE) return false;
+    if (b->type.kind != TY_FN || !b->type.as.fn.boxed) return false;
+    if (b->is_mut || b->is_mut_cell || b->spawn_owns_env || b->spawn_copy_closure)
+        return false;
+    const struct Closure *c = init->as.closure_.closure;
+    if (!c || !c->consumes_capture || !c->fn) return false;
+    if (c->emit_state && c->emit_state->spawn_shared) return false;
+    if (!closure_spent_result_free_of_box(c)) return false;
+    OnlyCalledUd u = { b, false };
+    only_called_walk(e->as.let_.body, &u);
+    for (uint32_t j = 0; j < e->as.let_.n && !u.bad; j++)
+        if (j != idx) only_called_walk(e->as.let_.bindings[j].init, &u);
+    return !u.bad;
 }
 
 /* async-capturing-body-env-never-freed: is binding `idx` of this let a fresh
@@ -3355,8 +3537,12 @@ static bool let_sole_use_is_spawn_impl(const Expr *e, uint32_t idx, bool later_o
     if (b->type.kind != TY_FN || !b->type.as.fn.boxed) return false;
     const struct Closure *c = init->as.closure_.closure;
     if (!c || c->n_captures == 0) return false;
+    /* call-once-closures-missing cost 3: a lambda that spends a capture and
+     * clears its header when it runs leaves the spawn a box to free alone. */
     if (!(closure_env_drop_is_shallow(c) || closure_env_drop_frees_box_only(c) ||
-          closure_env_drop_ok_under_scalar_result(c))) return false;
+          closure_env_drop_ok_under_scalar_result(c) ||
+          (closure_thunk_clears_header(c) && closure_spent_result_free_of_box(c))))
+        return false;
     SpawnUseUd u = { b, 0, 0, 0, false };
     spawn_use_walk(e->as.let_.body, &u);
     for (uint32_t j = later_only ? idx + 1 : 0; j < e->as.let_.n; j++)
@@ -4020,6 +4206,18 @@ static bool expr_is_pbp_param(EmitCtx *ctx, const Expr *struct_expr);
 static bool adt_app_has_boxed_struct_payload(EmitCtx *ctx, Type t);
 static void emit_boxed_struct_payload_free(EmitCtx *ctx, Buf *body,
                                            const char *name, Type t);
+/* generic-sum-wide-struct-box-has-no-owner: set while the `let` local's
+ * scope-exit free asks and emits; the walk then also counts the box a generic
+ * defdata's by-value monomorph keeps a struct wider than a word in
+ * (adt_field_is_wide_box, the rule types.c's monomorph typedef and
+ * constructor key on).  Only there: the erased carrier, the owned-container
+ * glue and the match and `rc/of` clients keep their own answers. */
+static bool g_vsp_wide_box = false;
+/* generic-sum-wide-struct-box-has-no-owner: set while a `let` that hands its
+ * local out from some arms emits the local's drop (let_binding_vsp_box_handout)
+ * -- to the spelling of the `let`'s value, which has the local's C type: each
+ * box is freed unless that value holds it, as on the arm that hands it out. */
+static const char *g_vsp_free_unless_ret = NULL;
 static void emit_carrier_sum_free(EmitCtx *ctx, Buf *body, const char *name,
                                   Type t);
 
@@ -4772,6 +4970,43 @@ char *emit_let_binding_decl(EmitCtx *ctx, Buf *body, const Expr *e, uint32_t i,
  * free.  Trailing-only, like the env and catch-box clients: an
  * early exit keeps the status-quo leak, never a UAF.
  * (A trailing-only caller also requires a body with no early exit.) */
+/* Does a value of `t` hold a stdlib container anywhere in its constructors'
+ * fields, structs and sums included?  Too deep answers yes. */
+bool owned_container_type(const Type *t);
+static bool sum_payload_scalar_kind(TypeKind k);
+static bool carrier_holds_container(Type t, int depth) {
+    if (depth > 6) return true;
+    if (owned_container_type(&t)) return true;
+    AdtDef *def = NULL;
+    Type args[16];
+    uint8_t n_args = 0;
+    bool app = type_extract_adt_app(&t, &def, args, &n_args) && def;
+    if (!app) {
+        if (t.kind != TY_ADT || !t.as.adt_.def) return false;
+        def = t.as.adt_.def;   /* a defdata of no type parameters */
+    }
+    if (!def->ctors) return def->n_ctors > 0;
+    for (uint32_t ci = 0; ci < def->n_ctors; ci++) {
+        const CtorDef *c = def->ctors[ci];
+        if (!c) return true;
+        for (uint32_t fi = 0; fi < c->n_fields; fi++) {
+            if (!c->fields[fi].full_type) {
+                if (!sum_payload_scalar_kind(c->fields[fi].kind)) return true;
+                continue;
+            }
+            bool h;
+            if (app) {
+                Type r = substitute_adt_app_type_owned(c->fields[fi].full_type, def, args);
+                h = carrier_holds_container(r, depth + 1);
+                free_struct_app_type(r);
+            } else {
+                h = carrier_holds_container(*c->fields[fi].full_type, depth + 1);
+            }
+            if (h) return true;
+        }
+    }
+    return false;
+}
 static bool let_binding_sum_box_freeable(EmitCtx *ctx, const Expr *e,
                                          uint32_t i, const LetBindDecl *d) {
     const Binding *b = e->as.let_.bindings[i].binding;
@@ -4783,9 +5018,19 @@ static bool let_binding_sum_box_freeable(EmitCtx *ctx, const Expr *e,
     const Expr *fin = e->as.let_.bindings[i].init;
     while (fin && fin->kind == EX_ASCRIBE) fin = fin->as.ascribe_.inner;
     if (!emit_init_owns_fresh_sum(ctx, fin)) return false;
-    if (sum_box_binding_escapes(e->as.let_.body, b)) return false;
+    /* sum-local-of-closure-struct-leaks: a copying match on the local,
+     * `(let [r (Ok k)] (match r (Ok v) v (Err e) 0))`, reads it.  Each binder
+     * is a copy of a word of the node, or of a struct payload the drop frees
+     * the box of: the drop frees nothing a binder holds.  Under
+     * owned-containers a sum holding a container is a node the owned
+     * analysis frees itself, in the arm that takes from it. */
+    bool (*esc)(const Expr *, const Binding *) =
+        (!g_opt_owned_containers ||
+         !carrier_holds_container(emit_resolve_type(ctx, b->type), 0))
+            ? vsp_box_binding_escapes : sum_box_binding_escapes;
+    if (esc(e->as.let_.body, b)) return false;
     for (uint32_t j = 0; j < e->as.let_.n; j++)
-        if (j != i && sum_box_binding_escapes(e->as.let_.bindings[j].init, b))
+        if (j != i && esc(e->as.let_.bindings[j].init, b))
             return false;
     return true;
 }
@@ -4922,6 +5167,10 @@ static bool names_visit(const Expr *c, void *ud) {
 static bool expr_names_binding(const Expr *e, const Binding *b) {
     if (!e) return false;
     if (e->kind == EX_VAR) return e->as.var.binding == b;
+    /* A call through a local keeps it in call_.fn_binding, not in a child:
+     * `(Some f) (f x)` names `f`, so a function returning it is no
+     * projector of its payload (scp_names reads it the same way). */
+    if (e->kind == EX_CALL && e->as.call_.fn_binding == b) return true;
     if (e->kind == EX_CLOSURE) {
         const struct Closure *c = e->as.closure_.closure;
         if (!c) return true;
@@ -5179,16 +5428,50 @@ static bool fn_param_keeps_no_payload_closure(const Binding *fb, uint32_t pi) {
     if (!fd || !fd->params || pi >= fd->n_params || pi >= 32 || !fd->body)
         return false;
     uint32_t bit = 1u << pi;
-    if (fd->sumcl_known & bit) return (fd->sumcl_nonretain & bit) != 0;
-    fd->sumcl_known |= bit;                 /* in progress: "keeps" */
+    /* cps-closure-sum-across-signature-leaks: a callee that may suspend, or
+     * performs, keeps the closure for the direct emitter, which frees right
+     * after the call -- but not for the CPS emitter's entry-boundary reap
+     * (g_scp_reap_mode), which waits for every resume.  There a `perform` is
+     * emitter code around its arguments, not inline C.  Each mode keeps its
+     * own memo. */
+    bool reap = g_scp_reap_mode;
+    uint32_t *known = reap ? &fd->sumcl_known_cps : &fd->sumcl_known;
+    uint32_t *nonret = reap ? &fd->sumcl_nonretain_cps : &fd->sumcl_nonretain;
+    if (*known & bit) return (*nonret & bit) != 0;
+    *known |= bit;                          /* in progress: "keeps" */
     g_scp_callee_depth++;
-    bool ok = fndef_cannot_suspend(fd) &&
-              !expr_subtree_has_inline_c(fd->body) &&
+    bool ok = (reap || fndef_cannot_suspend(fd)) &&
+              !(reap ? expr_subtree_has_inline_c_cps(fd->body)
+                     : expr_subtree_has_inline_c(fd->body)) &&
               fd->params[pi] &&
               !sum_closure_payload_escapes(fd->body, fd->params[pi], 0);
     g_scp_callee_depth--;
-    if (ok) fd->sumcl_nonretain |= bit;
+    if (ok) *nonret |= bit;
     return ok;
+}
+
+/* closure-sum-field-handed-out-leaks (identity call): a statically known
+ * callee whose body is one of its parameters, through ascriptions -- `(defn
+ * id-box [o : Box] : Box o)` -- hands back exactly what the caller passed
+ * there.  `(id-box x)` of one: its argument `x`, else NULL. */
+static const Expr *scp_identity_call_arg(const Expr *x) {
+    while (x && x->kind == EX_ASCRIBE) x = x->as.ascribe_.inner;
+    if (!x || x->kind != EX_CALL || x->as.call_.fn_expr || x->as.call_.ctor ||
+        x->as.call_.dict_arg)
+        return NULL;
+    const Binding *fb = x->as.call_.fn_binding;
+    if (fb && fb->source_binding) fb = fb->source_binding;
+    FnDef *fd = scp_fndef_of(fb);
+    if (!fd || !fd->body || !fd->params || fd->is_variadic ||
+        fd->n_params != x->as.call_.n_args)
+        return NULL;
+    const Expr *t = fd->body;
+    while (t && (t->kind == EX_ASCRIBE || (t->kind == EX_DO && t->as.do_.n == 1)))
+        t = t->kind == EX_ASCRIBE ? t->as.ascribe_.inner : t->as.do_.items[0];
+    if (!t || t->kind != EX_VAR || !t->as.var.binding) return NULL;
+    for (uint32_t i = 0; i < fd->n_params; i++)
+        if (fd->params[i] == t->as.var.binding) return x->as.call_.args[i];
+    return NULL;
 }
 
 /* A value that cannot hold a closure: a number, a string, a symbol, or a
@@ -5207,6 +5490,8 @@ static bool scp_type_holds_no_closure(Type t, int depth) {
     return true;
 }
 
+static bool scp_alias_binding_confined(const Expr *let, uint32_t j, const Binding *b);
+static bool scp_capturing_lambda_confined(const Expr *let, uint32_t j, const Binding *b);
 static bool sum_closure_payload_escapes(const Expr *x, const Binding *b, int depth) {
     if (!x) return false;
     if (depth > 256) return true;
@@ -5327,6 +5612,12 @@ static bool sum_closure_payload_escapes(const Expr *x, const Binding *b, int dep
                     if (scp_binding_escapes(x->as.let_.body, lb)) return true;
                     continue;
                 }
+                /* `(let [p o] ..)` / a lambda capturing `o`, asked as a
+                 * sibling binding is (sum_closure_local_confined) */
+                if (x->kind == EX_LET && lb &&
+                    (scp_alias_binding_confined(x, i, b) ||
+                     scp_capturing_lambda_confined(x, i, b)))
+                    continue;
                 if (sum_closure_payload_escapes(init, b, depth + 1)) return true;
             }
             return sum_closure_payload_escapes(x->as.let_.body, b, depth + 1);
@@ -5351,6 +5642,25 @@ static bool sum_closure_payload_escapes_visit(const Expr *c, void *ud) {
 static bool sum_closure_payload_walk_fmt(EmitCtx *ctx, Buf *body, const char *name,
                                          Type t, bool emit, const char *drop_pre,
                                          const char *drop_post);
+/* closure-sum-field-handed-out-leaks (`get-second`): payload fields the walk
+ * leaves alone while it emits -- each a constructor's closure that a `match`
+ * handed out of the local being dropped (sum_scp_match_handout).  Set only
+ * around that one drop. */
+#define SCP_WALK_SKIP_MAX 8
+static struct { const char *ctor; uint32_t field; } g_scp_walk_skip[SCP_WALK_SKIP_MAX];
+static uint32_t g_scp_walk_n_skip;
+typedef struct {
+    uint32_t    n;
+    const char *ctor[SCP_WALK_SKIP_MAX];
+    uint32_t    field[SCP_WALK_SKIP_MAX];
+} ScpSkip;
+static bool scp_walk_skips(const CtorDef *c, uint32_t fi) {
+    for (uint32_t k = 0; k < g_scp_walk_n_skip; k++)
+        if (g_scp_walk_skip[k].field == fi && c->name && g_scp_walk_skip[k].ctor &&
+            strcmp(c->name, g_scp_walk_skip[k].ctor) == 0)
+            return true;
+    return false;
+}
 static bool sum_closure_payload_walk(EmitCtx *ctx, Buf *body, const char *name,
                                      Type t, bool emit) {
     return sum_closure_payload_walk_fmt(ctx, body, name, t, emit, "TUR_CLOSURE_DROP(", ");");
@@ -5394,6 +5704,7 @@ static bool sum_closure_payload_walk_fmt(EmitCtx *ctx, Buf *body, const char *na
             if (!is_fn) continue;
             any = true;
             if (!emit) return true;
+            if (scp_walk_skips(c, fi)) continue;
             if (!arm_open) {
                 indent_buf(body, ctx->indent);
                 buf_printf(body, "case %u:\n", ci);
@@ -5621,25 +5932,60 @@ static bool sum_tail_is_var_except(const Expr *t, const Binding *b, int depth) {
     while (t && t->kind == EX_ASCRIBE) t = t->as.ascribe_.inner;
     if (!t || depth > 64) return false;
     if (t->kind == EX_VAR) return t->as.var.binding == b;
+    const Expr *ia = scp_identity_call_arg(t);
+    if (ia) return sum_tail_is_var_except(ia, b, depth + 1);
     if (t->kind != EX_DO || t->as.do_.n == 0) return false;
     for (uint32_t k = 0; k + 1 < t->as.do_.n; k++)
         if (sum_closure_payload_escapes(t->as.do_.items[k], b, 0)) return false;
     return sum_tail_is_var_except(t->as.do_.items[t->as.do_.n - 1], b, depth + 1);
 }
+/* Binding `j` of `let` is `p o`: another name for `o`, which the same `let`
+ * binds earlier and nothing reassigns.  Returns `o`, with its index in
+ * `*j0`, or NULL (leaving `*j0` alone). */
+static const Binding *sum_let_alias_source(const Expr *e, uint32_t j, uint32_t *j0) {
+    const Expr *init = e->as.let_.bindings[j].init;
+    while (init && init->kind == EX_ASCRIBE) init = init->as.ascribe_.inner;
+    if (!init || init->kind != EX_VAR) return NULL;
+    const Binding *b0 = init->as.var.binding;
+    if (!b0 || b0->is_mut || b0->is_mut_cell || b0->is_global || b0->is_param) return NULL;
+    for (uint32_t k = 0; k < j; k++)
+        if (e->as.let_.bindings[k].binding == b0) { *j0 = k; return b0; }
+    return NULL;
+}
 static bool sum_let_binding_returned(const Expr *e, int depth) {
     const Expr *t = e->as.let_.body;
-    while (t && (t->kind == EX_ASCRIBE || (t->kind == EX_DO && t->as.do_.n > 0)))
-        t = t->kind == EX_ASCRIBE ? t->as.ascribe_.inner : t->as.do_.items[t->as.do_.n - 1];
+    for (int d = 0; t && d < 64; d++) {
+        const Expr *ia = scp_identity_call_arg(t);
+        if (t->kind == EX_ASCRIBE) t = t->as.ascribe_.inner;
+        else if (t->kind == EX_DO && t->as.do_.n > 0) t = t->as.do_.items[t->as.do_.n - 1];
+        else if (ia) t = ia;
+        else break;
+    }
     if (!t || t->kind != EX_VAR) return false;
     const Binding *b = t->as.var.binding;
     if (!b || b->is_mut || b->is_global || b->is_param) return false;
     for (uint32_t j = 0; j < e->as.let_.n; j++) {
         if (e->as.let_.bindings[j].binding != b) continue;
-        if (!sum_tail_builds_fresh_closure(e->as.let_.bindings[j].init, depth + 1))
+        /* closure-sum-field-handed-out-leaks: `(let [o (B ..) p o] p)` --
+         * the local handed out is another name for an earlier one, which
+         * built the sum and is named nowhere but in `p`'s init. */
+        uint32_t j0 = j;
+        const Binding *b0 = sum_let_alias_source(e, j, &j0);
+        if (!sum_tail_builds_fresh_closure(e->as.let_.bindings[j0].init, depth + 1))
             return false;
-        for (uint32_t k = 0; k < e->as.let_.n; k++)
-            if (k != j && sum_closure_payload_escapes(e->as.let_.bindings[k].init, b, 0))
+        for (uint32_t k = 0; k < e->as.let_.n; k++) {
+            if (k == j || k == j0) continue;
+            /* (a lambda the let only calls, or an alias of the local,
+             * keeps nothing of it once the scope ends: closure-sum-field-
+             * handed-out-leaks, as sum_closure_local_confined asks) */
+            if (k > j && (scp_alias_binding_confined(e, k, b) ||
+                          scp_capturing_lambda_confined(e, k, b)))
+                continue;
+            if (sum_closure_payload_escapes(e->as.let_.bindings[k].init, b, 0) ||
+                (b0 && sum_closure_payload_escapes(e->as.let_.bindings[k].init, b0, 0)))
                 return false;
+        }
+        if (b0 && sum_closure_payload_escapes(e->as.let_.body, b0, 0)) return false;
         return sum_tail_is_var_except(e->as.let_.body, b, 0);
     }
     return false;
@@ -5710,6 +6056,10 @@ static bool sum_tail_builds_fresh_closure(const Expr *x, int depth) {
                 return sum_payload_closure_literal_ok(a) ||
                        sum_payload_fn_box(x->as.call_.args[0]);
             }
+            /* (an identity callee hands back its argument: that argument's
+             * question -- closure-sum-field-handed-out-leaks) */
+            const Expr *ia = scp_identity_call_arg(x);
+            if (ia) return sum_tail_builds_fresh_closure(ia, depth + 1);
             const Binding *fb = x->as.call_.fn_binding;
             if (fb && fb->source_binding) fb = fb->source_binding;
             /* owned-containers: a take of a container's sum of closures --
@@ -5740,22 +6090,31 @@ static bool sum_tail_builds_fresh_closure(const Expr *x, int depth) {
 
 /* ...asked of a function's body, memoized per FnDef (a recursive question
  * reads the in-progress answer, "no").  The body names no inline C, has no
- * early `return`, and cannot suspend -- a continuation resumed twice would
- * hand the one closure to two owners. */
+ * early `return`, and, for the direct emitter, cannot suspend -- a
+ * continuation resumed twice would hand the one closure to two owners.
+ * cps-closure-sum-across-signature-leaks: the CPS emitter's entry-boundary
+ * reap (g_scp_reap_mode) takes a callee that performs or may suspend: it
+ * receives the result in the join the call delivers to and registers each
+ * closure once, so a second delivery of the same one is no second owner --
+ * and a unique sum held across a multi-shot perform is TUR-E0500 besides.
+ * Each mode keeps its own memo. */
 static bool fn_returns_fresh_sum_closure(FnDef *fd, int depth) {
     if (!fd || !fd->body || depth > 16) return false;
-    if (fd->sumcl_fresh) return fd->sumcl_fresh == 2;
-    fd->sumcl_fresh = 1;
-    /* (asked of a body the direct emitter writes -- it cannot suspend -- so
-     * its locals' escape walks are the direct ones, whoever asks: a CPS
-     * caller's reap mode must not decide, and memoise, the answer) */
-    bool save_reap = g_scp_reap_mode;
+    bool reap = g_scp_reap_mode;
+    uint8_t *memo = reap ? &fd->sumcl_fresh_cps : &fd->sumcl_fresh;
+    if (*memo) return *memo == 2;
+    *memo = 1;
+    /* (its locals' escape walks are the direct ones, whoever asks: a CPS
+     * caller's reap mode must not decide the answer -- the direct walks are
+     * the stricter) */
     g_scp_reap_mode = false;
-    bool ok = fndef_cannot_suspend(fd) && !expr_subtree_has_inline_c(fd->body) &&
+    bool ok = (reap || fndef_cannot_suspend(fd)) &&
+              !(reap ? expr_subtree_has_inline_c_cps(fd->body)
+                     : expr_subtree_has_inline_c(fd->body)) &&
               !expr_contains_return_or_throw(fd->body) &&
               sum_tail_builds_fresh_closure(fd->body, depth);
-    g_scp_reap_mode = save_reap;
-    fd->sumcl_fresh = ok ? 2 : 3;
+    g_scp_reap_mode = reap;
+    *memo = ok ? 2 : 3;
     return ok;
 }
 
@@ -5791,6 +6150,11 @@ static bool sum_bcs_struct_ok(const AdtDef *sd) {
 /* The sum: non-generic, by value, not recursive, every constructor field a
  * plain value or such a boxed struct, at least one.  With `emit`, the
  * tag-dispatched release of the live arm's boxes through their drop glue. */
+/* cps-sum-of-closure-struct-in-performing-fn-refused: set while the walk
+ * emits the CPS entry-boundary reap of such a local instead of its scope-exit
+ * drop -- each live box handed to the reap list with its struct's glue, once
+ * (a multi-shot resume reaches the registration again). */
+static bool g_bcs_reap = false;
 static bool sum_bcs_walk(EmitCtx *ctx, Buf *body, const char *name, Type t, bool emit) {
     Type rt = emit_resolve_type(ctx, t);
     if (rt.kind != TY_ADT || !rt.as.adt_.def) return false;
@@ -5833,8 +6197,13 @@ static bool sum_bcs_walk(EmitCtx *ctx, Buf *body, const char *name, Type t, bool
             char *mp = adt_field_member_path(def, c, fi);
             char *imn = mangle_adt_name(f->drop_inner_def->name);
             indent_buf(body, ctx->indent);
-            buf_printf(body, "    if ((%s).%s) drop_glue_tur_adt_%s((void *)(intptr_t)((%s).%s));\n",
-                       name, mp, imn, name, mp);
+            if (g_bcs_reap)
+                buf_printf(body, "    if ((%s).%s) { TUR_REGION_NOTE((int64_t)(intptr_t)((%s).%s)); "
+                                 "__dk_reap_glue_once(drop_glue_tur_adt_%s, (void *)(intptr_t)((%s).%s)); }\n",
+                           name, mp, name, mp, imn, name, mp);
+            else
+                buf_printf(body, "    if ((%s).%s) drop_glue_tur_adt_%s((void *)(intptr_t)((%s).%s));\n",
+                           name, mp, imn, name, mp);
             free(imn);
             free(mp);
         }
@@ -5849,7 +6218,17 @@ static bool sum_bcs_walk(EmitCtx *ctx, Buf *body, const char *name, Type t, bool
  * the glue may drop, or a named function's box -- and plain values. */
 static bool fn_returns_fresh_bcs(FnDef *fd, int depth);
 static bool sum_bcs_init_fresh_d(const Expr *init, int depth);
-static bool sum_bcs_init_fresh(const Expr *init) { return sum_bcs_init_fresh_d(init, 0); }
+static bool bcs_tail_fresh(const Expr *x, int depth);
+/* (an init that is an `if` / `match` / `do` / `let` builds such a sum in
+ * every tail: `(let [s (if c (Some (Handler (fn ..) 2)) (None))] ..)`) */
+static bool sum_bcs_init_fresh(const Expr *init) {
+    while (init && init->kind == EX_ASCRIBE) init = init->as.ascribe_.inner;
+    if (init && init->type.kind != TY_NEVER &&
+        (init->kind == EX_IF || init->kind == EX_MATCH || init->kind == EX_DO ||
+         init->kind == EX_LET))
+        return bcs_tail_fresh(init, 0);
+    return sum_bcs_init_fresh_d(init, 0);
+}
 /* ...and every value `x` can yield is such a sum built fresh: through `do` /
  * `let` bodies and `if` / `match` arms (a branch that cannot return counts),
  * or a call of a function this answers for. */
@@ -5943,6 +6322,22 @@ static bool vsp_bcs_field(Type resolved, bool boxed) {
     const AdtDef *sd = resolved.as.adt_.def;
     return sum_bcs_struct_ok(sd) && sd->needs_drop_glue;
 }
+/* generic-sum-ctor-erased-struct-field-passed-unboxed: a generic sum's
+ * monomorph, `(BoxF int)` of `(defdata BoxF [A] (BF Fn1 A) ..)`, keeps a
+ * concrete struct that owns closures (`Fn1`) as an erased carrier word --
+ * full_type NULL, erased_adt and drop_inner_def the struct -- pointing at the
+ * box its constructor call mallocs.  The same box, and the same glue, as the
+ * ros pointer box `(Option Handler)` keeps, so it is released the same way.
+ * (The non-generic defdata's own drop glue already frees it: sum_bcs_walk.) */
+static const AdtDef *vsp_erased_bcs_field(const AdtDef *def, Type rt,
+                                          const CtorField *fld) {
+    if (fld->full_type || !def || def->n_type_params == 0 || rt.kind != TY_APP)
+        return NULL;
+    const AdtDef *sd = fld->drop_inner_def;
+    if (!sd || fld->erased_adt != sd || !sum_bcs_struct_ok(sd) || !sd->needs_drop_glue)
+        return NULL;
+    return sd;
+}
 /* The sum: by value, not recursive, every field a plain value or a payload
  * box, at least one box of such a struct. */
 static bool vsp_bcs_ok(EmitCtx *ctx, Type t) {
@@ -5962,6 +6357,7 @@ static bool vsp_bcs_ok(EmitCtx *ctx, Type t) {
         if (!c) return false;
         for (uint32_t fi = 0; fi < c->n_fields; fi++) {
             const CtorField *fld = &c->fields[fi];
+            if (vsp_erased_bcs_field(def, rt, fld)) { any = true; continue; }
             if (!fld->full_type) return false;
             Type resolved = substitute_adt_app_type_owned(fld->full_type, def, args);
             bool boxed = adt_field_is_ros_pointer_box(def, &resolved);
@@ -5975,6 +6371,177 @@ static bool vsp_bcs_ok(EmitCtx *ctx, Type t) {
     return any;
 }
 
+/* cps-closure-sum-across-signature-leaks (`^mut`): a value a `set!` stores
+ * into the local owns its closures as a fresh init does -- a constructor over
+ * a closure literal the drop may free, a wrapper of one, or a call (or an
+ * `if` / `match` / `do` / `let`) whose every tail builds one
+ * (sum_tail_builds_fresh_closure). */
+static bool scp_value_owns_fresh(const Expr *v) {
+    while (v && v->kind == EX_ASCRIBE) v = v->as.ascribe_.inner;
+    if (!v) return false;
+    if (call_wraps_sole_arg_in_ctor(v)) {
+        if (call_repacks_sole_arg(v)) return true;
+        const Expr *a = peel_sum_payload_arg(v->as.call_.args[0]);
+        if (a && scp_type_holds_no_closure(a->type, 0) &&
+            scp_type_holds_no_closure(v->as.call_.args[0]->type, 0))
+            return true;
+        return sum_payload_arg_freeable(a) || sum_payload_fn_box(v->as.call_.args[0]);
+    }
+    return sum_tail_builds_fresh_closure(v, 0);
+}
+/* Does `e` name `b` -- as a variable, as the callee of a call through it
+ * (`(h 1)` keeps `h` in call_.fn_binding, not in a child), or as a capture?
+ * Inline C may spell any local, so it counts as naming everything. */
+typedef struct { const Binding *b; bool hit; } ScpNamesUd;
+static bool scp_names_visit(const Expr *c, void *ud);
+static bool scp_names(const Expr *e, const Binding *b) {
+    if (!e) return false;
+    switch (e->kind) {
+        case EX_VAR: return e->as.var.binding == b;
+        case EX_INLINE_C: return true;
+        case EX_FN: case EX_FN_DEF: return false;
+        case EX_CLOSURE: {
+            const struct Closure *c = e->as.closure_.closure;
+            if (!c) return true;
+            for (uint32_t k = 0; k < c->n_captures; k++) if (c->captures[k] == b) return true;
+            return false;
+        }
+        case EX_CALL:
+            if (e->as.call_.fn_binding == b) return true;
+            break;
+        default: break;
+    }
+    ScpNamesUd u = { b, false };
+    (void)cps_visit_children(e, scp_names_visit, &u);
+    return u.hit;
+}
+static bool scp_names_visit(const Expr *c, void *ud) {
+    ScpNamesUd *u = (ScpNamesUd *)ud;
+    if (!u->hit) u->hit = scp_names(c, u->b);
+    return u->hit;
+}
+/* The stores of a `^mut` sum local `b`: every `set!` of it stores a fresh
+ * value (scp_value_owns_fresh), so the scope drop frees only closures the
+ * local built -- before this, `(set! o q)` of a `^borrow` parameter had the
+ * drop free the caller's closure, a use-after-free.  Each store also frees
+ * the closure it replaces (emit_set_stmt), so nothing that still holds the
+ * old one may be live there: a `set!` inside the arm of a `match` on `b`
+ * whose closure binder the arm names is refused, and so is any `let`
+ * binding of a projection of `b` (`(unwrap o)`) when `b` is stored at all.
+ * A store in a lambda or a `defer` runs at a time the scope does not order
+ * against its drop: refused. */
+typedef struct { const Binding *b; uint32_t n_sets; bool proj; bool bad;
+                 bool nonfresh; } ScpMutUd;
+static void scp_mut_walk(const Expr *x, ScpMutUd *u, bool under, int depth);
+typedef struct { ScpMutUd *u; bool under; int depth; } ScpMutVisit;
+static bool scp_mut_visit(const Expr *c, void *ud) {
+    ScpMutVisit *v = (ScpMutVisit *)ud;
+    scp_mut_walk(c, v->u, v->under, v->depth);
+    return v->u->bad;
+}
+static void scp_mut_walk(const Expr *x, ScpMutUd *u, bool under, int depth) {
+    if (!x || u->bad) return;
+    if (depth > 256) { u->bad = true; return; }
+    switch (x->kind) {
+        case EX_SET:
+            if (x->as.set_.target == u->b) {
+                u->n_sets++;
+                if (under) { u->bad = true; return; }
+                /* sum-closure-payload-never-dropped item 7: a store the local
+                 * does not own clears its ownership flag; one that may still
+                 * read the old value is refused (freeing it would free the
+                 * new one). */
+                if (!scp_value_owns_fresh(x->as.set_.value)) {
+                    if (scp_names(x->as.set_.value, u->b)) { u->bad = true; return; }
+                    u->nonfresh = true;
+                }
+            }
+            scp_mut_walk(x->as.set_.value, u, under, depth + 1);
+            return;
+        case EX_MATCH: {
+            const Expr *s = x->as.match_.scrutinee;
+            while (s && s->kind == EX_ASCRIBE) s = s->as.ascribe_.inner;
+            bool on_b = s && s->kind == EX_VAR && s->as.var.binding == u->b;
+            scp_mut_walk(x->as.match_.scrutinee, u, under, depth + 1);
+            for (uint32_t a = 0; a < x->as.match_.n_arms && !u->bad; a++) {
+                const MatchArm *arm = &x->as.match_.arms[a];
+                /* (a binder the arm never names holds nothing anyone reads) */
+                bool holds = under;
+                if (on_b) {
+                    const Binding *vb = arm->pattern.is_var ? arm->pattern.var_binding : NULL;
+                    if (arm->pattern.is_var &&
+                        (!vb || scp_names(arm->body, vb) || scp_names(arm->guard, vb)))
+                        holds = true;
+                    for (uint32_t k = 0; k < arm->pattern.n_bindings; k++) {
+                        const Binding *pb = arm->pattern.bindings[k];
+                        if (pb && !scp_type_holds_no_closure(pb->type, 0) &&
+                            (scp_names(arm->body, pb) || scp_names(arm->guard, pb)))
+                            holds = true;
+                    }
+                }
+                scp_mut_walk(arm->guard, u, holds, depth + 1);
+                scp_mut_walk(arm->body, u, holds, depth + 1);
+            }
+            return;
+        }
+        case EX_LET:
+        case EX_LETREC:
+            for (uint32_t k = 0; k < x->as.let_.n; k++)
+                if (projector_call_on(x->as.let_.bindings[k].init, u->b) >= 0) u->proj = true;
+            break;
+        case EX_CLOSURE:
+            if (x->as.closure_.closure && x->as.closure_.closure->fn)
+                scp_mut_walk(x->as.closure_.closure->fn->body, u, true, depth + 1);
+            return;
+        case EX_DEFER:
+            scp_mut_walk(x->as.defer_.body, u, true, depth + 1);
+            return;
+        default:
+            break;
+    }
+    ScpMutVisit v = { u, under, depth + 1 };
+    (void)cps_visit_children(x, scp_mut_visit, &v);
+}
+static bool scp_mut_stores_ok(const Expr *e, uint32_t i, const Binding *b,
+                              bool *nonfresh) {
+    ScpMutUd u = { b, 0, false, false, false };
+    for (uint32_t j = 0; j < e->as.let_.n && !u.bad; j++) {
+        if (j == i) continue;
+        if (j > i && projector_call_on(e->as.let_.bindings[j].init, b) >= 0) u.proj = true;
+        scp_mut_walk(e->as.let_.bindings[j].init, &u, false, 0);
+    }
+    scp_mut_walk(e->as.let_.body, &u, false, 0);
+    if (nonfresh) *nonfresh = u.nonfresh;
+    return !u.bad && !(u.n_sets && u.proj);
+}
+/* Does `^mut` sum-of-closures local `i` of `e` take a store it does not own
+ * (a parameter, a global, any non-fresh value)?  Then it carries a runtime
+ * ownership flag (let_binding_register_scp_set). */
+static bool scp_init_owned(const Expr *e, uint32_t i);
+static bool scp_mut_needs_own_flag(const Expr *e, uint32_t i, const Binding *b) {
+    bool nf = false;
+    return b && b->is_mut && scp_mut_stores_ok(e, i, b, &nf) &&
+           (nf || !scp_init_owned(e, i));
+}
+
+/* Does binding `i`'s init hand the local closures nothing else holds? */
+static bool scp_init_owned(const Expr *e, uint32_t i) {
+    const Expr *init = e->as.let_.bindings[i].init;
+    while (init && init->kind == EX_ASCRIBE) init = init->as.ascribe_.inner;
+    /* returned-sum-closure-payload-never-dropped: a sum the init builds over
+     * fresh closure literals -- in a function it calls, `(mk-some k)`, or
+     * right here with more than one field -- owns them as the one-field
+     * shapes below do. */
+    if (!call_wraps_sole_arg_in_ctor(init))
+        return init && init->kind == EX_CALL && sum_tail_builds_fresh_closure(init, 0);
+    /* fn-param-boxed-into-returned-holder-kept: the payload is the wrapper's
+     * own re-pack box, not what the caller passed. */
+    if (call_repacks_sole_arg(init)) return true;
+    const Expr *a = peel_sum_payload_arg(init->as.call_.args[0]);
+    return sum_payload_arg_freeable(a) || sum_payload_sibling_closure(e, i, a) ||
+           sum_payload_fn_box(init->as.call_.args[0]);
+}
+
 static bool let_binding_sum_closure_freeable(EmitCtx *ctx, const Expr *e,
                                              uint32_t i, const LetBindDecl *d) {
     const Binding *b = e->as.let_.bindings[i].binding;
@@ -5982,36 +6549,36 @@ static bool let_binding_sum_closure_freeable(EmitCtx *ctx, const Expr *e,
     if (!b || e->kind != EX_LET || !d->plain || !d->bind_c ||
         strcmp(d->bind_c, "int64_t") == 0 || strchr(d->bind_c, '*') != NULL)
         return false;
+    /* (a lambda's env took it -- emit_scp_env_owned -- and its glue drops
+     * it) */
+    if (b->owned_by_capture || emit_scp_env_owned(ctx, b)) return false;
     /* struct-field-closure-sum-never-dropped: a struct local whose field is
      * such a sum, `(let [w (W (Some (fn ..)) 3)] ..)`. */
     uint32_t smask = struct_scp_field_mask(ctx, b->type);
     if (smask) return struct_scp_let_freeable(ctx, e, i, b, smask);
     if (!sum_closure_payload_walk(ctx, NULL, NULL, b->type, false)) {
         /* sum-local-of-closure-struct-leaks: its closures in a boxed struct.
-         * The direct drop only; the CPS reap walks closures it reaches. */
-        if (g_scp_reap_mode || !sum_bcs_walk(ctx, NULL, NULL, b->type, false))
+         * The CPS reap registers each box with its glue
+         * (emit_sum_closure_payload_reap, g_bcs_reap). */
+        if (!sum_bcs_walk(ctx, NULL, NULL, b->type, false))
             return false;
         return sum_bcs_init_fresh(e->as.let_.bindings[i].init) &&
                sum_closure_local_confined(e, i, b);
     }
-    const Expr *init = e->as.let_.bindings[i].init;
-    while (init && init->kind == EX_ASCRIBE) init = init->as.ascribe_.inner;
-    /* returned-sum-closure-payload-never-dropped: a sum the init builds over
-     * fresh closure literals -- in a function it calls, `(mk-some k)`, or
-     * right here with more than one field -- owns them as the one-field
-     * shapes below do. */
-    if (!call_wraps_sole_arg_in_ctor(init)) {
-        if (!init || init->kind != EX_CALL || !sum_tail_builds_fresh_closure(init, 0))
-            return false;
-    } else if (call_repacks_sole_arg(init)) {
-        /* fn-param-boxed-into-returned-holder-kept: the payload is the
-         * wrapper's own re-pack box, not what the caller passed. */
-    } else {
-        const Expr *a = peel_sum_payload_arg(init->as.call_.args[0]);
-        if (!sum_payload_arg_freeable(a) && !sum_payload_sibling_closure(e, i, a) &&
-            !sum_payload_fn_box(init->as.call_.args[0]))
-            return false;
-    }
+    /* sum-closure-payload-never-dropped item 7: a `^mut` local whose init
+     * it does not own starts with its ownership flag clear. */
+    bool init_owned = scp_init_owned(e, i);
+    if (!init_owned && (!b->is_mut || g_scp_reap_mode)) return false;
+    /* (the entry-boundary reap registers the init's closure where it is
+     * bound, whatever a later store puts in the local: no store frees) */
+    bool nonfresh = !init_owned;
+    if (b->is_mut && !g_scp_reap_mode &&
+        (b->is_global || b->is_mut_cell || emit_binding_is_byref_cell(b) ||
+         !scp_mut_stores_ok(e, i, b, &nonfresh)))
+        return false;
+    if (!init_owned) nonfresh = true;
+    /* (the ownership flag lives on the plain path: no early exit, no reap) */
+    if (nonfresh && expr_contains_return_or_throw(e->as.let_.body)) return false;
     return sum_closure_local_confined(e, i, b);
 }
 
@@ -6057,6 +6624,52 @@ static bool sum_payload_arg_freeable(const Expr *a) {
     return true;
 }
 
+/* cps-closure-sum-across-signature-leaks (alias): binding `j` of `let`,
+ * `p o`, is another name for the sum local `b` -- neither reassigned, so the
+ * two always name the same value.  Every later use of `p` is asked the
+ * question `b`'s own uses are, and the local's drop stays the one owner (a
+ * var init is no fresh sum: `p` drops nothing). */
+static bool scp_alias_binding_confined(const Expr *let, uint32_t j, const Binding *b) {
+    const Binding *lj = let->as.let_.bindings[j].binding;
+    const Expr *ij = let->as.let_.bindings[j].init;
+    while (ij && ij->kind == EX_ASCRIBE) ij = ij->as.ascribe_.inner;
+    if (!ij || ij->kind != EX_VAR || ij->as.var.binding != b || !lj || b->is_mut ||
+        lj->is_mut || lj->is_mut_cell || lj->is_global)
+        return false;
+    for (uint32_t k = j + 1; k < let->as.let_.n; k++)
+        if (sum_closure_payload_escapes(let->as.let_.bindings[k].init, lj, 0)) return false;
+    return !sum_closure_payload_escapes(let->as.let_.body, lj, 0);
+}
+/* ...(capture): binding `j` is a lambda capturing `b` whose body keeps
+ * nothing of it -- `(fn [y] (match o (B h) (h y) (E) 0))` -- and which is
+ * itself only called in the let (let_lambda_only_called, emit_core.c).  Its
+ * env holds a copy of the sum, and the env's glue releases none of the
+ * sum's closures, so the local's drop stays their one owner.  On the direct
+ * path the lambda must not suspend: a continuation resumed after the scope
+ * would call the freed closure.  The entry-boundary reap waits for every
+ * resume. */
+bool let_lambda_only_called(const Expr *let, uint32_t j);   /* emit_core.c */
+static bool scp_capturing_lambda_confined(const Expr *let, uint32_t j, const Binding *b) {
+    const Expr *ij = let->as.let_.bindings[j].init;
+    while (ij && ij->kind == EX_ASCRIBE) ij = ij->as.ascribe_.inner;
+    if (!ij || ij->kind != EX_CLOSURE || b->is_mut) return false;
+    const struct Closure *c = ij->as.closure_.closure;
+    if (!c || !c->fn || !c->fn->body || c->is_shift_receiver || c->is_effect_payload)
+        return false;
+    bool caps = false;
+    for (uint32_t k = 0; k < c->n_captures; k++)
+        if (c->captures[k] == b) caps = true;
+    if (!caps || expr_subtree_has_inline_c(c->fn->body)) return false;
+    if (!g_scp_reap_mode && !fndef_cannot_suspend(c->fn)) return false;
+    if (sum_closure_payload_escapes(c->fn->body, b, 0)) return false;
+    /* (the reap waits for every resume, so a `perform` in the lambda's scope
+     * is no escape of it either -- as vsp_let_init_escapes asks) */
+    bool sv = g_scp_reap_mode ? esc_perform_ok_swap(true) : false;
+    bool ok = let_lambda_only_called(let, j);
+    if (g_scp_reap_mode) esc_perform_ok_swap(sv);
+    return ok;
+}
+
 /* ...and every use of the local, `b` bound by binding `i` of `e`, keeps
  * nothing of it. */
 static bool sum_closure_local_confined(const Expr *e, uint32_t i, const Binding *b) {
@@ -6076,6 +6689,8 @@ static bool sum_closure_local_confined(const Expr *e, uint32_t i, const Binding 
             if (scp_binding_escapes(e->as.let_.body, lj)) return false;
             continue;
         }
+        if (j > i && lj && scp_alias_binding_confined(e, j, b)) continue;
+        if (j > i && lj && scp_capturing_lambda_confined(e, j, b)) continue;
         if (sum_closure_payload_escapes(ij, b, 0)) return false;
     }
     return true;
@@ -6163,6 +6778,51 @@ static bool struct_scp_escapes_visit(const Expr *c, void *ud) {
     return struct_scp_escapes(c, u->b, u->mask, u->depth);
 }
 
+/* closure-sum-field-handed-out-leaks: `(let [w (W (Some (fn ..)) 3)] (usew
+ * w))` -- the struct local lent whole to a callee that only reads the
+ * closure-sum fields it receives.  Parameter `pi` of the callee is the same
+ * non-generic struct, by value, never reassigned, and the callee's body lets
+ * none of those fields' closures out (this walk, rooted at the parameter --
+ * a nested hand-on asks the same of its own callee).  The direct emitter
+ * asks for a body that cannot suspend and names no inline C; the CPS
+ * emitter's entry-boundary reap (g_scp_reap_mode), which waits for every
+ * resume, takes one that performs.  A callee frees no by-value parameter's
+ * fields, so the local still owns them.  Memoized per parameter and mode (a
+ * recursive question reads the in-progress answer, "keeps"), for all the
+ * struct's closure-sum fields at once. */
+static bool struct_scp_escapes(const Expr *x, const Binding *b, uint32_t mask, int depth);
+static bool fn_param_keeps_no_struct_closure(const Binding *fb, uint32_t pi,
+                                             const Binding *b, uint32_t mask) {
+    if (fb && fb->source_binding) fb = fb->source_binding;
+    FnDef *fd = scp_fndef_of(fb);
+    if (!fd || !fd->params || pi >= fd->n_params || pi >= 32 || !fd->body || !b)
+        return false;
+    const Binding *p = fd->params[pi];
+    if (!p || p->is_mut || p->is_mut_cell || p->is_borrow ||
+        p->type.kind != TY_ADT || b->type.kind != TY_ADT ||
+        !p->type.as.adt_.def || p->type.as.adt_.def != b->type.as.adt_.def ||
+        p->type.as.adt_.def->n_type_params > 0)
+        return false;
+    /* The memo answers for every closure-sum field of the struct, so it holds
+     * for any caller's subset of them. */
+    uint32_t full = g_scp_ctx ? struct_scp_field_mask(g_scp_ctx, p->type) : 0;
+    if (!full || (mask & ~full)) return false;
+    bool reap = g_scp_reap_mode;
+    uint32_t bit = 1u << pi;
+    uint32_t *known = reap ? &fd->stcl_known_cps : &fd->stcl_known;
+    uint32_t *nonret = reap ? &fd->stcl_nonretain_cps : &fd->stcl_nonretain;
+    if (*known & bit) return (*nonret & bit) != 0;
+    *known |= bit;                          /* in progress: "keeps" */
+    g_scp_callee_depth++;
+    bool ok = (reap || fndef_cannot_suspend(fd)) &&
+              !(reap ? expr_subtree_has_inline_c_cps(fd->body)
+                     : expr_subtree_has_inline_c(fd->body)) &&
+              !struct_scp_escapes(fd->body, p, full, 0);
+    g_scp_callee_depth--;
+    if (ok) *nonret |= bit;
+    return ok;
+}
+
 /* Does `x` let any closure of `b`'s fields in `mask` out?  The sum-local walk
  * (sum_closure_payload_escapes) with the field read in the local's place: a
  * read of any OTHER field keeps nothing of these (each field's sum was built
@@ -6226,6 +6886,11 @@ static bool struct_scp_escapes(const Expr *x, const Binding *b, uint32_t mask, i
                 if (static_callee && struct_scp_is_field_of(a, b, mask) &&
                     (fn_is_tag_predicate_on(fb, i) ||
                      fn_param_keeps_no_payload_closure(fb, i)))
+                    continue;
+                const Expr *pa = a;
+                while (pa && pa->kind == EX_ASCRIBE) pa = pa->as.ascribe_.inner;
+                if (static_callee && pa && pa->kind == EX_VAR && pa->as.var.binding == b &&
+                    fn_param_keeps_no_struct_closure(fb, i, b, mask))
                     continue;
                 if (struct_scp_escapes(a, b, mask, depth + 1)) return true;
             }
@@ -6388,13 +7053,27 @@ static const Expr *struct_scp_alias_read(const Expr *L, const Binding *b, uint32
         if (L->as.let_.bindings[j].binding != x) continue;
         const Expr *rd = L->as.let_.bindings[j].init;
         while (rd && rd->kind == EX_ASCRIBE) rd = rd->as.ascribe_.inner;
+        /* An alias of the alias, `x (.b w) z x` handing out `z`: the read
+         * is `x`'s, and `x` is named nowhere but in `z`'s init. */
+        uint32_t j1 = j;
+        const Binding *x1 = NULL;
+        if (rd && rd->kind == EX_VAR) {
+            x1 = sum_let_alias_source(L, j, &j1);
+            if (!x1 || x1 == b) return NULL;
+            rd = L->as.let_.bindings[j1].init;
+            while (rd && rd->kind == EX_ASCRIBE) rd = rd->as.ascribe_.inner;
+        }
         if (!struct_scp_is_field_of(rd, b, mask)) return NULL;
         if (!struct_scp_names_only_at_tail(L->as.let_.body, x, tail)) return NULL;
+        if (x1 && sum_closure_payload_escapes(L->as.let_.body, x1, 0)) return NULL;
         if (struct_scp_escapes_but_tail(L->as.let_.body, b, mask, tail)) return NULL;
         for (uint32_t k = j + 1; k < L->as.let_.n; k++)
             if (sum_closure_payload_escapes(L->as.let_.bindings[k].init, x, 0))
                 return NULL;
-        *j_out = j;
+        for (uint32_t k = j1 + 1; x1 && k < L->as.let_.n; k++)
+            if (k != j && sum_closure_payload_escapes(L->as.let_.bindings[k].init, x1, 0))
+                return NULL;
+        *j_out = j1;
         return rd;
     }
     return NULL;
@@ -6404,13 +7083,30 @@ static int struct_scp_handout_field(const Expr *e, uint32_t i, const Binding *b,
     if (!b || b->is_mut || b->is_global || b->is_param) return -1;
     const Expr *tail = struct_scp_value_tail(e->as.let_.body);
     if (!tail) return -1;
-    if (struct_scp_is_field_of(tail, b, mask)) {
+    /* (through identity calls, `(id-box (.b w))`: the field goes out as the
+     * call's value -- closure-sum-field-handed-out-leaks) */
+    const Expr *rd0 = tail;
+    for (int d = 0; d < 16; d++) {
+        const Expr *ia = scp_identity_call_arg(rd0);
+        if (!ia) break;
+        /* (the struct named by another argument is asked as usual: the walk
+         * below stops at the outer call) */
+        const Expr *c = rd0;
+        while (c->kind == EX_ASCRIBE) c = c->as.ascribe_.inner;
+        for (uint32_t k = 0; k < c->as.call_.n_args; k++)
+            if (c->as.call_.args[k] != ia &&
+                struct_scp_escapes(c->as.call_.args[k], b, mask, 0))
+                return -1;
+        rd0 = ia;
+        while (rd0 && rd0->kind == EX_ASCRIBE) rd0 = rd0->as.ascribe_.inner;
+    }
+    if (struct_scp_is_field_of(rd0, b, mask)) {
         if (!struct_scp_init_fresh(e, i, mask)) return -1;
         if (struct_scp_escapes_but_tail(e->as.let_.body, b, mask, tail)) return -1;
         for (uint32_t j = 0; j < e->as.let_.n; j++)
             if (j != i && struct_scp_escapes(e->as.let_.bindings[j].init, b, mask, 0))
                 return -1;
-        return (int)tail->as.get_field_.field_idx;
+        return (int)rd0->as.get_field_.field_idx;
     }
     /* The alias: bound by this let after `b`, or by a let that is its value. */
     const Expr *L = NULL, *rd = NULL;
@@ -6440,11 +7136,43 @@ static int struct_scp_handout_field(const Expr *e, uint32_t i, const Binding *b,
     }
     return (int)rd->as.get_field_.field_idx;
 }
+/* closure-sum-field-handed-out-leaks (`get-fn`): the field a `match` at the
+ * let's value tail reads, `(let [w (V (B (fn ..)) 3)] (match (.b w) (B h) h
+ * (E) (fn [x] x)))`, when nothing else of the local gets out.  The match
+ * copies the field's value out of its box, so an arm that answers a binder
+ * hands out a closure, never the box: the box is still the local's to free,
+ * and its closures went out with the value or are left alone (a leak at
+ * worst, never a free of something handed out).  The elaborator may stamp the
+ * function fresh-closure-returning for the same shape
+ * (fn_tail_match_hands_out_payload, elab_fns.c), and the caller then frees
+ * what went out.  Only for the direct emitter: let_binding_struct_scp_handout
+ * asks this, and only its drop releases the box alone. */
+static int struct_scp_match_handout_field(const Expr *e, uint32_t i, const Binding *b,
+                                          uint32_t mask) {
+    if (!b || b->is_mut || b->is_global || b->is_param) return -1;
+    const Expr *tail = struct_scp_value_tail(e->as.let_.body);
+    if (!tail || tail->kind != EX_MATCH || !struct_scp_is_field_of(tail->as.match_.scrutinee, b, mask))
+        return -1;
+    if (!struct_scp_init_fresh(e, i, mask)) return -1;
+    if (struct_scp_escapes_but_tail(e->as.let_.body, b, mask, tail)) return -1;
+    for (uint32_t j = 0; j < e->as.let_.n; j++)
+        if (j != i && struct_scp_escapes(e->as.let_.bindings[j].init, b, mask, 0))
+            return -1;
+    for (uint32_t a = 0; a < tail->as.match_.n_arms; a++) {
+        const MatchArm *arm = &tail->as.match_.arms[a];
+        if (arm->guard && struct_scp_escapes(arm->guard, b, mask, 0)) return -1;
+        if (struct_scp_escapes(arm->body, b, mask, 0)) return -1;
+    }
+    const Expr *s = tail->as.match_.scrutinee;
+    while (s && s->kind == EX_ASCRIBE) s = s->as.ascribe_.inner;
+    return (int)s->as.get_field_.field_idx;
+}
+
 /* ...asked of a `let` as a value: does one of its bindings hand a field out? */
 static bool sum_let_struct_field_returned(const Expr *e) {
     const Expr *tail = struct_scp_value_tail(e->as.let_.body);
     if (!tail || (tail->kind != EX_GET_FIELD && tail->kind != EX_VAR &&
-                  tail->kind != EX_LET)) return false;
+                  tail->kind != EX_LET && !scp_identity_call_arg(tail))) return false;
     for (uint32_t j = 0; j < e->as.let_.n; j++) {
         const Binding *b = e->as.let_.bindings[j].binding;
         if (!b) continue;
@@ -6482,11 +7210,20 @@ static bool struct_tail_field_fresh(const Expr *x, uint32_t fi, int depth) {
             if (!(struct_scp_field_mask(g_scp_ctx, b->type) & bit)) return false;
             for (uint32_t j = 0; j < x->as.let_.n; j++) {
                 if (x->as.let_.bindings[j].binding != b) continue;
-                if (!struct_scp_init_fresh(x, j, bit)) return false;
+                /* `(let [w (V ..) w2 w] w2)`: a copy of an earlier local,
+                 * named nowhere but in `w2`'s init, goes out in its place
+                 * (closure-sum-field-handed-out-leaks) */
+                uint32_t j0 = j;
+                const Binding *b0 = sum_let_alias_source(x, j, &j0);
+                if (!struct_scp_init_fresh(x, j0, bit)) return false;
                 if (struct_scp_escapes_but_tail(x->as.let_.body, b, bit, tail)) return false;
-                for (uint32_t k = 0; k < x->as.let_.n; k++)
-                    if (k != j && struct_scp_escapes(x->as.let_.bindings[k].init, b, bit, 0))
+                if (b0 && struct_scp_escapes(x->as.let_.body, b0, bit, 0)) return false;
+                for (uint32_t k = 0; k < x->as.let_.n; k++) {
+                    if (k == j || k == j0) continue;
+                    if (struct_scp_escapes(x->as.let_.bindings[k].init, b, bit, 0) ||
+                        (b0 && struct_scp_escapes(x->as.let_.bindings[k].init, b0, bit, 0)))
                         return false;
+                }
                 return true;
             }
             return false;
@@ -6508,6 +7245,8 @@ static bool struct_tail_field_fresh(const Expr *x, uint32_t fi, int depth) {
             if (c)
                 return x->as.call_.n_args == c->n_fields && fi < x->as.call_.n_args &&
                        struct_scp_field_arg_fresh(x->as.call_.args[fi]);
+            const Expr *ia = scp_identity_call_arg(x);
+            if (ia) return struct_tail_field_fresh(ia, fi, depth + 1);
             if (x->as.call_.dict_arg) return false;
             const Binding *fb = x->as.call_.fn_binding;
             if (fb && fb->source_binding) fb = fb->source_binding;
@@ -6550,7 +7289,119 @@ static int let_binding_struct_scp_handout(EmitCtx *ctx, const Expr *e, uint32_t 
         return -1;
     g_scp_ctx = ctx;
     uint32_t mask = struct_scp_field_mask(ctx, b->type);
-    return mask ? struct_scp_handout_field(e, i, b, mask) : -1;
+    if (!mask) return -1;
+    int out = struct_scp_handout_field(e, i, b, mask);
+    return out >= 0 ? out : struct_scp_match_handout_field(e, i, b, mask);
+}
+
+/* closure-sum-field-handed-out-leaks (`get-second`): a sum local of more than
+ * one closure whose `match` at the let's value tail hands one payload binder
+ * out,
+ *
+ *   (let [o (T2 (fn ..) (fn ..))] (match o (T2 f g) g (T0) (fn [x] x)))
+ *
+ * The local's drop stood down (`g` leaves), and nothing else held `f`.  The
+ * match copies `g` out of the local, so the local may still drop every other
+ * closure of the live arm: the walk skips the handed-out field (the caller
+ * frees it when the function is stamped fresh-closure-returning,
+ * fn_tail_match_hands_out_payload in elab_fns.c, and it leaks otherwise --
+ * never a free of what went out).  Only when the init is a constructor over
+ * closures the drop may free (sum_tail_builds_fresh_closure), the local is
+ * named by the scrutinee alone, no arm has a guard or a whole-value binder,
+ * and every binder an arm does not hand out is only invoked there.  The
+ * direct emitter's drop only, as let_binding_struct_scp_handout. */
+uint32_t elab_binding_mention_count(const Expr *x, const Binding *b);  /* elab_owned.c */
+static bool sum_scp_match_handout(EmitCtx *ctx, const Expr *e, uint32_t i,
+                                  const LetBindDecl *d, ScpSkip *out) {
+    const Binding *b = e->as.let_.bindings[i].binding;
+    if (g_scp_reap_mode || !b || e->kind != EX_LET || !d->plain || !d->bind_c ||
+        strcmp(d->bind_c, "int64_t") == 0 || strchr(d->bind_c, '*') != NULL)
+        return false;
+    if (b->is_mut || b->is_mut_cell || b->is_global || b->is_param || b->owned_by_capture)
+        return false;
+    g_scp_ctx = ctx;
+    if (emit_scp_env_owned(ctx, b) || struct_scp_field_mask(ctx, b->type) ||
+        !sum_closure_payload_walk(ctx, NULL, NULL, b->type, false))
+        return false;
+    const Expr *init = e->as.let_.bindings[i].init;
+    while (init && init->kind == EX_ASCRIBE) init = init->as.ascribe_.inner;
+    if (!init || init->kind != EX_CALL || init->as.call_.fn_expr || !init->as.call_.ctor ||
+        !sum_tail_builds_fresh_closure(init, 0))
+        return false;
+    const CtorDef *ic = init->as.call_.ctor;
+    const Expr *tail = struct_scp_value_tail(e->as.let_.body);
+    if (!tail || tail->kind != EX_MATCH || tail->as.match_.n_arms == 0) return false;
+    const Expr *sc = tail->as.match_.scrutinee;
+    while (sc && sc->kind == EX_ASCRIBE) sc = sc->as.ascribe_.inner;
+    if (!sc || sc->kind != EX_VAR || sc->as.var.binding != b) return false;
+    if (elab_binding_mention_count(e->as.let_.body, b) != 1) return false;
+    for (uint32_t j = 0; j < e->as.let_.n; j++)
+        if (j != i && elab_binding_mention_count(e->as.let_.bindings[j].init, b) != 0)
+            return false;
+    uint32_t n_skip = 0;
+    const char *sk_ctor[SCP_WALK_SKIP_MAX];
+    uint32_t sk_field[SCP_WALK_SKIP_MAX];
+    for (uint32_t a = 0; a < tail->as.match_.n_arms; a++) {
+        const MatchArm *arm = &tail->as.match_.arms[a];
+        if (arm->guard || arm->pattern.is_var) return false;
+        const Expr *v = arm->body;
+        /* (a fat binder's FN_TO_FAT hands its word on unchanged; an arm that
+         * runs statements first answers its last item, get-call-first -- the
+         * escape test below asks the whole arm about every other binder) */
+        while (v && (v->kind == EX_ASCRIBE ||
+                     (v->kind == EX_FN_TO_FAT && v->as.fn_to_fat_.inner_is_fat) ||
+                     (v->kind == EX_DO && v->as.do_.n > 0)))
+            v = v->kind == EX_ASCRIBE ? v->as.ascribe_.inner
+              : v->kind == EX_DO      ? v->as.do_.items[v->as.do_.n - 1]
+                                      : v->as.fn_to_fat_.inner;
+        int pi = -1;
+        if (v && v->kind == EX_VAR && arm->pattern.ctor && arm->pattern.bindings)
+            for (uint32_t q = 0; q < arm->pattern.n_bindings; q++)
+                if (arm->pattern.bindings[q] == v->as.var.binding) pi = (int)q;
+        for (uint32_t q = 0; q < arm->pattern.n_bindings; q++) {
+            const Binding *pb = arm->pattern.bindings ? arm->pattern.bindings[q] : NULL;
+            if (!pb || (int)q == pi) continue;
+            if (scp_binding_escapes(arm->body, pb)) return false;
+        }
+        /* (an arm for another constructor never runs on this value) */
+        if (pi < 0 || arm->pattern.ctor != ic) continue;
+        if (n_skip >= SCP_WALK_SKIP_MAX || !ic->name) return false;
+        sk_ctor[n_skip] = ic->name;
+        sk_field[n_skip] = (uint32_t)pi;
+        n_skip++;
+    }
+    if (n_skip == 0) return false;
+    /* (a live arm whose every closure went out leaves nothing to drop) */
+    bool any_drop = false;
+    for (uint32_t fi = 0; fi < init->as.call_.n_args && !any_drop; fi++) {
+        const Expr *ra = init->as.call_.args[fi];
+        const Expr *a = peel_sum_payload_arg(ra);
+        if (!a || (a->type.kind != TY_FN && ra->type.kind != TY_FN)) continue;
+        bool skipped = false;
+        for (uint32_t k = 0; k < n_skip; k++)
+            if (sk_field[k] == fi) skipped = true;
+        if (!skipped) any_drop = true;
+    }
+    if (!any_drop) return false;
+    if (out) {
+        for (uint32_t k = 0; k < n_skip; k++) {
+            out->ctor[k] = sk_ctor[k];
+            out->field[k] = sk_field[k];
+        }
+        out->n = n_skip;
+    }
+    return true;
+}
+/* ...and its drop: the live arm's closures but the ones handed out. */
+static void sum_scp_skip_drop_emit(EmitCtx *ctx, Buf *body, const char *name, Type t,
+                                   const ScpSkip *sk) {
+    for (uint32_t k = 0; k < sk->n; k++) {
+        g_scp_walk_skip[k].ctor = sk->ctor[k];
+        g_scp_walk_skip[k].field = sk->field[k];
+    }
+    g_scp_walk_n_skip = sk->n;
+    (void)sum_closure_payload_walk(ctx, body, name, t, true);
+    g_scp_walk_n_skip = 0;
 }
 
 /* The drop of each field in the mask: the field sum's tag-dispatched release
@@ -6629,6 +7480,86 @@ static void scp_drop_emit(EmitCtx *ctx, Buf *body, const char *name, Type t) {
         (void)sum_bcs_walk(ctx, body, name, t, true);
 }
 
+/* closure-sum-field-handed-out-leaks (`cap`): a lambda the `let` hands out,
+ * or binds next, capturing a sum-of-closures local, `(let [o (Some (fn ..))]
+ * (fn [y] (match o (Some h) (h y) (None) 0)))`, or a struct local with
+ * closure-sum fields.  The local's scope drop stood down (the capture is an
+ * escape) and the env's glue freed the box alone, so the closures leaked, one
+ * per call.  The env may own the local as it owns a captured closure
+ * (closure_capture_can_be_owned, elab_forms.c's fnfield_decide_capture): the
+ * lambda is the local's one holder after it is made, and here the local is
+ * built fresh and the lambda's body keeps nothing of it -- it matches it and
+ * only calls the binders, as a scope drop asks.  The type question is the
+ * drop's own, asked with no context: neither walk emits, and a type with no
+ * specialization in it resolves to itself. */
+bool emit_scp_capture_type(Type t) {
+    if (t.kind != TY_ADT && t.kind != TY_APP) return false;
+    /* (a struct with a boxed `fn` field of its own is the fnfield owner's:
+     * its env release drops those, and a closure sum beside them stays with
+     * it -- `V`'s `(B ..)` field alone, `(defstruct V [b : Box n : int])`,
+     * is this one's) */
+    if (t.kind == TY_ADT && t.as.adt_.def && t.as.adt_.def->n_ctors == 1 &&
+        t.as.adt_.def->ctors && t.as.adt_.def->ctors[0]) {
+        const CtorDef *c = t.as.adt_.def->ctors[0];
+        for (uint32_t fi = 0; fi < c->n_fields; fi++)
+            if (c->fields[fi].kind == TY_FN) return false;
+    }
+    return struct_scp_field_mask(NULL, t) != 0 ||
+           sum_closure_payload_walk(NULL, NULL, NULL, t, false);
+}
+bool emit_scp_capture_ownable(const Expr *let, uint32_t idx, const struct Closure *c) {
+    if (!let || let->kind != EX_LET || idx >= let->as.let_.n || !c || !c->fn ||
+        !c->fn->body)
+        return false;
+    const Binding *b = let->as.let_.bindings[idx].binding;
+    if (!b || b->is_mut || b->is_mut_cell || b->is_global || b->is_param ||
+        b->is_letrec_binding || !emit_scp_capture_type(b->type))
+        return false;
+    const Expr *init = let->as.let_.bindings[idx].init;
+    while (init && init->kind == EX_ASCRIBE) init = init->as.ascribe_.inner;
+    if (!init) return false;
+    uint32_t smask = struct_scp_field_mask(NULL, b->type);
+    if (smask)
+        return struct_scp_init_fresh(let, idx, smask) &&
+               !struct_scp_escapes(c->fn->body, b, smask, 0);
+    return scp_value_owns_fresh(init) && !sum_closure_payload_escapes(c->fn->body, b, 0);
+}
+/* ...asked once, at emit time (the payload closures' effect rows decide
+ * whether they can suspend), and remembered: the env's glue and the local's
+ * scope drop each ask, in either order, and must agree.  Not where a
+ * continuation can resume twice: the env may then be one of two
+ * (cps_program_resumes_once), as for the rc / ref fields of a captured
+ * struct. */
+bool emit_scp_env_owned(EmitCtx *ctx, const Binding *b) {
+    if (!b || !b->scp_env_let || !b->scp_env_lam) return false;
+    if (b->scp_env_memo) return b->scp_env_memo == 1;
+    EmitCtx *sv = g_scp_ctx;
+    g_scp_ctx = ctx;
+    bool ok = cps_program_resumes_once() &&
+              closure_capture_can_be_owned(b->scp_env_let, b->scp_env_idx, b->scp_env_lam);
+    g_scp_ctx = sv;
+    ((Binding *)b)->scp_env_memo = ok ? 1 : 2;
+    return ok;
+}
+/* ...the glue's release. */
+void emit_owned_capture_release_scp(EmitCtx *ctx, Buf *out, const struct Closure *c,
+                                    const Binding *cap) {
+    if (!ctx || !cap || !cap->scp_env_lam || cap->scp_env_lam->kind != EX_CLOSURE ||
+        cap->scp_env_lam->as.closure_.closure != c || !emit_scp_env_owned(ctx, cap))
+        return;
+    char *cf = raw_name_for_binding(cap);
+    size_t n = strlen(cf) + 8;
+    char *lv = (char *)malloc(n);
+    if (!lv) { fprintf(stderr, "tur: oom\n"); abort(); }
+    snprintf(lv, n, "__e->%s", cf);
+    int saved = ctx->indent;
+    ctx->indent = 4;
+    scp_drop_emit(ctx, out, lv, cap->type);
+    ctx->indent = saved;
+    free(lv);
+    free(cf);
+}
+
 /* The same, deciding the binding's C spelling itself (as
  * let_binding_may_need_scope_free does), for a caller with no LetBindDecl. */
 static bool let_binding_sum_closure_freeable_ctx(EmitCtx *ctx, const Expr *e, uint32_t i) {
@@ -6657,26 +7588,288 @@ void emit_sum_closure_payload_reap(EmitCtx *ctx, Buf *body, const char *name, Ty
         struct_scp_drop_walk(ctx, body, name, t, "__dk_reap_closure((intptr_t)", ");", true, -1);
         return;
     }
+    if (!sum_closure_payload_walk(ctx, NULL, NULL, t, false)) {
+        bool sv = g_bcs_reap;
+        g_bcs_reap = true;
+        (void)sum_bcs_walk(ctx, body, name, t, true);
+        g_bcs_reap = sv;
+        return;
+    }
     sum_closure_payload_walk_fmt(ctx, body, name, t, true, "__dk_reap_closure((intptr_t)", ");");
 }
+/* cps-closure-sum-across-signature-leaks: the same reap for a sum a
+ * continuation is DELIVERED -- a performing callee's result, arriving in the
+ * join that binds the let's local.  A multi-shot resume inside the callee
+ * after it built the sum delivers the same closure again, so each is
+ * registered once.  A struct of sums is left alone: its box walk registers
+ * plainly.  Returns whether it wrote anything. */
+bool emit_sum_closure_payload_reap_once(EmitCtx *ctx, Buf *body, const char *name, Type t) {
+    if (struct_scp_field_mask(ctx, t)) return false;
+    if (!sum_closure_payload_walk(ctx, NULL, NULL, t, false)) return false;
+    sum_closure_payload_walk_fmt(ctx, body, name, t, true,
+                                 "__dk_reap_closure_once((intptr_t)", ");");
+    return true;
+}
 
+/* let-bound-sum-payload-captured-by-local-lambda-leaks: does the let's init
+ * `j` carry binding `i`'s payload box out of the scope?  The escape walk
+ * reads any capture of `b` as an escape, so `(let [o (mko k) f (fn [] : int
+ * (match o (Some p) (.x p) (None) 0))] (+ (f) ..))` leaked the box: the
+ * lambda's env copies the sum's header, and its glue frees none of it.  A
+ * lambda bound by this `let` keeps nothing past the scope when its body keeps
+ * nothing of the box (a pointer result is refused) and every later use of it
+ * is a call -- the question the recursive spine asks
+ * (localowned_capturing_closure_confined). */
+bool localowned_capturing_closure_confined_let(const Expr *let, uint32_t j,
+                                               const Binding *b);  /* emit_core.c */
+/* generic-sum-wide-struct-box-has-no-owner (a copy): plain data
+ * (sum_type_plain_data, emit_core.c). */
+static bool vsp_sum_plain_data(EmitCtx *ctx, Type t) {
+    return sum_type_plain_data(emit_resolve_type(ctx, t));
+}
+static bool vsp_let_init_escapes_d(EmitCtx *ctx, const Expr *e, uint32_t i, uint32_t j,
+                                   bool reaped, int depth) {
+    const Binding *b = e->as.let_.bindings[i].binding;
+    const Expr *init = e->as.let_.bindings[j].init;
+    if (!(reaped ? vsp_box_binding_escapes_reaped(init, b)
+                 : vsp_box_binding_escapes(init, b)))
+        return false;
+    const Binding *lb = e->as.let_.bindings[j].binding;
+    if (j < i || !lb || lb->is_mut || lb->is_mut_cell || lb->is_global) return true;
+    const Expr *pi = init;
+    while (pi && pi->kind == EX_ASCRIBE) pi = pi->as.ascribe_.inner;
+    /* generic-sum-wide-struct-box-has-no-owner: a bare copy, `(let [h ..
+     * k h] ..)`, is another name for the local.  It shares the box; its own
+     * init is not fresh, so nothing frees through it; the box stays in when
+     * the copy does, in the body and in every later init. */
+    if (pi && pi->kind == EX_VAR && pi->as.var.binding == b) {
+        /* Both names plain data: an erasing ascription, `(:: h int)`, is no
+         * copy -- the walk below reads the copy's uses by its type. */
+        if (depth > 8 || !ctx || !vsp_sum_plain_data(ctx, b->type) ||
+            !vsp_sum_plain_data(ctx, lb->type))
+            return true;
+        if (reaped ? vsp_box_binding_escapes_reaped(e->as.let_.body, lb)
+                   : vsp_box_binding_escapes(e->as.let_.body, lb))
+            return true;
+        for (uint32_t k = j + 1; k < e->as.let_.n; k++)
+            if (vsp_let_init_escapes_d(ctx, e, j, k, reaped, depth + 1)) return true;
+        return false;
+    }
+    if (!pi || pi->kind != EX_CLOSURE) return true;
+    /* The reap list waits for every resume, so for it a `perform` in the
+     * lambda's scope is no escape of the lambda either.  A later lambda of
+     * this `let` that captures it and only calls it is followed the same way
+     * (let-bound-sum-payload-captured-by-lambda-leaks (2)). */
+    bool sv = reaped ? esc_perform_ok_swap(true) : false;
+    bool ok = localowned_capturing_closure_confined_let(e, j, b);
+    if (reaped) esc_perform_ok_swap(sv);
+    return !ok;
+}
+static bool vsp_let_init_escapes(EmitCtx *ctx, const Expr *e, uint32_t i, uint32_t j,
+                                 bool reaped) {
+    return vsp_let_init_escapes_d(ctx, e, i, j, reaped, 0);
+}
+
+/* sum-local-of-closure-struct-leaks (residual): the init owns a fresh sum in
+ * every tail -- a constructor or a fresh call, or an `if` / `match` / `do`
+ * of them, `(let [s (if c (Some (Pt k 2)) (None))] ..)` -- the walk a
+ * `set!`'s stored value gets (vsp_value_tails_fresh, below). */
+static bool vsp_value_tails_fresh(EmitCtx *ctx, const Expr *v, int depth);
 static bool let_binding_vsp_box_freeable(EmitCtx *ctx, const Expr *e,
                                          uint32_t i, const LetBindDecl *d) {
     const Binding *b = e->as.let_.bindings[i].binding;
     if (!d->plain || !d->bind_c || strcmp(d->bind_c, "int64_t") == 0 ||
-        strchr(d->bind_c, '*') != NULL ||
-        !adt_app_has_boxed_struct_payload(ctx, b->type))
+        strchr(d->bind_c, '*') != NULL)
         return false;
+    bool sw = g_vsp_wide_box;
+    g_vsp_wide_box = true;
+    bool has = adt_app_has_boxed_struct_payload(ctx, b->type);
+    g_vsp_wide_box = sw;
+    if (!has) return false;
     const Expr *win = e->as.let_.bindings[i].init;
     while (win && win->kind == EX_ASCRIBE) win = win->as.ascribe_.inner;
-    if (!emit_init_owns_fresh_sum(ctx, win)) return false;
+    if (!vsp_value_tails_fresh(ctx, win, 0)) return false;
     /* sum-payload-box-leaks-at-match (fix 2): `(let [r (parse i)] (match r
-     * ...))` -- a copying match on `r` is a read of this box, not an escape. */
-    if (vsp_box_binding_escapes(e->as.let_.body, b)) return false;
-    for (uint32_t j = 0; j < e->as.let_.n; j++)
-        if (j != i && vsp_box_binding_escapes(e->as.let_.bindings[j].init, b))
-            return false;
+     * ...))` -- a copying match on `r` is a read of this box, not an escape.
+     * generic-sum-wide-struct-box-has-no-owner: and, for plain data, so is a
+     * lend to a callee that keeps none of it (nonretain_vsp_param_mask). */
+    bool sv_plain = g_esc_vsp_plain;
+    /* generic-sum-ctor-erased-struct-field-passed-unboxed: a sum whose
+     * payload is a struct of closures and plain values (vsp_bcs_ok) too --
+     * the mask speaks for the box, and whether a use keeps the closures is
+     * asked apart (sum_closure_local_confined, which picks the glue). */
+    g_esc_vsp_plain = vsp_sum_plain_data(ctx, b->type) || vsp_bcs_ok(ctx, b->type);
+    bool ok = !vsp_box_binding_escapes(e->as.let_.body, b);
+    for (uint32_t j = 0; ok && j < e->as.let_.n; j++)
+        if (j != i && vsp_let_init_escapes(ctx, e, i, j, false))
+            ok = false;
+    g_esc_vsp_plain = sv_plain;
+    return ok;
+}
+/* generic-sum-wide-struct-box-has-no-owner: the tails of a tail `let`'s
+ * body that hand out local `b` -- `(let [h (Has ..)] (if c h (Gone)))`.  Any
+ * other tail is the escape walk's to judge.  False when there are too many. */
+#define VSP_HANDOUT_MAX 16
+static const Expr *vsp_handout_peel(const Expr *t) {
+    while (t) {
+        if (t->kind == EX_ASCRIBE) {
+            t = t->as.ascribe_.inner;
+        } else if (t->kind == EX_DO && t->as.do_.n > 0) {
+            uint32_t n = t->as.do_.n;
+            while (n > 1 && t->as.do_.items[n - 1] &&
+                   t->as.do_.items[n - 1]->kind == EX_DEFER &&
+                   t->as.do_.items[n - 1]->as.defer_.owned_container_drop)
+                n--;
+            t = t->as.do_.items[n - 1];
+        } else {
+            break;
+        }
+    }
+    return t;
+}
+static bool vsp_handout_tails(const Expr *t, const Binding *b, const Expr **rv,
+                              uint32_t *n, int depth) {
+    t = vsp_handout_peel(t);
+    if (!t) return true;
+    if (depth > 16) return false;
+    if (t->kind == EX_VAR) {
+        if (t->as.var.binding != b) return true;
+        if (*n >= VSP_HANDOUT_MAX) return false;
+        rv[(*n)++] = t;
+        return true;
+    }
+    if (t->kind == EX_IF && t->as.if_.else_or_null)
+        return vsp_handout_tails(t->as.if_.then_, b, rv, n, depth + 1) &&
+               vsp_handout_tails(t->as.if_.else_or_null, b, rv, n, depth + 1);
+    if (t->kind == EX_MATCH) {
+        for (uint32_t k = 0; k < t->as.match_.n_arms; k++)
+            if (!vsp_handout_tails(t->as.match_.arms[k].body, b, rv, n, depth + 1))
+                return false;
+    }
     return true;
+}
+/* ...and may the `let` free the local's box on every path but the ones that
+ * hand it out?  The scope-exit question with those tails set aside: then the
+ * box can leave only as the `let`'s value, so the drop compares it with that
+ * value's (g_vsp_free_unless_ret) -- the word the `return` hands back on the
+ * tail path, the result temp on the value path -- which must be of the
+ * local's own C type (`val_c`). */
+/* (A back edge's arguments are read before the drops fire, then handed to
+ * the next iteration: one that may hold the box -- the local, a copy, a
+ * binder borrowed from it -- must not see it freed.  Only scalar arguments
+ * are let through.) */
+static bool vsp_handout_tail_arg_visit(const Expr *x, void *ud) {
+    (void)ud;
+    if (!x) return false;
+    if (x->kind == EX_CLOSURE || x->kind == EX_FN_DEF || x->kind == EX_FN) return false;
+    if (x->kind == EX_DYN_CALL) return true;
+    if (x->kind == EX_CALL &&
+        (x->as.call_.is_tail_self_call || x->as.call_.tail_group_idx)) {
+        for (uint32_t k = 0; k < x->as.call_.n_args; k++) {
+            const Expr *a = x->as.call_.args[k];
+            switch (a ? a->type.kind : TY_UNKNOWN) {
+                case TY_INT: case TY_BOOL: case TY_FLOAT:
+                case TY_INT8: case TY_INT16: case TY_INT32: case TY_INT64:
+                case TY_UINT8: case TY_UINT16: case TY_UINT32: case TY_UINT64:
+                case TY_FLOAT32: case TY_FLOAT64:
+                    break;
+                default:
+                    return true;
+            }
+        }
+    }
+    return cps_visit_children(x, vsp_handout_tail_arg_visit, ud);
+}
+static bool let_binding_vsp_box_handout(EmitCtx *ctx, const Expr *e, uint32_t i,
+                                        const LetBindDecl *d, const char *val_c) {
+    const Binding *b = e->as.let_.bindings[i].binding;
+    if (!b || b->is_mut || b->is_mut_cell || g_scp_reap_mode || !d->bind_c ||
+        !val_c || strcmp(val_c, d->bind_c) != 0)
+        return false;
+    const Expr *t = vsp_handout_peel(e->as.let_.body);
+    if (!t || (t->kind != EX_IF && t->kind != EX_MATCH)) return false;
+    if (vsp_handout_tail_arg_visit(e->as.let_.body, NULL)) return false;
+    const Expr *rv[VSP_HANDOUT_MAX];
+    uint32_t n = 0;
+    if (!vsp_handout_tails(t, b, rv, &n, 0) || n == 0) return false;
+    esc_set_ignored_tails(rv, n);
+    bool ok = let_binding_vsp_box_freeable(ctx, e, i, d);
+    esc_set_ignored_tails(NULL, 0);
+    return ok;
+}
+/* cps-let-bound-sum-payload-box-leaks: the CPS twin of the question above.
+ * A `let` binding the CPS backend lowers into a continuation -- bound after a
+ * `perform`, or to an `await` -- never reaches the direct emitter's
+ * scope-exit drop, so its boxed value-struct payload had no owner.  The same
+ * test, asked of the binder's C type: a by-value aggregate (not the carrier
+ * word, not a pointer), a fresh init, no escape.  The owner is the entry
+ * boundary's reap list, which runs after every resume, so a `perform` in the
+ * scope is no escape (vsp_box_binding_escapes_reaped), and the release is
+ * once per box (emit_vsp_payload_reap). */
+bool emit_let_binding_vsp_box_reapable(EmitCtx *ctx, const Expr *e, uint32_t i,
+                                       const char *bind_c) {
+    if (!e || e->kind != EX_LET || i >= e->as.let_.n) return false;
+    const Binding *b = e->as.let_.bindings[i].binding;
+    if (!b || b->is_mut || b->is_mut_cell || b->is_global) return false;
+    if (!bind_c || strncmp(bind_c, "tur_adt_", 8) != 0 || strchr(bind_c, '*'))
+        return false;
+    bool sw = g_vsp_wide_box;
+    g_vsp_wide_box = true;   /* (generic-sum-wide-struct-box-has-no-owner) */
+    bool has = adt_app_has_boxed_struct_payload(ctx, b->type);
+    g_vsp_wide_box = sw;
+    if (!has) return false;
+    const Expr *win = e->as.let_.bindings[i].init;
+    while (win && win->kind == EX_ASCRIBE) win = win->as.ascribe_.inner;
+    /* (generic-sum-wide-struct-box-has-no-owner: or a call of a producer
+     * fresh up to a perform -- returns_fresh_sum_box_reaped -- whose box a
+     * multi-shot resume may hand out again: the reap takes each box once) */
+    if (!vsp_value_tails_fresh(ctx, win, 0) && !await_returns_fresh_sum_box(win) &&
+        !await_open_thunk_hands_capture_box(ctx, win) &&
+        !call_returns_fresh_sum_box_reaped(win))
+        return false;
+    bool sv_plain = g_esc_vsp_plain;
+    /* generic-sum-ctor-erased-struct-field-passed-unboxed: a sum whose
+     * payload is a struct of closures and plain values (vsp_bcs_ok) too --
+     * the mask speaks for the box, and whether a use keeps the closures is
+     * asked apart (sum_closure_local_confined, which picks the glue). */
+    g_esc_vsp_plain = vsp_sum_plain_data(ctx, b->type) || vsp_bcs_ok(ctx, b->type);
+    bool ok = !vsp_box_binding_escapes_reaped(e->as.let_.body, b);
+    for (uint32_t j = 0; ok && j < e->as.let_.n; j++)
+        if (j != i && vsp_let_init_escapes(ctx, e, i, j, true))
+            ok = false;
+    g_esc_vsp_plain = sv_plain;
+    return ok;
+}
+
+/* mut-glued-sum-local-set-leaks item 3: ...and a `^mut` local of such a sum
+ * in a function the CPS backend lowers.  The reap list owns the init's box
+ * and each fresh stored value's box, each registered as it is stored
+ * (emit_scp_set_reap_store, kind 3), so a store frees nothing before every
+ * resume has run; the walk is the direct path's (every `set!` fresh, nothing
+ * else keeps it) with a `perform` no escape.  A local handed out as the
+ * let's value is not taken: a performing function's result is no fresh box
+ * to its caller. */
+static bool vsp_set_value_fresh(const Expr *v, void *ud);
+bool emit_let_binding_vsp_mut_reapable(EmitCtx *ctx, const Expr *e, uint32_t i,
+                                       const char *bind_c) {
+    if (!e || e->kind != EX_LET || i >= e->as.let_.n) return false;
+    const Binding *b = e->as.let_.bindings[i].binding;
+    if (!b || !b->is_mut || b->is_mut_cell || b->is_global || emit_binding_is_byref_cell(b))
+        return false;
+    if (!bind_c || strncmp(bind_c, "tur_adt_", 8) != 0 || strchr(bind_c, '*'))
+        return false;
+    if (!adt_app_has_boxed_struct_payload(ctx, b->type)) return false;
+    const Expr *win = e->as.let_.bindings[i].init;
+    while (win && win->kind == EX_ASCRIBE) win = win->as.ascribe_.inner;
+    if (!vsp_value_tails_fresh(ctx, win, 0)) return false;
+    bool sv = esc_perform_ok_swap(true);
+    bool esc = vsp_mut_box_binding_escapes(e->as.let_.body, b, NULL, vsp_set_value_fresh, ctx);
+    for (uint32_t j = 0; j < e->as.let_.n && !esc; j++)
+        if (j != i && vsp_mut_box_binding_escapes(e->as.let_.bindings[j].init, b, NULL,
+                                                  vsp_set_value_fresh, ctx))
+            esc = true;
+    esc_perform_ok_swap(sv);
+    return !esc;
 }
 /* mut-glued-sum-local-set-leaks: a `^mut` local of such a sum whose every
  * `set!` stores a fresh sum, `(let [^mut out (Some (Pos 1 7))] (set! out
@@ -6709,6 +7902,16 @@ static bool vsp_value_tails_fresh(EmitCtx *ctx, const Expr *v, int depth) {
         case EX_DO:
             return v->as.do_.n > 0 &&
                    vsp_value_tails_fresh(ctx, v->as.do_.items[v->as.do_.n - 1], depth + 1);
+        /* sum-local-of-closure-struct-leaks: `(match (mk k) ..)`, whose
+         * scrutinee the elaborator binds, `(let [__sc_N (mk k)] (match __sc_N
+         * ..))`.  A local of the `let` as the value is not a constructor and
+         * reads as not fresh below.
+         * (emit_init_owns_fresh_sum answers a `let` of its own first: the
+         * owned-containers wrapper of a call, `(let [__ov_arg ..] (f
+         * __ov_arg))`, whose body this walk does not read as fresh.) */
+        case EX_LET:
+            return emit_init_owns_fresh_sum(ctx, v) ||
+                   vsp_value_tails_fresh(ctx, v->as.let_.body, depth + 1);
         default:
             return emit_init_owns_fresh_sum(ctx, v);
     }
@@ -6740,8 +7943,9 @@ static const Expr *let_body_tail_var_of(const Expr *body, const Binding *b) {
 /* 0: no; 1: every store frees what it replaces and the scope frees the last;
  * 2: the same stores, and the let hands the last out as its value (the
  * caller owns it -- elab stamped the producer fresh). */
-static int let_binding_vsp_mut_set_mode(EmitCtx *ctx, const Expr *e,
-                                        uint32_t i, const LetBindDecl *d) {
+static int let_binding_vsp_mut_set_mode_p(EmitCtx *ctx, const Expr *e, uint32_t i,
+                                          const LetBindDecl *d,
+                                          bool (*set_ok)(const Expr *, void *)) {
     const Binding *b = e->as.let_.bindings[i].binding;
     if (!b || !b->is_mut || b->is_global || emit_binding_is_byref_cell(b) ||
         !d->plain || !d->bind_c || strcmp(d->bind_c, "int64_t") == 0 ||
@@ -6753,15 +7957,35 @@ static int let_binding_vsp_mut_set_mode(EmitCtx *ctx, const Expr *e,
     if (!emit_init_owns_fresh_sum(ctx, win)) return 0;
     for (uint32_t j = 0; j < e->as.let_.n; j++)
         if (j != i && vsp_mut_box_binding_escapes(e->as.let_.bindings[j].init, b, NULL,
-                                                  vsp_set_value_fresh, ctx))
+                                                  set_ok, ctx))
             return 0;
-    if (!vsp_mut_box_binding_escapes(e->as.let_.body, b, NULL, vsp_set_value_fresh, ctx))
+    if (!vsp_mut_box_binding_escapes(e->as.let_.body, b, NULL, set_ok, ctx))
         return 1;
     const Expr *tail = let_body_tail_var_of(e->as.let_.body, b);
-    if (tail && !vsp_mut_box_binding_escapes(e->as.let_.body, b, tail,
-                                             vsp_set_value_fresh, ctx))
+    if (tail && !vsp_mut_box_binding_escapes(e->as.let_.body, b, tail, set_ok, ctx))
         return 2;
     return 0;
+}
+static int let_binding_vsp_mut_set_mode(EmitCtx *ctx, const Expr *e,
+                                        uint32_t i, const LetBindDecl *d) {
+    return let_binding_vsp_mut_set_mode_p(ctx, e, i, d, vsp_set_value_fresh);
+}
+/* mut-glued-sum-local-set-leaks (4): ...and each release runs the payload
+ * struct's drop glue when the init and every stored value build their
+ * closures right there (sum_bcs_init_fresh, through `if` / `match` tails)
+ * and no use of the local keeps them (sum_closure_local_confined) -- the
+ * answer let_binding_vsp_glue gives a local that is never reassigned. */
+static bool vsp_set_value_bcs_fresh(const Expr *v, void *ud) {
+    return vsp_value_tails_fresh((EmitCtx *)ud, v, 0) && sum_bcs_init_fresh(v);
+}
+static bool let_binding_vsp_mut_glue(EmitCtx *ctx, const Expr *e, uint32_t i,
+                                     const LetBindDecl *d, int mode) {
+    const Binding *b = e->as.let_.bindings[i].binding;
+    if (!b || g_scp_reap_mode || !vsp_bcs_ok(ctx, b->type)) return false;
+    g_scp_ctx = ctx;
+    return sum_bcs_init_fresh(e->as.let_.bindings[i].init) &&
+           let_binding_vsp_mut_set_mode_p(ctx, e, i, d, vsp_set_value_bcs_fresh) == mode &&
+           sum_closure_local_confined(e, i, b);
 }
 static bool let_binding_vsp_mut_set_freeable(EmitCtx *ctx, const Expr *e,
                                              uint32_t i, const LetBindDecl *d) {
@@ -6770,14 +7994,98 @@ static bool let_binding_vsp_mut_set_freeable(EmitCtx *ctx, const Expr *e,
 #define VSP_SET_MAX 64
 static const Binding *g_vsp_set_b[VSP_SET_MAX];
 static Type g_vsp_set_t[VSP_SET_MAX];
+static bool g_vsp_set_glue[VSP_SET_MAX];
+/* sum-closure-payload-never-dropped item 7: the C name of a `^mut`
+ * sum-of-closures local's ownership flag, or NULL when every store is fresh. */
+static char *g_vsp_set_own[VSP_SET_MAX];
+/* cps-closure-sum-across-signature-leaks (`^mut`): the entry is a sum of
+ * closures (let_binding_sum_closure_freeable admitted it, every store fresh)
+ * and a store frees the closure it replaces with the scope drop's walk. */
+static uint8_t g_vsp_set_scp[VSP_SET_MAX];   /* 0 vsp, 1 scp drop, 2 scp reap, 3 vsp reap */
 static uint32_t g_n_vsp_set = 0;
-bool emit_vsp_set_frees(const Binding *b, Type *out_t) {
+static int vsp_set_find(const Binding *b) {
     for (uint32_t k = g_n_vsp_set; k-- > 0; )
-        if (g_vsp_set_b[k] == b) { if (out_t) *out_t = g_vsp_set_t[k]; return true; }
-    return false;
+        if (g_vsp_set_b[k] == b) return (int)k;
+    return -1;
 }
-void emit_vsp_set_free_payload(EmitCtx *ctx, Buf *body, const char *name, Type t) {
+bool emit_vsp_set_frees(const Binding *b, Type *out_t) {
+    int k = vsp_set_find(b);
+    if (k < 0 || g_vsp_set_scp[k] >= 2) return false;
+    if (out_t) *out_t = g_vsp_set_t[k];
+    return true;
+}
+/* ...(the CPS half): a `^mut` sum-of-closures local whose init's closure the
+ * entry boundary's reap list owns (emit_let_binding_sum_closure_freeable).
+ * A store of a fresh value (scp_value_owns_fresh) hands the local closures
+ * nothing else holds: register them with the same reap once the value is
+ * stored.  The replaced value's are already registered; nothing is freed
+ * before every resume has run.  Any other store is plain.  Returns whether it
+ * wrote the store. */
+void emit_scp_set_register_reap(const Binding *b) {
+    if (!b || !b->is_mut || g_n_vsp_set >= VSP_SET_MAX || vsp_set_find(b) >= 0) return;
+    g_vsp_set_b[g_n_vsp_set] = b;
+    g_vsp_set_t[g_n_vsp_set] = b->type;
+    g_vsp_set_glue[g_n_vsp_set] = false;
+    g_vsp_set_scp[g_n_vsp_set] = 2;
+    g_n_vsp_set++;
+}
+static bool vsp_value_tails_fresh(EmitCtx *ctx, const Expr *v, int depth);
+bool emit_scp_set_reap_store(EmitCtx *ctx, Buf *body, const char *bn, const char *v,
+                             const Expr *set) {
+    int k = set ? vsp_set_find(set->as.set_.target) : -1;
+    const Expr *sv = set ? (set->as.set_.hoisted_from ? set->as.set_.hoisted_from
+                                                       : set->as.set_.value) : NULL;
+    if (k < 0 || g_vsp_set_scp[k] < 2) return false;
+    /* mut-glued-sum-local-set-leaks item 3: a boxed-struct payload's box,
+     * registered as the init's was (emit_let_vsp_box_reap) */
+    if (g_vsp_set_scp[k] == 3) {
+        if (!vsp_value_tails_fresh(ctx, sv, 0)) return false;
+        g_scp_ctx = ctx;
+        bool glue = g_vsp_set_glue[k] && sum_bcs_init_fresh(sv);
+        Type t = g_vsp_set_t[k];
+        const char *tcn = type_c_name(emit_resolve_type(ctx, t));
+        char *tmp = fresh_tmp(ctx);
+        indent_buf(body, ctx->indent);
+        buf_printf(body, "%s %s = %s;\n", tcn, tmp, v);
+        indent_buf(body, ctx->indent);
+        buf_printf(body, "%s = %s;\n", bn, tmp);
+        if (glue) emit_vsp_payload_reap_glue(ctx, body, bn, t);
+        else emit_vsp_payload_reap(ctx, body, bn, t);
+        free(tmp);
+        return true;
+    }
+    if (!scp_value_owns_fresh(sv))
+        return false;
+    Type t = g_vsp_set_t[k];
+    const char *tcn = type_c_name(emit_resolve_type(ctx, t));
+    char *tmp = fresh_tmp(ctx);
+    indent_buf(body, ctx->indent);
+    buf_printf(body, "%s %s = %s;\n", tcn, tmp, v);
+    indent_buf(body, ctx->indent);
+    buf_printf(body, "%s = %s;\n", bn, tmp);
+    emit_sum_closure_payload_reap(ctx, body, bn, t);
+    free(tmp);
+    return true;
+}
+void emit_vsp_set_free_payload(EmitCtx *ctx, Buf *body, const char *name, Type t,
+                               const Binding *b) {
+    bool glue = false, scp = false;
+    int k = vsp_set_find(b);
+    if (k >= 0) { glue = g_vsp_set_glue[k]; scp = g_vsp_set_scp[k] == 1; }
+    if (scp && g_vsp_set_own[k]) {
+        indent_buf(body, ctx->indent);
+        buf_printf(body, "if (%s) {\n", g_vsp_set_own[k]);
+        ctx->indent += 4;
+        scp_drop_emit(ctx, body, name, t);
+        ctx->indent -= 4;
+        indent_buf(body, ctx->indent);
+        buf_puts(body, "}\n");
+        return;
+    }
+    if (scp) { scp_drop_emit(ctx, body, name, t); return; }
+    g_vsp_free_glue = glue;
     emit_boxed_struct_payload_free(ctx, body, name, t);
+    g_vsp_free_glue = false;
 }
 /* The hand-out (mode 2): register `b` so its stores free what they replace;
  * nothing at scope exit.  Both let emitters call it after the declaration. */
@@ -6789,10 +8097,94 @@ void let_binding_register_vsp_handout(EmitCtx *ctx, const Expr *e, uint32_t i,
     if (let_binding_vsp_mut_set_mode(ctx, e, i, d) != 2) return;
     g_vsp_set_b[g_n_vsp_set] = b;
     g_vsp_set_t[g_n_vsp_set] = b->type;
+    g_vsp_set_glue[g_n_vsp_set] = let_binding_vsp_mut_glue(ctx, e, i, d, 2);
+    g_vsp_set_scp[g_n_vsp_set] = 0;
     g_n_vsp_set++;
+}
+/* ...and a `^mut` sum-of-closures local the scope drops (both let emitters,
+ * once they know let_binding_sum_closure_freeable admitted it). */
+static void let_binding_register_scp_set_own(const Binding *b, const char *own) {
+    if (!b || !b->is_mut || g_n_vsp_set >= VSP_SET_MAX) return;
+    /* (a CPS function's reap entry -- vsp_set_register_reap -- yields to the
+     * direct emitter's own when it is the one that lowers the `let`) */
+    int k0 = vsp_set_find(b);
+    if (k0 >= 0 && g_vsp_set_scp[k0] != 3) return;
+    g_vsp_set_b[g_n_vsp_set] = b;
+    g_vsp_set_t[g_n_vsp_set] = b->type;
+    g_vsp_set_glue[g_n_vsp_set] = false;
+    g_vsp_set_scp[g_n_vsp_set] = 1;
+    free(g_vsp_set_own[g_n_vsp_set]);
+    g_vsp_set_own[g_n_vsp_set] = own ? strdup(own) : NULL;
+    g_n_vsp_set++;
+}
+static void let_binding_register_scp_set(const Binding *b) {
+    let_binding_register_scp_set_own(b, NULL);
+}
+/* After a store's old value is released (under the flag): does the local
+ * own what it now holds? */
+void emit_scp_set_own_update(EmitCtx *ctx, Buf *body, const Expr *set) {
+    int k = set ? vsp_set_find(set->as.set_.target) : -1;
+    if (k < 0 || g_vsp_set_scp[k] != 1 || !g_vsp_set_own[k]) return;
+    const Expr *sv = set->as.set_.hoisted_from ? set->as.set_.hoisted_from
+                                               : set->as.set_.value;
+    indent_buf(body, ctx->indent);
+    buf_printf(body, "%s = %d;\n", g_vsp_set_own[k], scp_value_owns_fresh(sv) ? 1 : 0);
 }
 uint32_t emit_vsp_set_mark(void) { return g_n_vsp_set; }
 void emit_vsp_set_pop(uint32_t mark) { if (mark < g_n_vsp_set) g_n_vsp_set = mark; }
+
+/* ...and each reap of such a local runs the payload struct's drop glue
+ * (item 4's answer, asked with the reap's walk) when the init and every
+ * stored value build their closures right there and no use keeps them. */
+bool emit_let_binding_vsp_mut_reap_glue(EmitCtx *ctx, const Expr *e, uint32_t i) {
+    const Binding *b = e->as.let_.bindings[i].binding;
+    if (!b || !vsp_bcs_ok(ctx, b->type)) return false;
+    g_scp_ctx = ctx;
+    bool sv = g_scp_reap_mode;
+    g_scp_reap_mode = true;
+    bool ok = sum_bcs_init_fresh(e->as.let_.bindings[i].init) &&
+              sum_closure_local_confined(e, i, b);
+    if (ok) {
+        bool sp = esc_perform_ok_swap(true);
+        ok = !vsp_mut_box_binding_escapes(e->as.let_.body, b, NULL,
+                                          vsp_set_value_bcs_fresh, ctx);
+        for (uint32_t j = 0; j < e->as.let_.n && ok; j++)
+            if (j != i && vsp_mut_box_binding_escapes(e->as.let_.bindings[j].init, b, NULL,
+                                                      vsp_set_value_bcs_fresh, ctx))
+                ok = false;
+        esc_perform_ok_swap(sp);
+    }
+    g_scp_reap_mode = sv;
+    return ok;
+}
+static void vsp_set_register_reap(const Binding *b, bool glue) {
+    if (!b || g_n_vsp_set >= VSP_SET_MAX || vsp_set_find(b) >= 0) return;
+    g_vsp_set_b[g_n_vsp_set] = b;
+    g_vsp_set_t[g_n_vsp_set] = b->type;
+    g_vsp_set_glue[g_n_vsp_set] = glue;
+    g_vsp_set_scp[g_n_vsp_set] = 3;
+    g_n_vsp_set++;
+}
+/* Registered for the whole function before it renders: a local whose init
+ * needs no box (`(None)`) never reaches the init's reap. */
+static bool vsp_mut_reap_prereg_visit(const Expr *x, void *ud) {
+    EmitCtx *ctx = (EmitCtx *)ud;
+    if (x->kind == EX_CLOSURE || x->kind == EX_FN_DEF || x->kind == EX_FN) return false;
+    if (x->kind == EX_LET) {
+        for (uint32_t j = 0; j < x->as.let_.n; j++) {
+            const Binding *b = x->as.let_.bindings[j].binding;
+            if (!b || !b->is_mut) continue;
+            const char *bc = emit_binding_repr_c_name(ctx, b->type,
+                                                      x->as.let_.bindings[j].init);
+            if (emit_let_binding_vsp_mut_reapable(ctx, x, j, bc))
+                vsp_set_register_reap(b, emit_let_binding_vsp_mut_reap_glue(ctx, x, j));
+        }
+    }
+    return cps_visit_children(x, vsp_mut_reap_prereg_visit, ud);
+}
+void emit_vsp_mut_reap_preregister(EmitCtx *ctx, const Expr *body) {
+    if (ctx && body) (void)vsp_mut_reap_prereg_visit(body, ctx);
+}
 
 /* sum-local-of-closure-struct-leaks: ...and that release runs the payload
  * struct's drop glue (vsp_bcs_ok): the init built its closures right there
@@ -6808,6 +8200,71 @@ static bool let_binding_vsp_glue(EmitCtx *ctx, const Expr *e, uint32_t i,
     g_scp_ctx = ctx;
     return sum_bcs_init_fresh(e->as.let_.bindings[i].init) &&
            sum_closure_local_confined(e, i, b);
+}
+
+/* sum-local-of-closure-struct-leaks: the same question for the erased
+ * carrier's scope drop (let_binding_sum_box_freeable), whose deep free walks
+ * the cell's payload boxes.  A field of a type still open -- the `E` of an
+ * unascribed `(Ok (Handler ..))` -- is neither freed nor dropped there, so it
+ * does not count against the glue; vsp_bcs_ok answers for the rest. */
+static bool carrier_bcs_ok(EmitCtx *ctx, Type t) {
+    Type rt = emit_resolve_type(ctx, t);
+    AdtDef *def = NULL;
+    Type args[16];
+    uint8_t n_args = 0;
+    if (!type_extract_adt_app(&rt, &def, args, &n_args) || !def) return false;
+    if (def->is_heap || def->is_opaque || def->n_ctors < 2 ||
+        def->is_self_recursive || !def->ctors)
+        return false;
+    bool any = false;
+    for (uint32_t ci = 0; ci < def->n_ctors; ci++) {
+        const CtorDef *c = def->ctors[ci];
+        if (!c) return false;
+        for (uint32_t fi = 0; fi < c->n_fields; fi++) {
+            const CtorField *fld = &c->fields[fi];
+            if (vsp_erased_bcs_field(def, rt, fld)) { any = true; continue; }
+            if (!fld->full_type) return false;
+            Type resolved = substitute_adt_app_type_owned(fld->full_type, def, args);
+            bool boxed = adt_field_is_ros_pointer_box(def, &resolved);
+            bool bcs = vsp_bcs_field(resolved, boxed);
+            TypeKind rk = resolved.kind;
+            free_struct_app_type(resolved);
+            if (bcs) { any = true; continue; }
+            if (rk == TY_TYVAR || rk == TY_UNKNOWN) continue;
+            if (!boxed && !sum_payload_scalar_kind(rk)) return false;
+        }
+    }
+    return any;
+}
+static bool let_binding_sum_box_freeable(EmitCtx *ctx, const Expr *e,
+                                         uint32_t i, const LetBindDecl *d);
+static bool let_binding_sum_box_glue(EmitCtx *ctx, const Expr *e, uint32_t i,
+                                     const LetBindDecl *d) {
+    const Binding *b = e->as.let_.bindings[i].binding;
+    if (!b || g_scp_reap_mode || !carrier_bcs_ok(ctx, b->type) ||
+        !let_binding_sum_box_freeable(ctx, e, i, d))
+        return false;
+    g_scp_ctx = ctx;
+    return sum_bcs_init_fresh(e->as.let_.bindings[i].init) &&
+           sum_closure_local_confined(e, i, b);
+}
+
+/* ...and its CPS twin: the local the entry boundary's reap list owns
+ * (emit_let_binding_vsp_box_reapable) runs the payload struct's drop glue
+ * when the same holds, asked in reap mode (a `perform` in the scope is no
+ * escape: the reap waits for every resume). */
+bool emit_let_binding_vsp_glue_reapable(EmitCtx *ctx, const Expr *e, uint32_t i,
+                                        const char *bind_c) {
+    if (!emit_let_binding_vsp_box_reapable(ctx, e, i, bind_c)) return false;
+    const Binding *b = e->as.let_.bindings[i].binding;
+    if (!b || !vsp_bcs_ok(ctx, b->type)) return false;
+    g_scp_ctx = ctx;
+    bool sv = g_scp_reap_mode;
+    g_scp_reap_mode = true;
+    bool ok = sum_bcs_init_fresh(e->as.let_.bindings[i].init) &&
+              sum_closure_local_confined(e, i, b);
+    g_scp_reap_mode = sv;
+    return ok;
 }
 
 /* tail-grammar-skips-and-or-and-carrier-lets: the scope-exit releases
@@ -6884,7 +8341,8 @@ bool let_binding_may_need_scope_free(EmitCtx *ctx, const Expr *e, uint32_t i) {
                                                      e->as.let_.bindings[i].init),
                       true };
     if (d.bind_c && (let_binding_sum_closure_freeable(ctx, e, i, &d) ||
-                     let_binding_struct_scp_handout(ctx, e, i, &d) >= 0))
+                     let_binding_struct_scp_handout(ctx, e, i, &d) >= 0 ||
+                     sum_scp_match_handout(ctx, e, i, &d, NULL)))
         return true;
     const Expr *fin = e->as.let_.bindings[i].init;
     while (fin && fin->kind == EX_ASCRIBE) fin = fin->as.ascribe_.inner;
@@ -6893,6 +8351,22 @@ bool let_binding_may_need_scope_free(EmitCtx *ctx, const Expr *e, uint32_t i) {
     return let_binding_sum_box_freeable(ctx, e, i, &d) ||
            let_binding_vsp_box_freeable(ctx, e, i, &d) ||
            let_binding_vsp_mut_set_freeable(ctx, e, i, &d);
+}
+
+/* ...and the tail path's question for a local handed out from some arms
+ * (let_binding_vsp_box_handout), asked apart from the one above so that
+ * tco_let_refusal, which reads that one, is unchanged. */
+bool let_binding_may_need_handout_free(EmitCtx *ctx, const Expr *e, uint32_t i) {
+    const Binding *b = e->as.let_.bindings[i].binding;
+    if (!b) return false;
+    const Expr *fin = e->as.let_.bindings[i].init;
+    while (fin && fin->kind == EX_ASCRIBE) fin = fin->as.ascribe_.inner;
+    if (!emit_init_owns_fresh_sum(ctx, fin)) return false;
+    LetBindDecl d = { true, emit_binding_repr_c_name(ctx, b->type,
+                                                     e->as.let_.bindings[i].init),
+                      true };
+    return d.bind_c &&
+           let_binding_vsp_box_handout(ctx, e, i, &d, ctx->current_fn_ret_ctype);
 }
 
 /* sum-payload-box-leaks-at-match (fix 2, tail half): is binding i's ONLY
@@ -6913,6 +8387,7 @@ bool let_binding_scope_free_is_vsp_only(EmitCtx *ctx, const Expr *e, uint32_t i)
     if (!d.bind_c) return false;
     if (let_binding_sum_closure_freeable(ctx, e, i, &d) ||
         let_binding_struct_scp_handout(ctx, e, i, &d) >= 0 ||
+        sum_scp_match_handout(ctx, e, i, &d, NULL) ||
         let_binding_sum_box_freeable(ctx, e, i, &d))
         return false;
     return let_binding_vsp_box_freeable(ctx, e, i, &d);
@@ -6929,7 +8404,7 @@ static void push_rendered_drop(EmitCtx *ctx, Buf *r) {
     buf_free(&w);
 }
 
-void let_binding_push_scope_frees(EmitCtx *ctx, const Expr *e, uint32_t i,
+void let_binding_push_scope_frees(EmitCtx *ctx, Buf *body, const Expr *e, uint32_t i,
                                   const LetBindDecl *d) {
     const Binding *b = e->as.let_.bindings[i].binding;
     if (!b) return;
@@ -6977,18 +8452,29 @@ void let_binding_push_scope_frees(EmitCtx *ctx, const Expr *e, uint32_t i,
         bool sum = !vsp_mut_set && let_binding_sum_box_freeable(ctx, e, i, d);
         /* mut-glued-sum-local-set-leaks: its `set!`s free what they replace
          * for the rest of the tail `let` (popped by emit_tail's let arm). */
+        bool mut_glue = false;
         if (vsp_mut_set) {
+            mut_glue = let_binding_vsp_mut_glue(ctx, e, i, d, 1);
             g_vsp_set_b[g_n_vsp_set] = b;
             g_vsp_set_t[g_n_vsp_set] = b->type;
+            g_vsp_set_glue[g_n_vsp_set] = mut_glue;
+            g_vsp_set_scp[g_n_vsp_set] = 0;
             g_n_vsp_set++;
         }
         Buf r; buf_init(&r);
         int save_indent = ctx->indent;
         ctx->indent = 0;
-        if (sum) emit_carrier_sum_free(ctx, &r, bn, b->type);
-        else {
-            g_vsp_free_glue = !vsp_mut_set && let_binding_vsp_glue(ctx, e, i, d);
+        if (sum) {
+            g_vsp_free_glue = let_binding_sum_box_glue(ctx, e, i, d);
+            emit_carrier_sum_free(ctx, &r, bn, b->type);
+            g_vsp_free_glue = false;
+        } else {
+            g_vsp_free_glue = vsp_mut_set ? mut_glue : let_binding_vsp_glue(ctx, e, i, d);
+            /* (generic-sum-wide-struct-box-has-no-owner: the box
+             * let_binding_vsp_box_freeable counted) */
+            g_vsp_wide_box = !vsp_mut_set;
             emit_boxed_struct_payload_free(ctx, &r, bn, b->type);
+            g_vsp_wide_box = false;
             g_vsp_free_glue = false;
         }
         ctx->indent = save_indent;
@@ -6997,18 +8483,60 @@ void let_binding_push_scope_frees(EmitCtx *ctx, const Expr *e, uint32_t i,
             if (r.data[k] == '\n') r.data[k] = ' ';
         push_rendered_drop(ctx, &r);
         buf_free(&r);
+    } else if (let_binding_vsp_box_handout(ctx, e, i, d, ctx->current_fn_ret_ctype)) {
+        /* generic-sum-wide-struct-box-has-no-owner: `(let [h (Has ..)] (if c
+         * h (Gone)))` -- freed on the paths that do not return it.  (No glue:
+         * a struct of closures loses only its box.) */
+        Buf r; buf_init(&r);
+        int save_indent = ctx->indent;
+        ctx->indent = 0;
+        g_vsp_wide_box = true;
+        g_vsp_free_unless_ret = TCO_LRETV_TOKEN;
+        emit_boxed_struct_payload_free(ctx, &r, bn, b->type);
+        g_vsp_free_unless_ret = NULL;
+        g_vsp_wide_box = false;
+        ctx->indent = save_indent;
+        for (uint32_t k = 0; k < r.len; k++)
+            if (r.data[k] == '\n') r.data[k] = ' ';
+        push_rendered_drop(ctx, &r);
+        buf_free(&r);
     }
     int scp_out = -1;
-    if (let_binding_sum_closure_freeable(ctx, e, i, d) ||
-        (scp_out = let_binding_struct_scp_handout(ctx, e, i, d)) >= 0) {
+    ScpSkip scp_sk = { 0 };
+    /* sum-closure-payload-never-dropped item 7: a local with a store it does
+     * not own carries an ownership flag, declared beside it; its stores and
+     * this drop run under it. */
+    const char *own = NULL;
+    Buf ownb; buf_init(&ownb);
+    if (body && let_binding_sum_closure_freeable(ctx, e, i, d) &&
+        scp_mut_needs_own_flag(e, i, b)) {
+        buf_printf(&ownb, "%s__own", bn);
+        buf_putc(&ownb, '\0');
+        own = ownb.data;
+        indent_buf(body, ctx->indent);
+        buf_printf(body, "int %s = %d;\n", own, scp_init_owned(e, i) ? 1 : 0);
+    }
+    if (!body && scp_mut_needs_own_flag(e, i, b)) {
+    } else if (let_binding_sum_closure_freeable(ctx, e, i, d) ||
+        (scp_out = let_binding_struct_scp_handout(ctx, e, i, d)) >= 0 ||
+        sum_scp_match_handout(ctx, e, i, d, &scp_sk)) {
         Buf r; buf_init(&r);
         int save_indent = ctx->indent;
         ctx->indent = 0;
         if (scp_out >= 0)
             struct_scp_drop_walk(ctx, &r, bn, b->type, "TUR_CLOSURE_DROP(", ");", false,
                                  scp_out);
-        else
+        else if (scp_sk.n)
+            sum_scp_skip_drop_emit(ctx, &r, bn, b->type, &scp_sk);
+        else if (own) {
+            buf_printf(&r, "if (%s) { ", own);
             scp_drop_emit(ctx, &r, bn, b->type);
+            buf_puts(&r, "}");
+            let_binding_register_scp_set_own(b, own);
+        } else {
+            scp_drop_emit(ctx, &r, bn, b->type);
+            let_binding_register_scp_set(b);
+        }
         ctx->indent = save_indent;
         for (uint32_t k = 0; k < r.len; k++)
             if (r.data[k] == '\n') r.data[k] = ' ';
@@ -7025,6 +8553,7 @@ void let_binding_push_scope_frees(EmitCtx *ctx, const Expr *e, uint32_t i,
         free(lt);
     }
     free(bn);
+    buf_free(&ownb);
 }
 
 /* A `let` of elab_bind_control_temp binders alone: the operand hoist that
@@ -7090,6 +8619,10 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
      * exit.  Only on the clean (non return/throw) paths -- an early return
      * would skip the trailing free, which is a leak, not a UAF. */
     char **env_free_names = NULL;
+    /* A spent closure's box, freed alone (let_binding_spent_env_freeable). */
+    char **spent_free_names = NULL;
+    bool *spent_free_glue = NULL;   /* the thunk clears the header: drop it */
+    uint32_t n_spent_free = 0;
     uint32_t n_env_free = 0;
     /* catch-unwind-thunk-closure-leak (Part 2): C names of let-bound,
      * non-escaping caught Result boxes to tur_result_box_free at scope exit. */
@@ -7111,6 +8644,7 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
      * -- a recursive binding's box can be re-entered by a later iteration. */
     char **sum_free_names = NULL;
     Type *sum_free_types = NULL;
+    bool *sum_free_glue = NULL;
     uint32_t n_sum_free = 0;
     /* value-struct-payload-sum-monomorph-box-has-no-owner: let-bound by-value
      * Result/Option monomorphs whose arms hold a boxed value-struct payload,
@@ -7120,11 +8654,18 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
     Type  *vsp_free_types = NULL;
     bool  *vsp_free_glue = NULL;    /* let_binding_vsp_glue */
     uint32_t n_vsp_free = 0;
+    /* generic-sum-wide-struct-box-has-no-owner: locals the body hands out from
+     * some arms, freed unless `tmp` holds their box (let_binding_vsp_box_handout). */
+    char **vsp_handout_names = NULL;
+    Type  *vsp_handout_types = NULL;
+    uint32_t n_vsp_handout = 0;
     /* sum-closure-payload-never-dropped: by-value Option/Result locals whose
      * live arm holds a fresh capturing closure (name + type pairs). */
     char **scp_free_names = NULL;
+    char **scp_free_own = NULL;   /* item 7: an ownership flag, or NULL */
     Type  *scp_free_types = NULL;
     int   *scp_free_out = NULL;     /* a handed-out field (struct_scp_handout_field), or -1 */
+    ScpSkip *scp_free_skip = NULL;  /* closures a tail `match` handed out (sum_scp_match_handout) */
     uint32_t n_scp_free = 0;
     uint32_t n_any_free = 0;
     uint32_t n_box_free = 0;
@@ -7222,6 +8763,19 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
                                                   (n_env_free + 1) * sizeof(char *));
                 env_free_names[n_env_free++] =
                     name_for_binding(ctx, e->as.let_.bindings[i].binding);
+            } else if (let_binding_spent_env_freeable(e, i)) {
+                spent_free_names = (char **)realloc(spent_free_names,
+                                                    (n_spent_free + 1) * sizeof(char *));
+                spent_free_glue = (bool *)realloc(spent_free_glue,
+                                                  (n_spent_free + 1) * sizeof(bool));
+                {
+                    const Expr *si = e->as.let_.bindings[i].init;
+                    while (si && si->kind == EX_ASCRIBE) si = si->as.ascribe_.inner;
+                    spent_free_glue[n_spent_free] =
+                        closure_thunk_clears_header(si->as.closure_.closure);
+                }
+                spent_free_names[n_spent_free++] =
+                    name_for_binding(ctx, e->as.let_.bindings[i].binding);
             } else if (let_binding_box_freeable(e, i)) {
                 box_free_names = (char **)realloc(box_free_names,
                                                   (n_box_free + 1) * sizeof(char *));
@@ -7290,23 +8844,30 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
         LetBindDecl d;
         iv = emit_let_binding_decl(ctx, body, e, i, bn, iv, &d);
         emit_let_hoist_mark_give(hoist_src, bn);
-        if (d.plain && !body_has_return_or_throw) {
+            if (d.plain && !body_has_return_or_throw) {
             if (let_binding_sum_box_freeable(ctx, e, i, &d)) {
                 sum_free_names = (char **)realloc(sum_free_names,
                     (n_sum_free + 1) * sizeof(char *));
                 sum_free_types = (Type *)realloc(sum_free_types,
                     (n_sum_free + 1) * sizeof(Type));
+                sum_free_glue = (bool *)realloc(sum_free_glue,
+                    (n_sum_free + 1) * sizeof(bool));
                 sum_free_names[n_sum_free] = name_for_binding(ctx, b);
                 sum_free_types[n_sum_free] = b->type;
+                sum_free_glue[n_sum_free] = let_binding_sum_box_glue(ctx, e, i, &d);
                 n_sum_free++;
             }
             bool vsp_mut_set = false;
             if (let_binding_vsp_box_freeable(ctx, e, i, &d) ||
                 (g_n_vsp_set < VSP_SET_MAX &&
                  (vsp_mut_set = let_binding_vsp_mut_set_freeable(ctx, e, i, &d)))) {
+                bool mut_glue = false;
                 if (vsp_mut_set) {
+                    mut_glue = let_binding_vsp_mut_glue(ctx, e, i, &d, 1);
                     g_vsp_set_b[g_n_vsp_set] = b;
                     g_vsp_set_t[g_n_vsp_set] = b->type;
+                    g_vsp_set_glue[g_n_vsp_set] = mut_glue;
+                    g_vsp_set_scp[g_n_vsp_set] = 0;
                     g_n_vsp_set++;
                 }
                 vsp_free_names = (char **)realloc(vsp_free_names,
@@ -7318,23 +8879,51 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
                 vsp_free_names[n_vsp_free] = name_for_binding(ctx, b);
                 vsp_free_types[n_vsp_free] = b->type;
                 vsp_free_glue[n_vsp_free] =
-                    !vsp_mut_set && let_binding_vsp_glue(ctx, e, i, &d);
+                    vsp_mut_set ? mut_glue : let_binding_vsp_glue(ctx, e, i, &d);
                 n_vsp_free++;
+            } else if (tmp && let_binding_vsp_box_handout(ctx, e, i, &d,
+                                                          emit_localvar_lookup_ctype(tmp))) {
+                vsp_handout_names = (char **)realloc(vsp_handout_names,
+                    (n_vsp_handout + 1) * sizeof(char *));
+                vsp_handout_types = (Type *)realloc(vsp_handout_types,
+                    (n_vsp_handout + 1) * sizeof(Type));
+                vsp_handout_names[n_vsp_handout] = name_for_binding(ctx, b);
+                vsp_handout_types[n_vsp_handout] = b->type;
+                n_vsp_handout++;
             } else {
                 let_binding_register_vsp_handout(ctx, e, i, &d);
             }
             int scp_out = -1;
+            ScpSkip sk = { 0 };
             if (let_binding_sum_closure_freeable(ctx, e, i, &d) ||
-                (scp_out = let_binding_struct_scp_handout(ctx, e, i, &d)) >= 0) {
+                (scp_out = let_binding_struct_scp_handout(ctx, e, i, &d)) >= 0 ||
+                sum_scp_match_handout(ctx, e, i, &d, &sk)) {
                 scp_free_names = (char **)realloc(scp_free_names,
                     (n_scp_free + 1) * sizeof(char *));
                 scp_free_types = (Type *)realloc(scp_free_types,
                     (n_scp_free + 1) * sizeof(Type));
                 scp_free_out = (int *)realloc(scp_free_out, (n_scp_free + 1) * sizeof(int));
+                scp_free_skip = (ScpSkip *)realloc(scp_free_skip,
+                    (n_scp_free + 1) * sizeof(ScpSkip));
                 scp_free_names[n_scp_free] = name_for_binding(ctx, b);
                 scp_free_types[n_scp_free] = b->type;
                 scp_free_out[n_scp_free] = scp_out;
+                scp_free_skip[n_scp_free] = sk;
+                scp_free_own = (char **)realloc(scp_free_own,
+                    (n_scp_free + 1) * sizeof(char *));
+                scp_free_own[n_scp_free] = NULL;
+                if (scp_out < 0 && !sk.n && scp_mut_needs_own_flag(e, i, b)) {
+                    Buf on; buf_init(&on);
+                    buf_printf(&on, "%s__own", scp_free_names[n_scp_free]);
+                    buf_putc(&on, '\0');
+                    indent_buf(body, ctx->indent);
+                    buf_printf(body, "int %s = %d;\n", on.data, scp_init_owned(e, i) ? 1 : 0);
+                    scp_free_own[n_scp_free] = strdup(on.data);
+                    buf_free(&on);
+                }
                 n_scp_free++;
+                if (scp_out < 0 && !sk.n)
+                    let_binding_register_scp_set_own(b, scp_free_own[n_scp_free - 1]);
             }
         } else if (d.plain && let_binding_vsp_box_freeable(ctx, e, i, &d)) {
             /* match-arm-return-leaks-sum-payload-box: a body that `return`s
@@ -7354,6 +8943,40 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
             vsp_free_types[n_vsp_free] = b->type;
             vsp_free_glue[n_vsp_free] = let_binding_vsp_glue(ctx, e, i, &d);
             n_vsp_free++;
+        } else if (d.plain && !knot && let_binding_sum_closure_freeable(ctx, e, i, &d)) {
+            /* sum-closure-payload-never-dropped item 6: a body that `return`s
+             * somewhere dropped the closure on no path at all.  The escape
+             * walk reads a `return`'s value as it reads the body's (`(return
+             * h)` of a matched-out closure, or of the local, is an escape),
+             * and the `return` arm puts its value in a temp before the channel
+             * fires -- so the drop joins the channel as the local is bound (a
+             * later init's `(? ..)` leaves too), and runs trailing on the
+             * fall-through path. */
+            scp_free_names = (char **)realloc(scp_free_names,
+                (n_scp_free + 1) * sizeof(char *));
+            scp_free_types = (Type *)realloc(scp_free_types,
+                (n_scp_free + 1) * sizeof(Type));
+            scp_free_out = (int *)realloc(scp_free_out, (n_scp_free + 1) * sizeof(int));
+            scp_free_skip = (ScpSkip *)realloc(scp_free_skip,
+                (n_scp_free + 1) * sizeof(ScpSkip));
+            scp_free_names[n_scp_free] = name_for_binding(ctx, b);
+            scp_free_types[n_scp_free] = b->type;
+            scp_free_out[n_scp_free] = -1;
+            scp_free_skip[n_scp_free].n = 0;
+            scp_free_own = (char **)realloc(scp_free_own,
+                (n_scp_free + 1) * sizeof(char *));
+            scp_free_own[n_scp_free] = NULL;   /* (no flag with a `return`) */
+            n_scp_free++;
+            let_binding_register_scp_set(b);
+            Buf r; buf_init(&r);
+            int save_indent = ctx->indent;
+            ctx->indent = 0;
+            scp_drop_emit(ctx, &r, bn, b->type);
+            ctx->indent = save_indent;
+            for (uint32_t k = 0; k < r.len; k++)
+                if (r.data[k] == '\n') r.data[k] = ' ';
+            push_rendered_drop(ctx, &r);
+            buf_free(&r);
         }
         /* Suppress unused-variable warnings even if the body never refs it. */
         indent_buf(body, ctx->indent);
@@ -7438,7 +9061,9 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
             int save_indent = ctx->indent;
             ctx->indent = 0;
             g_vsp_free_glue = vsp_free_glue[i] && exits_clean;
+            g_vsp_wide_box = true;
             emit_boxed_struct_payload_free(ctx, &r, vsp_free_names[i], vsp_free_types[i]);
+            g_vsp_wide_box = false;
             g_vsp_free_glue = false;
             ctx->indent = save_indent;
             for (uint32_t k = 0; k < r.len; k++)
@@ -7498,13 +9123,27 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
          * channel above). */
         for (uint32_t i = 0; i < n_vsp_free; i++) {
             g_vsp_free_glue = vsp_free_glue[i];
+            g_vsp_wide_box = true;
             emit_boxed_struct_payload_free(ctx, body, vsp_free_names[i], vsp_free_types[i]);
+            g_vsp_wide_box = false;
             g_vsp_free_glue = false;
             free(vsp_free_names[i]);
         }
         free(vsp_free_names);
         free(vsp_free_types);
         free(vsp_free_glue);
+        /* sum-closure-payload-never-dropped item 6: the fall-through path's
+         * closure drops (the returning paths took the channel above). */
+        for (uint32_t i = 0; i < n_scp_free; i++) {
+            scp_drop_emit(ctx, body, scp_free_names[i], scp_free_types[i]);
+            free(scp_free_names[i]);
+        }
+        free(scp_free_names);
+        for (uint32_t i = 0; scp_free_own && i < n_scp_free; i++) free(scp_free_own[i]);
+        free(scp_free_own);
+        free(scp_free_types);
+        free(scp_free_out);
+        free(scp_free_skip);
         /* let-bound-lambda-env-leaks-on-early-return: the fall-through
          * path's env frees (the returning paths took the channel above). */
         for (uint32_t i = 0; i < n_env_free; i++) {
@@ -7556,6 +9195,17 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
         free(env_free_names[i]);
     }
     free(env_free_names);
+    for (uint32_t i = 0; i < n_spent_free; i++) {
+        indent_buf(body, ctx->indent);
+        if (spent_free_glue[i])
+            buf_printf(body, "TUR_CLOSURE_DROP(%s);\n", spent_free_names[i]);
+        else
+            buf_printf(body, "if (%s) free((char *)(intptr_t)(%s) - sizeof(void *));\n",
+                       spent_free_names[i], spent_free_names[i]);
+        free(spent_free_names[i]);
+    }
+    free(spent_free_glue);
+    free(spent_free_names);
 
     /* mut-cell-is-never-freed: release `^mut` cells whose capturing closures
      * are all dead by now (the envs just dropped above never free a `:heap`
@@ -7605,38 +9255,68 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
      * unless the arm holds a boxed value-struct payload, which the cell owns
      * (see emit_carrier_sum_free). */
     for (uint32_t i = 0; i < n_sum_free; i++) {
+        g_vsp_free_glue = sum_free_glue[i];
         emit_carrier_sum_free(ctx, body, sum_free_names[i], sum_free_types[i]);
+        g_vsp_free_glue = false;
         free(sum_free_names[i]);
     }
     free(sum_free_names);
     free(sum_free_types);
+    free(sum_free_glue);
 
     /* value-struct-payload-sum-monomorph-box-has-no-owner: release the live
      * arm's payload box. */
     g_n_vsp_set = vsp_set_mark;   /* mut-glued-sum-local-set-leaks: body done */
     for (uint32_t i = 0; i < n_vsp_free; i++) {
         g_vsp_free_glue = vsp_free_glue[i];
+        g_vsp_wide_box = true;
         emit_boxed_struct_payload_free(ctx, body, vsp_free_names[i],
                                        vsp_free_types[i]);
+        g_vsp_wide_box = false;
         g_vsp_free_glue = false;
         free(vsp_free_names[i]);
     }
     free(vsp_free_names);
     free(vsp_free_types);
     free(vsp_free_glue);
+    for (uint32_t i = 0; i < n_vsp_handout; i++) {
+        g_vsp_wide_box = true;
+        g_vsp_free_unless_ret = tmp;
+        emit_boxed_struct_payload_free(ctx, body, vsp_handout_names[i],
+                                       vsp_handout_types[i]);
+        g_vsp_free_unless_ret = NULL;
+        g_vsp_wide_box = false;
+        free(vsp_handout_names[i]);
+    }
+    free(vsp_handout_names);
+    free(vsp_handout_types);
 
     /* sum-closure-payload-never-dropped: release the live arm's closure. */
     for (uint32_t i = 0; i < n_scp_free; i++) {
         if (scp_free_out[i] >= 0)
             struct_scp_drop_walk(ctx, body, scp_free_names[i], scp_free_types[i],
                                  "TUR_CLOSURE_DROP(", ");", false, scp_free_out[i]);
-        else
+        else if (scp_free_skip[i].n)
+            sum_scp_skip_drop_emit(ctx, body, scp_free_names[i], scp_free_types[i],
+                                   &scp_free_skip[i]);
+        else if (scp_free_own && scp_free_own[i]) {
+            indent_buf(body, ctx->indent);
+            buf_printf(body, "if (%s) {\n", scp_free_own[i]);
+            ctx->indent += 4;
+            scp_drop_emit(ctx, body, scp_free_names[i], scp_free_types[i]);
+            ctx->indent -= 4;
+            indent_buf(body, ctx->indent);
+            buf_puts(body, "}\n");
+        } else
             scp_drop_emit(ctx, body, scp_free_names[i], scp_free_types[i]);
         free(scp_free_names[i]);
+        if (scp_free_own) free(scp_free_own[i]);
     }
+    free(scp_free_own);
     free(scp_free_names);
     free(scp_free_types);
     free(scp_free_out);
+    free(scp_free_skip);
 
     /* any-struct-box-leak-per-widen: release the payload box of each
      * non-escaping `any` local now that the body -- its last use -- is emitted. */
@@ -8445,7 +10125,13 @@ void emit_frame_push_defer(EmitCtx *ctx, Buf *body, const char *frame_var,
             if (j > 0) buf_puts(body, ", ");
             char *cn = name_for_binding(ctx, captures[j]);
             char *field = defer_env_field_name(captures, n_captures, j);
-            buf_printf(body, ".%s = %s", field, cn);
+            /* defer-captures-pass-by-pointer-param: a by-value aggregate
+             * parameter arrives as `const T *`, and the env field holds the
+             * value -- copy it, as registering a defer copies an aggregate. */
+            bool pbp = false;
+            for (uint32_t pi = 0; pi < ctx->n_pbp_params && !pbp; pi++)
+                pbp = ctx->pbp_param_ptrs[pi] == captures[j];
+            buf_printf(body, pbp ? ".%s = *%s" : ".%s = %s", field, cn);
             free(field);
             free(cn);
         }
@@ -9746,24 +11432,45 @@ static bool boxed_struct_payload_walk(EmitCtx *ctx, Buf *body, const char *name,
         if (emit && tagged) { indent_buf(body, ctx->indent); buf_printf(body, "case %u:\n", ci); }
         for (uint32_t fi = 0; fi < c->n_fields; fi++) {
             const CtorField *fld = &c->fields[fi];
-            if (!fld->full_type) continue;
-            Type resolved = substitute_adt_app_type_owned(fld->full_type, def, args);
-            bool boxed = adt_field_is_ros_pointer_box(def, &resolved);
-            char *glue = (g_vsp_free_glue && vsp_bcs_field(resolved, boxed))
-                             ? mangle_adt_name(resolved.as.adt_.def->name) : NULL;
-            free_struct_app_type(resolved);
+            const AdtDef *esd = vsp_erased_bcs_field(def, rt, fld);
+            bool boxed;
+            char *glue = NULL;
+            if (esd) {
+                boxed = true;
+                if (g_vsp_free_glue) glue = mangle_adt_name(esd->name);
+            } else {
+                if (!fld->full_type) continue;
+                Type resolved = substitute_adt_app_type_owned(fld->full_type, def, args);
+                boxed = adt_field_is_ros_pointer_box(def, &resolved) ||
+                        (g_vsp_wide_box && def->n_type_params > 0 &&
+                         rt.kind == TY_APP && adt_field_is_wide_box(def, &resolved));
+                glue = (g_vsp_free_glue && vsp_bcs_field(resolved, boxed))
+                           ? mangle_adt_name(resolved.as.adt_.def->name) : NULL;
+                free_struct_app_type(resolved);
+            }
             if (!boxed) continue;
             any = true;
             if (!emit) { free(glue); return true; }
             char *mp = adt_field_member_path(def, c, fi);
             indent_buf(body, ctx->indent);
-            if (g_vsp_free_reap_once)
+            if (g_vsp_free_reap_once && glue)
+                buf_printf(body, "    if (%s%s) { TUR_REGION_NOTE((int64_t)(intptr_t)(%s%s)); "
+                                 "__dk_reap_glue_once(drop_glue_tur_adt_%s, (void *)(intptr_t)(%s%s)); }\n",
+                           pfx, mp, pfx, mp, glue, pfx, mp);
+            else if (g_vsp_free_reap_once)
                 buf_printf(body, "    if (%s%s) __dk_reap_ptr_once((tur_dkw)(%s%s));\n",
                            pfx, mp, pfx, mp);
             else if (glue)
                 buf_printf(body, "    if (%s%s) drop_glue_tur_adt_%s((void *)(intptr_t)%s%s);\n",
                            pfx, mp, glue, pfx, mp);
-            else
+            else if (g_vsp_free_unless_ret) {
+                const char *rv = g_vsp_free_unless_ret;
+                buf_printf(body, "    if (%s%s && !(", pfx, mp);
+                if (tagged)
+                    buf_printf(body, "(%s).tag == %u && ", rv, ci);
+                buf_printf(body, "(%s).%s == %s%s)) free((void *)(intptr_t)%s%s);\n",
+                           rv, mp, pfx, mp, pfx, mp);
+            } else
                 buf_printf(body, "    if (%s%s) free((void *)(intptr_t)%s%s);\n",
                            pfx, mp, pfx, mp);
             free(mp);
@@ -9780,6 +11487,36 @@ static bool adt_app_has_boxed_struct_payload(EmitCtx *ctx, Type t) {
 static void emit_boxed_struct_payload_free(EmitCtx *ctx, Buf *body,
                                            const char *name, Type t) {
     boxed_struct_payload_walk(ctx, body, name, t, true, NULL);
+}
+/* cps-let-bound-sum-payload-box-leaks: the same walk, each box handed to the
+ * entry boundary's reap list once (__dk_reap_ptr_once) instead of freed. */
+void emit_vsp_payload_reap(EmitCtx *ctx, Buf *body, const char *name, Type t) {
+    bool save = g_vsp_free_reap_once;
+    g_vsp_free_reap_once = true;
+    boxed_struct_payload_walk(ctx, body, name, t, true, NULL);
+    g_vsp_free_reap_once = save;
+}
+/* generic-sum-wide-struct-box-has-no-owner: ...for the `let` local
+ * emit_let_binding_vsp_box_reapable admits, which counts a generic
+ * monomorph's wide-struct box too. */
+void emit_vsp_payload_reap_let(EmitCtx *ctx, Buf *body, const char *name, Type t) {
+    bool sw = g_vsp_wide_box;
+    g_vsp_wide_box = true;
+    emit_vsp_payload_reap(ctx, body, name, t);
+    g_vsp_wide_box = sw;
+}
+/* sum-local-of-closure-struct-leaks: ...with each payload box whose struct
+ * owns closures handed to the reap list with the struct's drop glue
+ * (__dk_reap_glue_once): the CPS twin of the scope-exit release under
+ * g_vsp_free_glue.  The glue drops the closures, then frees the box with
+ * tur_region_free. */
+void emit_vsp_payload_reap_glue(EmitCtx *ctx, Buf *body, const char *name, Type t) {
+    bool save = g_vsp_free_reap_once, sg = g_vsp_free_glue;
+    g_vsp_free_reap_once = true;
+    g_vsp_free_glue = true;
+    boxed_struct_payload_walk(ctx, body, name, t, true, NULL);
+    g_vsp_free_reap_once = save;
+    g_vsp_free_glue = sg;
 }
 
 /* owned-containers-plan P7: `__tur_owned_glue(id, w)`, the payload drop of
@@ -10067,20 +11804,164 @@ static const Expr *match_owned_scrutinee(const EmitCtx *ctx, const Expr *m) {
         return ctx->match_tail->fresh_scrut;
     return m->as.match_.scrutinee;
 }
+/* generic-sum-wide-struct-box-has-no-owner (a match on a fresh call): a
+ * generic sum's monomorph boxes a wide struct field (adt_field_is_wide_box).
+ * Its binder is a deref-COPY when the struct is at most 16 bytes, but an SR4
+ * BORROW of the box when it is passed by pointer (`const P3 *p = box`), and
+ * the free runs at the top of the arm, before the body reads it.  A match
+ * that owns the box binds a plain struct (scalars only) by copy instead
+ * (match_binder_copies_wide_box); any other by-pointer binder keeps the box. */
+static bool match_vsp_wide_owned(EmitCtx *ctx, const Expr *m, Type scrut_ty) {
+    bool sw = g_vsp_wide_box;
+    g_vsp_wide_box = true;
+    bool wide = adt_app_has_boxed_struct_payload(ctx, scrut_ty);
+    g_vsp_wide_box = sw;
+    if (!wide) return false;
+    for (uint32_t i = 0; i < m->as.match_.n_arms; i++) {
+        const MatchPattern *pt = &m->as.match_.arms[i].pattern;
+        if (pt->is_var) return false;
+        const AdtDef *adt = pt->ctor ? pt->ctor->adt : NULL;
+        for (uint32_t j = 0; j < pt->n_bindings; j++) {
+            const Binding *fb = pt->bindings[j];
+            if (!fb) continue;
+            Type rt = emit_resolve_type(ctx, fb->type);
+            if (match_field_is_monomorph_wide_box(ctx, adt, true, fb->type) &&
+                type_struct_pass_by_ptr(rt) && !type_is_plain_struct(rt))
+                return false;
+        }
+    }
+    return true;
+}
+/* ...and the binder half: in a match that owns its wide box (`wide_owned`,
+ * match_vsp_wide_owned), a field the monomorph boxes that holds a plain
+ * struct is copied out rather than borrowed, so the arm-top free leaves the
+ * binder intact. */
+static bool match_binder_copies_wide_box(EmitCtx *ctx, bool wide_owned,
+                                         const CtorDef *ctor, bool scrut_is_app_monomorph,
+                                         const Binding *fb) {
+    if (!wide_owned || !ctor || !fb) return false;
+    return type_is_plain_struct(emit_resolve_type(ctx, fb->type)) &&
+           match_field_is_monomorph_wide_box(ctx, ctor->adt, scrut_is_app_monomorph,
+                                             fb->type);
+}
+/* Does `x` mention a capture of `c` that is an aggregate here -- one whose
+ * word is the env's box? */
+typedef struct { EmitCtx *ctx; const struct Closure *c; bool hit; } AotCapUd;
+static bool aot_mentions_cap_visit(const Expr *x, void *ud) {
+    AotCapUd *u = (AotCapUd *)ud;
+    if (!x || u->hit) return u->hit;
+    if (x->kind == EX_VAR)
+        for (uint8_t k = 0; k < u->c->n_captures; k++)
+            if (u->c->captures[k] == x->as.var.binding &&
+                emit_resolve_type(u->ctx, x->as.var.binding->type).kind == TY_ADT) {
+                u->hit = true;
+                return true;
+            }
+    cps_visit_children(x, aot_mentions_cap_visit, ud);
+    return u->hit;
+}
+/* The thunk's tail: a constructor over distinct captures (plain structs or
+ * scalars here) and literals, or an `if` whose condition names no capture
+ * and whose arms are such tails.  `n_box` counts the boxed payloads. */
+static bool aot_tail_hands_caps(EmitCtx *ctx, const struct Closure *c, const Expr *body,
+                                uint32_t *n_box, int depth) {
+    for (;;) {
+        if (body && body->kind == EX_ASCRIBE) body = body->as.ascribe_.inner;
+        else if (body && body->kind == EX_DO && body->as.do_.n == 1)
+            body = body->as.do_.items[0];
+        else break;
+    }
+    if (!body || depth > 8) return false;
+    if (body->kind == EX_IF) {
+        if (!body->as.if_.else_or_null) return false;
+        AotCapUd u = { ctx, c, false };
+        aot_mentions_cap_visit(body->as.if_.cond, &u);
+        if (u.hit) return false;
+        return aot_tail_hands_caps(ctx, c, body->as.if_.then_, n_box, depth + 1) &&
+               aot_tail_hands_caps(ctx, c, body->as.if_.else_or_null, n_box, depth + 1);
+    }
+    if (body->kind != EX_CALL || !body->as.call_.ctor || body->as.call_.n_args > 16)
+        return false;
+    const Binding *seen[16];
+    uint32_t n_seen = 0;
+    for (uint32_t i = 0; i < body->as.call_.n_args; i++) {
+        const Expr *a = body->as.call_.args[i];
+        while (a && a->kind == EX_ASCRIBE) a = a->as.ascribe_.inner;
+        if (!a) return false;
+        if (a->kind == EX_INT_LIT || a->kind == EX_BOOL_LIT || a->kind == EX_NIL_LIT ||
+            a->kind == EX_FLOAT_LIT)
+            continue;
+        if (a->kind != EX_VAR || !a->as.var.binding) return false;
+        const Binding *b = a->as.var.binding;
+        bool cap = false;
+        for (uint8_t k = 0; k < c->n_captures && !cap; k++) cap = c->captures[k] == b;
+        if (!cap) return false;
+        for (uint32_t k = 0; k < n_seen; k++) if (seen[k] == b) return false;
+        seen[n_seen++] = b;
+        Type rt = emit_resolve_type(ctx, b->type);
+        if (rt.kind == TY_ADT) {
+            if (!type_is_plain_struct(rt)) return false;
+            (*n_box)++;
+        } else if (!(type_kind_is_order_spillable(rt.kind) && rt.kind != TY_PTR_VOID)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* erased-capture-box-handed-out-by-lambda-result-leaks: `(await (async (fn
+ * [] : (Option A) (Some x))))` in a generic.  The thunk is emitted once,
+ * erased, so its `Some` stores the captured word -- for `A := Pt` the box
+ * this instance's closure fill made for the env (`__tur_cbox`).  The env's
+ * glue leaves that box alone when the result could carry it, and the thunk
+ * runs once, so when its tail is nothing but constructors over captures
+ * that are plain structs here (and literals), each payload box is a copy no
+ * one else holds: the await's reader owns it, as for a minted sum.  (On an
+ * arm that does not hand a capture out, its box still leaks.) */
+static bool await_open_thunk_hands_capture_box(EmitCtx *ctx, const Expr *aw) {
+    while (aw && aw->kind == EX_ASCRIBE) aw = aw->as.ascribe_.inner;
+    if (!aw || aw->kind != EX_AWAIT) return false;
+    const Expr *fx = aw->as.await_.fut_expr;
+    while (fx && fx->kind == EX_ASCRIBE) fx = fx->as.ascribe_.inner;
+    if (!fx || fx->kind != EX_ASYNC) return false;
+    const Expr *f = fx->as.async_.fn_expr;
+    while (f && (f->kind == EX_ASCRIBE || f->kind == EX_FN_TO_FAT))
+        f = f->kind == EX_ASCRIBE ? f->as.ascribe_.inner : f->as.fn_to_fat_.inner;
+    if (!f || f->kind != EX_CLOSURE) return false;
+    const struct Closure *c = f->as.closure_.closure;
+    if (!c || !c->fn || !c->fn->body) return false;
+    uint32_t n_box = 0;
+    return aot_tail_hands_caps(ctx, c, c->fn->body, &n_box, 0) && n_box > 0;
+}
+
 static bool match_scrut_owns_vsp_box(EmitCtx *ctx, const Expr *m, Type scrut_ty) {
     const Expr *s = match_owned_scrutinee(ctx, m);
     while (s && s->kind == EX_ASCRIBE) s = s->as.ascribe_.inner;
-    if (!s || s->kind != EX_CALL) return false;
-    if (emit_call_drop_after_stamped(ctx, s)) return false;
-    /* A producer the CPS backend lowers registers the box with the reap list
-     * once (fresh_scrut_reap), so one that performs AFTER minting it -- and so
-     * may hand the same box out once per resume -- is owned here too. */
-    bool reap_once = ctx->match_tail && ctx->match_tail->node == m &&
-                     ctx->match_tail->fresh_scrut && ctx->match_tail->fresh_scrut_reap;
-    if (!emit_init_owns_fresh_sum(ctx, s) &&
-        !(reap_once && call_returns_fresh_sum_box_reaped(s)))
+    if (!s) return false;
+    if (s->kind == EX_AWAIT) {
+        /* await-of-boxed-sum-payload-inner-box-leaks: `(match (await (async
+         * THUNK)) ...)` -- the await owns its future and copies the sum out
+         * of it, so when the thunk mints that sum the match is its only
+         * holder, as for a fresh call.  (On the CPS path the box is reaped,
+         * once: fresh_scrut_reap is set for every await.) */
+        if (!await_returns_fresh_sum_box(s) && !await_open_thunk_hands_capture_box(ctx, s))
+            return false;
+    } else {
+        if (s->kind != EX_CALL) return false;
+        if (emit_call_drop_after_stamped(ctx, s)) return false;
+        /* A producer the CPS backend lowers registers the box with the reap
+         * list once (fresh_scrut_reap), so one that performs AFTER minting it
+         * -- and so may hand the same box out once per resume -- is owned
+         * here too. */
+        bool reap_once = ctx->match_tail && ctx->match_tail->node == m &&
+                         ctx->match_tail->fresh_scrut && ctx->match_tail->fresh_scrut_reap;
+        if (!emit_init_owns_fresh_sum(ctx, s) &&
+            !(reap_once && call_returns_fresh_sum_box_reaped(s)))
+            return false;
+    }
+    if (!adt_app_has_boxed_struct_payload(ctx, scrut_ty) &&
+        !match_vsp_wide_owned(ctx, m, scrut_ty))
         return false;
-    if (!adt_app_has_boxed_struct_payload(ctx, scrut_ty)) return false;
     for (uint32_t i = 0; i < m->as.match_.n_arms; i++)
         if (m->as.match_.arms[i].pattern.is_var) return false;
     return true;
@@ -10135,11 +12016,13 @@ static bool match_scrut_owns_carrier_cell(EmitCtx *ctx, const Expr *m, Type scru
 /* ... and its free, at the top of the arm that answers: after the binders
  * and the guard, before the body.  Before the body rather than after the
  * switch, because a tail-position arm ends in its own `return` or backedge. */
-static void emit_match_arm_vsp_free(EmitCtx *ctx, Buf *body, Type scrut_ty,
-                                    const char *access) {
+static void emit_match_arm_vsp_free(EmitCtx *ctx, Buf *body, const Expr *m,
+                                    Type scrut_ty, const char *access) {
     g_vsp_free_reap_once = ctx->match_tail && ctx->match_tail->fresh_scrut &&
                            ctx->match_tail->fresh_scrut_reap;
+    g_vsp_wide_box = match_vsp_wide_owned(ctx, m, scrut_ty);
     boxed_struct_payload_walk(ctx, body, NULL, scrut_ty, true, access);
+    g_vsp_wide_box = false;
     g_vsp_free_reap_once = false;
 }
 
@@ -10433,19 +12316,25 @@ static Type emit_subst_classvar_owned(const Type *t, const char *name, Type with
  * sum_pending -- a fresh Option/Result monomorph temp whose arm holds a boxed
  * value-struct payload, consumed by a non-retaining callee; drained as the
  * tag-dispatched arm free after the consuming call materializes. */
-static void vsp_pending_push(EmitCtx *ctx, const char *name, Type t) {
+static void vsp_pending_push_w(EmitCtx *ctx, const char *name, Type t, bool wide) {
     if (ctx->n_vsp_pending >= ctx->cap_vsp_pending) {
         uint32_t nc = ctx->cap_vsp_pending ? ctx->cap_vsp_pending * 2 : 8;
         char **nn = (char **)realloc(ctx->vsp_pending, nc * sizeof(char *));
         Type *nt = (Type *)realloc(ctx->vsp_pending_types, nc * sizeof(Type));
-        if (!nn || !nt) { fprintf(stderr, "tur: oom\n"); abort(); }
+        bool *nw = (bool *)realloc(ctx->vsp_pending_wide, nc * sizeof(bool));
+        if (!nn || !nt || !nw) { fprintf(stderr, "tur: oom\n"); abort(); }
         ctx->vsp_pending = nn;
         ctx->vsp_pending_types = nt;
+        ctx->vsp_pending_wide = nw;
         ctx->cap_vsp_pending = nc;
     }
     ctx->vsp_pending[ctx->n_vsp_pending] = strdup(name);
     ctx->vsp_pending_types[ctx->n_vsp_pending] = t;
+    ctx->vsp_pending_wide[ctx->n_vsp_pending] = wide;
     ctx->n_vsp_pending++;
+}
+static void vsp_pending_push(EmitCtx *ctx, const char *name, Type t) {
+    vsp_pending_push_w(ctx, name, t, false);
 }
 
 void emit_vsp_pending_push(EmitCtx *ctx, const char *name, Type t) {
@@ -10465,7 +12354,10 @@ static void vsp_pending_drain(EmitCtx *ctx, Buf *body, uint32_t mark) {
             buf_printf(body, "%s  /* lent temporary: nothing else owns it */\n", d);
             free(d);
         } else {
+            bool sw = g_vsp_wide_box;
+            g_vsp_wide_box = ctx->vsp_pending_wide[k];
             emit_boxed_struct_payload_free(ctx, body, ctx->vsp_pending[k], t);
+            g_vsp_wide_box = sw;
         }
         free(ctx->vsp_pending[k]);
     }
@@ -10488,6 +12380,15 @@ void emit_pending_drop_stmt(EmitCtx *ctx, Buf *body, int kind, const char *name,
             buf_printf(body, "__tur_any_drop(%s);\n", name);
             break;
         case 2: emit_boxed_struct_payload_free(ctx, body, name, t); break;
+        /* (generic-sum-wide-struct-box-has-no-owner: a vsp_pending entry
+         * admitted for its wide box) */
+        case 3: {
+            bool sw = g_vsp_wide_box;
+            g_vsp_wide_box = true;
+            emit_boxed_struct_payload_free(ctx, body, name, t);
+            g_vsp_wide_box = sw;
+            break;
+        }
         default: break;
     }
 }
@@ -10527,15 +12428,25 @@ void any_scope_drops_pop(EmitCtx *ctx, uint32_t mark) {
  * TCO_LRET_TOKEN -- the word bound by emit_ret_word_bind, or none (a back
  * edge, or a path that returns nothing, hands no parameter back). */
 void emit_scope_drop_entry(EmitCtx *ctx, Buf *body, const char *d) {
-    const char *tok = strstr(d, TCO_LRET_TOKEN);
-    if (!tok) {
-        buf_printf(body, "%s;\n", d);
-        return;
+    /* (and TCO_LRETV_TOKEN, the value, as often as either appears) */
+    for (;;) {
+        const char *t1 = strstr(d, TCO_LRET_TOKEN), *t2 = strstr(d, TCO_LRETV_TOKEN);
+        const char *tok = (t1 && (!t2 || t1 < t2)) ? t1 : t2;
+        if (!tok) break;
+        buf_write(body, d, (size_t)(tok - d));
+        if (tok == t1) {
+            if (ctx->cur_ret_word) buf_printf(body, "(void *)(intptr_t)(%s)", ctx->cur_ret_word);
+            else buf_puts(body, "((void *)0)");
+            d = tok + strlen(TCO_LRET_TOKEN);
+        } else {
+            if (ctx->cur_ret_word) buf_printf(body, "(%s)", ctx->cur_ret_word);
+            else buf_printf(body, "((%s){0})",
+                            ctx->current_fn_ret_ctype ? ctx->current_fn_ret_ctype
+                                                      : "int64_t");
+            d = tok + strlen(TCO_LRETV_TOKEN);
+        }
     }
-    buf_write(body, d, (size_t)(tok - d));
-    if (ctx->cur_ret_word) buf_printf(body, "(void *)(intptr_t)(%s)", ctx->cur_ret_word);
-    else buf_puts(body, "((void *)0)");
-    buf_printf(body, "%s;\n", tok + strlen(TCO_LRET_TOKEN));
+    buf_printf(body, "%s;\n", d);
 }
 
 void emit_any_scope_drops(EmitCtx *ctx, Buf *body) {
@@ -10550,7 +12461,8 @@ void emit_ret_word_bind(EmitCtx *ctx, Buf *body, char **val) {
     if (!val || !*val) return;
     bool any = false;
     for (uint32_t i = 0; i < ctx->n_any_scope_drops && !any; i++)
-        any = strstr(ctx->any_scope_drops[i], TCO_LRET_TOKEN) != NULL;
+        any = strstr(ctx->any_scope_drops[i], TCO_LRET_TOKEN) != NULL ||
+              strstr(ctx->any_scope_drops[i], TCO_LRETV_TOKEN) != NULL;
     if (!any) return;
     const char *v = *val;
     bool plain = v[0] == '_' || isalpha((unsigned char)v[0]);
@@ -11200,7 +13112,19 @@ char *emit_glued_sum_box_word(EmitCtx *ctx, Type ft, const char *slot) {
  * resolves to no box, so nothing is marked.  Their by-value specializations
  * return the element itself and free the box in their bodies (stdlib
  * vec.tur, mutmap.tur). */
+static bool emit_call_takes_boxed_elem_k(EmitCtx *ctx, const Expr *e, bool nested_ok);
 static bool emit_call_takes_boxed_elem(EmitCtx *ctx, const Expr *e) {
+    return emit_call_takes_boxed_elem_k(ctx, e, false);
+}
+/* take-of-nested-sum-element-box-leaks: a take of a boxed element whose type
+ * nests a sum.  Its box holds the by-value layout, so the caller marks it with
+ * emit_owned_carrier_byval_mark too and the bridge reads it with the plain
+ * deref before freeing it. */
+bool emit_call_takes_nested_sum_elem(EmitCtx *ctx, const Expr *e) {
+    return emit_call_takes_boxed_elem_k(ctx, e, true) &&
+           !emit_call_takes_boxed_elem_k(ctx, e, false);
+}
+static bool emit_call_takes_boxed_elem_k(EmitCtx *ctx, const Expr *e, bool nested_ok) {
     if (!e || e->kind != EX_CALL || e->as.call_.fn_expr || e->as.call_.ctor)
         return false;
     const Binding *fb = e->as.call_.fn_binding;
@@ -11224,13 +13148,15 @@ static bool emit_call_takes_boxed_elem(EmitCtx *ctx, const Expr *e) {
         return false;
     /* A sum nesting a sum: the owned bridge reads that as a builder's box,
      * whose payload word is the inner box, but an element box holds the
-     * by-value layout.  Left unmarked (its box leaks, as before). */
-    if (emit_nested_sum_box_applies(ctx, t)) return false;
+     * by-value layout.  Only emit_call_takes_nested_sum_elem asks for it,
+     * and its caller marks the box's layout as by-value. */
+    if (!nested_ok && emit_nested_sum_box_applies(ctx, t)) return false;
     return container_elem_form(t) == CE_BOX;
 }
 
 bool emit_call_result_is_owned_carrier(EmitCtx *ctx, const Expr *e, const char *ret_ct) {
-    if (ret_ct && strcmp(ret_ct, "int64_t") == 0 && emit_call_takes_boxed_elem(ctx, e))
+    if (ret_ct && strcmp(ret_ct, "int64_t") == 0 &&
+        (emit_call_takes_boxed_elem(ctx, e) || emit_call_takes_nested_sum_elem(ctx, e)))
         return true;
     if (ret_ct && strcmp(ret_ct, "int64_t") == 0 &&
         e->kind == EX_CALL && e->as.call_.fn_binding &&
@@ -11783,6 +13709,8 @@ char *emit_value(EmitCtx *ctx, Buf *body, const Expr *e) {
      * cell a second time.  Unstamped ones keep the bridge consumption. */
     if (emit_call_result_is_owned_carrier(ctx, e, ret_ct)) {
         emit_owned_carrier_mark(tmp);
+        if (emit_call_takes_nested_sum_elem(ctx, e))
+            emit_owned_carrier_byval_mark(tmp);
         /* (a take headed into a reader that only lends it: the bridge's copy
          * keeps the payload box, freed after the reader -- below for a
          * by-value temp, through the bridge for this carrier word) */
@@ -11997,9 +13925,21 @@ char *emit_value(EmitCtx *ctx, Buf *body, const Expr *e) {
      * freed after it.) */
     else if ((drop_after_resolved ||
               (emit_call_drop_after_stamped(ctx, e) && emit_call_takes_boxed_elem(ctx, e))) &&
-             ret_ct && strcmp(ret_ct, "int64_t") != 0 && strchr(ret_ct, '*') == NULL &&
-             adt_app_has_boxed_struct_payload(ctx, e->type))
-        vsp_pending_push(ctx, tmp, e->type);
+             ret_ct && strcmp(ret_ct, "int64_t") != 0 && strchr(ret_ct, '*') == NULL) {
+        if (adt_app_has_boxed_struct_payload(ctx, e->type)) {
+            vsp_pending_push(ctx, tmp, e->type);
+        } else if (drop_after_resolved && vsp_sum_plain_data(ctx, e->type)) {
+            /* generic-sum-wide-struct-box-has-no-owner: a user generic sum
+             * of plain data, `(use (Has (Pos i 4) 5))` -- the box its
+             * monomorph keeps a wide struct in (the let local's question,
+             * asked with g_vsp_wide_box). */
+            bool sw = g_vsp_wide_box;
+            g_vsp_wide_box = true;
+            bool wide = adt_app_has_boxed_struct_payload(ctx, e->type);
+            g_vsp_wide_box = sw;
+            if (wide) vsp_pending_push_w(ctx, tmp, e->type, true);
+        }
+    }
     /* RM3 R4: close the generation.  Two locks, and neither substitutes for
      * the other (see region.h):
      *
@@ -13518,6 +15458,17 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                 free(rc_tmp);
                 buf_putc(&rc_out, '\0');
                 return rc_out.data;
+            }
+            /* aggregate-mut-captured-by-lambda-copied-compiled: a `ref` box
+             * moved into its `^mut` cell (OWN_CARRY_CELL) -- a pointer, so the
+             * crossing is a cast; the cell owns the box from here. */
+            if (src_kind == TY_REF && dst_kind != TY_RC) {
+                char *ri = emit_value(ctx, body, e->as.reinterpret_.expr);
+                Buf ro; buf_init(&ro);
+                buf_printf(&ro, "((int64_t)(intptr_t)(%s))", ri);
+                buf_putc(&ro, '\0');
+                free(ri);
+                return ro.data;
             }
             int src_size = reinterpret_kind_size_bytes(src_kind);
             int dst_size = reinterpret_kind_size_bytes(dst_kind);
@@ -17076,7 +19027,12 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                         Type prt = emit_resolve_type(ctx, arg->type);
                         const AdtDef *prd = (prt.kind == TY_ADT)
                                                 ? prt.as.adt_.def : NULL;
-                        if (prd && adt_byval_pass_by_ptr(prd)) {
+                        /* ...and a generic sum's monomorph, `(Hold int)` --
+                         * `(Some h)` / `(Box1 h)` of such a parameter fed
+                         * the pointer too (generic-sum-wide-struct-box-has-
+                         * no-owner's lend probe). */
+                        if ((prd && adt_byval_pass_by_ptr(prd)) ||
+                            (prt.kind == TY_APP && adt_app_byval_pass_by_ptr(prt))) {
                             Buf d; buf_init(&d);
                             buf_printf(&d, "(*(%s))", arg_strs[i]);
                             buf_putc(&d, '\0');
@@ -17171,7 +19127,19 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                      * ctor (suffix != NULL, the M7 HKT path) takes the concrete
                      * type directly and is B4's concern.  An inline by-value field
                      * (slice 4) takes the aggregate directly, so it skips the box. */
-                    if (!suffix && !field_inline && arg &&
+                    /* generic-sum-ctor-erased-struct-field-passed-unboxed: a
+                     * monomorph ctor's field that names a concrete struct
+                     * needing drop glue (one that owns a closure, `Fn1`) is
+                     * erased to the int64 carrier too -- elab_structs leaves
+                     * its full_type NULL and records `erased_adt` -- so its
+                     * `int64_t` param wants the same box.  Without it a
+                     * `(BF (Fn1 ..) 3)` of `(defdata BoxF [A] (BF Fn1 A) ..)`
+                     * handed the aggregate to the int64 slot: a cc error. */
+                    bool erased_mono_field = suffix && e->as.call_.ctor &&
+                        i < e->as.call_.ctor->n_fields &&
+                        !e->as.call_.ctor->fields[i].full_type &&
+                        e->as.call_.ctor->fields[i].erased_adt;
+                    if ((!suffix || erased_mono_field) && !field_inline && arg &&
                         emit_type_is_byvalue_adt(ctx, arg->type)) {
                         /* nested-construct-byvalue (Gap #4): when this construct is
                          * a spec body (`ok__spec__..._Option__cstr`) the boxed arg
@@ -21922,6 +23890,12 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                         } else {
                             buf_printf(pbuf, "    *__b = *(%s *)(intptr_t)__w;\n", bc);
                         }
+                        /* erased-capture-box-handed-out-by-lambda-result-leaks:
+                         * a thunk whose body mints its sum hands the wrapper
+                         * the only pointer to that node; its words are copied
+                         * into `__b`, so the node itself is dead here. */
+                        if (async_thunk_mints_sum(fn_expr))
+                            buf_puts(pbuf, "    if (__w) free((void *)(intptr_t)__w);\n");
                         buf_puts(pbuf, "    TUR_REGION_NOTE_WORDS(__b, sizeof *__b);\n"
                                        "    return (int64_t)(intptr_t)__b;\n}\n\n");
                     } else if (apl_boxed) {
@@ -26066,8 +28040,8 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                             _lrt.kind == TY_ANY || _lrt.kind == TY_UNION)
                             buf_printf(body, "%s %s = {0};\n", type_c_name(_lrt), tmp);
                         else
-                            buf_printf(body, "%s %s = 0;\n", match_temp_word_ctype(_lrt), tmp);
-                        emit_localvar_record_ctype(tmp, match_temp_word_ctype(_lrt));
+                            buf_printf(body, "%s %s = 0;\n", match_temp_word_ctype(ctx, _lrt), tmp);
+                        emit_localvar_record_ctype(tmp, match_temp_word_ctype(ctx, _lrt));
                     }
                     char *scrut_val = emit_value(ctx, body, e->as.match_.scrutinee);
                     TypeKind _sk = e->as.match_.scrutinee->type.kind;
@@ -26322,10 +28296,10 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                     res_ty.kind == TY_ANY || res_ty.kind == TY_UNION)
                     buf_printf(body, "%s %s = {0};\n", type_c_name(res_ty), tmp);
                 else
-                    buf_printf(body, "%s %s = 0;\n", match_temp_word_ctype(res_ty), tmp);
+                    buf_printf(body, "%s %s = 0;\n", match_temp_word_ctype(ctx, res_ty), tmp);
                 /* Record the declared type: the arm assignments ask it
                  * (emit_merge_assign_bridged). */
-                emit_localvar_record_ctype(tmp, match_temp_word_ctype(res_ty));
+                emit_localvar_record_ctype(tmp, match_temp_word_ctype(ctx, res_ty));
             }
 
             /* Emit scrutinee */
@@ -26455,6 +28429,7 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
             bool vsp_owned = adt_byval && !adt_byval_pbp && !adt_niche &&
                              !scrut_bridged &&
                              match_scrut_owns_vsp_box(ctx, e, scrut_ty);
+            bool vsp_wide_owned = vsp_owned && match_vsp_wide_owned(ctx, e, scrut_ty);
             bool cell_owned = !adt_byval && !adt_byval_pbp && !adt_flat &&
                               match_scrut_owns_carrier_cell(ctx, e, scrut_ty);
 
@@ -26802,7 +28777,10 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                                     buf_printf(body, "%s %s = __scrut%s%s;\n",
                                                ctype, bname, acc, mp);
                                 } else if (type_struct_pass_by_ptr(
-                                               emit_resolve_type(ctx, fb_eff))) {
+                                               emit_resolve_type(ctx, fb_eff)) &&
+                                           !match_binder_copies_wide_box(
+                                               ctx, vsp_wide_owned, pat->ctor,
+                                               scrut_is_app_monomorph, fb)) {
                                     /* SR4 traversal profile: BORROW the box, do not
                                      * copy the node out of it.  The slot holds a
                                      * heap-box pointer to a WIDE by-value aggregate
@@ -26843,7 +28821,8 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                                  * that spelling, so an arm handing it to the
                                  * match's `void *` merge temp is cast
                                  * (emit_merge_assign_bridged). */
-                                if (fb_eff.kind == TY_FN && strcmp(ctype, "int64_t") == 0)
+                                if (emit_resolve_type(ctx, fb_eff).kind == TY_FN &&
+                                    strcmp(ctype, "int64_t") == 0)
                                     emit_localvar_record_ctype(bname, ctype);
                             }
                             free(bname);
@@ -26862,7 +28841,7 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                     }
 
                     if (vsp_owned)
-                        emit_match_arm_vsp_free(ctx, body, scrut_ty, "__scrut.");
+                        emit_match_arm_vsp_free(ctx, body, e, scrut_ty, "__scrut.");
                     if (cell_owned) {
                         indent_buf(body, ctx->indent);
                         buf_printf(body, "if (__scrut) %s((void *)__scrut);\n", region_free_fn());
@@ -27301,7 +29280,10 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                                     buf_printf(body, "%s %s = __scrut->%s;\n",
                                                ctype, bname, mp);
                                 } else if (type_struct_pass_by_ptr(
-                                               emit_resolve_type(ctx, fb->type))) {
+                                               emit_resolve_type(ctx, fb->type)) &&
+                                           !match_binder_copies_wide_box(
+                                               ctx, vsp_wide_owned, pat->ctor,
+                                               scrut_is_app_monomorph, fb)) {
                                     /* SR4 traversal profile: borrow the box (see the
                                      * sibling switch-path site for the reasoning). */
                                     buf_printf(body,
@@ -27337,7 +29319,8 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                                            ctype, bname, BINDER_CAST(ctype), mp);
                                 /* (match-closure-binder-into-pointer-temp; see
                                  * the if-chain twin) */
-                                if (fb->type.kind == TY_FN && strcmp(ctype, "int64_t") == 0)
+                                if (emit_resolve_type(ctx, fb->type).kind == TY_FN &&
+                                    strcmp(ctype, "int64_t") == 0)
                                     emit_localvar_record_ctype(bname, ctype);
                             }
                             free(bname);
@@ -27350,7 +29333,7 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                      * the if-chain), so the binders are the last thing to read
                      * the box. */
                     if (vsp_owned)
-                        emit_match_arm_vsp_free(ctx, body, scrut_ty, "__scrut->");
+                        emit_match_arm_vsp_free(ctx, body, e, scrut_ty, "__scrut->");
                     if (cell_owned) {
                         indent_buf(body, ctx->indent);
                         buf_printf(body, "if (__scrut) %s((void *)__scrut);\n", region_free_fn());
@@ -27628,6 +29611,9 @@ char *emit_mut_cell_box_free(EmitCtx *ctx, const Binding *cb, const char *x) {
     bool wide = adt_field_is_wide_box(def, &fres);
     /* An rc cell owns one count of the value it holds last. */
     bool rc = fres.kind == TY_RC;
+    /* ...and a cell holding a `ref` it alone holds (ref_cell_frees) frees
+     * the last box, as it frees a wide value's. */
+    if (fres.kind == TY_REF && cb->ref_cell_frees) wide = true;
     free_struct_app_type(fres);
     /* owned-container-in-mut-cell-never-dropped: a cell that owns the
      * container it holds (ov_cell_own) drops its last value by descriptor --

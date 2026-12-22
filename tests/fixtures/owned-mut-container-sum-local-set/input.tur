@@ -1,0 +1,49 @@
+;; A `^mut` local of a carrier sum of containers, `(Result (Vec int) cstr)`:
+;; each `set!` frees the value it replaces once the new one is built, and the
+;; scope frees the last (ov_mut_optc_local, its carrier-sum arm).
+
+(defn mk [n : int] : (Result (Vec int) cstr)
+  (if (> n 0) (ok (vec-of n n)) (err "z")))
+
+(defn rl [r : (Result (Vec int) cstr)] : int
+  (match r (Ok v) (vec-len v) (Err e) -1))
+
+(defn straight [k : int] : int
+  (let [^mut s (mk k)]
+    (set! s (mk -4))
+    (set! s (mk 5))
+    (rl s)))
+
+(defn in-loop [k : int] : int
+  (let [^mut s (mk k)
+        ^mut i 0]
+    (while (< i 3)
+      (set! s (mk (+ i k)))
+      (set! i (+ i 1)))
+    (rl s)))
+
+(defn from-ctor [k : int] : int
+  (let [^mut s : (Result (Vec int) cstr) (Err "a")]
+    (set! s (Ok (vec-of 1 2 k)))
+    (rl s)))
+
+(defn on-a-path [k : int] : int
+  (let [^mut s (mk k)]
+    (when (> k 3) (set! s (mk -1)))
+    (if (> k 10) (set! s (Ok (vec-new))) nil)
+    (rl s)))
+
+(defn sum-all [i : int acc : int] : int
+  (if (< i 20)
+    (sum-all (+ i 1) (+ acc (straight i) (in-loop i) (from-ctor i) (on-a-path i)))
+    acc))
+
+(defn main [] : int
+  (println (straight 2))
+  (println (in-loop 2))
+  (println (from-ctor 2))
+  (println (on-a-path 2))
+  (println (on-a-path 4))
+  (println (on-a-path 12))
+  (println (sum-all 0 0))
+  0)

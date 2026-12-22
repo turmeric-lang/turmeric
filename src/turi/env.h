@@ -452,6 +452,11 @@ typedef struct TuriEnv {
     bool        panicking;
     /* Set when currently inside a ^no-unwind function call */
     bool        in_no_unwind;
+    /* Set, for good, once a multi-shot continuation has been resumed: a
+     * resume_once_drop defer (the CPS pass strips those from a program that
+     * can resume twice) fires no more from then on -- the rest of a run it
+     * belongs to may be re-run, and its drop with it. */
+    bool        multishot_resumed;
     /* Phase S7: cooperative async scheduler */
     TuriFiber  *sched_ready_head;   /* ready queue head (FIFO) */
     TuriFiber  *sched_ready_tail;   /* ready queue tail */

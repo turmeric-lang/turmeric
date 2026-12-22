@@ -1,0 +1,54 @@
+;; let-bound-sum-payload-captured-by-lambda-leaks (3): a capturing lambda
+;; written straight into the argument of a callee that performs.  The CPS
+;; backend binds it in place -- packed as a `tur_poly_fn_t` for a plain
+;; `(fn [int] int)` parameter, a bare fat closure for a `^fat` one -- with no
+;; inner `let` to own it, and two things had no owner:
+;;
+;;   - its env (24-32 B a call).  The entry boundary's reap list took a
+;;     lambda argument only when the callee's slot was non-retaining under
+;;     the strict mask, which a callee that performs never is.  Now the
+;;     reaped mask counts too (a `perform` keeps nothing past the reap,
+;;     which runs after every resume), and the packed form is reaped
+;;     through its `.env`.
+;;   - the boxed payload of a sum the lambda captures, `(Option Pt)`.  The
+;;     box walk followed such a lambda only once a `let` named it; a lambda
+;;     handed to a slot that keeps nothing is now walked the same way.
+;;
+;; A `^multishot` handler resumes the callee twice over the live env and box.
+;; The callee that keeps the lambda is cps-lambda-arg-to-performing-callee-kept.
+;; requires.leak-check holds it leak-clean.
+(defstruct Pt [x : int y : int])
+(defn mko [k : int] : (Option Pt) (if (> k 0) (Some (Pt k (* k 10))) (None)))
+(defeffect Ask [] : int)
+
+(defn apply-perf [f : (fn [int] int)] : int (+ (perform (Ask)) (f 1)))
+(defn apply-fat [^fat f : (fn [int] int)] : int (+ (perform (Ask)) (f 2)))
+
+(defn scal [k : int] : int (apply-perf (fn [z : int] : int (+ z k))))
+(defn scal-fat [k : int] : int (apply-fat (fn [z : int] : int (* z k))))
+(defn in-box [k : int] : int
+  (let [o (mko k)]
+    (apply-perf (fn [z : int] : int (match o (Some p) (+ z (.y p)) (None) z)))))
+(defn in-box-fat [k : int] : int
+  (let [o (mko k)]
+    (apply-fat (fn [z : int] : int (match o (Some p) (* z (.x p)) (None) z)))))
+
+(defn spin-scal [i : int acc : int] : int
+  (if (= i 0) acc (spin-scal (- i 1) (+ acc (scal i)))))
+(defn spin-scal-fat [i : int acc : int] : int
+  (if (= i 0) acc (spin-scal-fat (- i 1) (+ acc (scal-fat i)))))
+(defn spin-box [i : int acc : int] : int
+  (if (= i 0) acc (spin-box (- i 1) (+ acc (in-box i)))))
+(defn spin-box-fat [i : int acc : int] : int
+  (if (= i 0) acc (spin-box-fat (- i 1) (+ acc (in-box-fat i)))))
+
+(defn main [] : int
+  (println (handle (spin-scal 10 0) (Ask [] k) (resume k 100)))      ; 1065
+  (println (handle (spin-scal-fat 10 0) (Ask [] k) (resume k 100)))  ; 1110
+  (println (handle (spin-box 10 0) (Ask [] k) (resume k 100)))       ; 1560
+  (println (handle (spin-box-fat 10 0) (Ask [] k) (resume k 100)))   ; 1110
+  (println (handle (in-box 3) (Ask [] ^multishot k)
+             (+ (resume k 1) (resume k 2))))                         ; 65
+  (println (handle (in-box-fat 5) (Ask [] ^multishot k)
+             (+ (resume k 10) (resume k 20))))                       ; 50
+  0)

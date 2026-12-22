@@ -1,0 +1,65 @@
+;; serial-cont-deserialized-cstr-env-leaks: a serial continuation rebuilt from
+;; bytes rematerializes each cstr frame env as a fresh heap string.  When the
+;; frame's callee only reads its string (its pointer-scalar non-retaining bit),
+;; the rebuilt frame owns it: a resume runs a copy with a string of its own,
+;; and serial-cont-free / serial-resume-owned / resume-cont! release both.
+;; A callee that keeps the string (here in a global) leaves it allocated, so
+;; reading the global afterwards is still valid.  requires.leak-check holds
+;; every round trip leak-clean.
+(load "stdlib/serial.tur")
+(load "stdlib/workflow.tur")
+
+(defn page-r [env : cstr hole : int] : int (do (println env) (+ hole 40)))
+(defn page-l [hole : int env : cstr] : int (do (println env) (+ hole 50)))
+(defn greet  [name : cstr] : int (do (println name) 7))
+
+(def ^mut kept "none")
+(defn keep-it [env : cstr hole : int] : int (do (set! kept env) (+ hole 1)))
+
+(def ^mut saved (:: 0 ptr<void>))
+(defn stash [k : serial-cont] : int (let [b (serial-cont->bytes k)] (set! saved b) 0))
+
+;; rebuilt, resumed twice and released unresumed copy
+(defn hole-right [] : int
+  (do (serial-reset (page-r "right" (serial-shift stash 0)))
+      (let [r (match (bytes->serial-cont saved)
+                (Ok k)  (let [a (k 2) b (k 3)] (serial-cont-free k) (+ a b))
+                (Err m) (do (println m) -1))]
+        (serial-bytes-free saved)
+        r)))
+
+;; hole on the left: the env is the callee's second parameter
+(defn hole-left [] : int
+  (do (serial-reset (page-l (serial-shift stash 0) "left"))
+      (let [r (match (bytes->serial-cont saved)
+                (Ok k)  (serial-resume-owned k 5)
+                (Err m) (do (println m) -1))]
+        (serial-bytes-free saved)
+        r)))
+
+(defn twice [k : ptr<void>] : int
+  (let [b (save-cont! k)
+        r (+ (resume-cont! b 0) (resume-cont! b 0))]
+    (serial-bytes-free b)
+    r))
+
+;; a 1-arg captured-config do-tail frame, rebuilt by resume-cont!
+(defn do-cfg [] : int
+  (serial-reset (do (println "boot") (serial-shift twice 0) (greet "world"))))
+
+;; a callee that keeps its env: the string outlives the continuation
+(defn kept-env [] : int
+  (do (serial-reset (keep-it "kept" (serial-shift stash 0)))
+      (let [r (match (bytes->serial-cont saved)
+                (Ok k)  (serial-resume-owned k 1)
+                (Err m) (do (println m) -1))]
+        (serial-bytes-free saved)
+        r)))
+
+(defn main [] : int
+  (println (hole-right))   ; 85
+  (println (hole-left))    ; 55
+  (println (do-cfg))       ; 14
+  (println (kept-env))     ; 2
+  (println kept)           ; kept
+  0)
