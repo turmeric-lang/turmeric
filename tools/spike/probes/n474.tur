@@ -1,7 +1,6 @@
-;; expect: leak
+;; expect: clean
 ;; warns: none
-;; a lambda handed out on one branch only: nothing frees it on the
-;; other, and nothing says so (a known limit).
+;; a lambda handed out on one branch only: the other branch frees it.
 (defn mk [k : int v : (Vec int)] : (fn [int] int) (fn [x : int] : int (+ x (+ k (vec-len v)))))
 (defn id1 [x : int] : int x)
 (defn get [k : int] : (fn [int] int)

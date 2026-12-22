@@ -36848,11 +36848,16 @@ static Form *osig_sfree(Elab *e, const Type *t, const char *nm, bool top, Span s
         /* (tur_closure_drop (:: (:: nm :int) ptr)): through the carrier
          * word, as osig_build_closure_call; a named function's constant
          * box is left alone by it */
-        Form *asw[3] = { osig_sym(e, "::", sp), osig_sym(e, nm, sp),
+        /* (through a local: a `match` binder is a pointer in C, not the
+         * carrier word the cast starts from) */
+        const char *fw = osig_fresh(e, "fw");
+        Form *asw[3] = { osig_sym(e, "::", sp), osig_sym(e, fw, sp),
                          form_keyword(a, sp, intern_cstr(e->st, "int")) };
         Form *asc[3] = { osig_sym(e, "::", sp), form_list(a, sp, asw, 3), osig_sym(e, "ptr", sp) };
         Form *cl_i[2] = { osig_sym(e, "tur_closure_drop", sp), form_list(a, sp, asc, 3) };
-        return form_list(a, sp, cl_i, 2);
+        Form *fb_i[2] = { osig_sym(e, fw, sp), osig_sym(e, nm, sp) };
+        Form *fl_i[3] = { osig_sym(e, "let", sp), form_vec(a, sp, fb_i, 2), form_list(a, sp, cl_i, 2) };
+        return form_list(a, sp, fl_i, 3);
     }
     if (ov_is_container(t)) {
         (void)ov_drop_eligible(t, &k, &cl);

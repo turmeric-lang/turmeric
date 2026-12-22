@@ -992,6 +992,17 @@ static Expr *mk_drop(Os *os, Binding *b, Span sp) {
     if (r && leaf && !b->is_global) { frees_fns_mark(os, b); taken_add(b); }
     return r;
 }
+/* Set while a branch frees what another branch handed on (join_arms). */
+static bool g_join_drop;
+/* A let-bound lambda one branch handed on: the base compiler frees it on no
+ * path then (osig_fn_fate 2), so a branch that still holds it frees it here,
+ * through its header.  Not a parameter's {code, data} pair, whose data word
+ * can be a bare code pointer. */
+static bool fn_join_free(Os *os, const Binding *b) {
+    return g_join_drop && b->type.kind == TY_FN && b->type.as.fn.boxed && !b->is_poly_fn &&
+           !b->is_param && b->osig_let_bound && !b->is_mut && !b->osig_shared && user_fn(os) &&
+           !os->performs && !(os->cur && os->cur->performs);
+}
 static Expr *mk_drop_x(Os *os, Binding *b, Span sp) {
     Elab *e = os->e;
     if (lambda_struct_in_effect_fn(os, &b->type)) {
@@ -1008,16 +1019,19 @@ static Expr *mk_drop_x(Os *os, Binding *b, Span sp) {
         os->n_drops++;
         return rel;
     }
-    if (fn_bind(b) && b->osig_fn_fate == 3) {
+    if (fn_bind(b) && (b->osig_fn_fate == 3 || fn_join_free(os, b))) {
         /* a lambda a `match` took out of a node (match_arms): the base
          * compiler frees nothing a node holds, so this pass frees it */
-        Binding *tn = mk_local(e, "d", b->type, sp);
+        Type bt = b->type;
+        if (bt.kind == TY_FN) bt.as.fn.boxed = true;   /* (a handle, not a bare code pointer) */
+        Binding *tn = mk_local(e, "d", bt, sp);
         scope_add(e->scope, tn);
         Expr *cd = osig_build_closure_drop(e, tn, sp);
         if (!cd) { os->n_leak_nodrop++; return NULL; }
-        osig_retarget(cd, tn, b);
         os->n_drops++;
-        return cd;
+        /* (read into a local first, as for a global below: a `match` binder
+         * can be a pointer in C) */
+        return mk_let1(e, tn, mk_var(e, b, sp), cd, sp);
     }
     if (g_drop_replaced == 2 && bare_fn_global_free_ok(b)) {
         /* the value a reassigned global held, a bare function value: the
@@ -4472,7 +4486,9 @@ static void join_arms(Os *os, OArm *arms, uint32_t k, uint32_t n, Span sp) {
             /* this arm still holds what another gave away: it frees that */
             st_set(b, m);
             os->force_mask = (u & ST_WHOLE) ? 0 : (u & ~m);
+            g_join_drop = (u & ST_WHOLE) != 0;
             place_drops(os, arms[a].slot, &b, 1);
+            g_join_drop = false;
             os->force_mask = 0;
         }
         st_set(b, u);
@@ -4551,6 +4567,10 @@ static OVal match_arms(Os *os, Expr *x, OVal sv, bool take, bool boxed, SCtx ctx
             if (!pb) continue;
             OVal pv = { OM_VIEW, sv.k == OM_VIEW ? sv.root : NULL, false, NULL, 0,
                         sv.k == OM_VIEW && sv.deep, false, sv.k == OM_VIEW ? sv.g : NULL };
+            /* (a scrutinee not seen produced yet -- a callee a later round
+             * reads: so is its payload.  As a view of nobody it would stay
+             * one, and the function's value with it) */
+            if (sv.k == OM_BOT && !sv.nul && !g_final) pv.k = OM_BOT;
             if (takes && tracked(os, &pb->type) && !borrowy(&pb->type)) {
                 pv = OV_OWNED;
                 took = true;

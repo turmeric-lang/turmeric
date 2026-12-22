@@ -32,6 +32,11 @@ for f in "$here"/probes/${PROBES:-*}.tur; do
            "$tmp/$name.bin" >"$tmp/$name.out" 2>&1; then
         if grep -q 'LeakSanitizer' "$tmp/$name.out"; then got=leak; else got=UNSOUND; fi
     fi
+    # (tests/run.sh fails a fixture on these: the emitted C confuses a pointer
+    # with an integer, or frees a word that is not heap)
+    if grep -qE '\[-W(int-conversion|incompatible-pointer-types|free-nonheap-object)' "$tmp/$name.build"; then
+        got="$got+cc-warning"
+    fi
     warns=$(sed -n 's/^;; warns: //p' "$f" | head -1)
     if [ "$warns" = none ]; then
         if grep -qE 'TUR-W07(2[156789]|30)' "$tmp/$name.build"; then got="$got+unexpected-warning"; fi

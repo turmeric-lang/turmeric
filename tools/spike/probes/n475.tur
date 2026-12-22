@@ -1,7 +1,7 @@
-;; expect: leak
+;; expect: clean
 ;; warns: none
-;; a lambda taken out of an Option written with a cast: the function's
-;; value is read as nobody's, so the caller never frees it (a known limit).
+;; an Option built by the library's `some`: not read yet in the first round,
+;; so its payload is not known yet either (it was read as nobody's, for good).
 (defn mk [k : int v : (Vec int)] : (fn [int] int) (fn [x : int] : int (+ x (+ k (vec-len v)))))
 (defn id1 [x : int] : int x)
 (defn get [k : int] : (fn [int] int)

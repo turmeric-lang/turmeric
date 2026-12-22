@@ -1,5 +1,7 @@
-;; expect: clean
+;; expect: clean+cc-warning
 ;; Leak B (a counted ^mut cell): a cell in a generic function: not counted, freed as before.
+;; (The C warning is the base compiler's, with the flag off too:
+;; docs/reported/generic-vec-of-closures-local-wrong-c-type.md.)
 (defn keep-all [A] [x : A] : (Vec (fn [] A))
   (let [v : (Vec (fn [] A)) (vec-new) ^mut y x]
     (vec-push! v (fn [] : A y))

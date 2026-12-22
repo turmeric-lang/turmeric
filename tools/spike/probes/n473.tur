@@ -1,6 +1,6 @@
 ;; expect: refused
 ;; warns: none
-;; hole 29, through an Option local.
+;; hole 29, through an Option local (safe before run 57, which frees it).
 (load "stdlib/arrow.tur")
 (defstruct H [f : (fn [int] int) n : int])
 (defstruct W [a : (Option (fn [int] int)) n : int])

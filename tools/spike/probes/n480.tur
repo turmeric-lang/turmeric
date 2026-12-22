@@ -1,0 +1,7 @@
+;; expect: refused
+;; warns: none
+;; a second lambda captured it, and it is handed out on one branch.
+(defn mk [k : int v : (Vec int)] : (fn [int] int) (fn [x : int] : int (+ x (+ k (vec-len v)))))
+(defn id1 [x : int] : int x)
+(defn get [k : int] : (fn [int] int) (let [h (mk k (vec-of 1)) t (fn [x : int] : int (h (h x)))] (if (> k 3) h t)))
+(defn main [] : int (println ((get 5) 2)) (println ((get 1) 2)) 0)
