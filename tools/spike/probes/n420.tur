@@ -1,7 +1,7 @@
 ;; expect: clean
 ;; warns: none
 ;; a loop that hands back the one variable it captured: the call is a read of
-;; that variable, so its owner moves out as the function's value (run 54).
+;; that variable, so its owner moves out as the function's value (run 55).
 (defn build [n : int] : (Vec int)
   (let [out (:: (vec-new) (Vec int))]
     (letrec [go (fn [i : int] : (Vec int)

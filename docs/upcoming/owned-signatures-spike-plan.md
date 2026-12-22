@@ -454,7 +454,7 @@ Rules added after the first measurement:
   or whose inline C touches the environment, stays a lambda. Over a
   container it captured, a loop may only read: one the rounds find handing
   part of it on, freeing or discarding part of it, or returning a view of
-  it stays a lambda, and the rounds start over without anything its callers
+  it (but see "A loop may hand back" below) stays a lambda, and the rounds start over without anything its callers
   took from it (that only goes one way). Each call reads the captures, so
   a call after one was moved, or after the container a captured view
   points into dropped a part, is refused (probes `n285`, `n286`); a free a
@@ -823,6 +823,18 @@ Rules added after the first measurement:
   of this function is now owned. Bound to any other name, stored or
   returned, it is still a view (probe `n418`). Probes `n415` to `n419`;
   with the rule off, `n415` and `n416` are refused.
+- **A loop may hand back the one variable it captured** (run 55). A loop
+  whose value, on every path that gives one, views the same captured
+  variable is still a loop. Its summary names the variable and says whether
+  the value is the whole of it or a part, and a call reads as that variable
+  does where the call is made: a view of its owner, which can move out as
+  the function's value (`n420`), or of what the variable itself views
+  (`n433`). One of two captures, a capture beside a fresh value, or a
+  capture beside a parameter still makes the loop a lambda (`n424`, `n432`,
+  `n443`), and so do two loops that call each other, since each captures
+  the other, a function value (`n441`: a limit, not a hazard). Probes
+  `n420` to `n443`, and `n283`, which this rule turned from refused to
+  clean.
 
 ## How to reproduce
 
@@ -926,6 +938,7 @@ Score as rules were added (all on the same 304 programs):
 | a `match` may take a lambda out of a sum with no free, in user code (runs 49, 50; every verdict and every leak's bytes the same as run 48's) | 6,050 | 190 | 16 | 99 | 0 | 0 |
 | a lambda's type variables are its host's; hole 27 (runs 51, 52; every verdict and every leak's bytes the same as run 50's) | 6,138 | 190 | 16 | 99 | 0 | 0 |
 | a box around a parameter that a call's head is, is owned (run 53; every verdict and every leak's bytes the same as run 50's) | 6,196 | 190 | 16 | 99 | 0 | 0 |
+| main merged (run 54): 28 more programs, 333 in all; the 305 keep their verdicts; of the 28, 14 clean, 1 leaks (`owned-unwrap-or-callee-changes-value`), 13 refused, 11 of them "used after it was moved" | 6,196 | 204 | 17 | 112 | 0 | 0 |
 
 The count does not only go up: closing a hole turns CLEAN or LEAK programs
 into refusals (rows 4, 5 and 9). The two UNSOUND left before row 9 were not
@@ -992,6 +1005,7 @@ enable `owned-containers` themselves are left out, which leaves 4,834 at run 33 
 | 51 (a lambda's type variables are its host's; hole 27's refusal, first version; ASan; of 4,835) -- `generic-lambda-in-record-field-float` stops being refused; **four new refusals**: two from the refusal reaching values a lambda captured (`generic-spawn-of-tyvar-sum-lambda`, `poly-combinator-application-element-inference`; narrowed in run 52), two discarded partial applications (kept, see hole 27); probes `n272` and `n275` refused, the host link registering a loop's lambda early (fixed in run 52); one new timeout, `cps-tramp-resume-multicase-500k` | 4,732 | 86 | 9 | 0 | 9 |
 | 52 (hole 27's refusal for a lambda's own parameters; ASan; of 4,835) -- against run 50: `generic-lambda-in-record-field-float` stops being refused; `discarded-partial-application-warns` and `heap-ascribed-to-ptr-void-arg` are newly refused (hole 27, wrongly: each discards a partial application); one new timeout, `cps-tramp-resume-multicase-500k` (built alone with ASan at `-O1`, 71 s with the flag and 71 s without, against its 60 s limit); every other list the same as run 50's | 4,733 | 84 | 9 | 0 | 9 |
 | 53 (a box around a parameter that a call's head is, is owned; ASan; of 4,835) -- against run 52, `fn-value-join-box-reclaimed` and `fn-value-through-if-or-match` stop being refused, each with the right output; the second leaks what flag off leaks (72 B), the first 1,272 B against 0, with TUR-W0726 (two of its functions store the borrowed parameter in a constructor and take it over, and the loop goes on using the lambda); every other list the same as run 52's | 4,736 | 82 | 9 | 0 | 9 |
+| 54 (main merged, with the owned-containers work of PR #1548; no change to this pass; ASan; of 4,942, 107 more) -- all 16 new refusals are fixtures main added; every other list the same as run 53's | 4,826 | 98 | 9 | 0 | 9 |
 
 Run 44's first pass, before its last fix, had 21 WRONG: run 41's free of a
 global typed as a bare function read the global -- a `void *` in C -- as the
@@ -1960,6 +1974,17 @@ this pass, not by a test:
     call. `n207`'s partial application of `vec-push!` over a `(Vec int)` is
     refused too: its lambda types the element as a type variable whatever
     it is.
+
+28. **A loop read what it captured after the call had freed it** (run 55).
+    The check that a loop's captures are still there ran at the head of the
+    call, before its arguments were walked and before the loop's own
+    effects. Three programs were accepted and used freed memory: an argument
+    of the call moves the captured container (`n428`), the loop assigns the
+    global a captured variable views (`n429`), and the loop overwrites an
+    element of its argument that a captured variable views (`n430`). All
+    three were built and run with the pass as of run 54: UNSOUND. The check
+    now runs after all of that. In the tree since run 35, when loops became
+    known callees.
 
 The rule that lets a lambda take the container it captures was attacked
 with probes before its first whole-suite run. Three use-after-frees, none
