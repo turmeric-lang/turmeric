@@ -1,0 +1,8 @@
+;; expect: refused
+;; warns: none
+;; the same join in the head of a call inside a lambda: not read as a box
+;; around the lambda's parameter (a checker limit).
+(defn lam-host [k : int] : int
+  (let [h (fn [c : bool f : (fn [int] int)] : int ((if c f (fn [x : int] : int (+ x k))) 10))]
+    (+ (h true (fn [x : int] : int (+ x 1))) (h false (fn [x : int] : int (+ x 1))))))
+(defn main [] : int (println (lam-host 4)) 0)

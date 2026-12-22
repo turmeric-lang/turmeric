@@ -1,0 +1,9 @@
+;; expect: clean
+;; warns: none
+;; the same, 200 times: no box is left behind.
+(defn p-clo [c : bool f : (fn [int] int) k : int] : int
+  ((if c f (fn [x : int] : int (+ x k))) 10))
+(defn loop [i : int acc : int] : int
+  (if (= i 200) acc
+    (loop (+ i 1) (+ acc (p-clo (= (mod i 2) 0) (fn [x : int] : int (+ x 1)) i)))))
+(defn main [] : int (println (loop 0 0)) 0)

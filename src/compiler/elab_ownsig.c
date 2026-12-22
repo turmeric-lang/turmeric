@@ -3290,6 +3290,36 @@ static bool confined_container(const Expr *x) {
     if (b->osig_role == ROLE_VIEW && !b->osig_param_idx) b = b->osig_root;
     return b && b != &g_groot && b != &g_caproot && !b->is_global && b->osig_role == ROLE_OWNER;
 }
+/* The boxes made around a function-typed value (EX_POLY_TO_FAT) that are a
+ * value the call's head may be: called once, then dropped by the base
+ * compiler (TUR_CLOSURE_DROP), with nothing else holding them. */
+#define HEAD_BOXES 16
+static const Expr *g_head_box[HEAD_BOXES];
+static uint32_t g_n_head_box;
+static void head_boxes_collect(const Expr *x) {
+    if (!x || g_n_head_box == HEAD_BOXES) return;
+    switch (x->kind) {
+    case EX_POLY_TO_FAT: g_head_box[g_n_head_box++] = x; return;
+    case EX_IF: head_boxes_collect(x->as.if_.then_); head_boxes_collect(x->as.if_.else_or_null); return;
+    case EX_LET: case EX_LETREC: head_boxes_collect(x->as.let_.body); return;
+    case EX_ASCRIBE: head_boxes_collect(x->as.ascribe_.inner); return;
+    case EX_DO: {
+        uint32_t n = x->as.do_.n;
+        while (n > 0 && x->as.do_.items[n - 1] && x->as.do_.items[n - 1]->kind == EX_DEFER) n--;
+        if (n) head_boxes_collect(x->as.do_.items[n - 1]);
+        return;
+    }
+    case EX_MATCH:
+        for (uint32_t i = 0; i < x->as.match_.n_arms; i++) head_boxes_collect(x->as.match_.arms[i].body);
+        return;
+    default: return;
+    }
+}
+static bool head_box(const Expr *x) {
+    for (uint32_t i = 0; i < g_n_head_box; i++) if (g_head_box[i] == x) return true;
+    return false;
+}
+
 static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
     Expr *c = *slot;
     uint32_t n = c->as.call_.n_args;
@@ -3304,7 +3334,14 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
     OVal head = OV_NONE;
     if (c->as.call_.fn_expr) {
         g_head_walk = c->as.call_.fn_expr->kind == EX_VAR;
+        const Expr *hb0[HEAD_BOXES];
+        uint32_t nhb0 = g_n_head_box;
+        memcpy(hb0, g_head_box, sizeof hb0);
+        g_n_head_box = 0;
+        head_boxes_collect(c->as.call_.fn_expr);
         head = walk(os, &c->as.call_.fn_expr, SX_USE);
+        memcpy(g_head_box, hb0, sizeof hb0);
+        g_n_head_box = nhb0;
         g_head_walk = false;
     }
     else if (c->as.call_.fn_binding && !c->as.call_.fn_binding->is_global) {
@@ -4170,7 +4207,21 @@ static OVal walk_let(Os *os, Expr **slot, SCtx ctx) {
              * stays there; a second name for one is a view of it) */
             g_let_target = lam ? lb->binding : NULL;
             g_head_walk = lb->init->kind == EX_VAR;
+            /* (a call's head, bound out by the elaborator: called once, in
+             * the body, and dropped there -- elab_call_head_expr_inner) */
+            bool chead = lb->binding->name && strncmp(lb->binding->name->name, "__call_head", 11) == 0;
+            const Expr *hb0[HEAD_BOXES];
+            uint32_t nhb0 = g_n_head_box;
+            if (chead) {
+                memcpy(hb0, g_head_box, sizeof hb0);
+                g_n_head_box = 0;
+                head_boxes_collect(lb->init);
+            }
             v = walk(os, &lb->init, SX_USE);
+            if (chead) {
+                memcpy(g_head_box, hb0, sizeof hb0);
+                g_n_head_box = nhb0;
+            }
             g_head_walk = false;
             g_let_target = NULL;
             if (v.k == OM_VIEW && v.temp) {
@@ -5235,6 +5286,13 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
                 x->as.poly_to_fat_.owns_env = true;
             return iv;
         }
+        /* (a box around a parameter of this function, that the head of a
+         * call is: the box is the call's, and only frees itself -- its data
+         * is the parameter's, which outlives the call; so the value is
+         * owned, as a lambda written there would be) */
+        if (iv.k == OM_VIEW && x->kind == EX_POLY_TO_FAT && ctx == SX_USE && head_box(x) &&
+            !x->as.poly_to_fat_.owns_env && iv.root && iv.root->osig_param_idx && !iv.temp)
+            return OV_OWNED;
         if (iv.k == OM_VIEW) return iv;
         if (x->kind == EX_FN_TO_FAT && x->as.fn_to_fat_.static_ok) return iv;   /* a constant box */
         return finish(os, slot, OV_OWNED, ctx);

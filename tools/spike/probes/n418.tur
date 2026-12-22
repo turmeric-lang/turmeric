@@ -1,0 +1,8 @@
+;; expect: refused
+;; warns: none
+;; the same join bound to a name: the box could outlive the call, so it is
+;; still a view of the parameter.
+(defn p-st [c : bool f : (fn [int] int) k : int] : int
+  (let [h (if c f (fn [x : int] : int (+ x k)))]
+    (h 10)))
+(defn main [] : int (println (p-st true (fn [x : int] : int (+ x 7)) 3)) 0)

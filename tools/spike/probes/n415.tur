@@ -1,0 +1,12 @@
+;; expect: clean
+;; warns: none
+;; a call's head joins a borrowed function parameter (boxed for the call,
+;; EX_POLY_TO_FAT) with a lambda: the box only frees itself, and the head is
+;; called once and dropped, so the value is owned on both paths (run 53).
+;; With that off, refused: owned on one path and borrowed on another.
+(defn p-clo [c : bool f : (fn [int] int) k : int] : int
+  ((if c f (fn [x : int] : int (+ x k))) 10))
+(defn main [] : int
+  (println (p-clo true (fn [x : int] : int (+ x 7)) 3))
+  (println (p-clo false (fn [x : int] : int (+ x 7)) 3))
+  0)
