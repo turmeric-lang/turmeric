@@ -1267,8 +1267,8 @@ new refusals outside the 93 (hole 27's discarded partial applications):
 `fn-value-join-box-reclaimed` and `fn-value-through-if-or-match`: 82.
 **Since run 55** two more, `cps-direct-ascribed-adt-int-bridge` and
 `cps-direct-tail-erasing-ascription` (function types). Main's merge (run 54)
-brought 16 refused fixtures that are not in this list and have not been
-read one by one: 96.
+brought 16 refused fixtures that are not in this list (read one by one
+below, "The 29 main's merge added"): 96.
 
 Each of the 93 fixtures run 46 refuses was read at its first error (the
 fixture's source around the line `tur --enable=owned-sig emit-c` names), most
@@ -1429,6 +1429,50 @@ global); zip-find-next (`zip/find-next` is opaque).
 consuming its map, so passing it twice is refused. `map-assoc` on a borrowed
 map in a plain function is accepted (tried), so the cause is in the
 self-recursive call with a match-binder key, not found yet.
+
+### The 29 main's merge added
+
+Run 54 refuses 16 ordinary fixtures and 13 owned programs that PR #1548
+added. Each was read at its first error, as the 93 were (judgments from
+reading; nothing here was tried).
+
+| Group | Ordinary (16) | Owned programs (13) |
+| --- | --- | --- |
+| Rightly refused: the program needs a rewrite | 5 | 12 |
+| Rightly refused: the program needs an annotation | 1 | 0 |
+| Checker limit | 10 | 1 |
+
+- Rewrite, owned programs (12): a container put in a node (`(Drag v n)`,
+  `(Cons v ...)`, `(Some v)`) and then used by its own name
+  (owned-csum-node-handed-to-rebuild, -over-borrowed-container,
+  -over-param-container, -pass-and-step, owned-csum-over-let-local,
+  owned-dsum-nested-subnode-handoff, owned-dsum-spine-over-borrowed-containers,
+  owned-unwrap-or-some-of-local); a sum read after a `match` took its
+  container out (owned-take-param-read-after, -paths,
+  owned-unwrap-or-option-read-again); a copy of a `^mut` sum read after the
+  sum was reassigned (owned-mut-container-sum-local-kept).
+  `owned-containers` accepts these by freeing the node alone and leaving the
+  container to its other owner.
+- Rewrite, ordinary (5): one closure kept in two places
+  (closure-handed-out-of-match-on-fresh-local-kept, fnfield-getter-call-read-freed,
+  -kept, let-aliased-lambda-env-kept), and a closure called after the
+  `set!` that replaced the sum it came from (sum-closure-local-alias-capture-mut-kept).
+- Annotation (1): sum-closure-mut-local-nonfresh-store-freed stores a
+  parameter it declared `^borrow`.
+- Checker limits (11):
+  - a part taken out of a dying value (6): closure-handed-out-of-match-on-fresh-local-freed,
+    closure-sum-sibling-of-handed-out-binder-freed, -kept,
+    generic-sum-closure-struct-payload-kept, struct-closure-sum-lent-to-reader-freed,
+    sum-local-of-closure-struct-option-performing;
+  - a generic identity over a struct of lambdas (2):
+    fnfield-struct-through-let-bound-generic-identity-freed,
+    -through-nested-generic-identity-freed;
+  - a lambda that hands back what it captured (1):
+    closure-sum-captured-by-returned-lambda-kept (function types);
+  - a local moved after the last call of the lambda that captured it (1):
+    closure-sum-handed-out-through-alias-freed;
+  - drop flag (1): owned-match-handoff-let-bound, a fresh value on one arm
+    and a local on the other.
 
 ### What the existing work leaks on
 
