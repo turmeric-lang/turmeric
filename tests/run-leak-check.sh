@@ -23,7 +23,7 @@
 # LSan reports memory unreachable from roots. Anything held in a global registry
 # is reachable BY CONSTRUCTION and will be called live no matter how dead it is
 # -- run-gc-leak-gate.sh documents this at length for rc blocks in
-# `gc_all_blocks`, and it is why that gate uses collector counters instead.
+# the collector registry, and it is why that gate uses collector counters instead.
 #
 # So a clean run here means "nothing was orphaned", not "nothing was retained".
 # For retention, count it (the CG6 (gc-live-blocks) style) rather than reaching

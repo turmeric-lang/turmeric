@@ -1,0 +1,41 @@
+;; per-thread-cycle-collector 2.5 / 2.6: `(gc!)` collects the CALLING thread's
+;; cycles, and the `(gc-stats ...)` counters sum every thread.
+;;
+;; Main builds a garbage cycle, then a worker builds one of its own and runs
+;; `(gc!)`.  The worker's collection frees the worker's cycle and leaves main's
+;; alone -- rc is not Send, so no cycle spans two threads and a collector never
+;; needs to look at another thread's blocks.  Main's `(gc!)` then frees its own.
+;; The counters keep the worker's collection after the worker has exited.
+(load "stdlib/thread.tur")
+
+(defstruct ^move S [next : rc<S>])
+
+(defn null-rc-s [] : ptr<void>
+  ```c
+  return NULL;
+  ```)
+
+(defn build-cycle [] : int
+  (let [s1 (rc/of (make-struct S (null-rc-s)))
+        s2 (rc/of (make-struct S (rc/clone s1)))]
+    (set! (.next s1) (rc/clone s2))
+    0))
+
+(defn worker [arg : ptr<void>] : ptr<void>
+  (build-cycle)
+  (gc!)
+  arg)
+
+(defn main [] : int
+  (gc-enable!)
+  (build-cycle)
+  (unsafe
+    (let [t (thread-spawn-fn worker (null-rc-s))]
+      (thread-join t)))
+  (println (gc-live-blocks))        ; main's cycle: 2
+  (println (gc-objects-freed))      ; the worker's: 2
+  (gc!)
+  (println (gc-live-blocks))        ; 0
+  (println (gc-objects-freed))      ; 4
+  (println (gc-collections))        ; one each
+  0)

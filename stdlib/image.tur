@@ -476,7 +476,9 @@
        (def ^mut ~name ~ty ~init)
        (defn ~ser [] : ptr<void> (serialize ~name))
        (defn ~deser [b : ptr<void>] : int
-         (do (set! ~name (:: (deserialize b) ~ty)) 0))
+         (do
+           (set! ~name (:: (deserialize b) ~ty))
+           0))
        (defn ~track [] : int
          (image/register-global! ~(symbol-name name) ~ser ~deser)))))
 ;;; image/track-globals! -- register the named image globals (call at the top of main).
@@ -598,7 +600,9 @@
 (defn image/save-cont-to-file! [path : cstr k : ptr<void> stamp : int] : int
   (let [g  (image/snapshot-globals)
         ok (image/write-image-file! path k stamp g)]
-    (do (image/free-bytes g) ok)))
+    (do
+      (image/free-bytes g)
+      ok)))
 ;;; image/read-image-file -- read + validate an image into a blob (internal).
 ;;;
 ;;; Validates magic / version / flags / header CRC and, when `stamp` is
@@ -697,7 +701,11 @@
   (if (= stamp 0)
     0
     (let [blob (image/read-image-file path stamp)]
-      (if (image/bytes-null? blob) 0 (do (image/free-bytes blob) 1)))))
+      (if (image/bytes-null? blob)
+        0
+        (do
+          (image/free-bytes blob)
+          1)))))
 
 ;;; image/blob-globals -- the globals section inside a read blob (internal).
 ;;;
@@ -770,7 +778,9 @@
                                       ok    (image/save-cont-to-file! path
                                               k
                                               stamp)]
-                                  (do (image/free-stamp stamp) ok)))
+                                  (do
+                                    (image/free-stamp stamp)
+                                    ok)))
                   0)))
 ;;; load-image! -- read an image and resume the continuation it holds.
 ;;;
@@ -789,7 +799,9 @@
   (let [stamp (image/build-stamp)
         _     (image/run-reload-hooks)
         r     (image/load-resume-file! path stamp 0)]
-    (do (image/free-stamp stamp) r)))
+    (do
+      (image/free-stamp stamp)
+      r)))
 ;;; with-image-cache-after-init -- the primary warm-start combinator (AIQ1).
 ;;;
 ;;; On a cold start (no valid image): runs init, captures the continuation
@@ -821,7 +833,9 @@
        ;; warm: re-acquire resources, then resume the pre-checked image.
        (let [_    (image/run-reload-hooks)
              warm (image/load-resume-file! ~path stamp 0)]
-         (do (image/free-stamp stamp) warm))
+         (do
+           (image/free-stamp stamp)
+           warm))
        (do
          (image/free-stamp stamp)
          (serial-reset (~init)
@@ -849,5 +863,11 @@
     (if (= ok 1)
       (let [_    (image/run-reload-hooks)
             warm (image/load-resume-file! path stamp 0)]
-        (do (image/free-stamp stamp) warm))
-      (do (image/free-stamp stamp) (body) (save-image! path) 0))))
+        (do
+          (image/free-stamp stamp)
+          warm))
+      (do
+        (image/free-stamp stamp)
+        (body)
+        (save-image! path)
+        0))))

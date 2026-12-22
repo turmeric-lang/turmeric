@@ -6711,3 +6711,134 @@ ReprForm repr_of_binding(const struct Binding *b, ReprPosition pos) {
     if (b->is_param) return repr_of(&b->type, REPR_POS_PARAM);
     return repr_of(&b->type, pos);
 }
+
+/* ---------------------------------------------------------------------------
+ * Send (send-check-ignores-rc-inside-a-struct-or-global).
+ *
+ * Structural: a struct / ADT is Send iff every field of every constructor is,
+ * and `(F A)` iff F and A are.  A field's type is read from the richest slot
+ * that has it -- `full_type` when recorded, else the field's kind, plus the
+ * two side slots the drop path keeps for a field erased to its int64 carrier
+ * (`drop_inner_def`, a by-value owning aggregate; `erased_adt`, a carrier
+ * sum) -- because a field whose ADT rides the carrier has `full_type` NULL and
+ * `kind` TY_INT, and reading only those would call `(Option rc<int>)` Send.
+ *
+ * The walk keeps a small stack of ADTs it is inside: re-entering one is a
+ * recursive type, assumed Send (its other fields decide).  Past the stack's
+ * depth it answers Send rather than recurse without bound; no real type nests
+ * 32 distinct ADTs deep through fields alone.
+ * ------------------------------------------------------------------------- */
+
+#define SEND_WALK_MAX 32
+
+typedef struct SendWalk {
+    const AdtDef *stack[SEND_WALK_MAX];
+    uint32_t      depth;
+    /* The first blocker found, for type_send_blocker. */
+    const char   *field;     /* the field's name, or NULL for a positional one */
+    const char   *owner;     /* the ADT that declares it */
+    const char   *what;      /* the non-Send type, spelled */
+} SendWalk;
+
+static bool send_kind_never(TypeKind k) {
+    switch (k) {
+        case TY_REF: case TY_RC: case TY_WEAK:
+        case TY_CONT: case TY_CLONEABLE_CONT:
+        case TY_REF_IMMUT: case TY_REF_MUT:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static bool send_type(SendWalk *w, const Type *t);
+
+static bool send_adt(SendWalk *w, const AdtDef *d) {
+    if (!d || d->is_opaque) return true;
+    for (uint32_t i = 0; i < w->depth; i++)
+        if (w->stack[i] == d) return true;          /* recursive: coinductive */
+    if (w->depth >= SEND_WALK_MAX) return true;
+    w->stack[w->depth++] = d;
+    bool ok = true;
+    for (uint32_t c = 0; ok && c < d->n_ctors; c++) {
+        const CtorDef *ctor = d->ctors[c];
+        if (!ctor) continue;
+        for (uint32_t f = 0; ok && f < ctor->n_fields; f++) {
+            const CtorField *fd = &ctor->fields[f];
+            bool field_ok;
+            if (fd->full_type)                  field_ok = send_type(w, fd->full_type);
+            else if (send_kind_never(fd->kind)) field_ok = false;
+            else                                field_ok = true;
+            if (field_ok && fd->drop_inner_def) field_ok = send_adt(w, fd->drop_inner_def);
+            if (field_ok && fd->erased_adt)     field_ok = send_adt(w, fd->erased_adt);
+            if (!field_ok && !w->owner) {
+                /* Record the innermost field only -- the one that holds the
+                 * rc itself; the enclosing ADTs it unwinds through just carry
+                 * it. */
+                w->field = fd->name;
+                w->owner = d->name;
+                if (fd->full_type)
+                    w->what = type_name(*fd->full_type);
+                else if (send_kind_never(fd->kind))
+                    w->what = typekind_to_string(fd->kind);
+                else
+                    w->what = fd->drop_inner_def ? fd->drop_inner_def->name
+                            : fd->erased_adt     ? fd->erased_adt->name
+                            : "?";
+            }
+            if (!field_ok) ok = false;
+        }
+    }
+    w->depth--;
+    return ok;
+}
+
+static bool send_type(SendWalk *w, const Type *t) {
+    if (!t) return true;
+    if (send_kind_never(t->kind)) return false;
+    switch (t->kind) {
+        case TY_ADT:
+            return send_adt(w, t->as.adt_.def);
+        case TY_APP:
+            return send_type(w, t->as.app.fn) && send_type(w, t->as.app.arg);
+        case TY_UNION:
+            for (uint8_t i = 0; i < t->as.union_.n_members; i++)
+                if (!send_type(w, t->as.union_.members[i])) return false;
+            return true;
+        case TY_INTERSECTION:
+            for (uint8_t i = 0; i < t->as.intersection_.n_members; i++)
+                if (!send_type(w, t->as.intersection_.members[i])) return false;
+            return true;
+        case TY_TYPEROW:
+            for (uint8_t i = 0; i < t->as.typerow_.n_elements; i++)
+                if (!send_type(w, t->as.typerow_.elements[i])) return false;
+            return true;
+        default:
+            return true;
+    }
+}
+
+bool type_is_send(Type t) {
+    SendWalk w;
+    w.depth = 0;
+    w.field = w.owner = w.what = NULL;
+    return send_type(&w, &t);
+}
+
+const char *type_send_blocker(Type t) {
+    char buf[256];
+    if (send_kind_never(t.kind)) return NULL;
+    SendWalk w;
+    w.depth = 0;
+    w.field = w.owner = w.what = NULL;
+    if (send_type(&w, &t) || !w.owner) return NULL;
+    if (w.field)
+        snprintf(buf, sizeof buf, "field `%s` of `%s` is `%s`",
+                 w.field, w.owner, w.what ? w.what : "?");
+    else
+        snprintf(buf, sizeof buf, "a field of `%s` is `%s`",
+                 w.owner, w.what ? w.what : "?");
+    /* Interned, not a static buffer: the result stays valid for the whole
+     * compilation (tests/check-static-cname-buffers.sh). */
+    return intern_type_name(buf);
+}

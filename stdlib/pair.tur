@@ -74,9 +74,7 @@
 ;;;
 ;;; Since: Phase TC1
 
-(defn pair-free [A B] [p : (Pair A B)]
-  #fx{}
-  :void
+(defn pair-free [A B] [p : (Pair A B)] #fx{} :void
   ```c
   (void)p;
   ```)
@@ -100,12 +98,11 @@
   `(if (~fst-cmp (.fst ~p1) (.fst ~p2)) (~snd-cmp (.snd ~p1) (.snd ~p2)) false))
 ;;; pair-eq-carrier? -- legacy carrier-ABI helper used inside Pair's Eq instance.
 
-(defn pair-eq-carrier? [A B] [p1 : int
-                              p2 : int
-                              ^borrow ^fat fst-cmp : (fn [A A] bool)
-                              ^borrow ^fat snd-cmp : (fn [B B] bool)]
-  #fx{}
-  : bool
+(defn pair-eq-carrier? [A
+                        B] [p1 : int
+                            p2 : int
+                            ^borrow ^fat fst-cmp : (fn [A A] bool)
+                            ^borrow ^fat snd-cmp : (fn [B B] bool)] #fx{} : bool
   ```c
   struct { int64_t fst; int64_t snd; } *a = (void*)(intptr_t)p1;
   struct { int64_t fst; int64_t snd; } *b = (void*)(intptr_t)p2;

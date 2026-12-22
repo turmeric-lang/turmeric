@@ -40,6 +40,13 @@ directory is worse for triage than no index.
 | --- | --- | --- |
 | ~~[owned-pass-stale-current-function](../archive/owned-pass-stale-current-function.md)~~ | low (leak, flag only; could also free a value still in use) | **RESOLVED 2026-12-16** (archived): the owned pass decided whether a call was a self call by comparing it with the last function it had checked, so a `^mut` local whose tail call went to the function defined just before was refused and leaked. Every entry point the elaborator calls while it elaborates a body now sets the current function first (`OV_ENTER`). Pinned by `owned-mut-local-tail-call-after-callee` |
 
+## Found measuring for the per-thread cycle collector plan (filed 2026-12-17)
+
+| Report | Severity | One line |
+| --- | --- | --- |
+| ~~[gc-owner-walks-rc-graph-moved-to-another-thread](../archive/gc-owner-walks-rc-graph-moved-to-another-thread.md)~~ | low (collector use-after-free; unsafe code, collector on) | **RESOLVED 2026-12-17** (archived): `(rc/adopt! r)` (`stdlib/rc.tur`, `gc_adopt_graph`) moves every block reachable from a handed-over `rc` into the receiving thread's collector, under the old owner's lock, so the old owner never walks it again and the receiver collects its cycles. Was: the owner's collection walked a graph the receiver was rewriting, a use-after-free in `gc_mark_phase` every run. Fixture `rc-adopted-graph-changed-while-owner-collects` |
+| ~~[send-check-ignores-rc-inside-a-struct-or-global](../archive/send-check-ignores-rc-inside-a-struct-or-global.md)~~ | medium (wrong counts and heap corruption, no diagnostic) | **RESOLVED 2026-12-17** (archived): `type_is_send` is structural, so a struct, sum or application holding an `rc` is TUR-E0010 at a thread boundary and TUR-E0022 across an await, naming the field; a global that is not Send and not `^thread-local`, in a program that can start a thread, is TUR-W0723. Was: an `rc` in a struct field crossed `thread-spawn` / `async`, and a global `rc` cloned from two threads read back a count of 5, 6 or 12 instead of 1. Pinned by `errors/thread-send-struct-with-rc` and `global-not-send-warns-when-threaded` |
+
 ## Found adding Manifold to the arcade module (filed 2026-12-15)
 
 | Report | Severity | One line |

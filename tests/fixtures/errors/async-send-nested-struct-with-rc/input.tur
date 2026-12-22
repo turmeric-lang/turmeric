@@ -1,0 +1,11 @@
+;; send-check-ignores-rc-inside-a-struct-or-global: the rc is two structs
+;; deep, through an `async` closure.  The diagnostic names the innermost
+;; field, the one that holds the rc.
+(defstruct Box [r : rc<int>])
+(defstruct Outer [n : int b : Box])
+
+(defn main [] : int
+  (let [o   (make-struct Outer 1 (make-struct Box (rc/of 7)))
+        fut (async (fn [] (.n o)))]
+    (println (await fut)))
+  0)

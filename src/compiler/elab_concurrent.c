@@ -5,8 +5,9 @@
 /* Phase T19-B: (thread-spawn closure)
  *
  * Performs a Send-safety check on all variables captured by the closure.
- * Types that are not Send (ref<T>, rc<T>, weak<T>, cont<T>, &T, &mut T)
- * are rejected with TUR-E0010.
+ * Types that are not Send (ref<T>, rc<T>, weak<T>, cont<T>, &T, &mut T, and
+ * a struct, ADT or type application that holds one -- type_is_send is
+ * structural) are rejected with TUR-E0010.
  *
  * This form is the elaboration-level gate for cross-thread closure passing.
  * Actual OS-thread spawning is provided by stdlib/thread.tur (T19-C); this
@@ -22,6 +23,7 @@ Expr *elab_thread_spawn(Elab *e, const Form *call) {
         return NULL;
     }
 
+    e->saw_thread_form = true;
     const struct Form *prev_once_ok = e->once_fn_ok_form;
     e->once_fn_ok_form = call->as.list.items[1];   /* called once */
     Expr *closure_expr = elab_form(e, call->as.list.items[1]);
@@ -35,11 +37,13 @@ Expr *elab_thread_spawn(Elab *e, const Form *call) {
         for (uint8_t i = 0; i < cl->n_captures; i++) {
             Binding *cap = cl->captures[i];
             if (!type_is_send(cap->type)) {
+                const char *why = type_send_blocker(cap->type);
                 diag_emit_with_code(DIAG_ERROR, call->span,
                     TUR_E0010_NOT_SEND,
                     "type `%s` cannot be sent across thread boundaries "
-                    "(not `Send`); captured variable `%s`",
-                    type_name(cap->type), cap->name->name);
+                    "(not `Send`); captured variable `%s`%s%s%s",
+                    type_name(cap->type), cap->name->name,
+                    why ? " (" : "", why ? why : "", why ? ")" : "");
                 had_error = true;
             }
         }
@@ -89,6 +93,7 @@ Expr *elab_async(Elab *e, const Form *call) {
      * Send-across-await check.  That check is unconditional now (see
      * elab_await), so the flag had no remaining reader and is gone rather than
      * left set-but-never-read. */
+    e->saw_thread_form = true;
     const struct Form *prev_once_ok = e->once_fn_ok_form;
     e->once_fn_ok_form = call->as.list.items[1];   /* a spawn calls it once */
     Expr *fn_expr = elab_form(e, call->as.list.items[1]);
@@ -150,11 +155,13 @@ Expr *elab_async(Elab *e, const Form *call) {
         for (uint8_t i = 0; i < cl->n_captures; i++) {
             Binding *cap = cl->captures[i];
             if (!type_is_send(cap->type)) {
+                const char *why = type_send_blocker(cap->type);
                 diag_emit_with_code(DIAG_ERROR, call->span,
                     TUR_E0010_NOT_SEND,
                     "type `%s` cannot be sent across thread boundaries "
-                    "(not `Send`); captured variable `%s` in async block",
-                    type_name(cap->type), cap->name->name);
+                    "(not `Send`); captured variable `%s` in async block%s%s%s",
+                    type_name(cap->type), cap->name->name,
+                    why ? " (" : "", why ? why : "", why ? ")" : "");
                 had_error = true;
             }
             /* T25: Prevent continuation escape into async scope.
@@ -307,12 +314,14 @@ Expr *elab_await(Elab *e, const Form *call) {
             for (uint32_t i = 0; i < sc->n; i++) {
                 Binding *b = sc->bindings[i];
                 if (!type_is_send(b->type)) {
+                    const char *why = type_send_blocker(b->type);
                     diag_emit_with_code(DIAG_ERROR, call->span,
                         TUR_E0022_AWAIT_LIVE_NOT_SEND,
-                        "binding `%s` of type `%s` is not Send and may be live "
-                        "across this await point; all bindings in scope at an "
-                        "await must be Send (1.0 conservative check)",
-                        b->name->name, type_name(b->type));
+                        "binding `%s` of type `%s` is not Send%s%s%s and may be "
+                        "live across this await point; all bindings in scope at "
+                        "an await must be Send (1.0 conservative check)",
+                        b->name->name, type_name(b->type),
+                        why ? " (" : "", why ? why : "", why ? ")" : "");
                     had_error = true;
                 }
             }
@@ -1119,4 +1128,94 @@ Expr *elab_tvar_cas(Elab *e, const Form *call) {
     result->as.tvar_cas_.old_val = old_val;
     result->as.tvar_cas_.new_val = new_val;
     return result;
+}
+
+/* send-check-ignores-rc-inside-a-struct-or-global, fix direction 2: a global
+ * of a type that is not Send.
+ *
+ * A capture is checked where the closure crosses (elab_thread_spawn,
+ * elab_async), but a global is not a capture: every thread reaches it, from
+ * any function, and a function reaches a thread through more doors than the
+ * checked forms -- `thread-spawn-fn`, `thread-pool-submit` and `fiber-new` on
+ * the work-stealing scheduler all take a bare function pointer.  Enumerating
+ * the functions each door can run is not possible soundly, so the rule is on
+ * the global itself, as Rust's `static: Sync` is: one that is not Send and not
+ * `^thread-local` is flagged -- but only in a program that can start a
+ * thread, since a single-threaded program's global rc is sound.
+ *
+ * "Can start a thread" is the owned-containers P6 test (passes/cps.c,
+ * cps_file_is_thread_module), widened by scheduler_mt.tur and the two forms:
+ * a binding defined in one of those stdlib modules is in scope, or an `async`
+ * / `thread-spawn` form was elaborated. */
+static bool send_file_is_thread_module(uint16_t file_id) {
+    const char *path = diag_file_path(file_id);
+    if (!path || !strstr(path, "stdlib/")) return false;
+    const char *base = path;
+    for (const char *q = path; *q; q++)
+        if (*q == '/' || *q == '\\') base = q + 1;
+    static const char *const mods[] = { "thread.tur", "threadpool.tur", "future.tur",
+                                        "taskgroup.tur", "session.tur", "httpd.tur",
+                                        "scheduler_mt.tur" };
+    for (size_t i = 0; i < sizeof mods / sizeof mods[0]; i++)
+        if (strcmp(base, mods[i]) == 0) return true;
+    return false;
+}
+
+static bool send_program_can_start_threads(const Elab *e) {
+    if (e->saw_thread_form) return true;
+    for (uint32_t i = 0; i < e->global.n; i++) {
+        const Binding *b = e->global.bindings[i];
+        if (b && send_file_is_thread_module(b->span.file_id)) return true;
+    }
+    return false;
+}
+
+static void send_lint_def(const Expr *it) {
+    if (!it || it->kind != EX_DEF) return;
+    const Binding *b = it->as.def_.binding;
+    if (!b || !b->is_global || b->is_thread_local) return;
+    if (elab_file_is_stdlib(b->span.file_id)) return;
+    if (type_is_send(b->type)) return;
+    const char *why = type_send_blocker(b->type);
+    diag_emit_with_code(DIAG_WARNING, b->span, TUR_W0723_GLOBAL_NOT_SEND,
+        "global `%s` of type `%s` is not Send%s%s%s, and the program can start "
+        "threads: every thread can reach it, and its reference counts are not "
+        "atomic; declare it `^thread-local` for one copy per thread, or share "
+        "an `Arc` (`tur explain TUR-W0723`)",
+        b->name ? b->name->name : "?", type_name(b->type),
+        why ? " (" : "", why ? why : "", why ? ")" : "");
+}
+
+void elab_lint_non_send_globals(Elab *e, Expr *const *items, uint32_t n) {
+    if (!e || !items || n == 0) return;
+    /* Cheap pass first: most programs declare no such global, and the thread
+     * test walks the whole global scope. */
+    bool any = false;
+    for (uint32_t i = 0; i < n && !any; i++) {
+        const Expr *it = items[i];
+        if (!it) continue;
+        if (it->kind == EX_DEF) {
+            const Binding *b = it->as.def_.binding;
+            any = b && b->is_global && !b->is_thread_local && !type_is_send(b->type);
+        } else if (it->kind == EX_DEFMODULE && it->as.defmodule_.mod) {
+            const DefModule *m = it->as.defmodule_.mod;
+            for (uint32_t j = 0; j < m->n_body && !any; j++) {
+                const Expr *mb = m->body[j];
+                if (mb && mb->kind == EX_DEF) {
+                    const Binding *b = mb->as.def_.binding;
+                    any = b && b->is_global && !b->is_thread_local && !type_is_send(b->type);
+                }
+            }
+        }
+    }
+    if (!any || !send_program_can_start_threads(e)) return;
+    for (uint32_t i = 0; i < n; i++) {
+        const Expr *it = items[i];
+        if (!it) continue;
+        if (it->kind == EX_DEF) send_lint_def(it);
+        else if (it->kind == EX_DEFMODULE && it->as.defmodule_.mod) {
+            const DefModule *m = it->as.defmodule_.mod;
+            for (uint32_t j = 0; j < m->n_body; j++) send_lint_def(m->body[j]);
+        }
+    }
 }

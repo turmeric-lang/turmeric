@@ -155,9 +155,10 @@
 ;;; dfs-choose-go -- internal: try binding c to each of lo..hi in order.
 ;;; Mark/undo halves for the same reason as dfs-or: a bt-scope thunk would
 ;;; capture (and so consume) `k`, which the next candidate still needs.
-(defn dfs-choose-go [c : BtCell lo : int hi : int ^fat k : (fn [] bool)]
-  #fx{Bt}
-  : bool
+(defn dfs-choose-go [c : BtCell
+                     lo : int
+                     hi : int
+                     ^fat k : (fn [] bool)] #fx{Bt} : bool
   (if (> lo hi)
     true
     (let [m (bt-mark)
@@ -217,10 +218,13 @@
 ;;;
 ;;; Since: SX2
 (defn dfs-solve [^fat goal : (fn [(fn [] bool)] bool)
-                 ^fat on-solution : (fn [] bool)]
-  #fx{Bt}
-  : int
+                 ^fat on-solution : (fn [] bool)] #fx{Bt} : int
   (let [n (g-cell-new 0)]
     (bt-scope (fn []
-                (goal (fn [] (do (g-set! n (+ (g-get n) 1)) (on-solution))))))
-    (let [total (g-get n)] (g-cell-free n) total)))
+                (goal (fn []
+                        (do
+                          (g-set! n (+ (g-get n) 1))
+                          (on-solution))))))
+    (let [total (g-get n)]
+      (g-cell-free n)
+      total)))

@@ -83,7 +83,9 @@
         (let [e (if (= (string/byte-at s i) 38) (md/-push-entity! b s i n) 0)]
           (if (> e 0)
             (set! i e)
-            (do (builder/push-byte! b (string/byte-at s i)) (set! i (+ i 1))))))
+            (do
+              (builder/push-byte! b (string/byte-at s i))
+              (set! i (+ i 1))))))
       (builder/finish b))))
 ;;; md/-heading-plain -- internal: a heading's HTML as text: comments, then tags, taken out, whitespace runs collapsed when collapse is true, and references decoded; a fresh String.
 
@@ -94,7 +96,11 @@
              (md/-collapse-space c2)
              (string/substring c2 0 (string/len c2)))
         t  (md/-decode-refs c3)]
-    (do (string/release c1) (string/release c2) (string/release c3) t)))
+    (do
+      (string/release c1)
+      (string/release c2)
+      (string/release c3)
+      t)))
 ;; ---- python-markdown's rule ---------------------------------------------------------
 ;;; md/-py-ascii-space? -- internal: is ASCII byte c whitespace to Python's \s and strip?
 
@@ -120,8 +126,13 @@
         (let [c (string/byte-at s a)]
           (do
             (if (or (= c 45) (md/-py-ascii-space? c))
-              (when (not run) (do (builder/push-byte! b 45) (set! run true)))
-              (do (builder/push-byte! b (md/-lower c)) (set! run false)))
+              (when (not run)
+                (do
+                  (builder/push-byte! b 45)
+                  (set! run true)))
+              (do
+                (builder/push-byte! b (md/-lower c))
+                (set! run false)))
             (set! a (+ a 1)))))
       (builder/finish b))))
 ;;; md/-slug-python -- internal: python-markdown's slugify(text, "-"); a fresh String.
@@ -148,7 +159,9 @@
           (set! i n)))
       (let [s   (builder/finish a)
             out (md/-py-tidy s)]
-        (do (string/release s) out)))))
+        (do
+          (string/release s)
+          out)))))
 ;;; md/-id-index -- internal: the index of s in ids, or -1.
 
 (defn md/-id-index [ids : (Vec String) s : String] : int
@@ -156,7 +169,9 @@
         ^mut hit -1]
     (do
       (while (and (< hit 0) (< i (vec-len ids)))
-        (do (when (string/eq? (vec-get ids i) s) (set! hit i)) (set! i (+ i 1))))
+        (do
+          (when (string/eq? (vec-get ids i) s) (set! hit i))
+          (set! i (+ i 1))))
       hit)))
 ;;; md/-id-count-at -- internal: the index of the _ that starts the _digits s ends in, or -1 (python-markdown's IDCOUNT_RE).
 
@@ -169,7 +184,10 @@
       (if (and (< i n) (> i 0) (= (string/byte-at s (- i 1)) 95)) (- i 1) -1))))
 ;;; md/-push-incremented! -- internal: append the decimal number in bytes [a, z) of s plus one, without leading zeros, as Python's int(...) + 1 writes it.
 
-(defn md/-push-incremented! [b : StringBuilder s : String a0 : int z : int] : void
+(defn md/-push-incremented! [b : StringBuilder
+                             s : String
+                             a0 : int
+                             z : int] : void
   (let [^mut a a0
         ^mut k (- z 1)]
     (do
@@ -203,7 +221,10 @@
   (let [^mut id id0]
     (do
       (while (or (= (string/len id) 0) (>= (md/-id-index ids id) 0))
-        (let [nx (md/-next-python-id id)] (do (string/release id) (set! id nx))))
+        (let [nx (md/-next-python-id id)]
+          (do
+            (string/release id)
+            (set! id nx))))
       (vec-push! ids id))))
 ;; ---- GitHub's rule -----------------------------------------------------------------
 ;;; md/-gh-connector? -- internal: is c connector punctuation (Pc): _ and the eight others?
@@ -262,10 +283,14 @@
       (builder/finish b))))
 ;;; md/-add-github-id! -- internal: github-slugger's occurrence count: push slug onto ids, or slug-N for the next count of slug that ids does not hold, with a 0 count onto counts.  Takes slug.
 
-(defn md/-add-github-id! [ids : (Vec String) counts : (Vec int) slug : String] : void
+(defn md/-add-github-id! [ids : (Vec String)
+                          counts : (Vec int)
+                          slug : String] : void
   (let [o (md/-id-index ids slug)]
     (if (< o 0)
-      (do (vec-push! ids slug) (vec-push! counts 0))
+      (do
+        (vec-push! ids slug)
+        (vec-push! counts 0))
       (let [^mut r (md/-github-candidate! counts o slug)]
         (do
           (while (>= (md/-id-index ids r) 0)

@@ -60,9 +60,7 @@
 ;;;     (Err e) (println (io-error/message e)))
 ;;;
 ;;; Since: stdlib-os-surface P3
-(defn os/hostname []
-  #fx{Proc}
-  : (Result cstr IoError)
+(defn os/hostname [] #fx{Proc} : (Result cstr IoError)
   ```c
   #include <errno.h>
   #include <unistd.h>
@@ -96,9 +94,7 @@
 ;;;     (Err e) (println (io-error/message e)))
 ;;;
 ;;; Since: stdlib-os-surface P3
-(defn os/uid []
-  #fx{Proc}
-  : (Result Uid IoError)
+(defn os/uid [] #fx{Proc} : (Result Uid IoError)
   ```c
   #include <errno.h>
   #include <unistd.h>
@@ -120,9 +116,7 @@
 ;;;     (Err e) (println (io-error/message e)))
 ;;;
 ;;; Since: stdlib-os-surface P3
-(defn os/gid []
-  #fx{Proc}
-  : (Result Gid IoError)
+(defn os/gid [] #fx{Proc} : (Result Gid IoError)
   ```c
   #include <errno.h>
   #include <unistd.h>

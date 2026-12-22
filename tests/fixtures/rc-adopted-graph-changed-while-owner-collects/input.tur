@@ -1,0 +1,131 @@
+;; rc/adopt!: a thread that is handed an rc graph takes it over before it
+;; changes it, while the thread that allocated the graph keeps collecting.
+;;
+;; Every rc block belongs to the collector of the thread that allocated it.
+;; Handed to another thread (as a ptr<void>, the route the Send check cannot
+;; see), the graph is still walked by its old owner's collections; if the new
+;; thread then replaces and frees parts of it, the old owner follows pointers
+;; into freed blocks (gc-owner-walks-rc-graph-moved-to-another-thread: a
+;; use-after-free in gc_mark_phase, every run).  rc/adopt! moves the graph into
+;; the receiving thread's collector first, so the old owner never walks it
+;; again.
+;;
+;; Each round: main allocates a block that holds one rc slot, buffers it as a
+;; cycle candidate and hands it to a worker.  The worker adopts it, swaps 256
+;; blocks of its own through the slot (dropping each old one), and drops it --
+;; while main runs (gc!) in a loop, each time with a fresh zombie in its
+;; candidate buffer so the mark phase walks every block main still holds.
+;; Without the rc/adopt! that is the handed-over block and the worker's new
+;; children under it.
+(load "stdlib/thread.tur")
+(load "stdlib/rc.tur")
+
+;; { block, done }
+(defn round-new [] : ptr<void>
+  ```c
+  int64_t *r = (int64_t *)calloc(2, sizeof(int64_t));
+  RcControlBlock *b = rc_cb_alloc_kinded(sizeof(int64_t), 9, free,
+                                         RCK_EXISTENTIAL, RCEXP_RC);
+  rc_set_value(b, calloc(1, sizeof(int64_t)), free);
+  rc_strong_increment(b);
+  rc_strong_decrement(b);            /* 2 -> 1: a candidate on this thread */
+  r[0] = (int64_t)(intptr_t)b;
+  return (void *)r;
+  ```)
+
+;; A zombie (strong 0, one weak) in this thread's candidate buffer, so the next
+;; collection runs its mark phase.  zombie-free releases the weak.
+(defn zombie-new [] : ptr<void>
+  ```c
+  RcControlBlock *z = rc_cb_alloc_kinded(sizeof(int64_t), 9, free,
+                                         RCK_EXISTENTIAL, RCEXP_RC);
+  rc_set_value(z, calloc(1, sizeof(int64_t)), free);
+  rc_weak_increment(z);
+  rc_strong_decrement(z);
+  return (void *)z;
+  ```)
+(defn zombie-free [z : ptr<void>] : nil
+  ```c
+  rc_weak_decrement((RcControlBlock *)z);
+  ```)
+
+;; The handed-over block, as the rc it is.  Ownership of the one strong
+;; reference passes to the caller.
+(defn round-block [r : ptr<void>] : rc<int>
+  ```c
+  return (RcControlBlock *)(intptr_t)((int64_t *)r)[0];
+  ```)
+
+;; Replace the block's child 256 times with fresh blocks of this thread's,
+;; dropping each old one.
+(defn churn-child [^borrow b : rc<int>] : nil
+  ```c
+  int64_t *cell = (int64_t *)b->value;
+  for (int k = 0; k < 256; k++) {
+      RcControlBlock *c = rc_cb_alloc_kinded(sizeof(int64_t), 9, free,
+                                             RCK_EXISTENTIAL, RCEXP_RC);
+      rc_set_value(c, calloc(1, sizeof(int64_t)), free);
+      /* Plain stores: after rc/adopt! no other thread reads this block. */
+      RcControlBlock *old = (RcControlBlock *)(intptr_t)*cell;
+      *cell = (int64_t)(intptr_t)c;
+      if (old) { rc_strong_decrement(old); rc_free_queue_drain(); }
+  }
+  ```)
+
+(defn round-finish [r : ptr<void>] : nil
+  ```c
+  TUR_ATOMIC_STORE_U64((uint64_t *)&((int64_t *)r)[1], 1, __ATOMIC_RELEASE);
+  ```)
+
+(defn round-done? [r : ptr<void>] : bool
+  ```c
+  return TUR_ATOMIC_LOAD_U64((uint64_t *)&((int64_t *)r)[1], __ATOMIC_ACQUIRE) != 0;
+  ```)
+
+;; Free the round record.
+(defn round-free [r : ptr<void>] : nil
+  ```c
+  free(r);
+  ```)
+
+;; Slot for the worker's adopt count.
+(defn count-slot [] : ptr<void>
+  ```c
+  return calloc(1, sizeof(int64_t));
+  ```)
+(defn count-add [s : ptr<void> n : int] : nil
+  ```c
+  TUR_ATOMIC_ADD_FETCH_U64((uint64_t *)s, (uint64_t)n, __ATOMIC_RELAXED);
+  ```)
+(defn count-read [s : ptr<void>] : int
+  ```c
+  int64_t v = (int64_t)TUR_ATOMIC_LOAD_U64((uint64_t *)s, __ATOMIC_RELAXED); free(s); return v;
+  ```)
+
+(def adopted (count-slot))
+
+(defn worker [r : ptr<void>] : ptr<void>
+  (let [b (round-block r)]
+    (count-add adopted (rc/adopt! b))
+    (churn-child b))
+  (round-finish r)
+  r)
+
+(defn main [] : int
+  (gc-enable!)
+  (let [^mut i 0]
+    (while (< i 200)
+      (let [r (round-new)]
+        (unsafe
+          (let [t (thread-spawn-fn worker r)]
+            (while (not (round-done? r))
+              (let [z (zombie-new)]
+                (gc!)
+                (zombie-free z)))
+            (thread-join t)))
+        (round-free r))
+      (set! i (+ i 1))))
+  (gc!)
+  (println (count-read adopted))
+  (println (gc-live-blocks))
+  0)

@@ -261,7 +261,10 @@
 ;;; md/-add-str! -- internal: put s in the pool; its index.
 
 (defn md/-add-str! [^borrow st : rc<MdSt> s : String] : int
-  (let [i (vec-len (md/-strs st))] (do (vec-push! (md/-strs st) s) i)))
+  (let [i (vec-len (md/-strs st))]
+    (do
+      (vec-push! (md/-strs st) s)
+      i)))
 ;;; md/-str -- internal: pool String i (borrowed).
 
 (defn md/-str [^borrow st : rc<MdSt> i : int] : String
@@ -304,7 +307,8 @@
       (md/-put! st a (with an [next b]))
       (if (>= nx 0)
         (md/-put! st nx (with (md/-node st nx) [prev b]))
-        (when (>= p 0) (md/-put! st p (with (md/-node st p) [last-child b])))))))
+        (when (>= p 0)
+          (md/-put! st p (with (md/-node st p) [last-child b])))))))
 ;;; md/-insert-before! -- internal: put node b just before node a, under a's parent.
 
 (defn md/-insert-before! [^borrow st : rc<MdSt> a : int b : int] : void
@@ -316,7 +320,8 @@
       (md/-put! st a (with an [prev b]))
       (if (>= pv 0)
         (md/-put! st pv (with (md/-node st pv) [next b]))
-        (when (>= p 0) (md/-put! st p (with (md/-node st p) [first-child b])))))))
+        (when (>= p 0)
+          (md/-put! st p (with (md/-node st p) [first-child b])))))))
 ;; ---- The current line ------------------------------------------------------------
 ;;; md/-src -- internal: the parser's copy of the source (borrowed).
 
@@ -342,7 +347,9 @@
     (do
       (while go
         (let [c (md/-at st i)]
-          (cond (= c 32) (do (set! i (+ i 1)) (set! cols (+ cols 1)))
+          (cond (= c 32) (do
+                           (set! i (+ i 1))
+                           (set! cols (+ cols 1)))
                 (= c 9)  (do
                            (set! i (+ i 1))
                            (set! cols (+ cols (- 4 (mod cols 4)))))
@@ -412,7 +419,9 @@
         ^mut k 1]
     (do
       (while (< i end)
-        (do (when (= (string/byte-at s i) c) (set! k (+ k 1))) (set! i (+ i 1))))
+        (do
+          (when (= (string/byte-at s i) c) (set! k (+ k 1)))
+          (set! i (+ i 1))))
       k)))
 ;; ---- Link reference definitions ------------------------------------------------------
 ;;; md/-find-ref -- internal: the reference whose normalised label is label, or -1.
@@ -454,7 +463,9 @@
       -1
       (let [label (md/-normalize-label s i le)]
         (if (= (string/len label) 0)
-          (do (string/release label) -1)
+          (do
+            (string/release label)
+            -1)
           (do
             (if (>= (md/-find-ref st label) 0)
               (string/release label)
@@ -501,7 +512,9 @@
     (when (md/-para? (md/-kind st i)) (vec-push! out i))
     (let [^mut c (.first-child (md/-node st i))]
       (while (>= c 0)
-        (do (md/-paragraphs st c out) (set! c (.next (md/-node st c))))))))
+        (do
+          (md/-paragraphs st c out)
+          (set! c (.next (md/-node st c))))))))
 ;;; md/-strip-paragraph! -- internal: remove the definitions at the start of paragraph i, unless it holds the lines above a table's header.
 
 (defn md/-strip-paragraph! [^borrow st : rc<MdSt> i : int] : void
@@ -530,13 +543,18 @@
     (do
       (md/-paragraphs st 0 paras)
       (while (< k (vec-len paras))
-        (do (md/-strip-paragraph! st (vec-get paras k)) (set! k (+ k 1))))
+        (do
+          (md/-strip-paragraph! st (vec-get paras k))
+          (set! k (+ k 1))))
       (vec-free paras))))
 ;; ---- Opening and closing blocks ----------------------------------------------------
 ;;; md/-new-buf! -- internal: a fresh builder; its index in bufs.
 
 (defn md/-new-buf! [^borrow st : rc<MdSt>] : int
-  (let [i (vec-len (.bufs st))] (do (vec-push! (.bufs st) (builder/new)) i)))
+  (let [i (vec-len (.bufs st))]
+    (do
+      (vec-push! (.bufs st) (builder/new))
+      i)))
 ;;; md/-take-text! -- internal: finish node i's builder into a pool String; its index.
 
 (defn md/-take-text! [^borrow st : rc<MdSt> i : int] : int
@@ -544,7 +562,9 @@
     (if (< (.buf n) 0)
       (.text n)
       (let [t (md/-add-str! st (builder/finish (vec-get (.bufs st) (.buf n))))]
-        (do (md/-put! st i (with (md/-node st i) [buf -1 text t])) t)))))
+        (do
+          (md/-put! st i (with (md/-node st i) [buf -1 text t]))
+          t)))))
 ;;; md/-ends-with-blank? -- internal: is node i followed, after a blank line, by a sibling?
 
 (defn md/-ends-with-blank? [^borrow st : rc<MdSt> i : int] : bool
@@ -582,7 +602,9 @@
             [list
              (with (.list n) [tight (not loose)])
              end-line
-             (if (>= last 0) (.end-line (md/-node st last)) (.end-line n))]))))))
+             (if (>= last 0)
+               (.end-line (md/-node st last))
+               (.end-line n))]))))))
 ;;; md/-finalize-item! -- internal: an item ends where its last block does, or on its own line when empty.
 
 (defn md/-finalize-item! [^borrow st : rc<MdSt> i : int] : void
@@ -657,7 +679,8 @@
           (vec-set! (md/-strs st) t body)
           (md/-put! st
             i
-            (with (md/-node st i) [end-line (+ (.start-line n) (- lines 1))])))))))
+            (with (md/-node st i)
+              [end-line (+ (.start-line n) (- lines 1))])))))))
 ;;; md/-finalize-html! -- internal: an HTML block's text loses its final line feed.
 
 (defn md/-finalize-html! [^borrow st : rc<MdSt> i : int] : void
@@ -693,7 +716,9 @@
     (MdKItem)
     (md/-finalize-item! st i)
     (MdKParagraph)
-    (do (md/-take-text! st i) nil)
+    (do
+      (md/-take-text! st i)
+      nil)
     (MdKCodeBlock)
     (md/-finalize-code! st i)
     (MdKHtmlBlock)
@@ -747,7 +772,9 @@
 
 (defn md/-continue-quote [^borrow st : rc<MdSt>] : MdCont
   (if (and (not (md/-indented? st)) (= (md/-at st (.nn st)) 62))
-    (do (md/-skip-quote-marker! st) (MdMatched))
+    (do
+      (md/-skip-quote-marker! st)
+      (MdMatched))
     (MdUnmatched)))
 ;;; md/-continue-item -- internal: a list item continues on a blank line or one indented to its content.
 
@@ -759,13 +786,17 @@
                                   (do
                                     (md/-advance-next-nonspace! st)
                                     (MdMatched)))
-          (>= (.indent st) col) (do (md/-advance! st col true) (MdMatched))
+          (>= (.indent st) col) (do
+                                  (md/-advance! st col true)
+                                  (MdMatched))
           :else                 (MdUnmatched))))
 ;;; md/-fence-run -- internal: how many of byte c repeat from offset i of the line.
 
 (defn md/-fence-run [^borrow st : rc<MdSt> i : int c : int] : int
   (let [^mut j i]
-    (do (while (= (md/-at st j) c) (set! j (+ j 1))) (- j i))))
+    (do
+      (while (= (md/-at st j) c) (set! j (+ j 1)))
+      (- j i))))
 ;;; md/-rest-blank? -- internal: is the line from offset i only spaces and tabs?
 
 (defn md/-rest-blank? [^borrow st : rc<MdSt> i : int] : bool
@@ -790,10 +821,16 @@
           (let [^mut k (.off f)]
             (do
               (while (and (> k 0) (md/-space-tab? (md/-at st (.offset st))))
-                (do (md/-advance! st 1 true) (set! k (- k 1))))
+                (do
+                  (md/-advance! st 1 true)
+                  (set! k (- k 1))))
               (MdMatched)))))
-      (cond (md/-indented? st) (do (md/-advance! st 4 true) (MdMatched))
-            (.blank st)        (do (md/-advance-next-nonspace! st) (MdMatched))
+      (cond (md/-indented? st) (do
+                                 (md/-advance! st 4 true)
+                                 (MdMatched))
+            (.blank st)        (do
+                                 (md/-advance-next-nonspace! st)
+                                 (MdMatched))
             :else              (MdUnmatched)))))
 ;;; md/-continue-html -- internal: an HTML block of type 6 or 7 ends at a blank line.
 
@@ -821,7 +858,9 @@
     (MdUnmatched)
     (match (md/-line-cells st)
       (Some cells)
-      (do (string/release-all cells) (MdMatched))
+      (do
+        (string/release-all cells)
+        (MdMatched))
       (None)
       (MdUnmatched))))
 ;;; md/-continue -- internal: does the current line continue open block i?
@@ -921,7 +960,9 @@
         ^mut hit false]
     (do
       (while (and (not hit) (>= (md/-at st j) 0))
-        (do (when (= (md/-at st j) 96) (set! hit true)) (set! j (+ j 1))))
+        (do
+          (when (= (md/-at st j) 96) (set! hit true))
+          (set! j (+ j 1))))
       hit)))
 ;;; md/-start-fence -- internal: three or more ` or ~ open a fenced code block (a ` fence's line holds no other `).
 
@@ -964,7 +1005,9 @@
         ^mut hit false]
     (do
       (while (and (not hit) (< i (vec-len v)))
-        (do (when (= (vec-get v i) x) (set! hit true)) (set! i (+ i 1))))
+        (do
+          (when (= (vec-get v i) x) (set! hit true))
+          (set! i (+ i 1))))
       hit)))
 ;;; md/-backslash-pair? -- internal: is offset j of the line a backslash with a character after it?
 
@@ -1037,7 +1080,9 @@
 (defn md/-has-at? [s : String needle : cstr i : int] : bool
   (let [n (string/from-cstr needle)
         r (string/starts-with-at? s n i)]
-    (do (string/release n) r)))
+    (do
+      (string/release n)
+      r)))
 ;;; md/-html-bang-type -- internal: <!-- is kind 2, <![CDATA[ kind 5, <! and a letter kind 4.
 
 (defn md/-html-bang-type [s : String] : int
@@ -1078,7 +1123,10 @@
                                     name))]
                       (do
                         (string/release name)
-                        (cond t1 1 t6 6 (and can7 (md/-html7? s)) 7 :else 0))))))
+                        (cond t1                        1
+                              t6                        6
+                              (and can7 (md/-html7? s)) 7
+                              :else                     0))))))
 ;;; md/-line-string -- internal: the current line from offset i, as a fresh String.
 
 (defn md/-line-string [^borrow st : rc<MdSt> i : int] : String
@@ -1088,7 +1136,9 @@
 (defn md/-html-start-type [^borrow st : rc<MdSt> i : int can7 : bool] : int
   (let [s (md/-line-string st i)
         t (md/-html-type-of s can7)]
-    (do (string/release s) t)))
+    (do
+      (string/release s)
+      t)))
 ;;; md/-start-html -- internal: < and one of the seven HTML block openings.
 
 (defn md/-start-html [^borrow st : rc<MdSt> container : int] : MdStart
@@ -1195,7 +1245,9 @@
   (md/-num-val (md/-src st) (+ (.line-start st) i) (+ (.line-start st) i n) 10))
 ;;; md/-consume-marker! -- internal: step over a list marker of length mlen and the spaces after it; the data with its padding.
 
-(defn md/-consume-marker! [^borrow st : rc<MdSt> data : MdListData mlen : int] : MdListData
+(defn md/-consume-marker! [^borrow st : rc<MdSt>
+                           data : MdListData
+                           mlen : int] : MdListData
   (do
     (md/-advance-next-nonspace! st)
     (md/-advance! st mlen true)
@@ -1218,7 +1270,8 @@
             (with data [padding (+ mlen spaces)])))))))
 ;;; md/-parse-marker -- internal: the list marker at the next non-space character, consuming it and the spaces after it, or none.
 
-(defn md/-parse-marker [^borrow st : rc<MdSt> container : int] : (Option MdListData)
+(defn md/-parse-marker [^borrow st : rc<MdSt>
+                        container : int] : (Option MdListData)
   (let [nn   (.nn st)
         c    (md/-at st nn)
         para (md/-para? (md/-kind st container))
@@ -1318,11 +1371,17 @@
     (cond (and l r) 2 l 1 r 3 :else 0)))
 ;;; md/-add-row! -- internal: a closed table row under table, on line; its index.
 
-(defn md/-add-row! [^borrow st : rc<MdSt> table : int header : bool line : int] : int
+(defn md/-add-row! [^borrow st : rc<MdSt>
+                    table : int
+                    header : bool
+                    line : int] : int
   (let [id (vec-len (md/-nodes st))
         n  (with (md/-new-node (MdKTableRow) table line)
              [open false end-line line level (if header 1 0)])]
-    (do (vec-push! (md/-nodes st) n) (md/-append-child! st table id) id)))
+    (do
+      (vec-push! (md/-nodes st) n)
+      (md/-append-child! st table id)
+      id)))
 ;;; md/-add-cell! -- internal: a closed cell under row holding s (which the pool takes over), with alignment align.
 
 (defn md/-add-cell! [^borrow st : rc<MdSt>
@@ -1334,7 +1393,9 @@
         t  (md/-add-str! st s)
         n  (with (md/-new-node (MdKTableCell) row line)
              [open false end-line line text t level align])]
-    (do (vec-push! (md/-nodes st) n) (md/-append-child! st row id))))
+    (do
+      (vec-push! (md/-nodes st) n)
+      (md/-append-child! st row id))))
 ;;; md/-col-align -- internal: the alignment of column i of table, from its header row.
 
 (defn md/-col-align [^borrow st : rc<MdSt> table : int i : int] : int
@@ -1342,7 +1403,9 @@
         ^mut k 0]
     (do
       (while (and (>= c 0) (< k i))
-        (do (set! c (.next (md/-node st c))) (set! k (+ k 1))))
+        (do
+          (set! c (.next (md/-node st c)))
+          (set! k (+ k 1))))
       (if (< c 0) 0 (.level (md/-node st c))))))
 ;;; md/-make-table! -- internal: turn paragraph para into a table with header cells hdr and delimiter cells delim; its lines before ls (the header's start in text) stay a paragraph.
 
@@ -1361,7 +1424,9 @@
                           (.parent (md/-node st para))
                           (.start-line (md/-node st para)))
                     [open false end-line (- hline 1) text pt level 2])]
-          (do (vec-push! (md/-nodes st) pn) (md/-insert-before! st para pid))))
+          (do
+            (vec-push! (md/-nodes st) pn)
+            (md/-insert-before! st para pid))))
       (md/-put! st
         para
         (with (md/-node st para)
@@ -1399,7 +1464,9 @@
                          (md/-make-table! st para text ls hdr delim)
                          (vec-free hdr)
                          true)
-                       (do (string/release-all hdr) false))
+                       (do
+                         (string/release-all hdr)
+                         false))
                      (None)
                      false)]
           (do
@@ -1431,7 +1498,9 @@
               (.line-no st))
             (set! i (+ i 1))))
         (while (< i (vec-len cells))
-          (do (string/release (vec-get cells i)) (set! i (+ i 1))))
+          (do
+            (string/release (vec-get cells i))
+            (set! i (+ i 1))))
         (vec-free cells)
         (md/-advance-to-end! st)
         (MdLeafStart)))))
@@ -1560,7 +1629,9 @@
                 (MdUnmatched)
                 (set! go false)
                 (MdLineDone)
-                (do (set! done true) (set! go false))))
+                (do
+                  (set! done true)
+                  (set! go false))))
             (set! go false))))
       (if done -1 container))))
 ;;; md/-open-new-blocks -- internal: try block starts until a leaf starts or none does; the container the text goes to.
@@ -1584,7 +1655,9 @@
               (MdContainerStart)
               (set! container (.tip st))
               (MdLeafStart)
-              (do (set! container (.tip st)) (set! go false))
+              (do
+                (set! container (.tip st))
+                (set! go false))
               (MdNoStart)
               (do
                 (md/-task-box! st container)
@@ -1596,7 +1669,9 @@
 (defn md/-has? [s : String needle : cstr] : bool
   (let [n (string/from-cstr needle)
         r (some? (string/index-of s n))]
-    (do (string/release n) r)))
+    (do
+      (string/release n)
+      r)))
 ;;; md/-lower-all -- internal: s in ASCII lower case, as a fresh String.
 
 (defn md/-lower-all [s : String] : String
@@ -1621,7 +1696,10 @@
                   (= t 3) (md/-has? low "?>")
                   (= t 4) (md/-has? low ">")
                   :else   (md/-has? low "]]>"))]
-    (do (string/release low) (string/release s) hit)))
+    (do
+      (string/release low)
+      (string/release s)
+      hit)))
 ;;; md/-add-text! -- internal: what is left of the line is text: a lazy paragraph line, a line of the open leaf, or a new paragraph.
 
 (defn md/-add-text! [^borrow st : rc<MdSt> container : int] : void
@@ -1758,7 +1836,9 @@
         (let [^mut k 0]
           (do
             (while (< k (vec-len open))
-              (do (vec-push! no-math (vec-get open k)) (set! k (+ k 1))))
+              (do
+                (vec-push! no-math (vec-get open k))
+                (set! k (+ k 1))))
             (vec-free open)
             (md/-free-doc d)
             (set! d (md/-parse-once src opts no-math))

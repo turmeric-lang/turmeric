@@ -1,0 +1,13 @@
+;; send-check-ignores-rc-inside-a-struct-or-global: TUR-E0022 reads the same
+;; predicate, so a struct holding an rc that is live across an await is
+;; refused like the bare rc in errors/await-live-not-send.
+(defstruct Box [r : rc<int>])
+
+(defn zero [] : int 0)
+
+(defn f [] : int
+  (let [b (make-struct Box (rc/of 42))]
+    (await (async zero))
+    (rc/strong-count (.r b))))
+
+(defn main [] : nil (println (await (async f))))

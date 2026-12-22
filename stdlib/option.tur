@@ -125,9 +125,7 @@
 ;;; retired once those producers move to by-value `(Option A)`.  See
 ;;; docs/archive/history/unwrap-or-byvalue-cascade.md.
 
-(defn unwrap-or-carrier [o : int dflt : int]
-  #fx{}
-  : int
+(defn unwrap-or-carrier [o : int dflt : int] #fx{} : int
   ```c
   return tur_is_some(o) ? tur_opt_value(o) : dflt;
   ```)
@@ -141,9 +139,7 @@
 ;;;
 ;;; Since: Phase TC1
 
-(defn option-free [o : int]
-  #fx{}
-  : void
+(defn option-free [o : int] #fx{} : void
   ```c
   if (o) free((void*)(intptr_t)o);
   ```)

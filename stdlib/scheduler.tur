@@ -134,7 +134,9 @@
 ;;;
 ;;; Since: Phase T21
 
-(defn scheduler-timeout [ms : int cb : (c-fn [ptr<void>] nil) arg : ptr<void>] : nil
+(defn scheduler-timeout [ms : int
+                         cb : (c-fn [ptr<void>] nil)
+                         arg : ptr<void>] : nil
   ```c
   tur_scheduler_timeout((int64_t)ms, (void (*)(void *))cb, arg);
   ```)

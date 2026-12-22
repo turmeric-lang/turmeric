@@ -5364,14 +5364,13 @@ static TUR_THREAD_LOCAL bool rc_free_queue_draining = false;
 static TUR_THREAD_LOCAL bool rc_free_queue_exit_armed = false;
 static pthread_key_t rc_free_queue_exit_key;
 static pthread_once_t rc_free_queue_exit_once = PTHREAD_ONCE_INIT;
-static int rc_rt_reg_lock_v = 0;
 static uint32_t rc_free_queue_drain(void);  /* Forward decl */
 static void rc_free_queue_push(RcControlBlock *cb);  /* Forward decl */
 bool rc_strong_decrement(RcControlBlock *cb);  /* Forward decl */
 bool rc_weak_decrement(RcControlBlock *cb);    /* Forward decl */
 static void rc_rt_lock(int *l) {
     int z;
-    do { z = 0; } while (!TUR_ATOMIC_CAS_INT(l, &z, 1, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED));
+    do { while (TUR_ATOMIC_LOAD_INT(l, __ATOMIC_RELAXED)) { } z = 0; } while (!TUR_ATOMIC_CAS_INT(l, &z, 1, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED));
 }
 
 static void rc_rt_unlock(int *l) {
@@ -5451,10 +5450,40 @@ static void rc_free_queue_push(RcControlBlock *cb) {
 
 #define GC_GLOBAL_REGISTRY_CAPACITY 4096
 #define RC_GC_INDEX_NONE ((uint32_t)0xFFFFFFFFu)
-static RcControlBlock **gc_all_blocks = NULL;
-static uint32_t gc_all_blocks_count = 0;
-static uint32_t gc_all_blocks_capacity = 0;
+#define RC_RESERVED_GC_SLOT 4
+#define GC_SLOT_NONE 0u
+#define GC_SLOT_SHARED 1u
+#define GC_SLOT_FIRST 2u
+#define GC_SLOT_MAX 4096u
+typedef struct GcThread {
+    int lock;                        /* guards blocks, suspects, orphan */
+    RcControlBlock **blocks;
+    uint32_t n_blocks, cap_blocks;
+    RcControlBlock **suspects;
+    uint32_t n_suspects, cap_suspects;
+    bool orphan;                     /* its thread has exited */
+    RcControlBlock **grey;           /* owner only from here on */
+    uint32_t n_grey, cap_grey;
+    RcControlBlock **pending;
+    uint32_t n_pending, cap_pending;
+    RcControlBlock **cand;
+    uint32_t n_cand, cap_cand;
+    uint32_t allocs_since_collect;
+    bool in_collection;
+    uint16_t slot;
+    uint64_t collections, freed, candidate_high_water;   /* TUR_ATOMIC_* */
+} GcThread;
 
+static GcThread gc_shared_rec = { .slot = GC_SLOT_SHARED };
+static GcThread *gc_records[GC_SLOT_MAX] = { [GC_SLOT_SHARED] = &gc_shared_rec };
+static int gc_table_lock_v = 0;
+static uint32_t gc_slot_next = GC_SLOT_FIRST;
+static uint64_t gc_retired_collections = 0;
+static uint64_t gc_retired_freed = 0;
+static uint64_t gc_retired_high_water = 0;
+static TUR_THREAD_LOCAL GcThread *gc_self_tls = NULL;
+static pthread_key_t gc_exit_key;
+static pthread_once_t gc_exit_once = PTHREAD_ONCE_INIT;
 static bool gc_vec_reserve(RcControlBlock ***vec, uint32_t *cap, uint32_t needed) {
     if (*cap >= needed) return true;
     uint32_t ncap = *cap ? *cap : 256u;
@@ -5473,19 +5502,8 @@ static bool gc_vec_reserve(RcControlBlock ***vec, uint32_t *cap, uint32_t needed
 
 typedef enum { GC_DISABLED, GC_MANUAL, GC_THRESHOLD, GC_AUTO } GcMode;
 
-static RcControlBlock **gc_suspect_roots = NULL;
-static uint32_t gc_suspect_count = 0;
-static uint32_t gc_suspect_capacity = 0;
-static RcControlBlock **gc_grey_queue = NULL;
-static uint32_t gc_grey_count = 0;
-static uint32_t gc_grey_capacity = 0;
 static GcMode gc_mode = GC_DISABLED;
 static bool gc_enabled = false;
-static uint32_t gc_allocs_since_collect = 0;
-static bool gc_in_collection = false;
-static uint64_t gc_collections = 0;
-static uint64_t gc_objects_freed = 0;
-static uint64_t gc_candidate_high_water = 0;
 static int gc_trace_enabled = -1;
 
 static void gc_collect(void);  /* Forward decl */
@@ -5500,86 +5518,209 @@ static GcColor gc_get_color(RcControlBlock *cb) {
     return GC_WHITE;
 }
 
-static void gc_remove_suspect(RcControlBlock *cb);  /* Forward decl */
-static void gc_remove_suspect_locked(RcControlBlock *cb);  /* Forward decl */
+static uint16_t gc_block_slot(const RcControlBlock *cb) {
+    return (uint16_t)(cb->reserved[RC_RESERVED_GC_SLOT] | ((uint16_t)cb->reserved[RC_RESERVED_GC_SLOT + 1] << 8));
+}
 
+static void gc_set_block_slot(RcControlBlock *cb, uint16_t slot) {
+    cb->reserved[RC_RESERVED_GC_SLOT] = (uint8_t)(slot & 0xFFu);
+    cb->reserved[RC_RESERVED_GC_SLOT + 1] = (uint8_t)(slot >> 8);
+}
+
+static GcThread *gc_owner(const RcControlBlock *cb) {
+    uint16_t s = gc_block_slot(cb);
+    if (s == GC_SLOT_NONE || s >= GC_SLOT_MAX) return NULL;
+    return (GcThread *)TUR_ATOMIC_LOAD_PTR(&gc_records[s], __ATOMIC_ACQUIRE);
+}
+
+static void gc_record_release(GcThread *t) {
+    rc_rt_lock(&gc_table_lock_v);
+    gc_retired_collections += TUR_ATOMIC_LOAD_U64(&t->collections, __ATOMIC_RELAXED);
+    gc_retired_freed += TUR_ATOMIC_LOAD_U64(&t->freed, __ATOMIC_RELAXED);
+    uint64_t hw = TUR_ATOMIC_LOAD_U64(&t->candidate_high_water, __ATOMIC_RELAXED);
+    if (hw > gc_retired_high_water) gc_retired_high_water = hw;
+    TUR_ATOMIC_STORE_PTR(&gc_records[t->slot], (GcThread *)NULL, __ATOMIC_RELEASE);
+    rc_rt_unlock(&gc_table_lock_v);
+    free(t->blocks); free(t->suspects); free(t->grey); free(t->pending); free(t->cand);
+    free(t);
+}
+
+static void gc_thread_exit(void *rec) {
+    GcThread *t = (GcThread *)rec;
+    gc_self_tls = NULL;
+    if (!t || t == &gc_shared_rec) return;
+    free(t->grey); t->grey = NULL; t->cap_grey = t->n_grey = 0;
+    free(t->pending); t->pending = NULL; t->cap_pending = t->n_pending = 0;
+    free(t->cand); t->cand = NULL; t->cap_cand = t->n_cand = 0;
+    rc_rt_lock(&t->lock);
+    bool empty = t->n_blocks == 0;
+    if (!empty) t->orphan = true;
+    rc_rt_unlock(&t->lock);
+    if (empty) gc_record_release(t);
+}
+
+static bool gc_thread_release_if_empty(void) {
+    GcThread *t = gc_self_tls;
+    if (!t || t == &gc_shared_rec) return true;
+    if (t->in_collection) return false;
+    rc_rt_lock(&t->lock);
+    bool empty = t->n_blocks == 0;
+    rc_rt_unlock(&t->lock);
+    if (!empty) return false;
+    gc_self_tls = NULL;
+    (void)pthread_setspecific(gc_exit_key, NULL);
+    gc_record_release(t);
+    return true;
+}
+
+static void gc_exit_key_create(void) {
+    (void)pthread_key_create(&gc_exit_key, gc_thread_exit);
+}
+
+static GcThread *gc_self_slow(void) {
+    GcThread *t = (GcThread *)calloc(1, sizeof(GcThread));
+    if (t) {
+        uint32_t slot = GC_SLOT_NONE;
+        const uint32_t span = GC_SLOT_MAX - GC_SLOT_FIRST;
+        rc_rt_lock(&gc_table_lock_v);
+        for (uint32_t k = 0; k < span; k++) {
+            uint32_t s = GC_SLOT_FIRST + (gc_slot_next - GC_SLOT_FIRST + k) % span;
+            if (!gc_records[s]) { slot = s; break; }
+        }
+        if (slot != GC_SLOT_NONE) {
+            t->slot = (uint16_t)slot;
+            TUR_ATOMIC_STORE_PTR(&gc_records[slot], t, __ATOMIC_RELEASE);
+            gc_slot_next = slot + 1u;
+        }
+        rc_rt_unlock(&gc_table_lock_v);
+        if (slot == GC_SLOT_NONE) { free(t); t = NULL; }
+    }
+    if (!t) { gc_self_tls = &gc_shared_rec; return &gc_shared_rec; }
+    gc_self_tls = t;
+    (void)pthread_once(&gc_exit_once, gc_exit_key_create);
+    (void)pthread_setspecific(gc_exit_key, (void *)t);
+    return t;
+}
+
+static GcThread *gc_self(void) {
+    GcThread *t = gc_self_tls;
+    return t ? t : gc_self_slow();
+}
+
+static void gc_suspect_remove_at(GcThread *t, uint32_t i) {
+    RcControlBlock *cb = t->suspects[i];
+    t->suspects[i] = t->suspects[t->n_suspects - 1u];
+    t->n_suspects--;
+    cb->gc_buffered = false;
+}
+
+static void gc_remove_suspect_locked(GcThread *t, RcControlBlock *cb) {
+    if (!cb || !cb->gc_buffered) return;
+    for (uint32_t i = 0; i < t->n_suspects; i++) {
+        if (t->suspects[i] == cb) { gc_suspect_remove_at(t, i); break; }
+    }
+}
+
+static bool gc_unregister_locked(GcThread *t, RcControlBlock *cb) {
+    gc_remove_suspect_locked(t, cb);
+    uint32_t idx = cb->gc_index;
+    if (idx == RC_GC_INDEX_NONE || idx >= t->n_blocks || t->blocks[idx] != cb) return false;
+    RcControlBlock *last = t->blocks[t->n_blocks - 1u];
+    t->blocks[idx] = last;
+    if (last) last->gc_index = idx;
+    t->n_blocks--;
+    cb->gc_index = RC_GC_INDEX_NONE;
+    gc_set_block_slot(cb, (uint16_t)GC_SLOT_NONE);
+    return true;
+}
+
+static void gc_checkpoint(GcThread *t);  /* Forward decl */
 static void gc_register_block(RcControlBlock *cb) {
     if (!cb) return;
-    gc_on_alloc_checkpoint();
+    GcThread *t = gc_self();
+    gc_checkpoint(t);
     cb->gc_buffered = false;
     cb->gc_collecting = false;
     cb->gc_trial = 0;
-    rc_rt_lock(&rc_rt_reg_lock_v);
-    if (gc_all_blocks_count >= gc_all_blocks_capacity) {
-        uint32_t want = gc_all_blocks_capacity ? gc_all_blocks_count + 1u : GC_GLOBAL_REGISTRY_CAPACITY;
-        if (!gc_vec_reserve(&gc_all_blocks, &gc_all_blocks_capacity, want)) {
-            rc_rt_unlock(&rc_rt_reg_lock_v);
+    rc_rt_lock(&t->lock);
+    if (t->n_blocks >= t->cap_blocks) {
+        uint32_t want = t->cap_blocks ? t->n_blocks + 1u : GC_GLOBAL_REGISTRY_CAPACITY;
+        if (!gc_vec_reserve(&t->blocks, &t->cap_blocks, want)) {
+            rc_rt_unlock(&t->lock);
             cb->gc_index = RC_GC_INDEX_NONE;
+            gc_set_block_slot(cb, (uint16_t)GC_SLOT_NONE);
             cb->color = GC_WHITE; cb->may_contain_cycles = true; return;
         }
     }
-    cb->gc_index = gc_all_blocks_count;
-    gc_all_blocks[gc_all_blocks_count++] = cb;
-    rc_rt_unlock(&rc_rt_reg_lock_v);
+    cb->gc_index = t->n_blocks;
+    t->blocks[t->n_blocks++] = cb;
+    gc_set_block_slot(cb, t->slot);
+    rc_rt_unlock(&t->lock);
     cb->color = GC_WHITE;
     cb->may_contain_cycles = true;
 }
 
 static void gc_unregister_block(RcControlBlock *cb) {
     if (!cb) return;
-    rc_rt_lock(&rc_rt_reg_lock_v);
-    gc_remove_suspect_locked(cb);
-    uint32_t idx = cb->gc_index;
-    if (idx == RC_GC_INDEX_NONE || idx >= gc_all_blocks_count || gc_all_blocks[idx] != cb) {
-        cb->gc_index = RC_GC_INDEX_NONE; rc_rt_unlock(&rc_rt_reg_lock_v); return;
+    GcThread *t = gc_owner(cb);
+    if (!t) return;
+    rc_rt_lock(&t->lock);
+    bool removed = gc_unregister_locked(t, cb);
+    bool release = removed && t->orphan && t->n_blocks == 0;
+    rc_rt_unlock(&t->lock);
+    if (release) gc_record_release(t);
+}
+
+static bool gc_release_last_foreign(RcControlBlock *cb) {
+    uint16_t s = gc_block_slot(cb);
+    if (s == GC_SLOT_NONE) return false;
+    GcThread *self = gc_self_tls;
+    if (self && self->slot == s) return false;
+    GcThread *t = gc_owner(cb);
+    if (!t) return false;
+    rc_rt_lock(&t->lock);
+    cb->strong_count--;
+    bool release = false;
+    if (cb->strong_count == 0) {
+        bool removed = gc_unregister_locked(t, cb);
+        release = removed && t->orphan && t->n_blocks == 0;
     }
-    RcControlBlock *last = gc_all_blocks[gc_all_blocks_count - 1u];
-    gc_all_blocks[idx] = last;
-    if (last) last->gc_index = idx;
-    gc_all_blocks_count--;
-    cb->gc_index = RC_GC_INDEX_NONE;
-    rc_rt_unlock(&rc_rt_reg_lock_v);
+    rc_rt_unlock(&t->lock);
+    if (release) gc_record_release(t);
+    return true;
 }
 
 static void gc_add_suspect(RcControlBlock *cb) {
     if (!cb || !gc_enabled || gc_mode == GC_DISABLED) return;
     if (cb->gc_buffered) return;
     if (!cb->may_contain_cycles) return;
-    rc_rt_lock(&rc_rt_reg_lock_v);
-    if (cb->gc_buffered) { rc_rt_unlock(&rc_rt_reg_lock_v); return; }
-    if (gc_suspect_count >= gc_suspect_capacity) {
-        if (!gc_vec_reserve(&gc_suspect_roots, &gc_suspect_capacity, gc_suspect_count + 1u)) { rc_rt_unlock(&rc_rt_reg_lock_v); return; }
+    GcThread *t = gc_owner(cb);
+    if (!t) return;
+    rc_rt_lock(&t->lock);
+    if (cb->gc_buffered) { rc_rt_unlock(&t->lock); return; }
+    if (t->n_suspects >= t->cap_suspects) {
+        if (!gc_vec_reserve(&t->suspects, &t->cap_suspects, t->n_suspects + 1u)) { rc_rt_unlock(&t->lock); return; }
     }
     cb->gc_buffered = true;
-    gc_suspect_roots[gc_suspect_count++] = cb;
-    if (gc_suspect_count > gc_candidate_high_water)
-        gc_candidate_high_water = gc_suspect_count;
+    t->suspects[t->n_suspects++] = cb;
+    if (t->n_suspects > t->candidate_high_water)
+        TUR_ATOMIC_STORE_U64(&t->candidate_high_water, (uint64_t)t->n_suspects, __ATOMIC_RELAXED);
     cb->color = GC_PURPLE;
-    bool __over = gc_suspect_count >= GC_SUSPECT_THRESHOLD;
-    rc_rt_unlock(&rc_rt_reg_lock_v);
-    /* Threshold mode: auto-collect when buffer is full */
-    if (gc_mode == GC_THRESHOLD && __over) {
+    bool __over = t->n_suspects >= GC_SUSPECT_THRESHOLD;
+    rc_rt_unlock(&t->lock);
+    /* Threshold mode: auto-collect when buffer is full -- a record this thread owns */
+    if (gc_mode == GC_THRESHOLD && __over && t == gc_self_tls) {
         gc_collect();
     }
 }
 
 static void gc_remove_suspect(RcControlBlock *cb) {
     if (!cb || !cb->gc_buffered) return;
-    rc_rt_lock(&rc_rt_reg_lock_v);
-    gc_remove_suspect_locked(cb);
-    rc_rt_unlock(&rc_rt_reg_lock_v);
-}
-
-static void gc_remove_suspect_locked(RcControlBlock *cb) {
-    if (!cb || !cb->gc_buffered) return;
-    for (uint32_t i = 0; i < gc_suspect_count; i++) {
-        if (gc_suspect_roots[i] == cb) {
-            gc_suspect_roots[i] = gc_suspect_roots[gc_suspect_count - 1];
-            gc_suspect_count--;
-            cb->gc_buffered = false;
-            break;
-        }
-    }
+    GcThread *t = gc_owner(cb);
+    if (!t) return;
+    rc_rt_lock(&t->lock);
+    gc_remove_suspect_locked(t, cb);
+    rc_rt_unlock(&t->lock);
 }
 
 static void gc_on_strong_decrement(RcControlBlock *cb) {
@@ -5589,6 +5730,7 @@ static void gc_on_strong_decrement(RcControlBlock *cb) {
         gc_add_suspect(cb);
     }
 }
+
 
 
 /* Phase 9: Deferred free queue drain */
@@ -5724,7 +5866,8 @@ bool rc_strong_decrement(RcControlBlock *cb) {
         if (cb->strong_count > 0) cb->strong_count--;
         return false;
     }
-    cb->strong_count--;
+    if (!(cb->strong_count == 1 && gc_release_last_foreign(cb)))
+        cb->strong_count--;
     if (cb->strong_count == 0) {
         if (cb->weak_count > 0) {
             rc_release_value(cb);
@@ -5823,73 +5966,69 @@ void *tur_ref_from_rc(RcControlBlock *cb) {
 
 /* gc (Bacon-Rajan cycle collector - trial deletion) - Phase 10 */
 static void __gc_mark_struct_child(RcControlBlock *child, void *ctx) {
-    (void)ctx;
+    GcThread *t = (GcThread *)ctx;
     if (child && child->color != GC_BLACK) {
         child->color = GC_BLACK;
-        if (gc_grey_count < gc_grey_capacity || gc_vec_reserve(&gc_grey_queue, &gc_grey_capacity, gc_grey_count + 1u)) {
-            gc_grey_queue[gc_grey_count++] = child;
+        if (t->n_grey < t->cap_grey || gc_vec_reserve(&t->grey, &t->cap_grey, t->n_grey + 1u)) {
+            t->grey[t->n_grey++] = child;
         }
     }
 }
 
-static void gc_mark_phase(void) {
-    for (uint32_t i = 0; i < gc_all_blocks_count; i++) {
-        gc_all_blocks[i]->color = GC_WHITE;
+static void gc_mark_phase(GcThread *t) {
+    for (uint32_t i = 0; i < t->n_blocks; i++) {
+        t->blocks[i]->color = GC_WHITE;
     }
-    gc_grey_count = 0;
-    for (uint32_t i = 0; i < gc_all_blocks_count; i++) {
-        RcControlBlock *cb = gc_all_blocks[i];
+    t->n_grey = 0;
+    for (uint32_t i = 0; i < t->n_blocks; i++) {
+        RcControlBlock *cb = t->blocks[i];
         if (cb->strong_count > 0) {
             cb->color = GC_BLACK;
-            if (gc_grey_count < gc_grey_capacity || gc_vec_reserve(&gc_grey_queue, &gc_grey_capacity, gc_grey_count + 1u)) {
-                gc_grey_queue[gc_grey_count++] = cb;
+            if (t->n_grey < t->cap_grey || gc_vec_reserve(&t->grey, &t->cap_grey, t->n_grey + 1u)) {
+                t->grey[t->n_grey++] = cb;
             }
         }
     }
-    while (gc_grey_count > 0) {
-        RcControlBlock *cb = gc_grey_queue[--gc_grey_count];
+    while (t->n_grey > 0) {
+        RcControlBlock *cb = t->grey[--t->n_grey];
         if (cb && cb->value && cb->reserved[0] == RCK_EXISTENTIAL && cb->reserved[1] == RCEXP_RC) {
             int64_t raw = *(const int64_t *)cb->value;
             RcControlBlock *inner = (RcControlBlock *)(intptr_t)raw;
             if (inner && inner->color != GC_BLACK) {
                 inner->color = GC_BLACK;
-                if (gc_grey_count < gc_grey_capacity || gc_vec_reserve(&gc_grey_queue, &gc_grey_capacity, gc_grey_count + 1u)) {
-                    gc_grey_queue[gc_grey_count++] = inner;
+                if (t->n_grey < t->cap_grey || gc_vec_reserve(&t->grey, &t->cap_grey, t->n_grey + 1u)) {
+                    t->grey[t->n_grey++] = inner;
                 }
             }
         } else if (cb && cb->value && cb->reserved[0] == RCK_STRUCT && cb->walk_fn) {
-            cb->walk_fn(cb->value, __gc_mark_struct_child, NULL);
+            cb->walk_fn(cb->value, __gc_mark_struct_child, t);
         }
     }
 }
 
-static void gc_trial_deletion_phase(void) {
+static void gc_trial_deletion_phase(GcThread *t) {
+    rc_rt_lock(&t->lock);
     uint32_t i = 0;
-    while (i < gc_suspect_count) {
-        RcControlBlock *cb = gc_suspect_roots[i];
+    while (i < t->n_suspects) {
+        RcControlBlock *cb = t->suspects[i];
         /* If revived or reachable from strong roots, keep */
         if (cb->strong_count > 0 || cb->color == GC_BLACK) {
             cb->color = GC_WHITE;
             i++;
             continue;
         }
-        /* WHITE and strong_count == 0: zombie — free value, keep cb for weak refs */
+        /* WHITE and strong_count == 0: zombie -- unregister (cb stays alive for weak refs), free value */
+        gc_suspect_remove_at(t, i);
+        (void)gc_unregister_locked(t, cb);
+        rc_rt_unlock(&t->lock);
         if (cb->value && cb->drop_fn) {
             cb->drop_fn(cb->value);
             cb->value = NULL;
         }
-        gc_remove_suspect(cb);
-        /* Unregister from global registry (cb stays alive for weak refs) */
-        gc_unregister_block(cb);
+        rc_rt_lock(&t->lock);
     }
+    rc_rt_unlock(&t->lock);
 }
-
-static RcControlBlock **gc_pending_free = NULL;
-static uint32_t gc_pending_count = 0;
-static uint32_t gc_pending_capacity = 0;
-static RcControlBlock **gc_cand_roots = NULL;
-static uint32_t gc_cand_count = 0;
-static uint32_t gc_cand_capacity = 0;
 
 static void gc_each_child(RcControlBlock *cb, RcWalkChildFn fn, void *ctx) {
     if (!cb || !cb->value) return;
@@ -5902,127 +6041,247 @@ static void gc_each_child(RcControlBlock *cb, RcWalkChildFn fn, void *ctx) {
     }
 }
 
-static void gc_mark_gray(RcControlBlock *s);
-static void gc_scan(RcControlBlock *s);
-static void gc_scan_black(RcControlBlock *s);
-static void gc_collect_white(RcControlBlock *s);
+static void gc_mark_gray(RcControlBlock *s, void *ctx);
+static void gc_scan(RcControlBlock *s, void *ctx);
+static void gc_scan_black(RcControlBlock *s, void *ctx);
+static void gc_collect_white(RcControlBlock *s, void *ctx);
 
 static void gc_mark_gray_child(RcControlBlock *t, void *ctx) {
-    (void)ctx; if (!t) return;
+    if (!t) return;
     if (t->gc_trial > 0) t->gc_trial--;
-    gc_mark_gray(t);
+    gc_mark_gray(t, ctx);
 }
-static void gc_mark_gray(RcControlBlock *s) {
+static void gc_mark_gray(RcControlBlock *s, void *ctx) {
     if (!s || s->color == GC_GREY) return;
     s->color = GC_GREY;
-    gc_each_child(s, gc_mark_gray_child, NULL);
+    gc_each_child(s, gc_mark_gray_child, ctx);
 }
 
 static void gc_scan_black_child(RcControlBlock *t, void *ctx) {
-    (void)ctx; if (!t) return;
+    if (!t) return;
     t->gc_trial++;
-    if (t->color != GC_BLACK) gc_scan_black(t);
+    if (t->color != GC_BLACK) gc_scan_black(t, ctx);
 }
-static void gc_scan_black(RcControlBlock *s) {
+static void gc_scan_black(RcControlBlock *s, void *ctx) {
     if (!s) return;
     s->color = GC_BLACK;
-    gc_each_child(s, gc_scan_black_child, NULL);
+    gc_each_child(s, gc_scan_black_child, ctx);
 }
 
-static void gc_scan_child(RcControlBlock *t, void *ctx) { (void)ctx; gc_scan(t); }
-static void gc_scan(RcControlBlock *s) {
+static void gc_scan_child(RcControlBlock *t, void *ctx) { gc_scan(t, ctx); }
+static void gc_scan(RcControlBlock *s, void *ctx) {
     if (!s || s->color != GC_GREY) return;
-    if (s->gc_trial > 0) { gc_scan_black(s); }
-    else { s->color = GC_WHITE; gc_each_child(s, gc_scan_child, NULL); }
+    if (s->gc_trial > 0) { gc_scan_black(s, ctx); }
+    else { s->color = GC_WHITE; gc_each_child(s, gc_scan_child, ctx); }
 }
 
-static void gc_collect_white_child(RcControlBlock *t, void *ctx) { (void)ctx; gc_collect_white(t); }
-static void gc_collect_white(RcControlBlock *s) {
+static void gc_collect_white_child(RcControlBlock *t, void *ctx) { gc_collect_white(t, ctx); }
+static void gc_collect_white(RcControlBlock *s, void *ctx) {
+    GcThread *t = (GcThread *)ctx;
     if (!s || s->color != GC_WHITE || s->gc_buffered) return;
     s->color = GC_BLACK;
-    if (gc_pending_count >= gc_pending_capacity) {
-        if (!gc_vec_reserve(&gc_pending_free, &gc_pending_capacity, gc_pending_count + 1u)) return;
+    if (t->n_pending >= t->cap_pending) {
+        if (!gc_vec_reserve(&t->pending, &t->cap_pending, t->n_pending + 1u)) return;
     }
-    gc_pending_free[gc_pending_count++] = s;
-    gc_each_child(s, gc_collect_white_child, NULL);
+    t->pending[t->n_pending++] = s;
+    gc_each_child(s, gc_collect_white_child, ctx);
 }
 
-static void gc_cycle_collect_phase(void) {
-    if (gc_suspect_count == 0) return;
-    for (uint32_t i = 0; i < gc_all_blocks_count; i++) {
-        RcControlBlock *cb = gc_all_blocks[i];
+static void gc_cycle_collect_phase(GcThread *t) {
+    rc_rt_lock(&t->lock);
+    if (t->n_suspects == 0) { rc_rt_unlock(&t->lock); return; }
+    for (uint32_t i = 0; i < t->n_blocks; i++) {
+        RcControlBlock *cb = t->blocks[i];
         if (cb) cb->gc_trial = cb->strong_count;
     }
-    for (uint32_t i = 0; i < gc_suspect_count; i++) {
-        RcControlBlock *s = gc_suspect_roots[i];
-        if (s && s->color == GC_PURPLE && s->strong_count > 0) gc_mark_gray(s);
+    for (uint32_t i = 0; i < t->n_suspects; i++) {
+        RcControlBlock *s = t->suspects[i];
+        if (s && s->color == GC_PURPLE && s->strong_count > 0) gc_mark_gray(s, t);
     }
-    for (uint32_t i = 0; i < gc_suspect_count; i++) {
-        RcControlBlock *s = gc_suspect_roots[i];
-        if (s && s->strong_count > 0) gc_scan(s);
+    for (uint32_t i = 0; i < t->n_suspects; i++) {
+        RcControlBlock *s = t->suspects[i];
+        if (s && s->strong_count > 0) gc_scan(s, t);
     }
-    gc_pending_count = 0;
-    gc_cand_count = 0;
+    t->n_pending = 0;
+    t->n_cand = 0;
     {
         uint32_t w = 0;
-        for (uint32_t i = 0; i < gc_suspect_count; i++) {
-            RcControlBlock *s = gc_suspect_roots[i];
+        for (uint32_t i = 0; i < t->n_suspects; i++) {
+            RcControlBlock *s = t->suspects[i];
             if (s && s->strong_count > 0) {
                 s->gc_buffered = false;
-                if (gc_cand_count < gc_cand_capacity || gc_vec_reserve(&gc_cand_roots, &gc_cand_capacity, gc_cand_count + 1u))
-                    gc_cand_roots[gc_cand_count++] = s;
+                if (t->n_cand < t->cap_cand || gc_vec_reserve(&t->cand, &t->cap_cand, t->n_cand + 1u))
+                    t->cand[t->n_cand++] = s;
                 continue;
             }
-            gc_suspect_roots[w++] = s;
+            t->suspects[w++] = s;
         }
-        gc_suspect_count = w;
+        t->n_suspects = w;
     }
-    for (uint32_t i = 0; i < gc_cand_count; i++) gc_collect_white(gc_cand_roots[i]);
-    gc_cand_count = 0;
-    if (gc_pending_count == 0) return;
-    for (uint32_t i = 0; i < gc_pending_count; i++) gc_pending_free[i]->gc_collecting = true;
-    for (uint32_t i = 0; i < gc_pending_count; i++) {
-        RcControlBlock *cb = gc_pending_free[i];
+    for (uint32_t i = 0; i < t->n_cand; i++) gc_collect_white(t->cand[i], t);
+    t->n_cand = 0;
+    rc_rt_unlock(&t->lock);
+    if (t->n_pending == 0) return;
+    for (uint32_t i = 0; i < t->n_pending; i++) t->pending[i]->gc_collecting = true;
+    for (uint32_t i = 0; i < t->n_pending; i++) {
+        RcControlBlock *cb = t->pending[i];
         if (cb->value && cb->drop_fn) { cb->drop_fn(cb->value); cb->value = NULL; }
     }
-    for (uint32_t i = 0; i < gc_pending_count; i++) {
-        RcControlBlock *cb = gc_pending_free[i];
+    for (uint32_t i = 0; i < t->n_pending; i++) {
+        RcControlBlock *cb = t->pending[i];
         gc_unregister_block(cb);
         cb->strong_count = 0;
         if (cb->weak_count > 0) { cb->gc_collecting = false; continue; }
         free(cb);
-        gc_objects_freed++;
+        TUR_ATOMIC_ADD_FETCH_U64(&t->freed, 1, __ATOMIC_RELAXED);
     }
-    gc_pending_count = 0;
+    t->n_pending = 0;
 }
+
+typedef struct {
+    RcControlBlock **slots;
+    uint32_t         cap, n;
+} GcPtrSet;
+
+static uint32_t gc_ptr_hash(const RcControlBlock *p, uint32_t mask) {
+    uint64_t h = (uint64_t)(uintptr_t)p;
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdull;
+    h ^= h >> 33;
+    return (uint32_t)h & mask;
+}
+
+static int gc_ptrset_add(GcPtrSet *s, RcControlBlock *p) {
+    if ((s->n + 1u) * 2u > s->cap) {
+        uint32_t ncap = s->cap ? s->cap * 2u : 64u;
+        RcControlBlock **ns = (RcControlBlock **)calloc(ncap, sizeof(RcControlBlock *));
+        if (!ns) return -1;
+        for (uint32_t i = 0; i < s->cap; i++) {
+            RcControlBlock *q = s->slots[i];
+            if (!q) continue;
+            uint32_t h = gc_ptr_hash(q, ncap - 1u);
+            while (ns[h]) h = (h + 1u) & (ncap - 1u);
+            ns[h] = q;
+        }
+        free(s->slots);
+        s->slots = ns;
+        s->cap = ncap;
+    }
+    uint32_t h = gc_ptr_hash(p, s->cap - 1u);
+    while (s->slots[h]) {
+        if (s->slots[h] == p) return 0;
+        h = (h + 1u) & (s->cap - 1u);
+    }
+    s->slots[h] = p;
+    s->n++;
+    return 1;
+}
+
+typedef struct {
+    RcControlBlock **items;
+    uint32_t         n, cap;
+    bool             oom;
+} GcAdoptStack;
+
+static void gc_adopt_push(RcControlBlock *child, void *ctx) {
+    GcAdoptStack *st = (GcAdoptStack *)ctx;
+    if (!child) return;
+    if (st->n >= st->cap && !gc_vec_reserve(&st->items, &st->cap, st->n + 1u)) {
+        st->oom = true;
+        return;
+    }
+    st->items[st->n++] = child;
+}
+
+static bool gc_adopt_block(GcThread *old, GcThread *self, RcControlBlock *cb) {
+    rc_rt_lock(&old->lock);
+    bool removed = gc_unregister_locked(old, cb);
+    bool release = removed && old->orphan && old->n_blocks == 0;
+    rc_rt_unlock(&old->lock);
+    if (release) gc_record_release(old);
+    if (!removed) return false;
+
+    rc_rt_lock(&self->lock);
+    if (self->n_blocks >= self->cap_blocks &&
+        !gc_vec_reserve(&self->blocks, &self->cap_blocks, self->n_blocks + 1u)) {
+        rc_rt_unlock(&self->lock);
+        return true;
+    }
+    cb->gc_index = self->n_blocks;
+    self->blocks[self->n_blocks++] = cb;
+    gc_set_block_slot(cb, self->slot);
+    rc_rt_unlock(&self->lock);
+    return true;
+}
+
+static uint32_t gc_adopt_graph(RcControlBlock *root) {
+    if (!root) return 0;
+    GcThread *self = gc_self();
+    GcPtrSet seen = { NULL, 0, 0 };
+    GcAdoptStack st = { NULL, 0, 0, false };
+    uint32_t moved = 0;
+    gc_adopt_push(root, &st);
+    while (st.n > 0) {
+        RcControlBlock *cb = st.items[--st.n];
+        int fresh = gc_ptrset_add(&seen, cb);
+        if (fresh == 0) continue;
+        if (fresh < 0) { st.oom = true; break; }
+        GcThread *old = gc_owner(cb);
+        if (old && old != self) {
+            if (!gc_adopt_block(old, self, cb)) continue;
+            moved++;
+        }
+        gc_each_child(cb, gc_adopt_push, &st);
+    }
+    free(st.items);
+    free(seen.slots);
+    if (st.oom) {
+        fprintf(stderr, "rc/adopt!: out of memory walking the graph\n");
+        abort();
+    }
+    return moved;
+}
+
 
 static void gc_collect(void) {
     if (!gc_enabled || gc_mode == GC_DISABLED) return;
-    if (gc_in_collection) return;
-    gc_in_collection = true;
-    gc_allocs_since_collect = 0;
-    gc_collections++;
-    uint32_t trace_candidates_in = gc_suspect_count;
-    uint32_t trace_live_in = gc_all_blocks_count;
-    uint64_t trace_freed_before = gc_objects_freed;
-    gc_cycle_collect_phase();
-    gc_grey_count = 0;
-    if (gc_suspect_count > 0) {
-        gc_mark_phase();
-        gc_trial_deletion_phase();
-    }
-    if (gc_trace_enabled < 0) {
+    GcThread *t = gc_self();
+    if (t == &gc_shared_rec) return;
+    if (t->in_collection) return;
+    t->in_collection = true;
+    t->allocs_since_collect = 0;
+    uint64_t __ncoll = TUR_ATOMIC_ADD_FETCH_U64(&t->collections, 1, __ATOMIC_RELAXED);
+    rc_rt_lock(&t->lock);
+    uint32_t trace_candidates_in = t->n_suspects;
+    uint32_t trace_live_in = t->n_blocks;
+    rc_rt_unlock(&t->lock);
+    uint64_t trace_freed_before = TUR_ATOMIC_LOAD_U64(&t->freed, __ATOMIC_RELAXED);
+    gc_cycle_collect_phase(t);
+    t->n_grey = 0;
+    rc_rt_lock(&t->lock);
+    bool __zombies = t->n_suspects > 0;
+    if (__zombies) gc_mark_phase(t);
+    rc_rt_unlock(&t->lock);
+    if (__zombies) gc_trial_deletion_phase(t);
+    t->n_grey = 0;
+    int __tr = TUR_ATOMIC_LOAD_INT(&gc_trace_enabled, __ATOMIC_RELAXED);
+    if (__tr < 0) {
         const char *__tur_gct = getenv("TUR_GC_TRACE");
-        gc_trace_enabled = (__tur_gct && *__tur_gct && strcmp(__tur_gct, "0") != 0) ? 1 : 0;
+        int __e = -1;
+        __tr = (__tur_gct && *__tur_gct && strcmp(__tur_gct, "0") != 0) ? 1 : 0;
+        (void)TUR_ATOMIC_CAS_INT(&gc_trace_enabled, &__e, __tr, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
     }
-    if (gc_trace_enabled == 1) {
+    if (__tr == 1) {
+        rc_rt_lock(&t->lock);
+        uint32_t __live_out = t->n_blocks;
+        rc_rt_unlock(&t->lock);
         fprintf(stderr, "[gc] #%llu mode=%d candidates=%u freed=%llu live=%u->%u\n",
-                (unsigned long long)gc_collections, (int)gc_mode,
+                (unsigned long long)__ncoll, (int)gc_mode,
                 trace_candidates_in,
-                (unsigned long long)(gc_objects_freed - trace_freed_before),
-                trace_live_in, gc_all_blocks_count);
+                (unsigned long long)(TUR_ATOMIC_LOAD_U64(&t->freed, __ATOMIC_RELAXED) - trace_freed_before),
+                trace_live_in, __live_out);
     }
-    gc_in_collection = false;
+    t->in_collection = false;
 }
 
 static void gc_force(void) {
@@ -6044,25 +6303,74 @@ static void gc_set_mode(GcMode mode) {
     gc_mode = mode;
 }
 
-static uint64_t gc_stat_collections(void) { return gc_collections; }
-static uint64_t gc_stat_objects_freed(void) { return gc_objects_freed; }
-static uint64_t gc_stat_live_blocks(void) { return (uint64_t)gc_all_blocks_count; }
-static uint64_t gc_stat_candidate_high_water(void) { return gc_candidate_high_water; }
+static uint64_t gc_stat_over_threads(int which) {
+    uint64_t acc = 0;
+    rc_rt_lock(&gc_table_lock_v);
+    if (which == 0) acc = gc_retired_collections;
+    else if (which == 1) acc = gc_retired_freed;
+    else if (which == 3) acc = gc_retired_high_water;
+    for (uint32_t s = GC_SLOT_SHARED; s < GC_SLOT_MAX; s++) {
+        GcThread *t = gc_records[s];
+        if (!t) continue;
+        if (which == 0) acc += TUR_ATOMIC_LOAD_U64(&t->collections, __ATOMIC_RELAXED);
+        else if (which == 1) acc += TUR_ATOMIC_LOAD_U64(&t->freed, __ATOMIC_RELAXED);
+        else if (which == 3) {
+            uint64_t hw = TUR_ATOMIC_LOAD_U64(&t->candidate_high_water, __ATOMIC_RELAXED);
+            if (hw > acc) acc = hw;
+        } else {
+            rc_rt_lock(&t->lock);
+            acc += t->n_blocks;
+            rc_rt_unlock(&t->lock);
+        }
+    }
+    rc_rt_unlock(&gc_table_lock_v);
+    return acc;
+}
+static uint64_t gc_stat_collections(void) { return gc_stat_over_threads(0); }
+static uint64_t gc_stat_objects_freed(void) { return gc_stat_over_threads(1); }
+static uint64_t gc_stat_live_blocks(void) { return gc_stat_over_threads(2); }
+static uint64_t gc_stat_candidate_high_water(void) { return gc_stat_over_threads(3); }
+static uint32_t gc_thread_live_blocks(void) {
+    GcThread *t = gc_self_tls;
+    if (!t) return 0;
+    rc_rt_lock(&t->lock);
+    uint32_t n = t->n_blocks;
+    rc_rt_unlock(&t->lock);
+    return n;
+}
+static uint32_t gc_thread_suspect_count(void) {
+    GcThread *t = gc_self_tls;
+    if (!t) return 0;
+    rc_rt_lock(&t->lock);
+    uint32_t n = t->n_suspects;
+    rc_rt_unlock(&t->lock);
+    return n;
+}
 
 static void gc_auto(void) {
     gc_enabled = true;
     gc_mode = GC_AUTO;
-    gc_allocs_since_collect = 0;
+    if (gc_self_tls) gc_self_tls->allocs_since_collect = 0;
+}
+
+static void gc_checkpoint(GcThread *t) {
+    if (gc_mode != GC_AUTO || !gc_enabled) return;
+    if (t == &gc_shared_rec || t->in_collection) return;
+    t->allocs_since_collect++;
+    bool by_allocations = t->allocs_since_collect >= GC_AUTO_ALLOC_INTERVAL;
+    bool by_candidates = false;
+    if (!by_allocations) {
+        rc_rt_lock(&t->lock);
+        by_candidates = t->n_suspects >= GC_SUSPECT_THRESHOLD;
+        rc_rt_unlock(&t->lock);
+    }
+    if (!by_candidates && !by_allocations) return;
+    gc_collect();
 }
 
 static void gc_on_alloc_checkpoint(void) {
-    if (gc_mode != GC_AUTO || !gc_enabled) return;
-    if (gc_in_collection) return;
-    gc_allocs_since_collect++;
-    bool by_candidates = gc_suspect_count >= GC_SUSPECT_THRESHOLD;
-    bool by_allocations = gc_allocs_since_collect >= GC_AUTO_ALLOC_INTERVAL;
-    if (!by_candidates && !by_allocations) return;
-    gc_collect();
+    GcThread *t = gc_self_tls;
+    if (t) gc_checkpoint(t);
 }
 
 static bool gc_is_alive(RcControlBlock *cb) {
@@ -6958,8 +7266,8 @@ static void __tur_fatbox_keep(void *__e) { (void)__e; }
 #endif
 TUR_FATBOX_DECL(__tur_fatbox_0);
 TUR_FATBOX_DECL(__tur_fatbox_1);
-static const tur_site_t __tur_site_115 = { "vec.tur", 673 };
-static const tur_site_t __tur_site_117 = { "vec.tur", 673 };
+static const tur_site_t __tur_site_115 = { "vec.tur", 658 };
+static const tur_site_t __tur_site_117 = { "vec.tur", 658 };
 typedef int64_t (*tur_thunk_int64_t_int64_t_t)(void *, int64_t);
 #if defined(__GNUC__) && !defined(__clang__)
 #define TUR_ANY_DROP_ATTR __attribute__((noinline, noclone))
@@ -8073,7 +8381,7 @@ static dict_MapKey_Sym dict_MapKey_Sym_singleton = {
 static int64_t __inst_MapKey_mk_hybox_T(tur_tagged_t x) {
         if ((TUR_GETTAG(x)) == (3)) {
             {
-tur_tagged_t __t19 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t19), 3, "map.tur", 491);
+tur_tagged_t __t19 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t19), 3, "map.tur", 498);
                 int64_t x_1001040 = (int64_t)(intptr_t)TUR_UNTAG(__t19);
                 (void)x_1001040;
                 return __inst_MapKey_mk_hybox_int(x_1001040);
@@ -8081,7 +8389,7 @@ tur_tagged_t __t19 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t19), 3, "map.tur
         } else {
             if ((TUR_GETTAG(x)) == (5)) {
                 {
-tur_tagged_t __t20 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t20), 5, "map.tur", 493);
+tur_tagged_t __t20 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t20), 5, "map.tur", 500);
                     const char * x_1001041 = (const char *)(intptr_t)TUR_UNTAG(__t20);
                     (void)x_1001041;
                     return __inst_MapKey_mk_hybox_cstr(x_1001041);
@@ -8089,7 +8397,7 @@ tur_tagged_t __t20 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t20), 5, "map.tur
             } else {
                 if ((TUR_GETTAG(x)) == (4)) {
                     {
-tur_tagged_t __t21 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t21), 4, "map.tur", 495);
+tur_tagged_t __t21 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t21), 4, "map.tur", 502);
                         double x_1001042 = ((union { int64_t i; double d; }){.i = TUR_UNTAG(__t21)}).d;
                         (void)x_1001042;
                         return __inst_MapKey_mk_hybox_float(x_1001042);
@@ -8097,7 +8405,7 @@ tur_tagged_t __t21 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t21), 4, "map.tur
                 } else {
                     if ((TUR_GETTAG(x)) == (2)) {
                         {
-tur_tagged_t __t22 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t22), 2, "map.tur", 497);
+tur_tagged_t __t22 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t22), 2, "map.tur", 504);
                             bool x_1001043 = (bool)(intptr_t)TUR_UNTAG(__t22);
                             (void)x_1001043;
                             return __inst_MapKey_mk_hybox_bool(x_1001043);
@@ -8105,7 +8413,7 @@ tur_tagged_t __t22 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t22), 2, "map.tur
                     } else {
                         if ((TUR_GETTAG(x)) == (58)) {
                             {
-tur_tagged_t __t23 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t23), 58, "map.tur", 499);
+tur_tagged_t __t23 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t23), 58, "map.tur", 506);
                                 const struct __tur_sym * x_1001044 = (const struct __tur_sym *)(intptr_t)TUR_UNTAG(__t23);
                                 (void)x_1001044;
                                 return __inst_MapKey_mk_hybox_Sym(x_1001044);
@@ -8122,7 +8430,7 @@ tur_tagged_t __t23 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t23), 58, "map.tu
 static int64_t __inst_MapKey_mk_hycmp_T(tur_tagged_t x) {
         if ((TUR_GETTAG(x)) == (3)) {
             {
-tur_tagged_t __t24 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t24), 3, "map.tur", 502);
+tur_tagged_t __t24 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t24), 3, "map.tur", 509);
                 int64_t x_1001045 = (int64_t)(intptr_t)TUR_UNTAG(__t24);
                 (void)x_1001045;
                 return __inst_MapKey_mk_hycmp_int(x_1001045);
@@ -8130,7 +8438,7 @@ tur_tagged_t __t24 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t24), 3, "map.tur
         } else {
             if ((TUR_GETTAG(x)) == (5)) {
                 {
-tur_tagged_t __t25 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t25), 5, "map.tur", 504);
+tur_tagged_t __t25 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t25), 5, "map.tur", 511);
                     const char * x_1001046 = (const char *)(intptr_t)TUR_UNTAG(__t25);
                     (void)x_1001046;
                     return __inst_MapKey_mk_hycmp_cstr(x_1001046);
@@ -8138,7 +8446,7 @@ tur_tagged_t __t25 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t25), 5, "map.tur
             } else {
                 if ((TUR_GETTAG(x)) == (4)) {
                     {
-tur_tagged_t __t26 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t26), 4, "map.tur", 506);
+tur_tagged_t __t26 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t26), 4, "map.tur", 513);
                         double x_1001047 = ((union { int64_t i; double d; }){.i = TUR_UNTAG(__t26)}).d;
                         (void)x_1001047;
                         return __inst_MapKey_mk_hycmp_float(x_1001047);
@@ -8146,7 +8454,7 @@ tur_tagged_t __t26 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t26), 4, "map.tur
                 } else {
                     if ((TUR_GETTAG(x)) == (2)) {
                         {
-tur_tagged_t __t27 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t27), 2, "map.tur", 508);
+tur_tagged_t __t27 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t27), 2, "map.tur", 515);
                             bool x_1001048 = (bool)(intptr_t)TUR_UNTAG(__t27);
                             (void)x_1001048;
                             return __inst_MapKey_mk_hycmp_bool(x_1001048);
@@ -8154,7 +8462,7 @@ tur_tagged_t __t27 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t27), 2, "map.tur
                     } else {
                         if ((TUR_GETTAG(x)) == (58)) {
                             {
-tur_tagged_t __t28 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t28), 58, "map.tur", 510);
+tur_tagged_t __t28 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t28), 58, "map.tur", 517);
                                 const struct __tur_sym * x_1001049 = (const struct __tur_sym *)(intptr_t)TUR_UNTAG(__t28);
                                 (void)x_1001049;
                                 return __inst_MapKey_mk_hycmp_Sym(x_1001049);
@@ -8171,7 +8479,7 @@ tur_tagged_t __t28 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t28), 58, "map.tu
 static int64_t __inst_MapKey_mk_hyowned_qu_T(tur_tagged_t x) {
         if ((TUR_GETTAG(x)) == (3)) {
             {
-tur_tagged_t __t29 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t29), 3, "map.tur", 513);
+tur_tagged_t __t29 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t29), 3, "map.tur", 520);
                 int64_t x_1001050 = (int64_t)(intptr_t)TUR_UNTAG(__t29);
                 (void)x_1001050;
                 return __inst_MapKey_mk_hyowned_qu_int(x_1001050);
@@ -8179,7 +8487,7 @@ tur_tagged_t __t29 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t29), 3, "map.tur
         } else {
             if ((TUR_GETTAG(x)) == (5)) {
                 {
-tur_tagged_t __t30 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t30), 5, "map.tur", 515);
+tur_tagged_t __t30 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t30), 5, "map.tur", 522);
                     const char * x_1001051 = (const char *)(intptr_t)TUR_UNTAG(__t30);
                     (void)x_1001051;
                     return __inst_MapKey_mk_hyowned_qu_cstr(x_1001051);
@@ -8187,7 +8495,7 @@ tur_tagged_t __t30 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t30), 5, "map.tur
             } else {
                 if ((TUR_GETTAG(x)) == (4)) {
                     {
-tur_tagged_t __t31 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t31), 4, "map.tur", 517);
+tur_tagged_t __t31 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t31), 4, "map.tur", 524);
                         double x_1001052 = ((union { int64_t i; double d; }){.i = TUR_UNTAG(__t31)}).d;
                         (void)x_1001052;
                         return __inst_MapKey_mk_hyowned_qu_float(x_1001052);
@@ -8195,7 +8503,7 @@ tur_tagged_t __t31 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t31), 4, "map.tur
                 } else {
                     if ((TUR_GETTAG(x)) == (2)) {
                         {
-tur_tagged_t __t32 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t32), 2, "map.tur", 519);
+tur_tagged_t __t32 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t32), 2, "map.tur", 526);
                             bool x_1001053 = (bool)(intptr_t)TUR_UNTAG(__t32);
                             (void)x_1001053;
                             return __inst_MapKey_mk_hyowned_qu_bool(x_1001053);
@@ -8203,7 +8511,7 @@ tur_tagged_t __t32 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t32), 2, "map.tur
                     } else {
                         if ((TUR_GETTAG(x)) == (58)) {
                             {
-tur_tagged_t __t33 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t33), 58, "map.tur", 521);
+tur_tagged_t __t33 = (x); __tur_any_cast_check_at(TUR_GETTAG(__t33), 58, "map.tur", 528);
                                 const struct __tur_sym * x_1001054 = (const struct __tur_sym *)(intptr_t)TUR_UNTAG(__t33);
                                 (void)x_1001054;
                                 return __inst_MapKey_mk_hyowned_qu_Sym(x_1001054);
@@ -11537,7 +11845,7 @@ static int64_t schema_hydecode_hyabort(int64_t errs) {
         int64_t __ps_190 = (schema_hydecode_hyreport(errs));
         if (tur_panicking) return ((int64_t)0);
         (void)(__ps_190);
-        tur_panic_at_site("schema.tur", 1071, __tur_str_0);
+        tur_panic_at_site("schema.tur", 1073, __tur_str_0);
         if (tur_panicking) return ((int64_t)0);
         return ((int64_t)0);
 }

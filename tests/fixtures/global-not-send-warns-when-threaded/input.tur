@@ -1,0 +1,24 @@
+;; send-check-ignores-rc-inside-a-struct-or-global, fix direction 2: a global
+;; is not captured, so the thread-boundary check never saw it, and a
+;; function reaches a thread through bare function pointers
+;; (thread-spawn-fn, thread-pool-submit, fiber-new) that no check can follow.
+;; So the rule is on the global: one that is not Send and not ^thread-local,
+;; in a program that can start a thread, is TUR-W0723.
+;;
+;; `plain` (an int) and `per-thread` (^thread-local) are fine and must not
+;; warn.
+(load "stdlib/thread.tur")
+
+(defstruct Box [r : rc<int>])
+
+(def counter (rc/of 7))
+(def boxed (make-struct Box (rc/of 8)))
+(def plain 9)
+(def ^thread-local per-thread (rc/of 10))
+
+(defn main [] : int
+  (println (rc/strong-count counter))
+  (println (rc/strong-count (.r boxed)))
+  (println plain)
+  (println (rc/strong-count per-thread))
+  0)

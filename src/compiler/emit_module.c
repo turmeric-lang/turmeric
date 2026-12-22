@@ -14067,6 +14067,9 @@ static void emit_rcgc_prototypes(Buf *out) {
         "GcColor gc_get_color(RcControlBlock *cb);\n"
         "void gc_register_block(RcControlBlock *cb);\n"
         "void gc_unregister_block(RcControlBlock *cb);\n"
+        "bool gc_release_last_foreign(RcControlBlock *cb);\n"
+        "uint32_t gc_adopt_graph(RcControlBlock *root);\n"
+        "bool gc_thread_release_if_empty(void);\n"
         "void gc_add_suspect(RcControlBlock *cb);\n"
         "void gc_remove_suspect(RcControlBlock *cb);\n"
         "void gc_on_strong_decrement(RcControlBlock *cb);\n"
@@ -14091,18 +14094,18 @@ static void emit_rcgc_prototypes(Buf *out) {
         "void rc_set_value(RcControlBlock *cb, void *value, RcDropFn drop_fn);\n"
         "void *tur_ref_from_rc(RcControlBlock *cb);\n"
         "void __gc_mark_struct_child(RcControlBlock *child, void *ctx);\n"
-        "void gc_mark_phase(void);\n"
-        "void gc_trial_deletion_phase(void);\n"
+        "void gc_mark_phase(GcThread *t);\n"
+        "void gc_trial_deletion_phase(GcThread *t);\n"
         "void gc_each_child(RcControlBlock *cb, RcWalkChildFn fn, void *ctx);\n"
         "void gc_mark_gray_child(RcControlBlock *t, void *ctx);\n"
-        "void gc_mark_gray(RcControlBlock *s);\n"
+        "void gc_mark_gray(RcControlBlock *s, void *ctx);\n"
         "void gc_scan_black_child(RcControlBlock *t, void *ctx);\n"
-        "void gc_scan_black(RcControlBlock *s);\n"
+        "void gc_scan_black(RcControlBlock *s, void *ctx);\n"
         "void gc_scan_child(RcControlBlock *t, void *ctx);\n"
-        "void gc_scan(RcControlBlock *s);\n"
+        "void gc_scan(RcControlBlock *s, void *ctx);\n"
         "void gc_collect_white_child(RcControlBlock *t, void *ctx);\n"
-        "void gc_collect_white(RcControlBlock *s);\n"
-        "void gc_cycle_collect_phase(void);\n"
+        "void gc_collect_white(RcControlBlock *s, void *ctx);\n"
+        "void gc_cycle_collect_phase(GcThread *t);\n"
         "void gc_collect(void);\n"
         "void gc_force(void);\n"
         "void gc_enable(void);\n"
@@ -14114,6 +14117,8 @@ static void emit_rcgc_prototypes(Buf *out) {
         "uint64_t gc_stat_objects_freed(void);\n"
         "uint64_t gc_stat_live_blocks(void);\n"
         "uint64_t gc_stat_candidate_high_water(void);\n"
+        "uint32_t gc_thread_live_blocks(void);\n"
+        "uint32_t gc_thread_suspect_count(void);\n"
         "bool gc_is_alive(RcControlBlock *cb);\n\n");
 }
 
@@ -20216,9 +20221,8 @@ static void emit_runtime_preamble(Buf *out, const Expr *program, bool shared) {
         r7gc_note_tls_root("rc_free_queue_inline");
         r7gc_note_tls_root("rc_free_queue");
     }
-    /* The block registry below stays process-wide (the collector walks it
-     * whole) and takes this spinlock around each edit, as gc.c does. */
-    emit_rcgc_global(out, shared, "int rc_rt_reg_lock_v = 0;\n", "int rc_rt_reg_lock_v");
+    /* per-thread-cycle-collector: the block registry is per thread now (below);
+     * rc_rt_lock guards each record and the slot table. */
     buf_printf(out, "%suint32_t rc_free_queue_drain(void);  /* Forward decl */\n", rcgc_helper);
     buf_printf(out, "%svoid rc_free_queue_push(RcControlBlock *cb);  /* Forward decl */\n", rcgc_helper);
     buf_printf(out, "%sbool rc_strong_decrement(RcControlBlock *cb);  /* Forward decl */\n", rcgc_api);
@@ -20226,7 +20230,9 @@ static void emit_runtime_preamble(Buf *out, const Expr *program, bool shared) {
     emit_rt_defs_begin(out, shared);
     buf_printf(out, "%svoid rc_rt_lock(int *l) {\n", rcgc_helper);
     buf_puts(out, "    int z;\n");
-    buf_puts(out, "    do { z = 0; } while (!TUR_ATOMIC_CAS_INT(l, &z, 1, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED));\n");
+    /* Test-and-test-and-set: spin on a plain load, so a waiter does not keep
+     * stealing the line from the holder. */
+    buf_puts(out, "    do { while (TUR_ATOMIC_LOAD_INT(l, __ATOMIC_RELAXED)) { } z = 0; } while (!TUR_ATOMIC_CAS_INT(l, &z, 1, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED));\n");
     buf_puts(out, "}\n\n");
     buf_printf(out, "%svoid rc_rt_unlock(int *l) {\n", rcgc_helper);
     buf_puts(out, "    int o = 1;\n");
@@ -20313,11 +20319,56 @@ static void emit_runtime_preamble(Buf *out, const Expr *program, bool shared) {
     buf_puts(out, "}\n\n");
     emit_rt_defs_end(out, shared);
     /* Phase 10: GC globals and helper functions (needed before rc_cb_alloc) */
+    /* per-thread-cycle-collector (PC2): one collector record per thread,
+     * mirroring src/runtime/gc.c statement for statement -- the reasoning and
+     * the measurements are there and in gc.h.  A block names its record by a
+     * 16-bit slot in reserved[4..5]; every registry edit locks the record the
+     * block names (rc_rt_lock above), so threads that each churn their own rc
+     * values share no lock and no cache line, and a collection walks the
+     * calling thread's record only.  Slot 1 is the shared overflow registry
+     * (never collected); per-thread records start at slot 2.
+     *
+     * gc_mode / gc_enabled stay plain globals here: c2mir has no atomic for an
+     * enum, and they are written a handful of times per run, normally by main
+     * before any thread starts.  The counters use the TUR_ATOMIC_* layer. */
     buf_puts(out, "#define GC_GLOBAL_REGISTRY_CAPACITY 4096\n");
     buf_puts(out, "#define RC_GC_INDEX_NONE ((uint32_t)0xFFFFFFFFu)\n");
-    emit_rcgc_global(out, shared, "RcControlBlock **gc_all_blocks = NULL;\n", "RcControlBlock **gc_all_blocks");
-    emit_rcgc_global(out, shared, "uint32_t gc_all_blocks_count = 0;\n", "uint32_t gc_all_blocks_count");
-    emit_rcgc_global(out, shared, "uint32_t gc_all_blocks_capacity = 0;\n\n", "uint32_t gc_all_blocks_capacity");
+    buf_puts(out, "#define RC_RESERVED_GC_SLOT 4\n");
+    buf_puts(out, "#define GC_SLOT_NONE 0u\n");
+    buf_puts(out, "#define GC_SLOT_SHARED 1u\n");
+    buf_puts(out, "#define GC_SLOT_FIRST 2u\n");
+    buf_puts(out, "#define GC_SLOT_MAX 4096u\n");
+    buf_puts(out, "typedef struct GcThread {\n");
+    buf_puts(out, "    int lock;                        /* guards blocks, suspects, orphan */\n");
+    buf_puts(out, "    RcControlBlock **blocks;\n");
+    buf_puts(out, "    uint32_t n_blocks, cap_blocks;\n");
+    buf_puts(out, "    RcControlBlock **suspects;\n");
+    buf_puts(out, "    uint32_t n_suspects, cap_suspects;\n");
+    buf_puts(out, "    bool orphan;                     /* its thread has exited */\n");
+    buf_puts(out, "    RcControlBlock **grey;           /* owner only from here on */\n");
+    buf_puts(out, "    uint32_t n_grey, cap_grey;\n");
+    buf_puts(out, "    RcControlBlock **pending;\n");
+    buf_puts(out, "    uint32_t n_pending, cap_pending;\n");
+    buf_puts(out, "    RcControlBlock **cand;\n");
+    buf_puts(out, "    uint32_t n_cand, cap_cand;\n");
+    buf_puts(out, "    uint32_t allocs_since_collect;\n");
+    buf_puts(out, "    bool in_collection;\n");
+    buf_puts(out, "    uint16_t slot;\n");
+    buf_puts(out, "    uint64_t collections, freed, candidate_high_water;   /* TUR_ATOMIC_* */\n");
+    buf_puts(out, "} GcThread;\n\n");
+    emit_rcgc_global(out, shared, "GcThread gc_shared_rec = { .slot = GC_SLOT_SHARED };\n", "GcThread gc_shared_rec");
+    emit_rcgc_global(out, shared, "GcThread *gc_records[GC_SLOT_MAX] = { [GC_SLOT_SHARED] = &gc_shared_rec };\n", "GcThread *gc_records[GC_SLOT_MAX]");
+    emit_rcgc_global(out, shared, "int gc_table_lock_v = 0;\n", "int gc_table_lock_v");
+    emit_rcgc_global(out, shared, "uint32_t gc_slot_next = GC_SLOT_FIRST;\n", "uint32_t gc_slot_next");
+    emit_rcgc_global(out, shared, "uint64_t gc_retired_collections = 0;\n", "uint64_t gc_retired_collections");
+    emit_rcgc_global(out, shared, "uint64_t gc_retired_freed = 0;\n", "uint64_t gc_retired_freed");
+    emit_rcgc_global(out, shared, "uint64_t gc_retired_high_water = 0;\n", "uint64_t gc_retired_high_water");
+    emit_rcgc_global(out, shared, "TUR_THREAD_LOCAL GcThread *gc_self_tls = NULL;\n", "TUR_THREAD_LOCAL GcThread *gc_self_tls");
+    emit_rcgc_global(out, shared, "pthread_key_t gc_exit_key;\n", "pthread_key_t gc_exit_key");
+    emit_rcgc_global(out, shared, "pthread_once_t gc_exit_once = PTHREAD_ONCE_INIT;\n", "pthread_once_t gc_exit_once");
+    /* r7rs-gc: the record pointer is named from TLS (the records themselves
+     * are reachable from gc_records as well). */
+    if (!rt_global_from_archive()) r7gc_note_tls_root("gc_self_tls");
     /* CG0: growth helper shared by the registry, suspect buffer and grey queue.
      * The old fixed 4096-entry arrays silently dropped everything past the cap,
      * making the collector blind above 4096 live rc blocks. */
@@ -20345,30 +20396,14 @@ static void emit_runtime_preamble(Buf *out, const Expr *program, bool shared) {
      * are unchanged. */
     buf_puts(out, "#define GC_AUTO_ALLOC_INTERVAL 4096\n\n");
     buf_puts(out, "typedef enum { GC_DISABLED, GC_MANUAL, GC_THRESHOLD, GC_AUTO } GcMode;\n\n");
-    emit_rcgc_global(out, shared, "RcControlBlock **gc_suspect_roots = NULL;\n", "RcControlBlock **gc_suspect_roots");
-    emit_rcgc_global(out, shared, "uint32_t gc_suspect_count = 0;\n", "uint32_t gc_suspect_count");
-    emit_rcgc_global(out, shared, "uint32_t gc_suspect_capacity = 0;\n", "uint32_t gc_suspect_capacity");
-    emit_rcgc_global(out, shared, "RcControlBlock **gc_grey_queue = NULL;\n", "RcControlBlock **gc_grey_queue");
-    emit_rcgc_global(out, shared, "uint32_t gc_grey_count = 0;\n", "uint32_t gc_grey_count");
-    emit_rcgc_global(out, shared, "uint32_t gc_grey_capacity = 0;\n", "uint32_t gc_grey_capacity");
     emit_rcgc_global(out, shared, "GcMode gc_mode = GC_DISABLED;\n", "GcMode gc_mode");
     emit_rcgc_global(out, shared, "bool gc_enabled = false;\n", "bool gc_enabled");
-    /* CG5: AUTO-mode state (mirrors src/runtime/gc.c). */
-    emit_rcgc_global(out, shared, "uint32_t gc_allocs_since_collect = 0;\n", "uint32_t gc_allocs_since_collect");
-    emit_rcgc_global(out, shared, "bool gc_in_collection = false;\n", "bool gc_in_collection");
-    /* CG6: the replica had NO counters at all, so `(gc-stats ...)` would have
-     * reported zeroes on the --shared / bare-emit-c paths while reporting real
-     * numbers on the archive path -- a statistic that silently lies is worse
-     * than one that is absent.  Mirrors src/runtime/gc.c. */
-    emit_rcgc_global(out, shared, "uint64_t gc_collections = 0;\n", "uint64_t gc_collections");
-    emit_rcgc_global(out, shared, "uint64_t gc_objects_freed = 0;\n", "uint64_t gc_objects_freed");
-    emit_rcgc_global(out, shared, "uint64_t gc_candidate_high_water = 0;\n", "uint64_t gc_candidate_high_water");
-    emit_rcgc_global(out, shared, "int gc_trace_enabled = -1;\n\n", "int gc_trace_enabled");
+    emit_rcgc_global(out, shared, "int gc_trace_enabled = -1;\n", "int gc_trace_enabled");
+    buf_puts(out, "\n");
     buf_printf(out, "%svoid gc_collect(void);  /* Forward decl */\n", rcgc_helper);
     /* CG5: gc_register_block calls the checkpoint, which is defined further
      * down next to gc_set_mode.  Without this the emitted C has an implicit
-     * declaration -- a hard error under -std=c99, and only latent because the
-     * default cc flags are laxer than the fixture compile. */
+     * declaration -- a hard error under -std=c99. */
     buf_printf(out, "%svoid gc_on_alloc_checkpoint(void);  /* Forward decl */\n\n", rcgc_helper);
     /* DEDUP-3: every module TU sees the prototypes; only the owner sees bodies.
      * Placed here because gc_set_mode's signature needs the GcMode typedef. */
@@ -20381,54 +20416,197 @@ static void emit_runtime_preamble(Buf *out, const Expr *program, bool shared) {
     buf_puts(out, "    if (cb) return cb->color;\n");
     buf_puts(out, "    return GC_WHITE;\n");
     buf_puts(out, "}\n\n");
-    /* CG1: gc_unregister_block drops the block from the candidate buffer, but
-     * gc_remove_suspect is emitted further down -- forward-declare it. */
-    buf_printf(out, "%svoid gc_remove_suspect(RcControlBlock *cb);  /* Forward decl */\n", rcgc_helper);
-    buf_printf(out, "%svoid gc_remove_suspect_locked(RcControlBlock *cb);  /* Forward decl */\n\n", rcgc_helper);
+    buf_printf(out, "%suint16_t gc_block_slot(const RcControlBlock *cb) {\n", rcgc_helper);
+    buf_puts(out, "    return (uint16_t)(cb->reserved[RC_RESERVED_GC_SLOT] | ((uint16_t)cb->reserved[RC_RESERVED_GC_SLOT + 1] << 8));\n");
+    buf_puts(out, "}\n\n");
+    buf_printf(out, "%svoid gc_set_block_slot(RcControlBlock *cb, uint16_t slot) {\n", rcgc_helper);
+    buf_puts(out, "    cb->reserved[RC_RESERVED_GC_SLOT] = (uint8_t)(slot & 0xFFu);\n");
+    buf_puts(out, "    cb->reserved[RC_RESERVED_GC_SLOT + 1] = (uint8_t)(slot >> 8);\n");
+    buf_puts(out, "}\n\n");
+    /* The record a block is registered in, or NULL.  A record outlives every
+     * block that names it, so a thread holding such a block can reach it. */
+    buf_printf(out, "%sGcThread *gc_owner(const RcControlBlock *cb) {\n", rcgc_helper);
+    buf_puts(out, "    uint16_t s = gc_block_slot(cb);\n");
+    buf_puts(out, "    if (s == GC_SLOT_NONE || s >= GC_SLOT_MAX) return NULL;\n");
+    buf_puts(out, "    return (GcThread *)TUR_ATOMIC_LOAD_PTR(&gc_records[s], __ATOMIC_ACQUIRE);\n");
+    buf_puts(out, "}\n\n");
+    /* Drop a record nothing names any more from the table, and free it. */
+    buf_printf(out, "%svoid gc_record_release(GcThread *t) {\n", rcgc_helper);
+    buf_puts(out, "    rc_rt_lock(&gc_table_lock_v);\n");
+    buf_puts(out, "    gc_retired_collections += TUR_ATOMIC_LOAD_U64(&t->collections, __ATOMIC_RELAXED);\n");
+    buf_puts(out, "    gc_retired_freed += TUR_ATOMIC_LOAD_U64(&t->freed, __ATOMIC_RELAXED);\n");
+    buf_puts(out, "    uint64_t hw = TUR_ATOMIC_LOAD_U64(&t->candidate_high_water, __ATOMIC_RELAXED);\n");
+    buf_puts(out, "    if (hw > gc_retired_high_water) gc_retired_high_water = hw;\n");
+    buf_puts(out, "    TUR_ATOMIC_STORE_PTR(&gc_records[t->slot], (GcThread *)NULL, __ATOMIC_RELEASE);\n");
+    buf_puts(out, "    rc_rt_unlock(&gc_table_lock_v);\n");
+    buf_puts(out, "    free(t->blocks); free(t->suspects); free(t->grey); free(t->pending); free(t->cand);\n");
+    buf_puts(out, "    free(t);\n");
+    buf_puts(out, "}\n\n");
+    /* Thread exit: an empty record goes at once; one still holding blocks is
+     * marked orphan, and whoever removes its last block frees it.  Cycles in an
+     * orphan are collected by nobody -- a leak, never a crash. */
+    /* The record comes from the key's value, never from gc_self_tls: on
+     * macOS `__thread` storage may already be gone when this destructor runs
+     * (see gc_thread_exit in src/runtime/gc.c). */
+    buf_printf(out, "%svoid gc_thread_exit(void *rec) {\n", rcgc_helper);
+    buf_puts(out, "    GcThread *t = (GcThread *)rec;\n");
+    buf_puts(out, "    gc_self_tls = NULL;\n");
+    buf_puts(out, "    if (!t || t == &gc_shared_rec) return;\n");
+    buf_puts(out, "    free(t->grey); t->grey = NULL; t->cap_grey = t->n_grey = 0;\n");
+    buf_puts(out, "    free(t->pending); t->pending = NULL; t->cap_pending = t->n_pending = 0;\n");
+    buf_puts(out, "    free(t->cand); t->cand = NULL; t->cap_cand = t->n_cand = 0;\n");
+    buf_puts(out, "    rc_rt_lock(&t->lock);\n");
+    buf_puts(out, "    bool empty = t->n_blocks == 0;\n");
+    buf_puts(out, "    if (!empty) t->orphan = true;\n");
+    buf_puts(out, "    rc_rt_unlock(&t->lock);\n");
+    buf_puts(out, "    if (empty) gc_record_release(t);\n");
+    buf_puts(out, "}\n\n");
+    /* Free the calling thread's record now if it holds no blocks, as its
+     * thread's exit would -- for a runtime about to be unloaded (an attached
+     * REPL image, a dlclosed .so), whose table would otherwise leak it.  See
+     * gc_thread_release_if_empty in src/runtime/gc.c. */
+    buf_printf(out, "%sbool gc_thread_release_if_empty(void) {\n", rcgc_helper);
+    buf_puts(out, "    GcThread *t = gc_self_tls;\n");
+    buf_puts(out, "    if (!t || t == &gc_shared_rec) return true;\n");
+    buf_puts(out, "    if (t->in_collection) return false;\n");
+    buf_puts(out, "    rc_rt_lock(&t->lock);\n");
+    buf_puts(out, "    bool empty = t->n_blocks == 0;\n");
+    buf_puts(out, "    rc_rt_unlock(&t->lock);\n");
+    buf_puts(out, "    if (!empty) return false;\n");
+    buf_puts(out, "    gc_self_tls = NULL;\n");
+    buf_puts(out, "    (void)pthread_setspecific(gc_exit_key, NULL);\n");
+    buf_puts(out, "    gc_record_release(t);\n");
+    buf_puts(out, "    return true;\n");
+    buf_puts(out, "}\n\n");
+    buf_printf(out, "%svoid gc_exit_key_create(void) {\n", rcgc_helper);
+    buf_puts(out, "    (void)pthread_key_create(&gc_exit_key, gc_thread_exit);\n");
+    buf_puts(out, "}\n\n");
+    /* First rc allocation on this thread: claim a slot, or fall back to the
+     * shared overflow registry when the table is full. */
+    buf_printf(out, "%sGcThread *gc_self_slow(void) {\n", rcgc_helper);
+    buf_puts(out, "    GcThread *t = (GcThread *)calloc(1, sizeof(GcThread));\n");
+    buf_puts(out, "    if (t) {\n");
+    buf_puts(out, "        uint32_t slot = GC_SLOT_NONE;\n");
+    buf_puts(out, "        const uint32_t span = GC_SLOT_MAX - GC_SLOT_FIRST;\n");
+    buf_puts(out, "        rc_rt_lock(&gc_table_lock_v);\n");
+    buf_puts(out, "        for (uint32_t k = 0; k < span; k++) {\n");
+    buf_puts(out, "            uint32_t s = GC_SLOT_FIRST + (gc_slot_next - GC_SLOT_FIRST + k) % span;\n");
+    buf_puts(out, "            if (!gc_records[s]) { slot = s; break; }\n");
+    buf_puts(out, "        }\n");
+    buf_puts(out, "        if (slot != GC_SLOT_NONE) {\n");
+    buf_puts(out, "            t->slot = (uint16_t)slot;\n");
+    buf_puts(out, "            TUR_ATOMIC_STORE_PTR(&gc_records[slot], t, __ATOMIC_RELEASE);\n");
+    buf_puts(out, "            gc_slot_next = slot + 1u;\n");
+    buf_puts(out, "        }\n");
+    buf_puts(out, "        rc_rt_unlock(&gc_table_lock_v);\n");
+    buf_puts(out, "        if (slot == GC_SLOT_NONE) { free(t); t = NULL; }\n");
+    buf_puts(out, "    }\n");
+    buf_puts(out, "    if (!t) { gc_self_tls = &gc_shared_rec; return &gc_shared_rec; }\n");
+    buf_puts(out, "    gc_self_tls = t;\n");
+    buf_puts(out, "    (void)pthread_once(&gc_exit_once, gc_exit_key_create);\n");
+    buf_puts(out, "    (void)pthread_setspecific(gc_exit_key, (void *)t);\n");
+    buf_puts(out, "    return t;\n");
+    buf_puts(out, "}\n\n");
+    buf_printf(out, "%sGcThread *gc_self(void) {\n", rcgc_helper);
+    buf_puts(out, "    GcThread *t = gc_self_tls;\n");
+    buf_puts(out, "    return t ? t : gc_self_slow();\n");
+    buf_puts(out, "}\n\n");
+    /* Swap-remove suspects[i].  Caller holds t->lock. */
+    buf_printf(out, "%svoid gc_suspect_remove_at(GcThread *t, uint32_t i) {\n", rcgc_helper);
+    buf_puts(out, "    RcControlBlock *cb = t->suspects[i];\n");
+    buf_puts(out, "    t->suspects[i] = t->suspects[t->n_suspects - 1u];\n");
+    buf_puts(out, "    t->n_suspects--;\n");
+    buf_puts(out, "    cb->gc_buffered = false;\n");
+    buf_puts(out, "}\n\n");
+    /* Caller holds t->lock.  Clears the flag only on a real hit -- see the note
+     * in src/runtime/gc.c: with two collectors in one process, clearing it for
+     * a block this record never buffered desynchronizes the one that did. */
+    buf_printf(out, "%svoid gc_remove_suspect_locked(GcThread *t, RcControlBlock *cb) {\n", rcgc_helper);
+    buf_puts(out, "    if (!cb || !cb->gc_buffered) return;\n");
+    buf_puts(out, "    for (uint32_t i = 0; i < t->n_suspects; i++) {\n");
+    buf_puts(out, "        if (t->suspects[i] == cb) { gc_suspect_remove_at(t, i); break; }\n");
+    buf_puts(out, "    }\n");
+    buf_puts(out, "}\n\n");
+    /* Remove cb from t's registry and candidate buffer.  Caller holds t->lock.
+     * False, touching nothing, for a block t does not hold (another collector's,
+     * whose gc_index indexes the OTHER registry). */
+    buf_printf(out, "%sbool gc_unregister_locked(GcThread *t, RcControlBlock *cb) {\n", rcgc_helper);
+    buf_puts(out, "    gc_remove_suspect_locked(t, cb);\n");
+    buf_puts(out, "    uint32_t idx = cb->gc_index;\n");
+    buf_puts(out, "    if (idx == RC_GC_INDEX_NONE || idx >= t->n_blocks || t->blocks[idx] != cb) return false;\n");
+    buf_puts(out, "    RcControlBlock *last = t->blocks[t->n_blocks - 1u];\n");
+    buf_puts(out, "    t->blocks[idx] = last;\n");
+    buf_puts(out, "    if (last) last->gc_index = idx;\n");
+    buf_puts(out, "    t->n_blocks--;\n");
+    buf_puts(out, "    cb->gc_index = RC_GC_INDEX_NONE;\n");
+    buf_puts(out, "    gc_set_block_slot(cb, (uint16_t)GC_SLOT_NONE);\n");
+    buf_puts(out, "    return true;\n");
+    buf_puts(out, "}\n\n");
+    buf_printf(out, "%svoid gc_checkpoint(GcThread *t);  /* Forward decl */\n", rcgc_helper);
     buf_printf(out, "%svoid gc_register_block(RcControlBlock *cb) {\n", rcgc_helper);
     buf_puts(out, "    if (!cb) return;\n");
+    buf_puts(out, "    GcThread *t = gc_self();\n");
     /* CG5: the allocation checkpoint, BEFORE cb joins the registry.  A block is
      * registered before its caller writes the payload, so collecting after the
      * insert hands the walker uninitialised heap as a child pointer -- the
      * first version of this segfaulted in gc_get_color.  See the matching
      * comment in src/runtime/gc.c. */
-    buf_puts(out, "    gc_on_alloc_checkpoint();\n");
+    buf_puts(out, "    gc_checkpoint(t);\n");
     buf_puts(out, "    cb->gc_buffered = false;\n");
     buf_puts(out, "    cb->gc_collecting = false;\n");
     buf_puts(out, "    cb->gc_trial = 0;\n");
-    buf_puts(out, "    rc_rt_lock(&rc_rt_reg_lock_v);\n");
-    buf_puts(out, "    if (gc_all_blocks_count >= gc_all_blocks_capacity) {\n");
-    buf_puts(out, "        uint32_t want = gc_all_blocks_capacity ? gc_all_blocks_count + 1u : GC_GLOBAL_REGISTRY_CAPACITY;\n");
-    buf_puts(out, "        if (!gc_vec_reserve(&gc_all_blocks, &gc_all_blocks_capacity, want)) {\n");
-    buf_puts(out, "            rc_rt_unlock(&rc_rt_reg_lock_v);\n");
+    buf_puts(out, "    rc_rt_lock(&t->lock);\n");
+    buf_puts(out, "    if (t->n_blocks >= t->cap_blocks) {\n");
+    buf_puts(out, "        uint32_t want = t->cap_blocks ? t->n_blocks + 1u : GC_GLOBAL_REGISTRY_CAPACITY;\n");
+    buf_puts(out, "        if (!gc_vec_reserve(&t->blocks, &t->cap_blocks, want)) {\n");
+    buf_puts(out, "            rc_rt_unlock(&t->lock);\n");
     buf_puts(out, "            cb->gc_index = RC_GC_INDEX_NONE;\n");
+    buf_puts(out, "            gc_set_block_slot(cb, (uint16_t)GC_SLOT_NONE);\n");
     buf_puts(out, "            cb->color = GC_WHITE; cb->may_contain_cycles = true; return;\n");
     buf_puts(out, "        }\n");
     buf_puts(out, "    }\n");
-    buf_puts(out, "    cb->gc_index = gc_all_blocks_count;\n");
-    buf_puts(out, "    gc_all_blocks[gc_all_blocks_count++] = cb;\n");
-    buf_puts(out, "    rc_rt_unlock(&rc_rt_reg_lock_v);\n");
+    buf_puts(out, "    cb->gc_index = t->n_blocks;\n");
+    buf_puts(out, "    t->blocks[t->n_blocks++] = cb;\n");
+    buf_puts(out, "    gc_set_block_slot(cb, t->slot);\n");
+    buf_puts(out, "    rc_rt_unlock(&t->lock);\n");
     buf_puts(out, "    cb->color = GC_WHITE;\n");
     buf_puts(out, "    cb->may_contain_cycles = true;\n");
     buf_puts(out, "}\n\n");
     /* CG0: O(1) swap-remove via the stored index -- this runs on every rc free,
-     * so the old linear scan was quadratic in a long-running program. */
+     * so the old linear scan was quadratic in a long-running program.  It locks
+     * the record the block NAMES, so a block freed on another thread leaves the
+     * right registry; removing an orphan's last block frees the orphan. */
     buf_printf(out, "%svoid gc_unregister_block(RcControlBlock *cb) {\n", rcgc_helper);
     buf_puts(out, "    if (!cb) return;\n");
-    /* CG1 safety: a freed block must leave the candidate buffer, or the next
-     * collection dereferences freed memory. */
-    buf_puts(out, "    rc_rt_lock(&rc_rt_reg_lock_v);\n");
-    buf_puts(out, "    gc_remove_suspect_locked(cb);\n");
-    buf_puts(out, "    uint32_t idx = cb->gc_index;\n");
-    buf_puts(out, "    if (idx == RC_GC_INDEX_NONE || idx >= gc_all_blocks_count || gc_all_blocks[idx] != cb) {\n");
-    buf_puts(out, "        cb->gc_index = RC_GC_INDEX_NONE; rc_rt_unlock(&rc_rt_reg_lock_v); return;\n");
+    buf_puts(out, "    GcThread *t = gc_owner(cb);\n");
+    buf_puts(out, "    if (!t) return;\n");
+    buf_puts(out, "    rc_rt_lock(&t->lock);\n");
+    buf_puts(out, "    bool removed = gc_unregister_locked(t, cb);\n");
+    buf_puts(out, "    bool release = removed && t->orphan && t->n_blocks == 0;\n");
+    buf_puts(out, "    rc_rt_unlock(&t->lock);\n");
+    buf_puts(out, "    if (release) gc_record_release(t);\n");
+    buf_puts(out, "}\n\n");
+    /* The last strong reference to a block another thread's record holds:
+     * decremented under that record's lock and detached from it at zero, so the
+     * owner's concurrent collection never tears the block down as well.  See
+     * gc_release_last_foreign in src/runtime/gc.c. */
+    buf_printf(out, "%sbool gc_release_last_foreign(RcControlBlock *cb) {\n", rcgc_helper);
+    buf_puts(out, "    uint16_t s = gc_block_slot(cb);\n");
+    buf_puts(out, "    if (s == GC_SLOT_NONE) return false;\n");
+    buf_puts(out, "    GcThread *self = gc_self_tls;\n");
+    buf_puts(out, "    if (self && self->slot == s) return false;\n");
+    buf_puts(out, "    GcThread *t = gc_owner(cb);\n");
+    buf_puts(out, "    if (!t) return false;\n");
+    buf_puts(out, "    rc_rt_lock(&t->lock);\n");
+    buf_puts(out, "    cb->strong_count--;\n");
+    buf_puts(out, "    bool release = false;\n");
+    buf_puts(out, "    if (cb->strong_count == 0) {\n");
+    buf_puts(out, "        bool removed = gc_unregister_locked(t, cb);\n");
+    buf_puts(out, "        release = removed && t->orphan && t->n_blocks == 0;\n");
     buf_puts(out, "    }\n");
-    buf_puts(out, "    RcControlBlock *last = gc_all_blocks[gc_all_blocks_count - 1u];\n");
-    buf_puts(out, "    gc_all_blocks[idx] = last;\n");
-    buf_puts(out, "    if (last) last->gc_index = idx;\n");
-    buf_puts(out, "    gc_all_blocks_count--;\n");
-    buf_puts(out, "    cb->gc_index = RC_GC_INDEX_NONE;\n");
-    buf_puts(out, "    rc_rt_unlock(&rc_rt_reg_lock_v);\n");
+    buf_puts(out, "    rc_rt_unlock(&t->lock);\n");
+    buf_puts(out, "    if (release) gc_record_release(t);\n");
+    buf_puts(out, "    return true;\n");
     buf_puts(out, "}\n\n");
     /* Phase 10: Suspect buffer management (before rc_strong_decrement) */
     buf_printf(out, "%svoid gc_add_suspect(RcControlBlock *cb) {\n", rcgc_helper);
@@ -20438,47 +20616,37 @@ static void emit_runtime_preamble(Buf *out, const Expr *program, bool shared) {
      * candidate root. */
     buf_puts(out, "    if (cb->gc_buffered) return;\n");
     /* CG6: a block with no rc children cannot be a cycle ROOT, so buffering it
-     * costs a slot plus a walk per collection for nothing.  This is what makes
-     * may_contain_cycles (written by both copies, read by neither) mean
-     * something.  Mirrors src/runtime/gc.c. */
+     * costs a slot plus a walk per collection for nothing.  Mirrors
+     * src/runtime/gc.c. */
     buf_puts(out, "    if (!cb->may_contain_cycles) return;\n");
-    buf_puts(out, "    rc_rt_lock(&rc_rt_reg_lock_v);\n");
-    buf_puts(out, "    if (cb->gc_buffered) { rc_rt_unlock(&rc_rt_reg_lock_v); return; }\n");
-    buf_puts(out, "    if (gc_suspect_count >= gc_suspect_capacity) {\n");
-    buf_puts(out, "        if (!gc_vec_reserve(&gc_suspect_roots, &gc_suspect_capacity, gc_suspect_count + 1u)) { rc_rt_unlock(&rc_rt_reg_lock_v); return; }\n");
+    /* The candidate joins the buffer of the record the block is registered in,
+     * whichever thread drops it; a block in no registry cannot be collected. */
+    buf_puts(out, "    GcThread *t = gc_owner(cb);\n");
+    buf_puts(out, "    if (!t) return;\n");
+    buf_puts(out, "    rc_rt_lock(&t->lock);\n");
+    buf_puts(out, "    if (cb->gc_buffered) { rc_rt_unlock(&t->lock); return; }\n");
+    buf_puts(out, "    if (t->n_suspects >= t->cap_suspects) {\n");
+    buf_puts(out, "        if (!gc_vec_reserve(&t->suspects, &t->cap_suspects, t->n_suspects + 1u)) { rc_rt_unlock(&t->lock); return; }\n");
     buf_puts(out, "    }\n");
     buf_puts(out, "    cb->gc_buffered = true;\n");
-    buf_puts(out, "    gc_suspect_roots[gc_suspect_count++] = cb;\n");
-    buf_puts(out, "    if (gc_suspect_count > gc_candidate_high_water)\n");
-    buf_puts(out, "        gc_candidate_high_water = gc_suspect_count;\n");
+    buf_puts(out, "    t->suspects[t->n_suspects++] = cb;\n");
+    buf_puts(out, "    if (t->n_suspects > t->candidate_high_water)\n");
+    buf_puts(out, "        TUR_ATOMIC_STORE_U64(&t->candidate_high_water, (uint64_t)t->n_suspects, __ATOMIC_RELAXED);\n");
     buf_puts(out, "    cb->color = GC_PURPLE;\n");
-    buf_puts(out, "    bool __over = gc_suspect_count >= GC_SUSPECT_THRESHOLD;\n");
-    buf_puts(out, "    rc_rt_unlock(&rc_rt_reg_lock_v);\n");
-    buf_puts(out, "    /* Threshold mode: auto-collect when buffer is full */\n");
-    buf_puts(out, "    if (gc_mode == GC_THRESHOLD && __over) {\n");
+    buf_puts(out, "    bool __over = t->n_suspects >= GC_SUSPECT_THRESHOLD;\n");
+    buf_puts(out, "    rc_rt_unlock(&t->lock);\n");
+    buf_puts(out, "    /* Threshold mode: auto-collect when buffer is full -- a record this thread owns */\n");
+    buf_puts(out, "    if (gc_mode == GC_THRESHOLD && __over && t == gc_self_tls) {\n");
     buf_puts(out, "        gc_collect();\n");
     buf_puts(out, "    }\n");
     buf_puts(out, "}\n\n");
     buf_printf(out, "%svoid gc_remove_suspect(RcControlBlock *cb) {\n", rcgc_helper);
     buf_puts(out, "    if (!cb || !cb->gc_buffered) return;\n");
-    buf_puts(out, "    rc_rt_lock(&rc_rt_reg_lock_v);\n");
-    buf_puts(out, "    gc_remove_suspect_locked(cb);\n");
-    buf_puts(out, "    rc_rt_unlock(&rc_rt_reg_lock_v);\n");
-    buf_puts(out, "}\n\n");
-    /* Caller holds the registry lock. */
-    buf_printf(out, "%svoid gc_remove_suspect_locked(RcControlBlock *cb) {\n", rcgc_helper);
-    buf_puts(out, "    if (!cb || !cb->gc_buffered) return;\n");
-    buf_puts(out, "    for (uint32_t i = 0; i < gc_suspect_count; i++) {\n");
-    buf_puts(out, "        if (gc_suspect_roots[i] == cb) {\n");
-    buf_puts(out, "            gc_suspect_roots[i] = gc_suspect_roots[gc_suspect_count - 1];\n");
-    buf_puts(out, "            gc_suspect_count--;\n");
-    /* Clear only on a real hit -- see the note in src/runtime/gc.c: with two
-     * collectors in one process, clearing the flag for a block this collector
-     * never buffered desynchronizes the one that did. */
-    buf_puts(out, "            cb->gc_buffered = false;\n");
-    buf_puts(out, "            break;\n");
-    buf_puts(out, "        }\n");
-    buf_puts(out, "    }\n");
+    buf_puts(out, "    GcThread *t = gc_owner(cb);\n");
+    buf_puts(out, "    if (!t) return;\n");
+    buf_puts(out, "    rc_rt_lock(&t->lock);\n");
+    buf_puts(out, "    gc_remove_suspect_locked(t, cb);\n");
+    buf_puts(out, "    rc_rt_unlock(&t->lock);\n");
     buf_puts(out, "}\n\n");
     buf_printf(out, "%svoid gc_on_strong_decrement(RcControlBlock *cb) {\n", rcgc_helper);
     buf_puts(out, "    if (!cb) return;\n");
@@ -20486,7 +20654,7 @@ static void emit_runtime_preamble(Buf *out, const Expr *program, bool shared) {
     buf_puts(out, "    if (cb->weak_count > 0) {\n");
     buf_puts(out, "        gc_add_suspect(cb);\n");
     buf_puts(out, "    }\n");
-    buf_puts(out, "}\n\n");
+    buf_puts(out, "}\n\n\n");
     buf_puts(out, "\n/* Phase 9: Deferred free queue drain */\n");
     buf_printf(out, "%suint32_t rc_free_queue_drain(void) {\n", rcgc_helper);
     buf_puts(out, "    if (rc_free_queue_count == 0) return 0;\n");
@@ -20667,7 +20835,10 @@ static void emit_runtime_preamble(Buf *out, const Expr *program, bool shared) {
     buf_puts(out, "        if (cb->strong_count > 0) cb->strong_count--;\n");
     buf_puts(out, "        return false;\n");
     buf_puts(out, "    }\n");
-    buf_puts(out, "    cb->strong_count--;\n");
+    /* The last strong reference dropped on a thread that does not own the
+     * block goes through the owner's lock (gc_release_last_foreign). */
+    buf_puts(out, "    if (!(cb->strong_count == 1 && gc_release_last_foreign(cb)))\n");
+    buf_puts(out, "        cb->strong_count--;\n");
     buf_puts(out, "    if (cb->strong_count == 0) {\n");
     buf_puts(out, "        if (cb->weak_count > 0) {\n");
     /* stdlib-weak-ref-audit WR1: the VALUE dies at strong 0 (as Rust's Rc
@@ -20770,94 +20941,87 @@ static void emit_runtime_preamble(Buf *out, const Expr *program, bool shared) {
     buf_puts(out, "    return value;\n");
     buf_puts(out, "}\n\n");
     
-    /* Phase 10: Emit remaining GC runtime — mark + trial deletion phases */
+    /* Phase 10: Emit remaining GC runtime -- mark + trial deletion phases.
+     * per-thread-cycle-collector: every phase takes the calling thread's
+     * record; the walk callbacks carry it as their ctx. */
     buf_puts(out, "/* gc (Bacon-Rajan cycle collector - trial deletion) - Phase 10 */\n");
     /* DS3: child-mark callback used by RCK_STRUCT walk_fns inside gc_mark_phase. */
     buf_printf(out, "%svoid __gc_mark_struct_child(RcControlBlock *child, void *ctx) {\n", rcgc_helper);
-    buf_puts(out, "    (void)ctx;\n");
+    buf_puts(out, "    GcThread *t = (GcThread *)ctx;\n");
     buf_puts(out, "    if (child && child->color != GC_BLACK) {\n");
     buf_puts(out, "        child->color = GC_BLACK;\n");
-    buf_puts(out, "        if (gc_grey_count < gc_grey_capacity || gc_vec_reserve(&gc_grey_queue, &gc_grey_capacity, gc_grey_count + 1u)) {\n");
-    buf_puts(out, "            gc_grey_queue[gc_grey_count++] = child;\n");
+    buf_puts(out, "        if (t->n_grey < t->cap_grey || gc_vec_reserve(&t->grey, &t->cap_grey, t->n_grey + 1u)) {\n");
+    buf_puts(out, "            t->grey[t->n_grey++] = child;\n");
     buf_puts(out, "        }\n");
     buf_puts(out, "    }\n");
     buf_puts(out, "}\n\n");
-    buf_printf(out, "%svoid gc_mark_phase(void) {\n", rcgc_helper);
-    buf_puts(out, "    for (uint32_t i = 0; i < gc_all_blocks_count; i++) {\n");
-    buf_puts(out, "        gc_all_blocks[i]->color = GC_WHITE;\n");
+    /* Caller holds t->lock. */
+    buf_printf(out, "%svoid gc_mark_phase(GcThread *t) {\n", rcgc_helper);
+    buf_puts(out, "    for (uint32_t i = 0; i < t->n_blocks; i++) {\n");
+    buf_puts(out, "        t->blocks[i]->color = GC_WHITE;\n");
     buf_puts(out, "    }\n");
     /* Initial sweep: every strong-rooted block is BLACK and enters the
      * grey queue so EXG5 propagation below can chase its outgoing edges. */
-    buf_puts(out, "    gc_grey_count = 0;\n");
-    buf_puts(out, "    for (uint32_t i = 0; i < gc_all_blocks_count; i++) {\n");
-    buf_puts(out, "        RcControlBlock *cb = gc_all_blocks[i];\n");
+    buf_puts(out, "    t->n_grey = 0;\n");
+    buf_puts(out, "    for (uint32_t i = 0; i < t->n_blocks; i++) {\n");
+    buf_puts(out, "        RcControlBlock *cb = t->blocks[i];\n");
     buf_puts(out, "        if (cb->strong_count > 0) {\n");
     buf_puts(out, "            cb->color = GC_BLACK;\n");
-    buf_puts(out, "            if (gc_grey_count < gc_grey_capacity || gc_vec_reserve(&gc_grey_queue, &gc_grey_capacity, gc_grey_count + 1u)) {\n");
-    buf_puts(out, "                gc_grey_queue[gc_grey_count++] = cb;\n");
+    buf_puts(out, "            if (t->n_grey < t->cap_grey || gc_vec_reserve(&t->grey, &t->cap_grey, t->n_grey + 1u)) {\n");
+    buf_puts(out, "                t->grey[t->n_grey++] = cb;\n");
     buf_puts(out, "            }\n");
     buf_puts(out, "        }\n");
     buf_puts(out, "    }\n");
-    /* EXG5: propagate reachability through known layouts.  Today only
-     * RCK_EXISTENTIAL blocks expose a follow-able payload (the inner
-     * RcControlBlock pointer when payload_kind == RCEXP_RC).  Without
-     * this step the walker would treat the inner rc as garbage even
-     * while the outer existential is strongly held. */
-    buf_puts(out, "    while (gc_grey_count > 0) {\n");
-    buf_puts(out, "        RcControlBlock *cb = gc_grey_queue[--gc_grey_count];\n");
+    /* EXG5: propagate reachability through known layouts (an RCEXP_RC
+     * existential's inner rc; DS3: an RCK_STRUCT walker's children). */
+    buf_puts(out, "    while (t->n_grey > 0) {\n");
+    buf_puts(out, "        RcControlBlock *cb = t->grey[--t->n_grey];\n");
     buf_puts(out, "        if (cb && cb->value && cb->reserved[0] == RCK_EXISTENTIAL && cb->reserved[1] == RCEXP_RC) {\n");
     buf_puts(out, "            int64_t raw = *(const int64_t *)cb->value;\n");
     buf_puts(out, "            RcControlBlock *inner = (RcControlBlock *)(intptr_t)raw;\n");
     buf_puts(out, "            if (inner && inner->color != GC_BLACK) {\n");
     buf_puts(out, "                inner->color = GC_BLACK;\n");
-    buf_puts(out, "                if (gc_grey_count < gc_grey_capacity || gc_vec_reserve(&gc_grey_queue, &gc_grey_capacity, gc_grey_count + 1u)) {\n");
-    buf_puts(out, "                    gc_grey_queue[gc_grey_count++] = inner;\n");
+    buf_puts(out, "                if (t->n_grey < t->cap_grey || gc_vec_reserve(&t->grey, &t->cap_grey, t->n_grey + 1u)) {\n");
+    buf_puts(out, "                    t->grey[t->n_grey++] = inner;\n");
     buf_puts(out, "                }\n");
     buf_puts(out, "            }\n");
     buf_puts(out, "        } else if (cb && cb->value && cb->reserved[0] == RCK_STRUCT && cb->walk_fn) {\n");
-    buf_puts(out, "            cb->walk_fn(cb->value, __gc_mark_struct_child, NULL);\n");
+    buf_puts(out, "            cb->walk_fn(cb->value, __gc_mark_struct_child, t);\n");
     buf_puts(out, "        }\n");
     buf_puts(out, "    }\n");
     buf_puts(out, "}\n\n");
-    /* Trial deletion: free zombie suspects not reachable from strong roots */
-    buf_printf(out, "%svoid gc_trial_deletion_phase(void) {\n", rcgc_helper);
+    /* Trial deletion: free zombie suspects not reachable from strong roots.
+     * Holds t->lock to walk the buffer and drops it around each drop_fn (drop
+     * glue may free blocks, this record's or another thread's -- no path holds
+     * two record locks).  `i` is not advanced after a removal: the swap moved a
+     * new element into slot i. */
+    buf_printf(out, "%svoid gc_trial_deletion_phase(GcThread *t) {\n", rcgc_helper);
+    buf_puts(out, "    rc_rt_lock(&t->lock);\n");
     buf_puts(out, "    uint32_t i = 0;\n");
-    buf_puts(out, "    while (i < gc_suspect_count) {\n");
-    buf_puts(out, "        RcControlBlock *cb = gc_suspect_roots[i];\n");
+    buf_puts(out, "    while (i < t->n_suspects) {\n");
+    buf_puts(out, "        RcControlBlock *cb = t->suspects[i];\n");
     buf_puts(out, "        /* If revived or reachable from strong roots, keep */\n");
     buf_puts(out, "        if (cb->strong_count > 0 || cb->color == GC_BLACK) {\n");
     buf_puts(out, "            cb->color = GC_WHITE;\n");
     buf_puts(out, "            i++;\n");
     buf_puts(out, "            continue;\n");
     buf_puts(out, "        }\n");
-    buf_puts(out, "        /* WHITE and strong_count == 0: zombie — free value, keep cb for weak refs */\n");
+    buf_puts(out, "        /* WHITE and strong_count == 0: zombie -- unregister (cb stays alive for weak refs), free value */\n");
+    buf_puts(out, "        gc_suspect_remove_at(t, i);\n");
+    buf_puts(out, "        (void)gc_unregister_locked(t, cb);\n");
+    buf_puts(out, "        rc_rt_unlock(&t->lock);\n");
     buf_puts(out, "        if (cb->value && cb->drop_fn) {\n");
     buf_puts(out, "            cb->drop_fn(cb->value);\n");
     buf_puts(out, "            cb->value = NULL;\n");
     buf_puts(out, "        }\n");
-    /* CG1: remove from the suspect buffer via gc_remove_suspect (which also
-     * clears cb->gc_buffered) BEFORE unregistering. The old code open-coded the
-     * swap-remove here; now that gc_unregister_block also drops the block from
-     * the buffer, doing both would decrement gc_suspect_count twice and walk the
-     * loop off the end of the buffer. `i` is deliberately not advanced -- the
-     * swap moved a new element into slot i. */
-    buf_puts(out, "        gc_remove_suspect(cb);\n");
-    buf_puts(out, "        /* Unregister from global registry (cb stays alive for weak refs) */\n");
-    buf_puts(out, "        gc_unregister_block(cb);\n");
+    buf_puts(out, "        rc_rt_lock(&t->lock);\n");
     buf_puts(out, "    }\n");
+    buf_puts(out, "    rc_rt_unlock(&t->lock);\n");
     buf_puts(out, "}\n\n");
-    emit_rt_defs_end(out, shared);
     /* ===== CG2: real Bacon-Rajan trial deletion (mirrors src/runtime/gc.c) =====
      * Trial decrements land on a scratch counter, never the real strong_count;
      * the white set is freed only after the whole traversal; members are
      * flagged gc_collecting so drop glue cannot double-free. */
-    emit_rcgc_global(out, shared, "RcControlBlock **gc_pending_free = NULL;\n", "RcControlBlock **gc_pending_free");
-    emit_rcgc_global(out, shared, "uint32_t gc_pending_count = 0;\n", "uint32_t gc_pending_count");
-    emit_rcgc_global(out, shared, "uint32_t gc_pending_capacity = 0;\n", "uint32_t gc_pending_capacity");
-    emit_rcgc_global(out, shared, "RcControlBlock **gc_cand_roots = NULL;\n", "RcControlBlock **gc_cand_roots");
-    emit_rcgc_global(out, shared, "uint32_t gc_cand_count = 0;\n", "uint32_t gc_cand_count");
-    emit_rcgc_global(out, shared, "uint32_t gc_cand_capacity = 0;\n\n", "uint32_t gc_cand_capacity");
-    emit_rt_defs_begin(out, shared);
     buf_printf(out, "%svoid gc_each_child(RcControlBlock *cb, RcWalkChildFn fn, void *ctx) {\n", rcgc_helper);
     buf_puts(out, "    if (!cb || !cb->value) return;\n");
     buf_puts(out, "    if (cb->reserved[0] == RCK_EXISTENTIAL && cb->reserved[1] == RCEXP_RC) {\n");
@@ -20867,146 +21031,267 @@ static void emit_runtime_preamble(Buf *out, const Expr *program, bool shared) {
     buf_puts(out, "    } else if (cb->reserved[0] == RCK_STRUCT && cb->walk_fn) {\n");
     buf_puts(out, "        cb->walk_fn(cb->value, fn, ctx);\n");
     buf_puts(out, "    }\n");
-    buf_puts(out, "}\n");
-    buf_puts(out, "\n");
-    buf_printf(out, "%svoid gc_mark_gray(RcControlBlock *s);\n", rcgc_helper);
-    buf_printf(out, "%svoid gc_scan(RcControlBlock *s);\n", rcgc_helper);
-    buf_printf(out, "%svoid gc_scan_black(RcControlBlock *s);\n", rcgc_helper);
-    buf_printf(out, "%svoid gc_collect_white(RcControlBlock *s);\n", rcgc_helper);
-    buf_puts(out, "\n");
+    buf_puts(out, "}\n\n");
+    buf_printf(out, "%svoid gc_mark_gray(RcControlBlock *s, void *ctx);\n", rcgc_helper);
+    buf_printf(out, "%svoid gc_scan(RcControlBlock *s, void *ctx);\n", rcgc_helper);
+    buf_printf(out, "%svoid gc_scan_black(RcControlBlock *s, void *ctx);\n", rcgc_helper);
+    buf_printf(out, "%svoid gc_collect_white(RcControlBlock *s, void *ctx);\n\n", rcgc_helper);
     buf_printf(out, "%svoid gc_mark_gray_child(RcControlBlock *t, void *ctx) {\n", rcgc_helper);
-    buf_puts(out, "    (void)ctx; if (!t) return;\n");
+    buf_puts(out, "    if (!t) return;\n");
     buf_puts(out, "    if (t->gc_trial > 0) t->gc_trial--;\n");
-    buf_puts(out, "    gc_mark_gray(t);\n");
+    buf_puts(out, "    gc_mark_gray(t, ctx);\n");
     buf_puts(out, "}\n");
-    buf_printf(out, "%svoid gc_mark_gray(RcControlBlock *s) {\n", rcgc_helper);
+    buf_printf(out, "%svoid gc_mark_gray(RcControlBlock *s, void *ctx) {\n", rcgc_helper);
     buf_puts(out, "    if (!s || s->color == GC_GREY) return;\n");
     buf_puts(out, "    s->color = GC_GREY;\n");
-    buf_puts(out, "    gc_each_child(s, gc_mark_gray_child, NULL);\n");
-    buf_puts(out, "}\n");
-    buf_puts(out, "\n");
+    buf_puts(out, "    gc_each_child(s, gc_mark_gray_child, ctx);\n");
+    buf_puts(out, "}\n\n");
     buf_printf(out, "%svoid gc_scan_black_child(RcControlBlock *t, void *ctx) {\n", rcgc_helper);
-    buf_puts(out, "    (void)ctx; if (!t) return;\n");
+    buf_puts(out, "    if (!t) return;\n");
     buf_puts(out, "    t->gc_trial++;\n");
-    buf_puts(out, "    if (t->color != GC_BLACK) gc_scan_black(t);\n");
+    buf_puts(out, "    if (t->color != GC_BLACK) gc_scan_black(t, ctx);\n");
     buf_puts(out, "}\n");
-    buf_printf(out, "%svoid gc_scan_black(RcControlBlock *s) {\n", rcgc_helper);
+    buf_printf(out, "%svoid gc_scan_black(RcControlBlock *s, void *ctx) {\n", rcgc_helper);
     buf_puts(out, "    if (!s) return;\n");
     buf_puts(out, "    s->color = GC_BLACK;\n");
-    buf_puts(out, "    gc_each_child(s, gc_scan_black_child, NULL);\n");
-    buf_puts(out, "}\n");
-    buf_puts(out, "\n");
-    buf_printf(out, "%svoid gc_scan_child(RcControlBlock *t, void *ctx) { (void)ctx; gc_scan(t); }\n", rcgc_helper);
-    buf_printf(out, "%svoid gc_scan(RcControlBlock *s) {\n", rcgc_helper);
+    buf_puts(out, "    gc_each_child(s, gc_scan_black_child, ctx);\n");
+    buf_puts(out, "}\n\n");
+    buf_printf(out, "%svoid gc_scan_child(RcControlBlock *t, void *ctx) { gc_scan(t, ctx); }\n", rcgc_helper);
+    buf_printf(out, "%svoid gc_scan(RcControlBlock *s, void *ctx) {\n", rcgc_helper);
     buf_puts(out, "    if (!s || s->color != GC_GREY) return;\n");
-    buf_puts(out, "    if (s->gc_trial > 0) { gc_scan_black(s); }\n");
-    buf_puts(out, "    else { s->color = GC_WHITE; gc_each_child(s, gc_scan_child, NULL); }\n");
-    buf_puts(out, "}\n");
-    buf_puts(out, "\n");
-    buf_printf(out, "%svoid gc_collect_white_child(RcControlBlock *t, void *ctx) { (void)ctx; gc_collect_white(t); }\n", rcgc_helper);
-    buf_printf(out, "%svoid gc_collect_white(RcControlBlock *s) {\n", rcgc_helper);
+    buf_puts(out, "    if (s->gc_trial > 0) { gc_scan_black(s, ctx); }\n");
+    buf_puts(out, "    else { s->color = GC_WHITE; gc_each_child(s, gc_scan_child, ctx); }\n");
+    buf_puts(out, "}\n\n");
+    buf_printf(out, "%svoid gc_collect_white_child(RcControlBlock *t, void *ctx) { gc_collect_white(t, ctx); }\n", rcgc_helper);
+    buf_printf(out, "%svoid gc_collect_white(RcControlBlock *s, void *ctx) {\n", rcgc_helper);
+    buf_puts(out, "    GcThread *t = (GcThread *)ctx;\n");
     buf_puts(out, "    if (!s || s->color != GC_WHITE || s->gc_buffered) return;\n");
     buf_puts(out, "    s->color = GC_BLACK;\n");
-    buf_puts(out, "    if (gc_pending_count >= gc_pending_capacity) {\n");
-    buf_puts(out, "        if (!gc_vec_reserve(&gc_pending_free, &gc_pending_capacity, gc_pending_count + 1u)) return;\n");
+    buf_puts(out, "    if (t->n_pending >= t->cap_pending) {\n");
+    buf_puts(out, "        if (!gc_vec_reserve(&t->pending, &t->cap_pending, t->n_pending + 1u)) return;\n");
     buf_puts(out, "    }\n");
-    buf_puts(out, "    gc_pending_free[gc_pending_count++] = s;\n");
-    buf_puts(out, "    gc_each_child(s, gc_collect_white_child, NULL);\n");
-    buf_puts(out, "}\n");
-    buf_puts(out, "\n");
-    buf_printf(out, "%svoid gc_cycle_collect_phase(void) {\n", rcgc_helper);
-    buf_puts(out, "    if (gc_suspect_count == 0) return;\n");
-    buf_puts(out, "    for (uint32_t i = 0; i < gc_all_blocks_count; i++) {\n");
-    buf_puts(out, "        RcControlBlock *cb = gc_all_blocks[i];\n");
+    buf_puts(out, "    t->pending[t->n_pending++] = s;\n");
+    buf_puts(out, "    gc_each_child(s, gc_collect_white_child, ctx);\n");
+    buf_puts(out, "}\n\n");
+    /* Holds t->lock across the phases that walk the two vectors and releases
+     * it before any drop glue runs.  CollectWhite must start from the DRAINED
+     * CANDIDATES, not every block: blocks are born WHITE at registration, so
+     * sweeping all-WHITE would collect live values this collection never
+     * examined. */
+    buf_printf(out, "%svoid gc_cycle_collect_phase(GcThread *t) {\n", rcgc_helper);
+    buf_puts(out, "    rc_rt_lock(&t->lock);\n");
+    buf_puts(out, "    if (t->n_suspects == 0) { rc_rt_unlock(&t->lock); return; }\n");
+    buf_puts(out, "    for (uint32_t i = 0; i < t->n_blocks; i++) {\n");
+    buf_puts(out, "        RcControlBlock *cb = t->blocks[i];\n");
     buf_puts(out, "        if (cb) cb->gc_trial = cb->strong_count;\n");
     buf_puts(out, "    }\n");
-    buf_puts(out, "    for (uint32_t i = 0; i < gc_suspect_count; i++) {\n");
-    buf_puts(out, "        RcControlBlock *s = gc_suspect_roots[i];\n");
-    buf_puts(out, "        if (s && s->color == GC_PURPLE && s->strong_count > 0) gc_mark_gray(s);\n");
+    buf_puts(out, "    for (uint32_t i = 0; i < t->n_suspects; i++) {\n");
+    buf_puts(out, "        RcControlBlock *s = t->suspects[i];\n");
+    buf_puts(out, "        if (s && s->color == GC_PURPLE && s->strong_count > 0) gc_mark_gray(s, t);\n");
     buf_puts(out, "    }\n");
-    buf_puts(out, "    for (uint32_t i = 0; i < gc_suspect_count; i++) {\n");
-    buf_puts(out, "        RcControlBlock *s = gc_suspect_roots[i];\n");
-    buf_puts(out, "        if (s && s->strong_count > 0) gc_scan(s);\n");
+    buf_puts(out, "    for (uint32_t i = 0; i < t->n_suspects; i++) {\n");
+    buf_puts(out, "        RcControlBlock *s = t->suspects[i];\n");
+    buf_puts(out, "        if (s && s->strong_count > 0) gc_scan(s, t);\n");
     buf_puts(out, "    }\n");
-    /* CollectWhite must start from the DRAINED CANDIDATES, not every block:
-     * blocks are born WHITE at registration, so sweeping all-WHITE would
-     * collect live values this collection never examined. */
-    buf_puts(out, "    gc_pending_count = 0;\n");
-    buf_puts(out, "    gc_cand_count = 0;\n");
+    buf_puts(out, "    t->n_pending = 0;\n");
+    buf_puts(out, "    t->n_cand = 0;\n");
     buf_puts(out, "    {\n");
     buf_puts(out, "        uint32_t w = 0;\n");
-    buf_puts(out, "        for (uint32_t i = 0; i < gc_suspect_count; i++) {\n");
-    buf_puts(out, "            RcControlBlock *s = gc_suspect_roots[i];\n");
+    buf_puts(out, "        for (uint32_t i = 0; i < t->n_suspects; i++) {\n");
+    buf_puts(out, "            RcControlBlock *s = t->suspects[i];\n");
     buf_puts(out, "            if (s && s->strong_count > 0) {\n");
     buf_puts(out, "                s->gc_buffered = false;\n");
-    buf_puts(out, "                if (gc_cand_count < gc_cand_capacity || gc_vec_reserve(&gc_cand_roots, &gc_cand_capacity, gc_cand_count + 1u))\n");
-    buf_puts(out, "                    gc_cand_roots[gc_cand_count++] = s;\n");
+    buf_puts(out, "                if (t->n_cand < t->cap_cand || gc_vec_reserve(&t->cand, &t->cap_cand, t->n_cand + 1u))\n");
+    buf_puts(out, "                    t->cand[t->n_cand++] = s;\n");
     buf_puts(out, "                continue;\n");
     buf_puts(out, "            }\n");
-    buf_puts(out, "            gc_suspect_roots[w++] = s;\n");
+    buf_puts(out, "            t->suspects[w++] = s;\n");
     buf_puts(out, "        }\n");
-    buf_puts(out, "        gc_suspect_count = w;\n");
+    buf_puts(out, "        t->n_suspects = w;\n");
     buf_puts(out, "    }\n");
-    buf_puts(out, "    for (uint32_t i = 0; i < gc_cand_count; i++) gc_collect_white(gc_cand_roots[i]);\n");
-    buf_puts(out, "    gc_cand_count = 0;\n");
-    buf_puts(out, "    if (gc_pending_count == 0) return;\n");
-    buf_puts(out, "    for (uint32_t i = 0; i < gc_pending_count; i++) gc_pending_free[i]->gc_collecting = true;\n");
-    buf_puts(out, "    for (uint32_t i = 0; i < gc_pending_count; i++) {\n");
-    buf_puts(out, "        RcControlBlock *cb = gc_pending_free[i];\n");
+    buf_puts(out, "    for (uint32_t i = 0; i < t->n_cand; i++) gc_collect_white(t->cand[i], t);\n");
+    buf_puts(out, "    t->n_cand = 0;\n");
+    buf_puts(out, "    rc_rt_unlock(&t->lock);\n");
+    buf_puts(out, "    if (t->n_pending == 0) return;\n");
+    buf_puts(out, "    for (uint32_t i = 0; i < t->n_pending; i++) t->pending[i]->gc_collecting = true;\n");
+    buf_puts(out, "    for (uint32_t i = 0; i < t->n_pending; i++) {\n");
+    buf_puts(out, "        RcControlBlock *cb = t->pending[i];\n");
     buf_puts(out, "        if (cb->value && cb->drop_fn) { cb->drop_fn(cb->value); cb->value = NULL; }\n");
     buf_puts(out, "    }\n");
-    buf_puts(out, "    for (uint32_t i = 0; i < gc_pending_count; i++) {\n");
-    buf_puts(out, "        RcControlBlock *cb = gc_pending_free[i];\n");
+    buf_puts(out, "    for (uint32_t i = 0; i < t->n_pending; i++) {\n");
+    buf_puts(out, "        RcControlBlock *cb = t->pending[i];\n");
     buf_puts(out, "        gc_unregister_block(cb);\n");
     buf_puts(out, "        cb->strong_count = 0;\n");
     buf_puts(out, "        if (cb->weak_count > 0) { cb->gc_collecting = false; continue; }\n");
     buf_puts(out, "        free(cb);\n");
-    buf_puts(out, "        gc_objects_freed++;\n");
+    buf_puts(out, "        TUR_ATOMIC_ADD_FETCH_U64(&t->freed, 1, __ATOMIC_RELAXED);\n");
     buf_puts(out, "    }\n");
-    buf_puts(out, "    gc_pending_count = 0;\n");
+    buf_puts(out, "    t->n_pending = 0;\n");
+    buf_puts(out, "}\n\n");
+    /* Hand-off (gc-owner-walks-rc-graph-moved-to-another-thread): move every
+     * block reachable from a handed-over rc into the calling thread's record,
+     * so the old owner's collection never walks it again.  Mirror of
+     * gc_adopt_graph in src/runtime/gc.c; `(rc/adopt! r)` lowers to it. */
+    buf_puts(out, "typedef struct {\n");
+    buf_puts(out, "    RcControlBlock **slots;\n");
+    buf_puts(out, "    uint32_t         cap, n;\n");
+    buf_puts(out, "} GcPtrSet;\n");
+    buf_puts(out, "\n");
+    buf_printf(out, "%suint32_t gc_ptr_hash(const RcControlBlock *p, uint32_t mask) {\n", rcgc_helper);
+    buf_puts(out, "    uint64_t h = (uint64_t)(uintptr_t)p;\n");
+    buf_puts(out, "    h ^= h >> 33;\n");
+    buf_puts(out, "    h *= 0xff51afd7ed558ccdull;\n");
+    buf_puts(out, "    h ^= h >> 33;\n");
+    buf_puts(out, "    return (uint32_t)h & mask;\n");
     buf_puts(out, "}\n");
+    buf_puts(out, "\n");
+    buf_printf(out, "%sint gc_ptrset_add(GcPtrSet *s, RcControlBlock *p) {\n", rcgc_helper);
+    buf_puts(out, "    if ((s->n + 1u) * 2u > s->cap) {\n");
+    buf_puts(out, "        uint32_t ncap = s->cap ? s->cap * 2u : 64u;\n");
+    buf_puts(out, "        RcControlBlock **ns = (RcControlBlock **)calloc(ncap, sizeof(RcControlBlock *));\n");
+    buf_puts(out, "        if (!ns) return -1;\n");
+    buf_puts(out, "        for (uint32_t i = 0; i < s->cap; i++) {\n");
+    buf_puts(out, "            RcControlBlock *q = s->slots[i];\n");
+    buf_puts(out, "            if (!q) continue;\n");
+    buf_puts(out, "            uint32_t h = gc_ptr_hash(q, ncap - 1u);\n");
+    buf_puts(out, "            while (ns[h]) h = (h + 1u) & (ncap - 1u);\n");
+    buf_puts(out, "            ns[h] = q;\n");
+    buf_puts(out, "        }\n");
+    buf_puts(out, "        free(s->slots);\n");
+    buf_puts(out, "        s->slots = ns;\n");
+    buf_puts(out, "        s->cap = ncap;\n");
+    buf_puts(out, "    }\n");
+    buf_puts(out, "    uint32_t h = gc_ptr_hash(p, s->cap - 1u);\n");
+    buf_puts(out, "    while (s->slots[h]) {\n");
+    buf_puts(out, "        if (s->slots[h] == p) return 0;\n");
+    buf_puts(out, "        h = (h + 1u) & (s->cap - 1u);\n");
+    buf_puts(out, "    }\n");
+    buf_puts(out, "    s->slots[h] = p;\n");
+    buf_puts(out, "    s->n++;\n");
+    buf_puts(out, "    return 1;\n");
+    buf_puts(out, "}\n");
+    buf_puts(out, "\n");
+    buf_puts(out, "typedef struct {\n");
+    buf_puts(out, "    RcControlBlock **items;\n");
+    buf_puts(out, "    uint32_t         n, cap;\n");
+    buf_puts(out, "    bool             oom;\n");
+    buf_puts(out, "} GcAdoptStack;\n");
+    buf_puts(out, "\n");
+    buf_printf(out, "%svoid gc_adopt_push(RcControlBlock *child, void *ctx) {\n", rcgc_helper);
+    buf_puts(out, "    GcAdoptStack *st = (GcAdoptStack *)ctx;\n");
+    buf_puts(out, "    if (!child) return;\n");
+    buf_puts(out, "    if (st->n >= st->cap && !gc_vec_reserve(&st->items, &st->cap, st->n + 1u)) {\n");
+    buf_puts(out, "        st->oom = true;\n");
+    buf_puts(out, "        return;\n");
+    buf_puts(out, "    }\n");
+    buf_puts(out, "    st->items[st->n++] = child;\n");
+    buf_puts(out, "}\n");
+    buf_puts(out, "\n");
+    buf_printf(out, "%sbool gc_adopt_block(GcThread *old, GcThread *self, RcControlBlock *cb) {\n", rcgc_helper);
+    buf_puts(out, "    rc_rt_lock(&old->lock);\n");
+    buf_puts(out, "    bool removed = gc_unregister_locked(old, cb);\n");
+    buf_puts(out, "    bool release = removed && old->orphan && old->n_blocks == 0;\n");
+    buf_puts(out, "    rc_rt_unlock(&old->lock);\n");
+    buf_puts(out, "    if (release) gc_record_release(old);\n");
+    buf_puts(out, "    if (!removed) return false;\n");
+    buf_puts(out, "\n");
+    buf_puts(out, "    rc_rt_lock(&self->lock);\n");
+    buf_puts(out, "    if (self->n_blocks >= self->cap_blocks &&\n");
+    buf_puts(out, "        !gc_vec_reserve(&self->blocks, &self->cap_blocks, self->n_blocks + 1u)) {\n");
+    buf_puts(out, "        rc_rt_unlock(&self->lock);\n");
+    buf_puts(out, "        return true;\n");
+    buf_puts(out, "    }\n");
+    buf_puts(out, "    cb->gc_index = self->n_blocks;\n");
+    buf_puts(out, "    self->blocks[self->n_blocks++] = cb;\n");
+    buf_puts(out, "    gc_set_block_slot(cb, self->slot);\n");
+    buf_puts(out, "    rc_rt_unlock(&self->lock);\n");
+    buf_puts(out, "    return true;\n");
+    buf_puts(out, "}\n");
+    buf_puts(out, "\n");
+    buf_printf(out, "%suint32_t gc_adopt_graph(RcControlBlock *root) {\n", rcgc_helper);
+    buf_puts(out, "    if (!root) return 0;\n");
+    buf_puts(out, "    GcThread *self = gc_self();\n");
+    buf_puts(out, "    GcPtrSet seen = { NULL, 0, 0 };\n");
+    buf_puts(out, "    GcAdoptStack st = { NULL, 0, 0, false };\n");
+    buf_puts(out, "    uint32_t moved = 0;\n");
+    buf_puts(out, "    gc_adopt_push(root, &st);\n");
+    buf_puts(out, "    while (st.n > 0) {\n");
+    buf_puts(out, "        RcControlBlock *cb = st.items[--st.n];\n");
+    buf_puts(out, "        int fresh = gc_ptrset_add(&seen, cb);\n");
+    buf_puts(out, "        if (fresh == 0) continue;\n");
+    buf_puts(out, "        if (fresh < 0) { st.oom = true; break; }\n");
+    buf_puts(out, "        GcThread *old = gc_owner(cb);\n");
+    buf_puts(out, "        if (old && old != self) {\n");
+    buf_puts(out, "            if (!gc_adopt_block(old, self, cb)) continue;\n");
+    buf_puts(out, "            moved++;\n");
+    buf_puts(out, "        }\n");
+    buf_puts(out, "        gc_each_child(cb, gc_adopt_push, &st);\n");
+    buf_puts(out, "    }\n");
+    buf_puts(out, "    free(st.items);\n");
+    buf_puts(out, "    free(seen.slots);\n");
+    buf_puts(out, "    if (st.oom) {\n");
+    buf_puts(out, "        fprintf(stderr, \"rc/adopt!: out of memory walking the graph\\n\");\n");
+    buf_puts(out, "        abort();\n");
+    buf_puts(out, "    }\n");
+    buf_puts(out, "    return moved;\n");
+    buf_puts(out, "}\n");
+    buf_puts(out, "\n");
     buf_puts(out, "\n");
     buf_printf(out, "%svoid gc_collect(void) {\n", rcgc_helper);
     buf_puts(out, "    if (!gc_enabled || gc_mode == GC_DISABLED) return;\n");
+    /* The calling thread's record -- created here if it has allocated no rc
+     * yet, so `(gc!)` counts the same everywhere.  The shared overflow
+     * registry holds several threads' blocks and is never collected. */
+    buf_puts(out, "    GcThread *t = gc_self();\n");
+    buf_puts(out, "    if (t == &gc_shared_rec) return;\n");
     /* CG5: drop glue may allocate, re-entering the checkpoint.  Refuse to nest
      * rather than sweep a registry that is mid-collection. */
-    buf_puts(out, "    if (gc_in_collection) return;\n");
-    buf_puts(out, "    gc_in_collection = true;\n");
-    buf_puts(out, "    gc_allocs_since_collect = 0;\n");
-    buf_puts(out, "    gc_collections++;\n");
+    buf_puts(out, "    if (t->in_collection) return;\n");
+    buf_puts(out, "    t->in_collection = true;\n");
+    buf_puts(out, "    t->allocs_since_collect = 0;\n");
+    buf_puts(out, "    uint64_t __ncoll = TUR_ATOMIC_ADD_FETCH_U64(&t->collections, 1, __ATOMIC_RELAXED);\n");
     /* CG6: sampled before the phases so the "in" figures describe what this
      * collection was handed. */
-    buf_puts(out, "    uint32_t trace_candidates_in = gc_suspect_count;\n");
-    buf_puts(out, "    uint32_t trace_live_in = gc_all_blocks_count;\n");
-    buf_puts(out, "    uint64_t trace_freed_before = gc_objects_freed;\n");
-    buf_puts(out, "    gc_cycle_collect_phase();\n");
-    buf_puts(out, "    gc_grey_count = 0;\n");
+    buf_puts(out, "    rc_rt_lock(&t->lock);\n");
+    buf_puts(out, "    uint32_t trace_candidates_in = t->n_suspects;\n");
+    buf_puts(out, "    uint32_t trace_live_in = t->n_blocks;\n");
+    buf_puts(out, "    rc_rt_unlock(&t->lock);\n");
+    buf_puts(out, "    uint64_t trace_freed_before = TUR_ATOMIC_LOAD_U64(&t->freed, __ATOMIC_RELAXED);\n");
+    buf_puts(out, "    gc_cycle_collect_phase(t);\n");
+    buf_puts(out, "    t->n_grey = 0;\n");
     /* PT2: the zombie sweep is skipped when the candidate buffer is empty.
      * gc_cycle_collect_phase has just drained every candidate with
      * strong_count > 0, so what remains IS the zombie set, and
      * gc_trial_deletion_phase reads that buffer and nothing else -- with it
      * empty the pair is a no-op that still costs gc_mark_phase a full walk of
-     * gc_all_blocks.  Nothing outside the collector reads the colors it
-     * leaves (gc_is_alive is the only consumer and has no callers; rc_upgrade
-     * tests strong_count), and the next collection resets every color and
-     * gc_trial from scratch.  See the runtime copy in src/runtime/gc.c for the
+     * the registry.  See the runtime copy in src/runtime/gc.c for the
      * measurements. */
-    buf_puts(out, "    if (gc_suspect_count > 0) {\n");
-    buf_puts(out, "        gc_mark_phase();\n");
-    buf_puts(out, "        gc_trial_deletion_phase();\n");
-    buf_puts(out, "    }\n");
-    buf_puts(out, "    if (gc_trace_enabled < 0) {\n");
+    buf_puts(out, "    rc_rt_lock(&t->lock);\n");
+    buf_puts(out, "    bool __zombies = t->n_suspects > 0;\n");
+    buf_puts(out, "    if (__zombies) gc_mark_phase(t);\n");
+    buf_puts(out, "    rc_rt_unlock(&t->lock);\n");
+    buf_puts(out, "    if (__zombies) gc_trial_deletion_phase(t);\n");
+    buf_puts(out, "    t->n_grey = 0;\n");
+    /* Read once, from whichever thread collects first: through the atomic
+     * layer, so two first collections do not race on the cache. */
+    buf_puts(out, "    int __tr = TUR_ATOMIC_LOAD_INT(&gc_trace_enabled, __ATOMIC_RELAXED);\n");
+    buf_puts(out, "    if (__tr < 0) {\n");
     buf_puts(out, "        const char *__tur_gct = getenv(\"TUR_GC_TRACE\");\n");
-    buf_puts(out, "        gc_trace_enabled = (__tur_gct && *__tur_gct && strcmp(__tur_gct, \"0\") != 0) ? 1 : 0;\n");
+    buf_puts(out, "        int __e = -1;\n");
+    buf_puts(out, "        __tr = (__tur_gct && *__tur_gct && strcmp(__tur_gct, \"0\") != 0) ? 1 : 0;\n");
+    buf_puts(out, "        (void)TUR_ATOMIC_CAS_INT(&gc_trace_enabled, &__e, __tr, __ATOMIC_RELAXED, __ATOMIC_RELAXED);\n");
     buf_puts(out, "    }\n");
-    buf_puts(out, "    if (gc_trace_enabled == 1) {\n");
+    buf_puts(out, "    if (__tr == 1) {\n");
+    buf_puts(out, "        rc_rt_lock(&t->lock);\n");
+    buf_puts(out, "        uint32_t __live_out = t->n_blocks;\n");
+    buf_puts(out, "        rc_rt_unlock(&t->lock);\n");
     buf_puts(out, "        fprintf(stderr, \"[gc] #%llu mode=%d candidates=%u freed=%llu live=%u->%u\\n\",\n");
-    buf_puts(out, "                (unsigned long long)gc_collections, (int)gc_mode,\n");
+    buf_puts(out, "                (unsigned long long)__ncoll, (int)gc_mode,\n");
     buf_puts(out, "                trace_candidates_in,\n");
-    buf_puts(out, "                (unsigned long long)(gc_objects_freed - trace_freed_before),\n");
-    buf_puts(out, "                trace_live_in, gc_all_blocks_count);\n");
+    buf_puts(out, "                (unsigned long long)(TUR_ATOMIC_LOAD_U64(&t->freed, __ATOMIC_RELAXED) - trace_freed_before),\n");
+    buf_puts(out, "                trace_live_in, __live_out);\n");
     buf_puts(out, "    }\n");
-    buf_puts(out, "    gc_in_collection = false;\n");
+    buf_puts(out, "    t->in_collection = false;\n");
     buf_puts(out, "}\n\n");
     buf_printf(out, "%svoid gc_force(void) {\n", rcgc_helper);
     buf_puts(out, "    gc_collect();\n");
@@ -21023,27 +21308,82 @@ static void emit_runtime_preamble(Buf *out, const Expr *program, bool shared) {
     buf_printf(out, "%svoid gc_set_mode(GcMode mode) {\n", rcgc_helper);
     buf_puts(out, "    gc_mode = mode;\n");
     buf_puts(out, "}\n\n");
-    /* CG5: automatic collection, mirroring src/runtime/gc.c.  The checkpoint is
-     * called from gc_register_block -- an ALLOCATION site, never the decrement
-     * path, because collecting out of rc_strong_decrement reenters the
-     * collector while a caller is mid-mutation (the DEDUP-4a lesson). */
-    buf_printf(out, "%suint64_t gc_stat_collections(void) { return gc_collections; }\n", rcgc_helper);
-    buf_printf(out, "%suint64_t gc_stat_objects_freed(void) { return gc_objects_freed; }\n", rcgc_helper);
-    buf_printf(out, "%suint64_t gc_stat_live_blocks(void) { return (uint64_t)gc_all_blocks_count; }\n", rcgc_helper);
-    buf_printf(out, "%suint64_t gc_stat_candidate_high_water(void) { return gc_candidate_high_water; }\n\n", rcgc_helper);
+    /* CG6 statistics, per-thread-cycle-collector: collections and objects
+     * freed sum every record (retired ones included), live blocks sums every
+     * registry, and the candidate high-water mark is the largest any thread
+     * reached.  The table lock keeps each record alive while it is read. */
+    buf_printf(out, "%suint64_t gc_stat_over_threads(int which) {\n", rcgc_helper);
+    buf_puts(out, "    uint64_t acc = 0;\n");
+    buf_puts(out, "    rc_rt_lock(&gc_table_lock_v);\n");
+    buf_puts(out, "    if (which == 0) acc = gc_retired_collections;\n");
+    buf_puts(out, "    else if (which == 1) acc = gc_retired_freed;\n");
+    buf_puts(out, "    else if (which == 3) acc = gc_retired_high_water;\n");
+    buf_puts(out, "    for (uint32_t s = GC_SLOT_SHARED; s < GC_SLOT_MAX; s++) {\n");
+    buf_puts(out, "        GcThread *t = gc_records[s];\n");
+    buf_puts(out, "        if (!t) continue;\n");
+    buf_puts(out, "        if (which == 0) acc += TUR_ATOMIC_LOAD_U64(&t->collections, __ATOMIC_RELAXED);\n");
+    buf_puts(out, "        else if (which == 1) acc += TUR_ATOMIC_LOAD_U64(&t->freed, __ATOMIC_RELAXED);\n");
+    buf_puts(out, "        else if (which == 3) {\n");
+    buf_puts(out, "            uint64_t hw = TUR_ATOMIC_LOAD_U64(&t->candidate_high_water, __ATOMIC_RELAXED);\n");
+    buf_puts(out, "            if (hw > acc) acc = hw;\n");
+    buf_puts(out, "        } else {\n");
+    buf_puts(out, "            rc_rt_lock(&t->lock);\n");
+    buf_puts(out, "            acc += t->n_blocks;\n");
+    buf_puts(out, "            rc_rt_unlock(&t->lock);\n");
+    buf_puts(out, "        }\n");
+    buf_puts(out, "    }\n");
+    buf_puts(out, "    rc_rt_unlock(&gc_table_lock_v);\n");
+    buf_puts(out, "    return acc;\n");
+    buf_puts(out, "}\n");
+    buf_printf(out, "%suint64_t gc_stat_collections(void) { return gc_stat_over_threads(0); }\n", rcgc_helper);
+    buf_printf(out, "%suint64_t gc_stat_objects_freed(void) { return gc_stat_over_threads(1); }\n", rcgc_helper);
+    buf_printf(out, "%suint64_t gc_stat_live_blocks(void) { return gc_stat_over_threads(2); }\n", rcgc_helper);
+    buf_printf(out, "%suint64_t gc_stat_candidate_high_water(void) { return gc_stat_over_threads(3); }\n", rcgc_helper);
+    /* The calling thread's own registry and candidate counts -- what the old
+     * gc_all_blocks_count / gc_suspect_count globals read. */
+    buf_printf(out, "%suint32_t gc_thread_live_blocks(void) {\n", rcgc_helper);
+    buf_puts(out, "    GcThread *t = gc_self_tls;\n");
+    buf_puts(out, "    if (!t) return 0;\n");
+    buf_puts(out, "    rc_rt_lock(&t->lock);\n");
+    buf_puts(out, "    uint32_t n = t->n_blocks;\n");
+    buf_puts(out, "    rc_rt_unlock(&t->lock);\n");
+    buf_puts(out, "    return n;\n");
+    buf_puts(out, "}\n");
+    buf_printf(out, "%suint32_t gc_thread_suspect_count(void) {\n", rcgc_helper);
+    buf_puts(out, "    GcThread *t = gc_self_tls;\n");
+    buf_puts(out, "    if (!t) return 0;\n");
+    buf_puts(out, "    rc_rt_lock(&t->lock);\n");
+    buf_puts(out, "    uint32_t n = t->n_suspects;\n");
+    buf_puts(out, "    rc_rt_unlock(&t->lock);\n");
+    buf_puts(out, "    return n;\n");
+    buf_puts(out, "}\n\n");
     buf_printf(out, "%svoid gc_auto(void) {\n", rcgc_helper);
     buf_puts(out, "    gc_enabled = true;\n");
     buf_puts(out, "    gc_mode = GC_AUTO;\n");
-    buf_puts(out, "    gc_allocs_since_collect = 0;\n");
+    buf_puts(out, "    if (gc_self_tls) gc_self_tls->allocs_since_collect = 0;\n");
     buf_puts(out, "}\n\n");
-    buf_printf(out, "%svoid gc_on_alloc_checkpoint(void) {\n", rcgc_helper);
+    /* CG5: automatic collection, mirroring src/runtime/gc.c.  The checkpoint is
+     * called from gc_register_block -- an ALLOCATION site, never the decrement
+     * path, because collecting out of rc_strong_decrement reenters the
+     * collector while a caller is mid-mutation (the DEDUP-4a lesson).  Each
+     * thread counts its own allocations and candidates. */
+    buf_printf(out, "%svoid gc_checkpoint(GcThread *t) {\n", rcgc_helper);
     buf_puts(out, "    if (gc_mode != GC_AUTO || !gc_enabled) return;\n");
-    buf_puts(out, "    if (gc_in_collection) return;\n");
-    buf_puts(out, "    gc_allocs_since_collect++;\n");
-    buf_puts(out, "    bool by_candidates = gc_suspect_count >= GC_SUSPECT_THRESHOLD;\n");
-    buf_puts(out, "    bool by_allocations = gc_allocs_since_collect >= GC_AUTO_ALLOC_INTERVAL;\n");
+    buf_puts(out, "    if (t == &gc_shared_rec || t->in_collection) return;\n");
+    buf_puts(out, "    t->allocs_since_collect++;\n");
+    buf_puts(out, "    bool by_allocations = t->allocs_since_collect >= GC_AUTO_ALLOC_INTERVAL;\n");
+    buf_puts(out, "    bool by_candidates = false;\n");
+    buf_puts(out, "    if (!by_allocations) {\n");
+    buf_puts(out, "        rc_rt_lock(&t->lock);\n");
+    buf_puts(out, "        by_candidates = t->n_suspects >= GC_SUSPECT_THRESHOLD;\n");
+    buf_puts(out, "        rc_rt_unlock(&t->lock);\n");
+    buf_puts(out, "    }\n");
     buf_puts(out, "    if (!by_candidates && !by_allocations) return;\n");
     buf_puts(out, "    gc_collect();\n");
+    buf_puts(out, "}\n\n");
+    buf_printf(out, "%svoid gc_on_alloc_checkpoint(void) {\n", rcgc_helper);
+    buf_puts(out, "    GcThread *t = gc_self_tls;\n");
+    buf_puts(out, "    if (t) gc_checkpoint(t);\n");
     buf_puts(out, "}\n\n");
     buf_printf(out, "%sbool gc_is_alive(RcControlBlock *cb) {\n", rcgc_helper);
     buf_puts(out, "    if (!cb) return false;\n");

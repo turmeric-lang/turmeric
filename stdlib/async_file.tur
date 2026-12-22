@@ -34,9 +34,7 @@
 ;;;
 ;;; Since: Phase T24
 
-(defn async-file-open [path : cstr flags : int]
-  #fx{Unsafe}
-  : Fd
+(defn async-file-open [path : cstr flags : int] #fx{Unsafe} : Fd
   ```c
   int oflags;
   switch ((int)flags) {
@@ -64,9 +62,7 @@
 ;;;
 ;;; Since: Phase T24
 
-(defn async-file-read [fd : Fd buf-size : int]
-  #fx{Unsafe}
-  : int
+(defn async-file-read [fd : Fd buf-size : int] #fx{Unsafe} : int
   ```c
   char *buf = (char *)malloc((size_t)buf_size);
   if (!buf) return -1;
@@ -110,9 +106,7 @@
 ;;;
 ;;; Since: Phase T24
 
-(defn async-file-write [fd : Fd data : cstr len : int]
-  #fx{Unsafe}
-  : int
+(defn async-file-write [fd : Fd data : cstr len : int] #fx{Unsafe} : int
   ```c
   int64_t total = 0;
   while (total < len) {
@@ -148,9 +142,7 @@
 ;;;
 ;;; Since: Phase T24
 
-(defn async-file-close [fd : Fd]
-  #fx{Unsafe}
-  : int
+(defn async-file-close [fd : Fd] #fx{Unsafe} : int
   ```c
   tur_io_unregister((int)fd);
   return (int64_t)close((int)fd);
@@ -167,9 +159,7 @@
 ;;;
 ;;; Since: Phase T24
 
-(defn async-file-read-buf []
-  #fx{Unsafe}
-  : ptr<void>
+(defn async-file-read-buf [] #fx{Unsafe} : ptr<void>
   ```c
   if (!tur_current_fiber) return NULL;
   return (void*)(intptr_t)tur_fiber_local_get(tur_current_fiber, 0xA51CF11E);
@@ -185,9 +175,7 @@
 ;;;
 ;;; Since: Phase T24
 
-(defn async-file-read-len []
-  #fx{Unsafe}
-  : int
+(defn async-file-read-len [] #fx{Unsafe} : int
   ```c
   if (!tur_current_fiber) return 0;
   return tur_fiber_local_get(tur_current_fiber, 0xA51CF11F);

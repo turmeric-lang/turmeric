@@ -280,7 +280,9 @@
         (list not (list seq-gen-done gv))
         (list let
           (vec it (list seq-gen-next gv))
-          (list when (list seq-val-some? it) (list f (list seq-val-unwrap it))))))))
+          (list when
+            (list seq-val-some? it)
+            (list f (list seq-val-unwrap it))))))))
 ;;; seq-collect -- materialise all values of a Seq into a gen-arr array.
 ;;;
 ;;; Parameters:

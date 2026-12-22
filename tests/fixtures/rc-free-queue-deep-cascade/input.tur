@@ -28,8 +28,8 @@
 
 (defn live [] : int
   ```c
-  extern uint32_t gc_all_blocks_count;
-  return (int64_t)gc_all_blocks_count;
+  extern uint32_t gc_thread_live_blocks(void);  /* this thread's registry */
+  return (int64_t)gc_thread_live_blocks();
   ```)
 
 ; Each link holds the previous head, so releasing the final head cascades all

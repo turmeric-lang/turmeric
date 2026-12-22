@@ -4560,6 +4560,7 @@ Expr *elaborate_program_session(Arena *arena, SymbolTable *st,
     prof_enter(PROF_REFINE);
     wf_resolve_write_frames(&e);
     wf_lint_image_globals(&e);   /* AI3.1: TUR-W0706, after every site exists */
+    elab_lint_non_send_globals(&e, items, nforms);   /* TUR-W0723 */
     /* R4 slice 2: verify `#reads` frames against their elaborated bodies,
      * stamping reads_checked where every read attributes to the frame.  Emits
      * nothing but the optional --dump-read-frames dump plus slice 3's

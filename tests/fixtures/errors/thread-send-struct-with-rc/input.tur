@@ -1,0 +1,10 @@
+;; send-check-ignores-rc-inside-a-struct-or-global: an rc one struct deep is
+;; still an rc.  `type_is_send` used to read only the top-level kind, so a
+;; struct holding an rc field crossed a thread boundary with no diagnostic
+;; while the bare rc beside it was refused (errors/thread-send-ref).
+(defstruct Box [r : rc<int>])
+
+(defn main [] : int
+  (let [b (make-struct Box (rc/of 7))]
+    (thread-spawn (fn [] (println (rc/strong-count (.r b))))))
+  0)

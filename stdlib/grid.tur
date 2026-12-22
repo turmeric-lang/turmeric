@@ -33,9 +33,7 @@
 ;; The header stores int dimensions, so they must fit one; width * height was
 ;; unchecked, and a failed calloc left NULL data behind a live handle
 ;; (security audit WP5, M-5).
-(defn grid-new [width : int height : int]
-  #fx{}
-  : int
+(defn grid-new [width : int height : int] #fx{} : int
   ```c
   if (width < 0 || height < 0 || width > INT32_MAX || height > INT32_MAX ||
       (height > 0 && (uint64_t)width > (SIZE_MAX / sizeof(int64_t)) / (uint64_t)height)) {
@@ -70,9 +68,7 @@
 
 ;; No bounds check used to stand here: any (x, y) was a wild read from a
 ;; `#fx{}` function (security audit WP5).
-(defn grid-get [g : int x : int y : int]
-  #fx{}
-  : int
+(defn grid-get [g : int x : int y : int] #fx{} : int
   ```c
   struct { int64_t *data; int width; int height; int cx; int cy; } *grid = (void*)(intptr_t)g;
   if (x < 0 || y < 0 || x >= grid->width || y >= grid->height) {
@@ -98,9 +94,7 @@
 ;;; Since: Phase TC2
 
 ;; As grid-get: an unchecked (x, y) was a wild write.
-(defn grid-set! [g : int x : int y : int v : int]
-  #fx{}
-  : void
+(defn grid-set! [g : int x : int y : int v : int] #fx{} : void
   ```c
   struct { int64_t *data; int width; int height; int cx; int cy; } *grid = (void*)(intptr_t)g;
   if (x < 0 || y < 0 || x >= grid->width || y >= grid->height) {
@@ -126,9 +120,7 @@
 ;;;
 ;;; Since: Phase TC2
 
-(defn grid-width [g : int]
-  #fx{}
-  : int
+(defn grid-width [g : int] #fx{} : int
   ```c
   struct { int64_t *data; int width; int height; int cx; int cy; } *grid = (void*)(intptr_t)g;
   return (int64_t)grid->width;
@@ -146,9 +138,7 @@
 ;;;
 ;;; Since: Phase TC2
 
-(defn grid-height [g : int]
-  #fx{}
-  : int
+(defn grid-height [g : int] #fx{} : int
   ```c
   struct { int64_t *data; int width; int height; int cx; int cy; } *grid = (void*)(intptr_t)g;
   return (int64_t)grid->height;
@@ -163,9 +153,7 @@
 ;;;
 ;;; Since: Phase TC2
 
-(defn grid-free [g : int]
-  #fx{}
-  : void
+(defn grid-free [g : int] #fx{} : void
   ```c
   struct { int64_t *data; int width; int height; int cx; int cy; } *grid = (void*)(intptr_t)g;
   if (grid->data) free(grid->data);

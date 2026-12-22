@@ -1,0 +1,83 @@
+;; An rc block handed to another thread and dropped there WHILE the thread that
+;; allocated it collects.
+;;
+;; The owner's collection reads its candidates' strong counts under its own
+;; lock, and tears down a buffered block it finds at zero.  A last decrement on
+;; the other thread used to be a plain `strong_count--` outside that lock, so
+;; the collection could see the zero while the dropping thread was tearing the
+;; same block down: a double free with no weak, a double drop of the value with
+;; one.  Every block here is buffered on the owner first (a clone and a drop
+;; take its count 2 -> 1), and every other block also has a live weak, so both
+;; teardown paths -- free and zombie -- race the owner's (gc!) loop.
+;;
+;; The blocks cross as ptr<void> through inline C, the route the Send check
+;; cannot see.
+(load "stdlib/thread.tur")
+
+;; n rc blocks in a malloc'd array: { n, done, b0, b1, ... }.  Each holds an
+;; (empty) rc slot, so it can be a cycle root, and is buffered as a candidate on
+;; this thread; odd ones also carry a weak.  A scalar block would never be
+;; buffered (CG6), and the collector would never look at it.
+(defn alloc-buffered [n : int] : ptr<void>
+  ```c
+  int64_t *a = (int64_t *)calloc((size_t)(n + 2), sizeof(int64_t));
+  a[0] = n;
+  for (int64_t i = 0; i < n; i++) {
+      RcControlBlock *cb = rc_cb_alloc_kinded(sizeof(int64_t), 9, free,
+                                              RCK_EXISTENTIAL, RCEXP_RC);
+      rc_set_value(cb, calloc(1, sizeof(int64_t)), free);
+      if (i & 1) rc_weak_increment(cb);
+      rc_strong_increment(cb);
+      rc_strong_decrement(cb);
+      a[i + 2] = (int64_t)(intptr_t)cb;
+  }
+  return (void *)a;
+  ```)
+
+;; Drop every strong reference, then every weak, and say so.
+(defn drop-all [p : ptr<void>] : nil
+  ```c
+  int64_t *a = (int64_t *)p;
+  for (int64_t i = 0; i < a[0]; i++) {
+      RcControlBlock *cb = (RcControlBlock *)(intptr_t)a[i + 2];
+      rc_strong_decrement(cb);
+      rc_free_queue_drain();
+      if (i & 1) rc_weak_decrement(cb);
+  }
+  TUR_ATOMIC_STORE_U64((uint64_t *)&a[1], 1, __ATOMIC_RELEASE);
+  ```)
+
+(defn dropped? [p : ptr<void>] : bool
+  ```c
+  return TUR_ATOMIC_LOAD_U64((uint64_t *)&((int64_t *)p)[1], __ATOMIC_ACQUIRE) != 0;
+  ```)
+
+(defn free-array [p : ptr<void>] : nil
+  ```c
+  free(p);
+  ```)
+
+(defn dropper [arg : ptr<void>] : ptr<void>
+  (drop-all arg)
+  arg)
+
+(defn round [n : int] : int
+  (let [blocks (alloc-buffered n)]
+    (unsafe
+      (let [t (thread-spawn-fn dropper blocks)]
+        (while (not (dropped? blocks))
+          (gc!))
+        (thread-join t)))
+    (free-array blocks)
+    0))
+
+(defn main [] : int
+  (gc-enable!)
+  (let [^mut i 0]
+    (while (< i 40)
+      (round 2000)
+      (set! i (+ i 1))))
+  (gc!)
+  (println (gc-live-blocks))
+  (println "dropped while collecting")
+  0)

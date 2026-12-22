@@ -224,12 +224,8 @@
 ;;;
 ;;; Since: Phase TP3
 
-(defn tuple6 [A B C D E F] [a :A b :B c :C d :D e :E f :F] : (Tuple6 A
-                                                               B
-                                                               C
-                                                               D
-                                                               E
-                                                               F)
+(defn tuple6 [A B C D E
+              F] [a :A b :B c :C d :D e :E f :F] : (Tuple6 A B C D E F)
   (make-struct Tuple6 a b c d e f))
 ;;; tuple6-1st -- first element of a Tuple6[A B C D E F].
 ;;;
@@ -293,13 +289,8 @@
 ;;;
 ;;; Since: Phase TP3
 
-(defn tuple7 [A B C D E F G] [a :A b :B c :C d :D e :E f :F g :G] : (Tuple7 A
-                                                                      B
-                                                                      C
-                                                                      D
-                                                                      E
-                                                                      F
-                                                                      G)
+(defn tuple7 [A B C D E F
+              G] [a :A b :B c :C d :D e :E f :F g :G] : (Tuple7 A B C D E F G)
   (make-struct Tuple7 a b c d e f g))
 ;;; tuple7-1st -- first element of a Tuple7[A B C D E F G].
 ;;;
@@ -370,14 +361,15 @@
 ;;;
 ;;; Since: Phase TP3
 
-(defn tuple8 [A B C D E F G H] [a :A b :B c :C d :D e :E f :F g :G h :H] : (Tuple8 A
-                                                                             B
-                                                                             C
-                                                                             D
-                                                                             E
-                                                                             F
-                                                                             G
-                                                                             H)
+(defn tuple8 [A B C D E F G
+              H] [a :A
+                  b :B
+                  c :C
+                  d :D
+                  e :E
+                  f :F
+                  g :G
+                  h :H] : (Tuple8 A B C D E F G H)
   (make-struct Tuple8 a b c d e f g h))
 ;;; tuple8-1st -- first element of a Tuple8[A B C D E F G H].
 ;;;
@@ -449,9 +441,7 @@
 ;;;
 ;;; Since: Phase TP2
 
-(defn tuple2-eq-carrier? [t1 : int t2 : int e1-cmp e2-cmp]
-  #fx{}
-  : bool
+(defn tuple2-eq-carrier? [t1 : int t2 : int e1-cmp e2-cmp] #fx{} : bool
   ```c
   struct { int64_t e1; int64_t e2; } *a = (void*)(intptr_t)t1;
   struct { int64_t e1; int64_t e2; } *b = (void*)(intptr_t)t2;

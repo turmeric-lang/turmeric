@@ -158,7 +158,9 @@
         (= a (int/min-value))
         (if (> a 0)
           (if (> b 0) (> a (/ (int/max-value) b)) (< b (/ (int/min-value) a)))
-          (if (> b 0) (< a (/ (int/min-value) b)) (< b (/ (int/max-value) a))))))))
+          (if (> b 0)
+            (< a (/ (int/min-value) b))
+            (< b (/ (int/max-value) a))))))))
 ;; -- construction ------------------------------------------------------------
 ;;; rat/normalize -- build a Rational in lowest terms with a positive denominator.
 ;;;
@@ -214,7 +216,9 @@
 
 (defn rat/of! [n : int d : int] : Rational
   (if (= d 0)
-    (do (panic "rat/of!: zero denominator") (Rational 0 1))
+    (do
+      (panic "rat/of!: zero denominator")
+      (Rational 0 1))
     (rat/normalize n d)))
 ;;; rat/from-int -- the Rational n/1.
 ;;;
@@ -408,7 +412,9 @@
 
 (defn rat/div [x : Rational y : Rational] : Rational
   (if (rat/zero? y)
-    (do (panic "rat/div: division by the zero rational") (Rational 0 1))
+    (do
+      (panic "rat/div: division by the zero rational")
+      (Rational 0 1))
     (rat/mul x (Rational (.den y) (.num y)))))
 ;;; rat/recip -- the reciprocal; panics on the zero rational.
 ;;;
@@ -425,7 +431,9 @@
 
 (defn rat/recip [x : Rational] : Rational
   (if (rat/zero? x)
-    (do (panic "rat/recip: reciprocal of the zero rational") (Rational 0 1))
+    (do
+      (panic "rat/recip: reciprocal of the zero rational")
+      (Rational 0 1))
     (rat/normalize (.den x) (.num x))))
 ;; -- checked arithmetic ------------------------------------------------------
 ;;; rat/try-add -- checked sum; `Err Overflow` instead of wrapping.
@@ -473,7 +481,9 @@
 ;;; Since: Phase N1
 
 (defn rat/try-sub [x : Rational y : Rational] : (Result Rational ArithError)
-  (if (= (.num y) (int/min-value)) (err (Overflow)) (rat/try-add x (rat/neg y))))
+  (if (= (.num y) (int/min-value))
+    (err (Overflow))
+    (rat/try-add x (rat/neg y))))
 ;;; rat/try-mul -- checked product; `Err Overflow` instead of wrapping.
 ;;;
 ;;; Parameters:

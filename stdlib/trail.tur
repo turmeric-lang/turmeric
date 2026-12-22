@@ -230,9 +230,7 @@
 ;;;   (bt-set! c 42)  ; => true
 ;;;
 ;;; Since: SX1
-(defn bt-set! [c : BtCell v : int]
-  #fx{Bt}
-  : bool
+(defn bt-set! [c : BtCell v : int] #fx{Bt} : bool
   ```c
   /* region-lock-hardening: the cell is heap memory that outlives the
      bracket, and the trail keeps the OLD value too; a region-allocated
@@ -303,9 +301,7 @@
 ;;;   (g-set! g 7)
 ;;;
 ;;; Since: SX1
-(defn g-set! [g : GCell v : int]
-  #fx{Bt}
-  : void
+(defn g-set! [g : GCell v : int] #fx{Bt} : void
   ```c
   /* Pause across the write: one cell representation, one set of
      semantics, and the opt-out is the TYPE that reaches it. */
@@ -324,9 +320,7 @@
 ;;;   (let [m (bt-mark)] (bt-set! c 1) (bt-undo-to! m))
 ;;;
 ;;; Since: SX1
-(defn bt-mark []
-  #fx{Bt}
-  : Mark
+(defn bt-mark [] #fx{Bt} : Mark
   ```c
   return tur_trail_mark_packed();
   ```)
@@ -347,9 +341,7 @@
 ;;;   (bt-undo-to! m)  ; => true
 ;;;
 ;;; Since: SX1
-(defn bt-undo-to! [m : Mark]
-  #fx{Bt}
-  : bool
+(defn bt-undo-to! [m : Mark] #fx{Bt} : bool
   ```c
   return tur_trail_undo_to_packed(m);
   ```)
@@ -369,9 +361,7 @@
 ;;;   (bt-commit-to! m)  ; => true
 ;;;
 ;;; Since: SX1
-(defn bt-commit-to! [m : Mark]
-  #fx{Bt}
-  : bool
+(defn bt-commit-to! [m : Mark] #fx{Bt} : bool
   ```c
   return tur_trail_commit_to_packed(m);
   ```)
@@ -416,9 +406,7 @@
 ;;;   (untrailed-begin) (bt-set! counter 1) (untrailed-end)
 ;;;
 ;;; Since: SX1
-(defn untrailed-begin []
-  #fx{Bt}
-  : void
+(defn untrailed-begin [] #fx{Bt} : void
   ```c
   tur_trail_pause();
   ```)
@@ -429,9 +417,7 @@
 ;;;   (untrailed-end)
 ;;;
 ;;; Since: SX1
-(defn untrailed-end []
-  #fx{Bt}
-  : void
+(defn untrailed-end [] #fx{Bt} : void
   ```c
   tur_trail_resume();
   ```)
@@ -477,10 +463,10 @@
 ;;;
 ;;; Since: SX2
 
-(defn bt-scope [A] [^fat body : (fn [] A)]
-  #fx{Bt}
-  : A
-  (let [m (bt-mark)] (defer (bt-undo-to! m)) (body)))
+(defn bt-scope [A] [^fat body : (fn [] A)] #fx{Bt} : A
+  (let [m (bt-mark)]
+    (defer (bt-undo-to! m))
+    (body)))
 ;;; with-untrailed -- run `body` with trailing PAUSED, then resume.
 ;;;
 ;;; The bracket form of `untrailed-begin` / `untrailed-end`, and the per-write
@@ -505,10 +491,11 @@
 ;;;
 ;;; Since: SX2
 
-(defn with-untrailed [A] [^fat body : (fn [] A)]
-  #fx{Bt}
-  : A
-  (do (untrailed-begin) (defer (untrailed-end)) (body)))
+(defn with-untrailed [A] [^fat body : (fn [] A)] #fx{Bt} : A
+  (do
+    (untrailed-begin)
+    (defer (untrailed-end))
+    (body)))
 ;;; trail-reset! -- drop every level and entry WITHOUT running undo.
 ;;;
 ;;; Teardown and tests only; not part of the search protocol.
@@ -517,9 +504,7 @@
 ;;;   (trail-reset!)
 ;;;
 ;;; Since: SX1
-(defn trail-reset! []
-  #fx{Bt}
-  : void
+(defn trail-reset! [] #fx{Bt} : void
   ```c
   tur_trail_reset();
   ```)
@@ -531,9 +516,7 @@
 ;; can be found.
 ;; ============================================================================
 ;;; trail/autolink-hint -- internal marker that triggers trail.c compilation in tur build/run.
-(defn trail/autolink-hint []
-  #fx{Unsafe}
-  : int
+(defn trail/autolink-hint [] #fx{Unsafe} : int
   ```c
   /* __tur_autolink__: src/runtime/trail.c -Isrc/runtime */
   return 0;
