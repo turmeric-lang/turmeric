@@ -1,6 +1,6 @@
 # Spike: container ownership from per-function summaries
 
-> **Status:** In progress, last measured 2026-12-22 (run 48). Behind
+> **Status:** In progress, last measured 2026-12-22 (run 50). Behind
 > `--enable=owned-sig` (prototype). Not yet a replacement for
 > `--enable=owned-containers`: see "What the numbers say" and "Known holes
 > and limits". Decided 2026-12-17: Turmeric may reject a program and ask for
@@ -779,6 +779,23 @@ Rules added after the first measurement:
     run 46 accepted.
   Skipping the mark where the lambda starts turns `n394`, `n395` and
   `n399` UNSOUND.
+- **A `match` may take a lambda out of a sum this pass has no free for**
+  (runs 49 and 50): a sum whose payload is a lambda, or a struct of one
+  (`(Option (fn [int] int))`, `(Option Handler)`), is neither of the sum
+  kinds the take reads (`osig_type_unboxed_sum`, `osig_type_boxed_sum`), so
+  a match over a local of one never took from it, and an arm that needed
+  to own its payload -- to hand it back, store it, rebuild it -- was
+  refused. Nobody frees such a sum, so a match whose arms need it now
+  takes the payload and leaves the node unfreed, as it was; the scrutinee
+  is spent after, as for any take. A taken struct is an owner, so its
+  lambda is freed (probe `n406`: 0 B leaked, 48 B flag off). Not a fresh
+  scrutinee whose arms need no take, and not in the library: there it made
+  `st-length` and `st-take` checked, with summaries that consume their
+  stream, and `logic-unify-basic` and `hkt-stdlib-logic-instances`, which
+  read one twice, were refused (run 49). Probes `n402` to `n408`; with the
+  scrutinee not marked spent, `n407` and `n408` (the taken lambda stored
+  in a global, freed by its next `set!`, the sum read after) are
+  heap-use-after-frees.
 
 ## How to reproduce
 
@@ -879,6 +896,7 @@ Score as rules were added (all on the same 304 programs):
 | a parameter handed back to its own function keeps its link; a cast of a fresh call holds the value; a dictionary call reads its function arguments' effects (run 45; every verdict the same as run 43's -- what it moves is in the whole-suite table) | 5,934 | 190 | 16 | 99 | 0 | 0 |
 | an opaque handle in a sum beside a container is a word (run 46; every verdict the same as run 43's) | 5,934 | 190 | 16 | 99 | 0 | 0 |
 | a lambda may keep its `^fat` function parameter, TUR-W0726; a plain function parameter handed to a callee that may keep it is given up (runs 47, 48; every verdict and every leak's bytes the same as run 46's -- what it moves is in the whole-suite table) | 6,041 | 190 | 16 | 99 | 0 | 0 |
+| a `match` may take a lambda out of a sum with no free, in user code (runs 49, 50; every verdict and every leak's bytes the same as run 48's) | 6,050 | 190 | 16 | 99 | 0 | 0 |
 
 The count does not only go up: closing a hole turns CLEAN or LEAK programs
 into refusals (rows 4, 5 and 9). The two UNSOUND left before row 9 were not
@@ -940,6 +958,8 @@ enable `owned-containers` themselves are left out, which leaves 4,834 at run 33 
 | 46 (an opaque handle in a sum is a word; ASan; of 4,835) -- 4 fixtures stop being refused: `fs-interp-basics`, `fs-process-typed-errors`, `fs-stream-walk`, `fs-symlink-perms`, each leaking the same bytes as with the flag off; none is newly refused; every other list the same as run 45's | 4,727 | 93 | 7 | 0 | 8 |
 | 47 (a lambda may keep its `^fat` function parameter; ASan; of 4,835) -- the 7 signal-function fixtures of "The 93 refused at run 46" stop being refused, each with the right output, no ASan error and the same leaked bytes as with the flag off; **two new refusals**, `hkt-instance-closure-to-fat` and `poly-to-fat-bare-fat-sink`: an instance method handing its plain function parameter on (fixed in run 48); `fat-shim-void-ptr-arrow-compose` joins the SNAPSHOT list (it is one of the 7 now accepted); every other list the same as run 46's | 4,730 | 88 | 7 | 0 | 9 |
 | 48 (an instance method handing its plain function parameter on owns it; ASan; of 4,835) -- the two run 47 refused pass again; against run 46, 7 fewer refused and none newly refused; WRONG, ASan and timeout lists the same as run 46's; SNAPSHOT as run 47's | 4,732 | 86 | 7 | 0 | 9 |
+| 49 (a match may take a lambda out of a sum with no free; ASan; of 4,835) -- 3 fixtures stop being refused: `closure-binder-restored-in-ctor`, `sum-local-of-closure-struct-option-kept` (24 B leaked, 48 B flag off) and `sum-closure-payload-dict-dispatch-kept`; **two new refusals**, `logic-unify-basic` and `hkt-stdlib-logic-instances`, from the take in the library (fixed in run 50); one new timeout, below | 4,734 | 85 | 8 | 0 | 9 |
+| 50 (the same, user code only; ASan; of 4,835) -- against run 48, the 3 stop being refused, each with the right output and no ASan error, leaking what flag off leaks or less; none is newly refused; one new timeout, `cps-tramp-resume-deep-1m` (the run-34 borderline: built alone with ASan at `-O1` it takes 74 s with the flag and 78 s without, against its 60 s limit); every other list the same as run 48's | 4,733 | 83 | 8 | 0 | 9 |
 
 Run 44's first pass, before its last fix, had 21 WRONG: run 41's free of a
 global typed as a bare function read the global -- a `void *` in C -- as the
@@ -1190,7 +1210,9 @@ rewrite today. That is a language change, not a rule in this pass.
 
 **Since run 48** 7 of these are accepted: the signal-function shape below
 (8), all but `parsec-generic-do-m-binder`, which keeps a value of a type
-variable, not a function parameter. That leaves 86, and 46 checker limits.
+variable, not a function parameter. **Since run 50** 3 more: two of the
+"part out of a dying value" shape and `sum-closure-payload-dict-dispatch-kept`
+(see each list). That leaves 83, and 44 checker limits.
 
 Each of the 93 fixtures run 46 refuses was read at its first error (the
 fixture's source around the line `tur --enable=owned-sig emit-c` names), most
@@ -1243,7 +1265,8 @@ after it was handed over:
 (tried: `^borrow` on the inline-C parameter, accepted),
 closure-let-in-self-tail-loop (tried: `^own g`, accepted),
 sum-closure-payload-dict-dispatch-kept (an instance method keeps a borrowed
-binder; not tried).
+binder; not tried; accepted since run 50, when the match takes the binder
+out of its sum, clean as with the flag off).
 
 **Rightly refused, multi-shot (3).** closure-owner-struct-cps-reaped,
 cps-byvalue-struct-closure-field-value, struct-field-closure-sum-kept: a
@@ -1280,12 +1303,24 @@ global); zip-find-next (`zip/find-next` is opaque).
   hkt-cata-mixed-fn-value-carrier, hrt-nested-lambda-enclosing-kind,
   van-laarhoven-lens-compose, -delegate, -generic, -wide-compose,
   -wide-generic.
-- Part out of a dying value (9): closure-binder-restored-in-ctor,
+- Part out of a dying value (9; 2 accepted since run 50, by a match
+  taking a lambda out of a sum with no free): closure-binder-restored-in-ctor,
   cps-match-binder-view-into-cps-call, fn-param-through-type-variable-slot,
   fn-value-one-arm-match-keeps-box (tried: with `^own f` it is still refused
   here), heap-sum-generic-rebuild, sum-closure-payload-fresh-call-kept,
   sum-closure-payload-kept, sum-local-of-closure-struct-kept,
-  sum-local-of-closure-struct-option-kept.
+  sum-local-of-closure-struct-option-kept. Accepted since run 50:
+  closure-binder-restored-in-ctor and sum-local-of-closure-struct-option-kept.
+  Read again at run 50, the other 7 are not all this shape:
+  fn-param-through-type-variable-slot and sum-closure-payload-fresh-call-kept
+  stop, past their first error, at a parameter used after a constructor
+  over it moved it; sum-closure-payload-kept takes its part through a call
+  (`unwrap`), not a match; sum-local-of-closure-struct-kept's sum boxes a
+  struct, whose lambda the pass does not see (see "Known holes and
+  limits"); fn-value-one-arm-match-keeps-box binds the part with a `let`
+  and stores it later, so the match needs no take where it is;
+  cps-match-binder-view-into-cps-call stops at an unrewritten form, and
+  heap-sum-generic-rebuild at a value an unknown call holds.
 - Lambda keeps its function parameter (8): closure-slot-ptr-void-fn-word,
   fat-captureless-closure-ptr-void, fat-shim-void-ptr-arrow-compose,
   parsec-generic-do-m-binder, sf-apply-fat-arg-bridge,
@@ -1464,9 +1499,9 @@ without the flag. The element-replacement leaks of the first measurement
 
 ## What the numbers say, and what they do not
 
-Numbers as of run 48 (2026-12-22). The tables in "Results" have every run.
+Numbers as of run 50 (2026-12-22). The tables in "Results" have every run.
 
-- **The placement half stays small.** `elab_ownsig.c` is 6,041 lines;
+- **The placement half stays small.** `elab_ownsig.c` is 6,050 lines;
   `elab_owned.c` is 34,154. The rules above are the whole of the pass. They
   moved programs in batches of five to forty, not one at a time.
 - **Nothing was unsound on these programs** at the end. Every earlier
@@ -1502,13 +1537,14 @@ Numbers as of run 48 (2026-12-22). The tables in "Results" have every run.
   The captured `^mut` cell shapes the count does not cover are open:
   [captured-mut-cell-uncounted-shapes-leak](../reported/captured-mut-cell-uncounted-shapes-leak.md).
 - **Ordinary programs mostly pass.** With the flag forced on and every
-  program built with ASan, 4,732 of 4,835 fixtures that never asked for
-  ownership pass (run 48; 4,702 at run 36). 86 are refused, and 9 differ only in
-  `expected.c`. The 7 WRONG are not this pass's, and are run 33's.
-  `cps-tramp-resume-deep-1m`, WRONG at run 34, passed this time: under
-  ASan it takes about 58.5 s on both the run-33 and the run-34 compiler,
-  against its 60 s limit, so it passes or times out by a second either
-  way. The 7:
+  program built with ASan, 4,733 of 4,835 fixtures that never asked for
+  ownership pass (run 50; 4,702 at run 36). 83 are refused, and 9 differ only in
+  `expected.c`. 8 are WRONG: run 33's 7, which are not this pass's, and
+  `cps-tramp-resume-deep-1m`, which timed out this time (it was WRONG at
+  run 34 too). Under ASan it takes about 58.5 s on both the run-33 and the
+  run-34 compiler, against its 60 s limit, so it passes or times out by a
+  second either way; built alone at run 50 it took 74 s with the flag and
+  78 s without. The 7:
   - five break under ASan alone and fail the same way with the flag off;
   - two fail without the flag too, one of them the standing use-after-free
     in `inline-c-tur-ret-heap-result`.
@@ -2051,7 +2087,7 @@ Behaviour:
 
 ## What is next
 
-At run 48, 16 programs leak and 99 are refused (see "What the numbers
+At run 50, 16 programs leak and 99 are refused (see "What the numbers
 say"). The account below follows the leaks down from 44, the count when it
 was written, and its figures are as of each step. Run 37 took the row "a
 struct or sum with no free" down for globals: a reassigned global's
