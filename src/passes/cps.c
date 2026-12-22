@@ -1865,6 +1865,30 @@ static bool cps_strip_owned_visit(const Expr *c, void *ud) {
     return false;
 }
 
+/* struct-temporary-with-owning-field-passed-by-value-leaks: drop every
+ * resume_once_drop (elab_rc_release_fresh_operand) from the `do` blocks of
+ * `e`, for a program in which a continuation may resume twice. */
+static bool cps_strip_resume_once_visit(const Expr *c, void *ud);
+static void cps_strip_resume_once_drops(Expr *e) {
+    if (!e) return;
+    if (e->kind == EX_DO) {
+        uint32_t k = 0;
+        for (uint32_t i = 0; i < e->as.do_.n; i++) {
+            Expr *it = e->as.do_.items[i];
+            if (it && it->kind == EX_DEFER && it->as.defer_.resume_once_drop)
+                continue;
+            e->as.do_.items[k++] = it;
+        }
+        e->as.do_.n = k;
+    }
+    cps_visit_children(e, cps_strip_resume_once_visit, NULL);
+}
+static bool cps_strip_resume_once_visit(const Expr *c, void *ud) {
+    (void)ud;
+    cps_strip_resume_once_drops((Expr *)c);
+    return false;
+}
+
 /* owned-containers-plan P6 (elab_owned.c): the places -- `^mut` globals
  * that hold a closure -- and the thread-rule warning. */
 uint32_t owned_place_count(void);
@@ -2184,8 +2208,16 @@ void cps_color_program(Arena *a, Expr *program) {
         nodes[i].fd->cps_colored = nodes[i].colored;
         if (nodes[i].colored && strip_owned)
             cps_strip_owned_container_drops(nodes[i].fd->body);
+        if (nodes[i].colored && !g_cps_resumes_once)
+            cps_strip_resume_once_drops(nodes[i].fd->body);
         free(nodes[i].edges);
     }
+    /* ...and from a top-level form's, which a `handle` there may lower. */
+    if (!g_cps_resumes_once)
+        for (uint32_t i = 0; i < program->as.program.n; i++)
+            if (program->as.program.items[i] &&
+                program->as.program.items[i]->kind != EX_FN_DEF)
+                cps_strip_resume_once_drops(program->as.program.items[i]);
     /* cps-catch-unwind-cannot-cross-an-effect-capture: the thunks a colored
      * function's catch forms inline. */
     for (uint32_t i = 0; i < n; i++)
@@ -2658,6 +2690,7 @@ static Expr *cps_mark_expr(Arena *a, Expr *e) {
             out->as.defer_.is_drop_glue = e->as.defer_.is_drop_glue;
             out->as.defer_.spec_drop_of = e->as.defer_.spec_drop_of;
             out->as.defer_.owned_container_drop = e->as.defer_.owned_container_drop;
+            out->as.defer_.resume_once_drop = e->as.defer_.resume_once_drop;
             return out;
         }
         

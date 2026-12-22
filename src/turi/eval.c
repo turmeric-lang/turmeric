@@ -3382,6 +3382,7 @@ typedef struct DeferItem {
     Expr             *body;       /* NULL => scope-boundary marker (not fired) */
     EvalFrame        *snapshot;   /* captured variable values at defer-call time */
     struct DeferItem *next;
+    bool              resume_once; /* EX_DEFER resume_once_drop: see multishot_resumed */
 } DeferItem;
 
 /* Push a scope-boundary marker onto the defer chain.  Returns the chain head
@@ -3454,6 +3455,13 @@ static void fire_defers_to_mark(TuriEnv *env, DeferItem *mark,
         env->defer_stack = item->next;
 
         if (item->body == NULL) {   /* scope-boundary marker: skip */
+            free(item);
+            continue;
+        }
+        if (item->resume_once && env->multishot_resumed) {
+            /* A drop that holds only for a run resumed once: it leaks here,
+             * as the compiled program's CPS strip leaves it. */
+            frame_release(env, item->snapshot);
             free(item);
             continue;
         }
@@ -3534,6 +3542,11 @@ static void fire_defers_to_mark_by_scope(TuriEnv *env, DeferItem *mark,
     for (size_t r = 0; r < n_runs; r++) {
         for (size_t k = run_start[r]; k < run_end[r]; k++) {
             DeferItem *item = items[k];
+            if (item->resume_once && env->multishot_resumed) {
+                frame_release(env, item->snapshot);   /* leaks, as compiled */
+                free(item);
+                continue;
+            }
             /* C1: clear `panicking` too so a defer fired mid-panic-unwind runs;
              * g_firing_panic_defer keeps a re-panic detectable as a double panic. */
             env->throwing  = false;
@@ -9413,6 +9426,7 @@ static void ws_slice_reinstall(TuriEnv *env, TuriWsCont *wc, DriveCont *fr, size
             if (!c) abort();
             c->body = o->body;
             c->snapshot = o->snapshot;
+            c->resume_once = o->resume_once;
         }
         c->next = (i == nd - 1) ? (DeferItem *)rbase : to[i + 1];
         to[i] = c;
@@ -9480,6 +9494,7 @@ static void ws_case_abandoned(TuriEnv *env, TuriWsCont *wc) {
             if (!c) abort();
             c->body = wc->dseg[i]->body;
             c->snapshot = wc->dseg[i]->snapshot;
+            c->resume_once = wc->dseg[i]->resume_once;
             c->next = chain;
             chain = c;
         }
@@ -10485,6 +10500,18 @@ static bool ws_has_perform(const Expr *e) {
      * handle), so a body that may panic need not leave the work stack. */
     case EX_PANIC:      return ws_has_perform(e->as.panic_.payload);
     case EX_PANIC_WITH: return ws_has_perform(e->as.panic_with_.payload);
+    /* A match performs only through its parts.  Left to the default, any
+     * lambda whose body is a match -- `(fn [] (match o (Some p) (.x p) ..))`
+     * -- read as "may perform", and a `^multishot` handle with such a
+     * lambda in its body fell back to the one-shot fiber, failing at the
+     * second resume (sum-payload-captured-by-local-lambda-freed). */
+    case EX_MATCH:
+        if (ws_has_perform(e->as.match_.scrutinee)) return true;
+        for (uint32_t i = 0; i < e->as.match_.n_arms; i++)
+            if (ws_has_perform(e->as.match_.arms[i].guard) ||
+                ws_has_perform(e->as.match_.arms[i].body))
+                return true;
+        return false;
     default:
         /* EX_CALL, EX_HANDLE, EX_TRY_CATCH, ... -- conservatively
          * assume a perform may run synchronously. */
@@ -10585,6 +10612,15 @@ static bool ws_defer_body_ok(TuriEnv *env, EvalFrame *frame, const Expr *e, int 
     case EX_BUILTIN:
         for (uint32_t i = 0; i < e->as.builtin.n; i++)
             if (!ws_defer_body_ok(env, frame, e->as.builtin.args[i], depth)) return false;
+        return true;
+    /* The scope drop of a sum's Drop payload is a match whose arms call the
+     * payload's Drop method (sum_drop_defer, elab_forms.c). */
+    case EX_MATCH:
+        if (ws_has_perform(e->as.match_.scrutinee)) return false;
+        for (uint32_t i = 0; i < e->as.match_.n_arms; i++)
+            if (ws_has_perform(e->as.match_.arms[i].guard) ||
+                !ws_defer_body_ok(env, frame, e->as.match_.arms[i].body, depth))
+                return false;
         return true;
     case EX_CALL: {
         for (uint32_t i = 0; i < e->as.call_.n_args; i++)
@@ -11195,6 +11231,7 @@ static void do_register_unreached_drops(TuriEnv *env, const DriveCont *f) {
         if (!item) abort();
         item->body     = (Expr *)dbody;
         item->snapshot = snap;
+        item->resume_once = d->as.defer_.resume_once_drop;
         /* Each later item goes directly under what the body registered, so
          * the last is nearest the head: LIFO, as registration would have. */
         item->next = pred ? pred->next : (DeferItem *)env->defer_stack;
@@ -12768,6 +12805,7 @@ static TuriValue eval_drive_ex(TuriEnv *env, EvalFrame *frame, const Expr *e,
                                          .dbase = env->defer_stack,
                                          .cbase = g_catch_stack }));
                 if (!wc->oneshot && wc->n_resumed != UINT32_MAX) wc->n_resumed++;
+                if (!wc->oneshot) env->multishot_resumed = true;
                 if (wc->oneshot) {
                     /* turi-effect-perform-keeps-its-continuation: the slice
                      * goes back exactly as it was taken -- its frames never
@@ -15434,6 +15472,7 @@ static TuriValue eval_expr_impl(TuriEnv *env, EvalFrame *frame, const Expr *e) {
         DeferItem *item = (DeferItem *)malloc(sizeof(DeferItem));
         item->body     = (Expr *)dbody;
         item->snapshot = snap;
+        item->resume_once = e->as.defer_.resume_once_drop;
         item->next     = (DeferItem *)env->defer_stack;
         env->defer_stack = item;
         return turi_nil();

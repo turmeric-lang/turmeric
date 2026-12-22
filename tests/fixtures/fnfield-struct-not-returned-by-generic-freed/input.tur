@@ -1,0 +1,69 @@
+;; fnfield-struct-handed-on-still-leaks: a struct local that owns its closure,
+;; handed to a parameter the callee neither returns nor keeps, leaked the
+;; closure's env whenever the callee's result could carry a struct --
+;; `p (pick o1 o2)` with `(defn pick [A] [a : A b : A] : A a)`.  The hand-off
+;; of `o2` counted as a move, because the result might be `o2`, so its binder
+;; was never asked to free it, and `p` owns only what pick returns.  A
+;; parameter in the callee's read-only mask (nonretain_fnfield_param_mask, or
+;; its reaped twin) is never the result, so that hand-off is no move and the
+;; escape walk decides as for any reader.  Freed: the generic pick either way
+;; round, a struct-typed pick-s, a callee that calls through the struct it
+;; drops, and pick inside a performing function (once, and under a
+;; multi-shot resume).  pick-keep pushes the struct it does not return into a
+;; global Vec, so the caller keeps it, and the stored closure is still
+;; callable after the heap is reused.
+;; requires.leak-check holds it leak-clean.
+(defeffect Ask [] : int)
+(defstruct Only [g : (fn [int] int)])
+(def gv (:: (vec-new) (Vec Only)))
+
+(defn pick [A] [a : A b : A] : A a)
+(defn pick-s [a : Only b : Only] : Only a)
+(defn pick-call [A] [a : A b : Only] : A (do ((. b g) 5) a))
+(defn pick-keep [A] [v : (Vec A) a : A b : A] : A (do (vec-push! v b) a))
+
+(defn pk [k : int] : int
+  (let [o1 (Only (fn [x : int] : int (+ x k)))
+        o2 (Only (fn [x : int] : int (* x k)))
+        p  (pick o1 o2)]
+    ((. p g) 1)))
+(defn pk-swap [k : int] : int
+  (let [o1 (Only (fn [x : int] : int (+ x k)))
+        o2 (Only (fn [x : int] : int (* x k)))
+        p  (pick o2 o1)]
+    ((. p g) 2)))
+(defn pk-s [k : int] : int
+  (let [o1 (Only (fn [x : int] : int (+ x k 10)))
+        o2 (Only (fn [x : int] : int (* x k)))
+        p  (pick-s o1 o2)]
+    ((. p g) 1)))
+(defn pk-call [k : int] : int
+  (let [o1 (Only (fn [x : int] : int (+ x k 20)))
+        o2 (Only (fn [x : int] : int (* x k)))
+        p  (pick-call o1 o2)]
+    ((. p g) 1)))
+(defn pk-perf [k : int] : int
+  (let [o1 (Only (fn [x : int] : int (+ x k)))
+        o2 (Only (fn [x : int] : int (* x k)))
+        p  (pick o1 o2)]
+    ((. p g) (perform (Ask)))))
+(defn pk-keep [k : int] : int
+  (let [o1 (Only (fn [x : int] : int (+ x k)))
+        o2 (Only (fn [x : int] : int (* x k 100)))
+        p  (pick-keep gv o1 o2)]
+    ((. p g) 1)))
+
+(defn sum-to [f : (fn [int] int) i : int acc : int] : int
+  (if (= i 10) acc (sum-to f (+ i 1) (+ acc (f i)))))
+
+(defn main [] : int
+  (println (sum-to pk 0 0))        ; 55
+  (println (sum-to pk-swap 0 0))   ; 90
+  (println (pk-s 3))               ; 14
+  (println (pk-call 3))            ; 24
+  (println (handle (pk-perf 3) (Ask [] k) (resume k 10)))                         ; 13
+  (println (handle (pk-perf 4) (Ask [] ^multishot k) (+ (resume k 1) (resume k 2)))) ; 5+6=11
+  (println (pk-keep 3))            ; 4
+  (println (sum-to pk 0 0))        ; reuse the heap: 55
+  (println ((. (vec-get gv 0) g) 2))   ; 2*3*100=600
+  0)

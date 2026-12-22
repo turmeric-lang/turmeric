@@ -98,7 +98,8 @@
                      acc))))]
       (let [mk   `(~new ~(int->syntax n) ~zero)
             bind (syntax-vec v mk)
-            body (syntax-cons (sym->syntax "do") (sets (- n 1) (syntax-list v)))]
+            body (syntax-cons (sym->syntax "do")
+                   (sets (- n 1) (syntax-list v)))]
         `(let ~bind ~body)))))
 ;; ===== F64Vec: 64-bit floats =====
 ;;; F64Vec -- a fixed-length, unboxed array of 64-bit floats (float).
@@ -137,9 +138,7 @@
 ;;;
 ;;; Since: Phase N0
 
-(defn f64vec-new [n : int init : float]
-  #fx{}
-  : F64Vec
+(defn f64vec-new [n : int init : float] #fx{} : F64Vec
   ```c
   /* the data block is 32-byte aligned; n * sizeof wrapped for a huge n would
      leave a tiny block under a huge recorded len, so the bound is explicit. */
@@ -185,9 +184,7 @@
 ;;;
 ;;; Since: Phase N0
 
-(defn f64vec-free [v : F64Vec]
-  #fx{}
-  : nil
+(defn f64vec-free [v : F64Vec] #fx{} : nil
   ```c
   struct { int64_t len; double *data; void *raw; } *a = (void*)(intptr_t)v;
   if (a) { free(a->raw); free(a); }
@@ -209,10 +206,7 @@
 ;;;
 ;;; Since: Phase N0
 
-(defn f64vec-len [^borrow v : F64Vec]
-  #fx{}
-  #reads v
-  : int
+(defn f64vec-len [^borrow v : F64Vec] #fx{} #reads v : int
   ```c
   struct { int64_t len; double *data; void *raw; } *a = (void*)(intptr_t)v;
   return a->len;
@@ -232,10 +226,7 @@
 ;;;
 ;;; Since: Phase N0
 
-(defn f64vec-ref [^borrow v : F64Vec i : int]
-  #fx{}
-  #reads v
-  : float
+(defn f64vec-ref [^borrow v : F64Vec i : int] #fx{} #reads v : float
   ```c
   struct { int64_t len; double *data; void *raw; } *a = (void*)(intptr_t)v;
   if (i >= 0 && i < a->len) return a->data[i];
@@ -254,10 +245,7 @@
 ;;;
 ;;; Since: Phase N0
 
-(defn f64vec-set! [^borrow v : F64Vec i : int x : float]
-  #fx{}
-  #writes v
-  : nil
+(defn f64vec-set! [^borrow v : F64Vec i : int x : float] #fx{} #writes v : nil
   ```c
   struct { int64_t len; double *data; void *raw; } *a = (void*)(intptr_t)v;
   if (i >= 0 && i < a->len) { a->data[i] = x; return; }
@@ -276,9 +264,7 @@
 ;;;
 ;;; Since: Phase N0
 
-(defn f64vec-copy [^borrow v : F64Vec]
-  #fx{}
-  : F64Vec
+(defn f64vec-copy [^borrow v : F64Vec] #fx{} : F64Vec
   ```c
   struct { int64_t len; double *data; void *raw; } *a = (void*)(intptr_t)v;
   struct { int64_t len; double *data; void *raw; } *c = malloc(sizeof(*c));
@@ -292,10 +278,15 @@
   ```)
 ;;; f64vec->vec-go__ -- internal: push v[i..n) onto out.
 
-(defn f64vec->vec-go__ [^borrow v : F64Vec out : (Vec float) i : int n : int] : (Vec float)
+(defn f64vec->vec-go__ [^borrow v : F64Vec
+                        out : (Vec float)
+                        i : int
+                        n : int] : (Vec float)
   (if (>= i n)
     out
-    (do (vec-push! out (f64vec-ref v i)) (f64vec->vec-go__ v out (+ i 1) n))))
+    (do
+      (vec-push! out (f64vec-ref v i))
+      (f64vec->vec-go__ v out (+ i 1) n))))
 ;;; f64vec->vec -- copy a F64Vec into a fresh (Vec float).
 ;;;
 ;;; Parameters:
@@ -345,13 +336,18 @@
     out))
 ;;; f64vec-show-loop__ -- internal: push "e0 e1 ..." onto the builder.
 
-(defn f64vec-show-loop__ [^borrow v : F64Vec i : int n : int b : StringBuilder] : StringBuilder
+(defn f64vec-show-loop__ [^borrow v : F64Vec
+                          i : int
+                          n : int
+                          b : StringBuilder] : StringBuilder
   (if (= i n)
     b
     (do
       (when (> i 0) (builder/push-cstr! b " "))
       (let [es (show (f64vec-ref v i))]
-        (do (builder/push-string! b es) (string/release es)))
+        (do
+          (builder/push-string! b es)
+          (string/release es)))
       (f64vec-show-loop__ v (+ i 1) n b))))
 ;;; f64vec-show -- render a F64Vec as an owned "#f64vec[a b c]" String.
 ;;;
@@ -386,10 +382,7 @@
 ;;;
 ;;; Since: Phase N1
 
-(defn f64vec-fill! [^borrow v : F64Vec x : float]
-  #fx{}
-  #writes v
-  : nil
+(defn f64vec-fill! [^borrow v : F64Vec x : float] #fx{} #writes v : nil
   ```c
   struct { int64_t len; double *data; void *raw; } *a = (void*)(intptr_t)v;
   int64_t n = a->len;
@@ -418,11 +411,8 @@
 ;;;
 ;;; Since: Phase N1
 
-(defn f64vec-copy! [^borrow dst : F64Vec ^borrow src : F64Vec]
-  #fx{}
-  #writes dst
-  #reads src
-  : nil
+(defn f64vec-copy! [^borrow dst : F64Vec
+                    ^borrow src : F64Vec] #fx{} #writes dst #reads src : nil
   ```c
   struct { int64_t len; double *data; void *raw; } *y = (void*)(intptr_t)dst;
   struct { int64_t len; double *data; void *raw; } *x = (void*)(intptr_t)src;
@@ -445,10 +435,7 @@
 ;;;
 ;;; Since: Phase N1
 
-(defn f64vec-scale! [^borrow v : F64Vec s : float]
-  #fx{}
-  #writes v
-  : nil
+(defn f64vec-scale! [^borrow v : F64Vec s : float] #fx{} #writes v : nil
   ```c
   struct { int64_t len; double *data; void *raw; } *a = (void*)(intptr_t)v;
   int64_t n = a->len;
@@ -484,11 +471,8 @@
 ;;;
 ;;; Since: Phase N1
 
-(defn f64vec-add! [^borrow dst : F64Vec ^borrow src : F64Vec]
-  #fx{}
-  #writes dst
-  #reads src
-  : nil
+(defn f64vec-add! [^borrow dst : F64Vec
+                   ^borrow src : F64Vec] #fx{} #writes dst #reads src : nil
   ```c
   struct { int64_t len; double *data; void *raw; } *y = (void*)(intptr_t)dst;
   struct { int64_t len; double *data; void *raw; } *x = (void*)(intptr_t)src;
@@ -539,11 +523,9 @@
 ;;;
 ;;; Since: Phase N1
 
-(defn f64vec-axpy! [^borrow dst : F64Vec s : float ^borrow src : F64Vec]
-  #fx{}
-  #writes dst
-  #reads src
-  : nil
+(defn f64vec-axpy! [^borrow dst : F64Vec
+                    s : float
+                    ^borrow src : F64Vec] #fx{} #writes dst #reads src : nil
   ```c
   struct { int64_t len; double *data; void *raw; } *y = (void*)(intptr_t)dst;
   struct { int64_t len; double *data; void *raw; } *x = (void*)(intptr_t)src;
@@ -601,11 +583,8 @@
 ;;;
 ;;; Since: Phase N1
 
-(defn f64vec-sub! [^borrow dst : F64Vec ^borrow src : F64Vec]
-  #fx{}
-  #writes dst
-  #reads src
-  : nil
+(defn f64vec-sub! [^borrow dst : F64Vec
+                   ^borrow src : F64Vec] #fx{} #writes dst #reads src : nil
   ```c
   struct { int64_t len; double *data; void *raw; } *y = (void*)(intptr_t)dst;
   struct { int64_t len; double *data; void *raw; } *x = (void*)(intptr_t)src;
@@ -656,11 +635,8 @@
 ;;;
 ;;; Since: Phase N1
 
-(defn f64vec-mul! [^borrow dst : F64Vec ^borrow src : F64Vec]
-  #fx{}
-  #writes dst
-  #reads src
-  : nil
+(defn f64vec-mul! [^borrow dst : F64Vec
+                   ^borrow src : F64Vec] #fx{} #writes dst #reads src : nil
   ```c
   struct { int64_t len; double *data; void *raw; } *y = (void*)(intptr_t)dst;
   struct { int64_t len; double *data; void *raw; } *x = (void*)(intptr_t)src;
@@ -710,10 +686,7 @@
 ;;;
 ;;; Since: Phase N1
 
-(defn f64vec-add-scalar! [^borrow v : F64Vec s : float]
-  #fx{}
-  #writes v
-  : nil
+(defn f64vec-add-scalar! [^borrow v : F64Vec s : float] #fx{} #writes v : nil
   ```c
   struct { int64_t len; double *data; void *raw; } *a = (void*)(intptr_t)v;
   int64_t n = a->len;
@@ -756,10 +729,7 @@
 ;;;
 ;;; Since: Phase N1
 
-(defn f64vec-sum [^borrow v : F64Vec]
-  #fx{}
-  #reads v
-  : float
+(defn f64vec-sum [^borrow v : F64Vec] #fx{} #reads v : float
   ```c
   struct { int64_t len; double *data; void *raw; } *a = (void*)(intptr_t)v;
   int64_t n = a->len;
@@ -792,10 +762,7 @@
 ;;;
 ;;; Since: Phase N1
 
-(defn f64vec-sum-ordered [^borrow v : F64Vec]
-  #fx{}
-  #reads v
-  : float
+(defn f64vec-sum-ordered [^borrow v : F64Vec] #fx{} #reads v : float
   ```c
   struct { int64_t len; double *data; void *raw; } *a = (void*)(intptr_t)v;
   int64_t n = a->len;
@@ -821,10 +788,8 @@
 ;;;
 ;;; Since: Phase N1
 
-(defn f64vec-dot [^borrow a : F64Vec ^borrow b : F64Vec]
-  #fx{}
-  #reads [a b]
-  : float
+(defn f64vec-dot [^borrow a : F64Vec
+                  ^borrow b : F64Vec] #fx{} #reads [a b] : float
   ```c
   struct { int64_t len; double *data; void *raw; } *y = (void*)(intptr_t)a;
   struct { int64_t len; double *data; void *raw; } *x = (void*)(intptr_t)b;
@@ -873,10 +838,7 @@
 ;;;
 ;;; Since: Phase N1
 
-(defn f64vec-min [^borrow v : F64Vec]
-  #fx{}
-  #reads v
-  : float
+(defn f64vec-min [^borrow v : F64Vec] #fx{} #reads v : float
   ```c
   struct { int64_t len; double *data; void *raw; } *a = (void*)(intptr_t)v;
   int64_t n = a->len;
@@ -934,10 +896,7 @@
 ;;;
 ;;; Since: Phase N1
 
-(defn f64vec-max [^borrow v : F64Vec]
-  #fx{}
-  #reads v
-  : float
+(defn f64vec-max [^borrow v : F64Vec] #fx{} #reads v : float
   ```c
   struct { int64_t len; double *data; void *raw; } *a = (void*)(intptr_t)v;
   int64_t n = a->len;
@@ -997,10 +956,8 @@
 ;;;
 ;;; Since: Phase N2
 
-(defn f64vec-ref-unchecked [^borrow v : F64Vec i : int]
-  #fx{Unsafe}
-  #reads v
-  : float
+(defn f64vec-ref-unchecked [^borrow v : F64Vec
+                            i : int] #fx{Unsafe} #reads v : float
   ```c
   struct { int64_t len; double *data; void *raw; } *a = (void*)(intptr_t)v;
   return a->data[i];
@@ -1020,10 +977,9 @@
 ;;;
 ;;; Since: Phase N2
 
-(defn f64vec-set-unchecked! [^borrow v : F64Vec i : int x : float]
-  #fx{Unsafe}
-  #writes v
-  : nil
+(defn f64vec-set-unchecked! [^borrow v : F64Vec
+                             i : int
+                             x : float] #fx{Unsafe} #writes v : nil
   ```c
   struct { int64_t len; double *data; void *raw; } *a = (void*)(intptr_t)v;
   a->data[i] = x;
@@ -1049,10 +1005,7 @@
 ;;;
 ;;; Since: Phase N2
 
-(defn f64vec-view [^borrow v : F64Vec]
-  #fx{Unsafe}
-  #reads v
-  : F64View
+(defn f64vec-view [^borrow v : F64Vec] #fx{Unsafe} #reads v : F64View
   ```c
   struct { int64_t len; double *data; void *raw; } *a = (void*)(intptr_t)v;
   return (int64_t)(intptr_t)a->data;
@@ -1074,9 +1027,7 @@
 ;;;
 ;;; Since: Phase N2
 
-(defn f64vec-view-ref [w : F64View i : int]
-  #fx{Unsafe}
-  : float
+(defn f64vec-view-ref [w : F64View i : int] #fx{Unsafe} : float
   ```c
   return ((double *)(intptr_t)w)[i];
   ```)
@@ -1095,9 +1046,7 @@
 ;;;
 ;;; Since: Phase N2
 
-(defn f64vec-view-set! [w : F64View i : int x : float]
-  #fx{Unsafe}
-  : nil
+(defn f64vec-view-set! [w : F64View i : int x : float] #fx{Unsafe} : nil
   ```c
   ((double *)(intptr_t)w)[i] = x;
   ```)
@@ -1313,10 +1262,8 @@
                    (set! ~i (+ ~i 1)))))))))))
 ;;; f64vec-same-len__ -- internal: the common length of two arrays, or a panic.
 
-(defn f64vec-same-len__ [^borrow a : F64Vec ^borrow b : F64Vec]
-  #fx{}
-  #reads [a b]
-  : int
+(defn f64vec-same-len__ [^borrow a : F64Vec
+                         ^borrow b : F64Vec] #fx{} #reads [a b] : int
   ```c
   struct { int64_t len; double *data; void *raw; } *x = (void*)(intptr_t)a;
   struct { int64_t len; double *data; void *raw; } *y = (void*)(intptr_t)b;
@@ -1363,9 +1310,7 @@
 ;;;
 ;;; Since: Phase N0
 
-(defn f32vec-new [n : int init : float32]
-  #fx{}
-  : F32Vec
+(defn f32vec-new [n : int init : float32] #fx{} : F32Vec
   ```c
   /* the data block is 32-byte aligned; n * sizeof wrapped for a huge n would
      leave a tiny block under a huge recorded len, so the bound is explicit. */
@@ -1412,9 +1357,7 @@
 ;;;
 ;;; Since: Phase N0
 
-(defn f32vec-free [v : F32Vec]
-  #fx{}
-  : nil
+(defn f32vec-free [v : F32Vec] #fx{} : nil
   ```c
   struct { int64_t len; float *data; void *raw; } *a = (void*)(intptr_t)v;
   if (a) { free(a->raw); free(a); }
@@ -1436,10 +1379,7 @@
 ;;;
 ;;; Since: Phase N0
 
-(defn f32vec-len [^borrow v : F32Vec]
-  #fx{}
-  #reads v
-  : int
+(defn f32vec-len [^borrow v : F32Vec] #fx{} #reads v : int
   ```c
   struct { int64_t len; float *data; void *raw; } *a = (void*)(intptr_t)v;
   return a->len;
@@ -1459,10 +1399,7 @@
 ;;;
 ;;; Since: Phase N0
 
-(defn f32vec-ref [^borrow v : F32Vec i : int]
-  #fx{}
-  #reads v
-  : float32
+(defn f32vec-ref [^borrow v : F32Vec i : int] #fx{} #reads v : float32
   ```c
   struct { int64_t len; float *data; void *raw; } *a = (void*)(intptr_t)v;
   if (i >= 0 && i < a->len) return a->data[i];
@@ -1481,10 +1418,7 @@
 ;;;
 ;;; Since: Phase N0
 
-(defn f32vec-set! [^borrow v : F32Vec i : int x : float32]
-  #fx{}
-  #writes v
-  : nil
+(defn f32vec-set! [^borrow v : F32Vec i : int x : float32] #fx{} #writes v : nil
   ```c
   struct { int64_t len; float *data; void *raw; } *a = (void*)(intptr_t)v;
   if (i >= 0 && i < a->len) { a->data[i] = x; return; }
@@ -1503,9 +1437,7 @@
 ;;;
 ;;; Since: Phase N0
 
-(defn f32vec-copy [^borrow v : F32Vec]
-  #fx{}
-  : F32Vec
+(defn f32vec-copy [^borrow v : F32Vec] #fx{} : F32Vec
   ```c
   struct { int64_t len; float *data; void *raw; } *a = (void*)(intptr_t)v;
   struct { int64_t len; float *data; void *raw; } *c = malloc(sizeof(*c));
@@ -1519,10 +1451,15 @@
   ```)
 ;;; f32vec->vec-go__ -- internal: push v[i..n) onto out.
 
-(defn f32vec->vec-go__ [^borrow v : F32Vec out : (Vec float32) i : int n : int] : (Vec float32)
+(defn f32vec->vec-go__ [^borrow v : F32Vec
+                        out : (Vec float32)
+                        i : int
+                        n : int] : (Vec float32)
   (if (>= i n)
     out
-    (do (vec-push! out (f32vec-ref v i)) (f32vec->vec-go__ v out (+ i 1) n))))
+    (do
+      (vec-push! out (f32vec-ref v i))
+      (f32vec->vec-go__ v out (+ i 1) n))))
 ;;; f32vec->vec -- copy a F32Vec into a fresh (Vec float32).
 ;;;
 ;;; Parameters:
@@ -1572,13 +1509,18 @@
     out))
 ;;; f32vec-show-loop__ -- internal: push "e0 e1 ..." onto the builder.
 
-(defn f32vec-show-loop__ [^borrow v : F32Vec i : int n : int b : StringBuilder] : StringBuilder
+(defn f32vec-show-loop__ [^borrow v : F32Vec
+                          i : int
+                          n : int
+                          b : StringBuilder] : StringBuilder
   (if (= i n)
     b
     (do
       (when (> i 0) (builder/push-cstr! b " "))
       (let [es (show (f32vec-ref v i))]
-        (do (builder/push-string! b es) (string/release es)))
+        (do
+          (builder/push-string! b es)
+          (string/release es)))
       (f32vec-show-loop__ v (+ i 1) n b))))
 ;;; f32vec-show -- render a F32Vec as an owned "#f32vec[a b c]" String.
 ;;;
@@ -1613,10 +1555,7 @@
 ;;;
 ;;; Since: Phase N1
 
-(defn f32vec-fill! [^borrow v : F32Vec x : float32]
-  #fx{}
-  #writes v
-  : nil
+(defn f32vec-fill! [^borrow v : F32Vec x : float32] #fx{} #writes v : nil
   ```c
   struct { int64_t len; float *data; void *raw; } *a = (void*)(intptr_t)v;
   int64_t n = a->len;
@@ -1645,11 +1584,8 @@
 ;;;
 ;;; Since: Phase N1
 
-(defn f32vec-copy! [^borrow dst : F32Vec ^borrow src : F32Vec]
-  #fx{}
-  #writes dst
-  #reads src
-  : nil
+(defn f32vec-copy! [^borrow dst : F32Vec
+                    ^borrow src : F32Vec] #fx{} #writes dst #reads src : nil
   ```c
   struct { int64_t len; float *data; void *raw; } *y = (void*)(intptr_t)dst;
   struct { int64_t len; float *data; void *raw; } *x = (void*)(intptr_t)src;
@@ -1672,10 +1608,7 @@
 ;;;
 ;;; Since: Phase N1
 
-(defn f32vec-scale! [^borrow v : F32Vec s : float32]
-  #fx{}
-  #writes v
-  : nil
+(defn f32vec-scale! [^borrow v : F32Vec s : float32] #fx{} #writes v : nil
   ```c
   struct { int64_t len; float *data; void *raw; } *a = (void*)(intptr_t)v;
   int64_t n = a->len;
@@ -1711,11 +1644,8 @@
 ;;;
 ;;; Since: Phase N1
 
-(defn f32vec-add! [^borrow dst : F32Vec ^borrow src : F32Vec]
-  #fx{}
-  #writes dst
-  #reads src
-  : nil
+(defn f32vec-add! [^borrow dst : F32Vec
+                   ^borrow src : F32Vec] #fx{} #writes dst #reads src : nil
   ```c
   struct { int64_t len; float *data; void *raw; } *y = (void*)(intptr_t)dst;
   struct { int64_t len; float *data; void *raw; } *x = (void*)(intptr_t)src;
@@ -1766,11 +1696,9 @@
 ;;;
 ;;; Since: Phase N1
 
-(defn f32vec-axpy! [^borrow dst : F32Vec s : float32 ^borrow src : F32Vec]
-  #fx{}
-  #writes dst
-  #reads src
-  : nil
+(defn f32vec-axpy! [^borrow dst : F32Vec
+                    s : float32
+                    ^borrow src : F32Vec] #fx{} #writes dst #reads src : nil
   ```c
   struct { int64_t len; float *data; void *raw; } *y = (void*)(intptr_t)dst;
   struct { int64_t len; float *data; void *raw; } *x = (void*)(intptr_t)src;
@@ -1828,11 +1756,8 @@
 ;;;
 ;;; Since: Phase N1
 
-(defn f32vec-sub! [^borrow dst : F32Vec ^borrow src : F32Vec]
-  #fx{}
-  #writes dst
-  #reads src
-  : nil
+(defn f32vec-sub! [^borrow dst : F32Vec
+                   ^borrow src : F32Vec] #fx{} #writes dst #reads src : nil
   ```c
   struct { int64_t len; float *data; void *raw; } *y = (void*)(intptr_t)dst;
   struct { int64_t len; float *data; void *raw; } *x = (void*)(intptr_t)src;
@@ -1883,11 +1808,8 @@
 ;;;
 ;;; Since: Phase N1
 
-(defn f32vec-mul! [^borrow dst : F32Vec ^borrow src : F32Vec]
-  #fx{}
-  #writes dst
-  #reads src
-  : nil
+(defn f32vec-mul! [^borrow dst : F32Vec
+                   ^borrow src : F32Vec] #fx{} #writes dst #reads src : nil
   ```c
   struct { int64_t len; float *data; void *raw; } *y = (void*)(intptr_t)dst;
   struct { int64_t len; float *data; void *raw; } *x = (void*)(intptr_t)src;
@@ -1937,10 +1859,7 @@
 ;;;
 ;;; Since: Phase N1
 
-(defn f32vec-add-scalar! [^borrow v : F32Vec s : float32]
-  #fx{}
-  #writes v
-  : nil
+(defn f32vec-add-scalar! [^borrow v : F32Vec s : float32] #fx{} #writes v : nil
   ```c
   struct { int64_t len; float *data; void *raw; } *a = (void*)(intptr_t)v;
   int64_t n = a->len;
@@ -1983,10 +1902,7 @@
 ;;;
 ;;; Since: Phase N1
 
-(defn f32vec-sum [^borrow v : F32Vec]
-  #fx{}
-  #reads v
-  : float32
+(defn f32vec-sum [^borrow v : F32Vec] #fx{} #reads v : float32
   ```c
   struct { int64_t len; float *data; void *raw; } *a = (void*)(intptr_t)v;
   int64_t n = a->len;
@@ -2019,10 +1935,7 @@
 ;;;
 ;;; Since: Phase N1
 
-(defn f32vec-sum-ordered [^borrow v : F32Vec]
-  #fx{}
-  #reads v
-  : float32
+(defn f32vec-sum-ordered [^borrow v : F32Vec] #fx{} #reads v : float32
   ```c
   struct { int64_t len; float *data; void *raw; } *a = (void*)(intptr_t)v;
   int64_t n = a->len;
@@ -2048,10 +1961,8 @@
 ;;;
 ;;; Since: Phase N1
 
-(defn f32vec-dot [^borrow a : F32Vec ^borrow b : F32Vec]
-  #fx{}
-  #reads [a b]
-  : float32
+(defn f32vec-dot [^borrow a : F32Vec
+                  ^borrow b : F32Vec] #fx{} #reads [a b] : float32
   ```c
   struct { int64_t len; float *data; void *raw; } *y = (void*)(intptr_t)a;
   struct { int64_t len; float *data; void *raw; } *x = (void*)(intptr_t)b;
@@ -2100,10 +2011,7 @@
 ;;;
 ;;; Since: Phase N1
 
-(defn f32vec-min [^borrow v : F32Vec]
-  #fx{}
-  #reads v
-  : float32
+(defn f32vec-min [^borrow v : F32Vec] #fx{} #reads v : float32
   ```c
   struct { int64_t len; float *data; void *raw; } *a = (void*)(intptr_t)v;
   int64_t n = a->len;
@@ -2161,10 +2069,7 @@
 ;;;
 ;;; Since: Phase N1
 
-(defn f32vec-max [^borrow v : F32Vec]
-  #fx{}
-  #reads v
-  : float32
+(defn f32vec-max [^borrow v : F32Vec] #fx{} #reads v : float32
   ```c
   struct { int64_t len; float *data; void *raw; } *a = (void*)(intptr_t)v;
   int64_t n = a->len;
@@ -2224,10 +2129,8 @@
 ;;;
 ;;; Since: Phase N2
 
-(defn f32vec-ref-unchecked [^borrow v : F32Vec i : int]
-  #fx{Unsafe}
-  #reads v
-  : float32
+(defn f32vec-ref-unchecked [^borrow v : F32Vec
+                            i : int] #fx{Unsafe} #reads v : float32
   ```c
   struct { int64_t len; float *data; void *raw; } *a = (void*)(intptr_t)v;
   return a->data[i];
@@ -2247,10 +2150,9 @@
 ;;;
 ;;; Since: Phase N2
 
-(defn f32vec-set-unchecked! [^borrow v : F32Vec i : int x : float32]
-  #fx{Unsafe}
-  #writes v
-  : nil
+(defn f32vec-set-unchecked! [^borrow v : F32Vec
+                             i : int
+                             x : float32] #fx{Unsafe} #writes v : nil
   ```c
   struct { int64_t len; float *data; void *raw; } *a = (void*)(intptr_t)v;
   a->data[i] = x;
@@ -2276,10 +2178,7 @@
 ;;;
 ;;; Since: Phase N2
 
-(defn f32vec-view [^borrow v : F32Vec]
-  #fx{Unsafe}
-  #reads v
-  : F32View
+(defn f32vec-view [^borrow v : F32Vec] #fx{Unsafe} #reads v : F32View
   ```c
   struct { int64_t len; float *data; void *raw; } *a = (void*)(intptr_t)v;
   return (int64_t)(intptr_t)a->data;
@@ -2301,9 +2200,7 @@
 ;;;
 ;;; Since: Phase N2
 
-(defn f32vec-view-ref [w : F32View i : int]
-  #fx{Unsafe}
-  : float32
+(defn f32vec-view-ref [w : F32View i : int] #fx{Unsafe} : float32
   ```c
   return ((float *)(intptr_t)w)[i];
   ```)
@@ -2322,9 +2219,7 @@
 ;;;
 ;;; Since: Phase N2
 
-(defn f32vec-view-set! [w : F32View i : int x : float32]
-  #fx{Unsafe}
-  : nil
+(defn f32vec-view-set! [w : F32View i : int x : float32] #fx{Unsafe} : nil
   ```c
   ((float *)(intptr_t)w)[i] = x;
   ```)
@@ -2540,10 +2435,8 @@
                    (set! ~i (+ ~i 1)))))))))))
 ;;; f32vec-same-len__ -- internal: the common length of two arrays, or a panic.
 
-(defn f32vec-same-len__ [^borrow a : F32Vec ^borrow b : F32Vec]
-  #fx{}
-  #reads [a b]
-  : int
+(defn f32vec-same-len__ [^borrow a : F32Vec
+                         ^borrow b : F32Vec] #fx{} #reads [a b] : int
   ```c
   struct { int64_t len; float *data; void *raw; } *x = (void*)(intptr_t)a;
   struct { int64_t len; float *data; void *raw; } *y = (void*)(intptr_t)b;
@@ -2590,9 +2483,7 @@
 ;;;
 ;;; Since: Phase N0
 
-(defn i64vec-new [n : int init : int]
-  #fx{}
-  : I64Vec
+(defn i64vec-new [n : int init : int] #fx{} : I64Vec
   ```c
   /* the data block is 32-byte aligned; n * sizeof wrapped for a huge n would
      leave a tiny block under a huge recorded len, so the bound is explicit. */
@@ -2638,9 +2529,7 @@
 ;;;
 ;;; Since: Phase N0
 
-(defn i64vec-free [v : I64Vec]
-  #fx{}
-  : nil
+(defn i64vec-free [v : I64Vec] #fx{} : nil
   ```c
   struct { int64_t len; int64_t *data; void *raw; } *a = (void*)(intptr_t)v;
   if (a) { free(a->raw); free(a); }
@@ -2662,10 +2551,7 @@
 ;;;
 ;;; Since: Phase N0
 
-(defn i64vec-len [^borrow v : I64Vec]
-  #fx{}
-  #reads v
-  : int
+(defn i64vec-len [^borrow v : I64Vec] #fx{} #reads v : int
   ```c
   struct { int64_t len; int64_t *data; void *raw; } *a = (void*)(intptr_t)v;
   return a->len;
@@ -2685,10 +2571,7 @@
 ;;;
 ;;; Since: Phase N0
 
-(defn i64vec-ref [^borrow v : I64Vec i : int]
-  #fx{}
-  #reads v
-  : int
+(defn i64vec-ref [^borrow v : I64Vec i : int] #fx{} #reads v : int
   ```c
   struct { int64_t len; int64_t *data; void *raw; } *a = (void*)(intptr_t)v;
   if (i >= 0 && i < a->len) return a->data[i];
@@ -2707,10 +2590,7 @@
 ;;;
 ;;; Since: Phase N0
 
-(defn i64vec-set! [^borrow v : I64Vec i : int x : int]
-  #fx{}
-  #writes v
-  : nil
+(defn i64vec-set! [^borrow v : I64Vec i : int x : int] #fx{} #writes v : nil
   ```c
   struct { int64_t len; int64_t *data; void *raw; } *a = (void*)(intptr_t)v;
   if (i >= 0 && i < a->len) { a->data[i] = x; return; }
@@ -2729,9 +2609,7 @@
 ;;;
 ;;; Since: Phase N0
 
-(defn i64vec-copy [^borrow v : I64Vec]
-  #fx{}
-  : I64Vec
+(defn i64vec-copy [^borrow v : I64Vec] #fx{} : I64Vec
   ```c
   struct { int64_t len; int64_t *data; void *raw; } *a = (void*)(intptr_t)v;
   struct { int64_t len; int64_t *data; void *raw; } *c = malloc(sizeof(*c));
@@ -2745,10 +2623,15 @@
   ```)
 ;;; i64vec->vec-go__ -- internal: push v[i..n) onto out.
 
-(defn i64vec->vec-go__ [^borrow v : I64Vec out : (Vec int) i : int n : int] : (Vec int)
+(defn i64vec->vec-go__ [^borrow v : I64Vec
+                        out : (Vec int)
+                        i : int
+                        n : int] : (Vec int)
   (if (>= i n)
     out
-    (do (vec-push! out (i64vec-ref v i)) (i64vec->vec-go__ v out (+ i 1) n))))
+    (do
+      (vec-push! out (i64vec-ref v i))
+      (i64vec->vec-go__ v out (+ i 1) n))))
 ;;; i64vec->vec -- copy a I64Vec into a fresh (Vec int).
 ;;;
 ;;; Parameters:
@@ -2798,13 +2681,18 @@
     out))
 ;;; i64vec-show-loop__ -- internal: push "e0 e1 ..." onto the builder.
 
-(defn i64vec-show-loop__ [^borrow v : I64Vec i : int n : int b : StringBuilder] : StringBuilder
+(defn i64vec-show-loop__ [^borrow v : I64Vec
+                          i : int
+                          n : int
+                          b : StringBuilder] : StringBuilder
   (if (= i n)
     b
     (do
       (when (> i 0) (builder/push-cstr! b " "))
       (let [es (show (i64vec-ref v i))]
-        (do (builder/push-string! b es) (string/release es)))
+        (do
+          (builder/push-string! b es)
+          (string/release es)))
       (i64vec-show-loop__ v (+ i 1) n b))))
 ;;; i64vec-show -- render a I64Vec as an owned "#i64vec[a b c]" String.
 ;;;
@@ -2839,10 +2727,7 @@
 ;;;
 ;;; Since: Phase N1
 
-(defn i64vec-fill! [^borrow v : I64Vec x : int]
-  #fx{}
-  #writes v
-  : nil
+(defn i64vec-fill! [^borrow v : I64Vec x : int] #fx{} #writes v : nil
   ```c
   struct { int64_t len; int64_t *data; void *raw; } *a = (void*)(intptr_t)v;
   int64_t n = a->len;
@@ -2871,11 +2756,8 @@
 ;;;
 ;;; Since: Phase N1
 
-(defn i64vec-copy! [^borrow dst : I64Vec ^borrow src : I64Vec]
-  #fx{}
-  #writes dst
-  #reads src
-  : nil
+(defn i64vec-copy! [^borrow dst : I64Vec
+                    ^borrow src : I64Vec] #fx{} #writes dst #reads src : nil
   ```c
   struct { int64_t len; int64_t *data; void *raw; } *y = (void*)(intptr_t)dst;
   struct { int64_t len; int64_t *data; void *raw; } *x = (void*)(intptr_t)src;
@@ -2898,10 +2780,7 @@
 ;;;
 ;;; Since: Phase N1
 
-(defn i64vec-scale! [^borrow v : I64Vec s : int]
-  #fx{}
-  #writes v
-  : nil
+(defn i64vec-scale! [^borrow v : I64Vec s : int] #fx{} #writes v : nil
   ```c
   struct { int64_t len; int64_t *data; void *raw; } *a = (void*)(intptr_t)v;
   int64_t n = a->len;
@@ -2937,11 +2816,8 @@
 ;;;
 ;;; Since: Phase N1
 
-(defn i64vec-add! [^borrow dst : I64Vec ^borrow src : I64Vec]
-  #fx{}
-  #writes dst
-  #reads src
-  : nil
+(defn i64vec-add! [^borrow dst : I64Vec
+                   ^borrow src : I64Vec] #fx{} #writes dst #reads src : nil
   ```c
   struct { int64_t len; int64_t *data; void *raw; } *y = (void*)(intptr_t)dst;
   struct { int64_t len; int64_t *data; void *raw; } *x = (void*)(intptr_t)src;
@@ -2992,11 +2868,9 @@
 ;;;
 ;;; Since: Phase N1
 
-(defn i64vec-axpy! [^borrow dst : I64Vec s : int ^borrow src : I64Vec]
-  #fx{}
-  #writes dst
-  #reads src
-  : nil
+(defn i64vec-axpy! [^borrow dst : I64Vec
+                    s : int
+                    ^borrow src : I64Vec] #fx{} #writes dst #reads src : nil
   ```c
   struct { int64_t len; int64_t *data; void *raw; } *y = (void*)(intptr_t)dst;
   struct { int64_t len; int64_t *data; void *raw; } *x = (void*)(intptr_t)src;
@@ -3054,11 +2928,8 @@
 ;;;
 ;;; Since: Phase N1
 
-(defn i64vec-sub! [^borrow dst : I64Vec ^borrow src : I64Vec]
-  #fx{}
-  #writes dst
-  #reads src
-  : nil
+(defn i64vec-sub! [^borrow dst : I64Vec
+                   ^borrow src : I64Vec] #fx{} #writes dst #reads src : nil
   ```c
   struct { int64_t len; int64_t *data; void *raw; } *y = (void*)(intptr_t)dst;
   struct { int64_t len; int64_t *data; void *raw; } *x = (void*)(intptr_t)src;
@@ -3109,11 +2980,8 @@
 ;;;
 ;;; Since: Phase N1
 
-(defn i64vec-mul! [^borrow dst : I64Vec ^borrow src : I64Vec]
-  #fx{}
-  #writes dst
-  #reads src
-  : nil
+(defn i64vec-mul! [^borrow dst : I64Vec
+                   ^borrow src : I64Vec] #fx{} #writes dst #reads src : nil
   ```c
   struct { int64_t len; int64_t *data; void *raw; } *y = (void*)(intptr_t)dst;
   struct { int64_t len; int64_t *data; void *raw; } *x = (void*)(intptr_t)src;
@@ -3163,10 +3031,7 @@
 ;;;
 ;;; Since: Phase N1
 
-(defn i64vec-add-scalar! [^borrow v : I64Vec s : int]
-  #fx{}
-  #writes v
-  : nil
+(defn i64vec-add-scalar! [^borrow v : I64Vec s : int] #fx{} #writes v : nil
   ```c
   struct { int64_t len; int64_t *data; void *raw; } *a = (void*)(intptr_t)v;
   int64_t n = a->len;
@@ -3209,10 +3074,7 @@
 ;;;
 ;;; Since: Phase N1
 
-(defn i64vec-sum [^borrow v : I64Vec]
-  #fx{}
-  #reads v
-  : int
+(defn i64vec-sum [^borrow v : I64Vec] #fx{} #reads v : int
   ```c
   struct { int64_t len; int64_t *data; void *raw; } *a = (void*)(intptr_t)v;
   int64_t n = a->len;
@@ -3249,10 +3111,8 @@
 ;;;
 ;;; Since: Phase N1
 
-(defn i64vec-dot [^borrow a : I64Vec ^borrow b : I64Vec]
-  #fx{}
-  #reads [a b]
-  : int
+(defn i64vec-dot [^borrow a : I64Vec
+                  ^borrow b : I64Vec] #fx{} #reads [a b] : int
   ```c
   struct { int64_t len; int64_t *data; void *raw; } *y = (void*)(intptr_t)a;
   struct { int64_t len; int64_t *data; void *raw; } *x = (void*)(intptr_t)b;
@@ -3295,10 +3155,7 @@
 ;;;
 ;;; Since: Phase N1
 
-(defn i64vec-min [^borrow v : I64Vec]
-  #fx{}
-  #reads v
-  : int
+(defn i64vec-min [^borrow v : I64Vec] #fx{} #reads v : int
   ```c
   struct { int64_t len; int64_t *data; void *raw; } *a = (void*)(intptr_t)v;
   int64_t n = a->len;
@@ -3349,10 +3206,7 @@
 ;;;
 ;;; Since: Phase N1
 
-(defn i64vec-max [^borrow v : I64Vec]
-  #fx{}
-  #reads v
-  : int
+(defn i64vec-max [^borrow v : I64Vec] #fx{} #reads v : int
   ```c
   struct { int64_t len; int64_t *data; void *raw; } *a = (void*)(intptr_t)v;
   int64_t n = a->len;
@@ -3405,10 +3259,8 @@
 ;;;
 ;;; Since: Phase N2
 
-(defn i64vec-ref-unchecked [^borrow v : I64Vec i : int]
-  #fx{Unsafe}
-  #reads v
-  : int
+(defn i64vec-ref-unchecked [^borrow v : I64Vec
+                            i : int] #fx{Unsafe} #reads v : int
   ```c
   struct { int64_t len; int64_t *data; void *raw; } *a = (void*)(intptr_t)v;
   return a->data[i];
@@ -3428,10 +3280,9 @@
 ;;;
 ;;; Since: Phase N2
 
-(defn i64vec-set-unchecked! [^borrow v : I64Vec i : int x : int]
-  #fx{Unsafe}
-  #writes v
-  : nil
+(defn i64vec-set-unchecked! [^borrow v : I64Vec
+                             i : int
+                             x : int] #fx{Unsafe} #writes v : nil
   ```c
   struct { int64_t len; int64_t *data; void *raw; } *a = (void*)(intptr_t)v;
   a->data[i] = x;
@@ -3457,10 +3308,7 @@
 ;;;
 ;;; Since: Phase N2
 
-(defn i64vec-view [^borrow v : I64Vec]
-  #fx{Unsafe}
-  #reads v
-  : I64View
+(defn i64vec-view [^borrow v : I64Vec] #fx{Unsafe} #reads v : I64View
   ```c
   struct { int64_t len; int64_t *data; void *raw; } *a = (void*)(intptr_t)v;
   return (int64_t)(intptr_t)a->data;
@@ -3482,9 +3330,7 @@
 ;;;
 ;;; Since: Phase N2
 
-(defn i64vec-view-ref [w : I64View i : int]
-  #fx{Unsafe}
-  : int
+(defn i64vec-view-ref [w : I64View i : int] #fx{Unsafe} : int
   ```c
   return ((int64_t *)(intptr_t)w)[i];
   ```)
@@ -3503,9 +3349,7 @@
 ;;;
 ;;; Since: Phase N2
 
-(defn i64vec-view-set! [w : I64View i : int x : int]
-  #fx{Unsafe}
-  : nil
+(defn i64vec-view-set! [w : I64View i : int x : int] #fx{Unsafe} : nil
   ```c
   ((int64_t *)(intptr_t)w)[i] = x;
   ```)
@@ -3721,10 +3565,8 @@
                    (set! ~i (+ ~i 1)))))))))))
 ;;; i64vec-same-len__ -- internal: the common length of two arrays, or a panic.
 
-(defn i64vec-same-len__ [^borrow a : I64Vec ^borrow b : I64Vec]
-  #fx{}
-  #reads [a b]
-  : int
+(defn i64vec-same-len__ [^borrow a : I64Vec
+                         ^borrow b : I64Vec] #fx{} #reads [a b] : int
   ```c
   struct { int64_t len; int64_t *data; void *raw; } *x = (void*)(intptr_t)a;
   struct { int64_t len; int64_t *data; void *raw; } *y = (void*)(intptr_t)b;
@@ -3771,9 +3613,7 @@
 ;;;
 ;;; Since: Phase N0
 
-(defn i32vec-new [n : int init : int32]
-  #fx{}
-  : I32Vec
+(defn i32vec-new [n : int init : int32] #fx{} : I32Vec
   ```c
   /* the data block is 32-byte aligned; n * sizeof wrapped for a huge n would
      leave a tiny block under a huge recorded len, so the bound is explicit. */
@@ -3820,9 +3660,7 @@
 ;;;
 ;;; Since: Phase N0
 
-(defn i32vec-free [v : I32Vec]
-  #fx{}
-  : nil
+(defn i32vec-free [v : I32Vec] #fx{} : nil
   ```c
   struct { int64_t len; int32_t *data; void *raw; } *a = (void*)(intptr_t)v;
   if (a) { free(a->raw); free(a); }
@@ -3844,10 +3682,7 @@
 ;;;
 ;;; Since: Phase N0
 
-(defn i32vec-len [^borrow v : I32Vec]
-  #fx{}
-  #reads v
-  : int
+(defn i32vec-len [^borrow v : I32Vec] #fx{} #reads v : int
   ```c
   struct { int64_t len; int32_t *data; void *raw; } *a = (void*)(intptr_t)v;
   return a->len;
@@ -3867,10 +3702,7 @@
 ;;;
 ;;; Since: Phase N0
 
-(defn i32vec-ref [^borrow v : I32Vec i : int]
-  #fx{}
-  #reads v
-  : int32
+(defn i32vec-ref [^borrow v : I32Vec i : int] #fx{} #reads v : int32
   ```c
   struct { int64_t len; int32_t *data; void *raw; } *a = (void*)(intptr_t)v;
   if (i >= 0 && i < a->len) return a->data[i];
@@ -3889,10 +3721,7 @@
 ;;;
 ;;; Since: Phase N0
 
-(defn i32vec-set! [^borrow v : I32Vec i : int x : int32]
-  #fx{}
-  #writes v
-  : nil
+(defn i32vec-set! [^borrow v : I32Vec i : int x : int32] #fx{} #writes v : nil
   ```c
   struct { int64_t len; int32_t *data; void *raw; } *a = (void*)(intptr_t)v;
   if (i >= 0 && i < a->len) { a->data[i] = x; return; }
@@ -3911,9 +3740,7 @@
 ;;;
 ;;; Since: Phase N0
 
-(defn i32vec-copy [^borrow v : I32Vec]
-  #fx{}
-  : I32Vec
+(defn i32vec-copy [^borrow v : I32Vec] #fx{} : I32Vec
   ```c
   struct { int64_t len; int32_t *data; void *raw; } *a = (void*)(intptr_t)v;
   struct { int64_t len; int32_t *data; void *raw; } *c = malloc(sizeof(*c));
@@ -3927,10 +3754,15 @@
   ```)
 ;;; i32vec->vec-go__ -- internal: push v[i..n) onto out.
 
-(defn i32vec->vec-go__ [^borrow v : I32Vec out : (Vec int32) i : int n : int] : (Vec int32)
+(defn i32vec->vec-go__ [^borrow v : I32Vec
+                        out : (Vec int32)
+                        i : int
+                        n : int] : (Vec int32)
   (if (>= i n)
     out
-    (do (vec-push! out (i32vec-ref v i)) (i32vec->vec-go__ v out (+ i 1) n))))
+    (do
+      (vec-push! out (i32vec-ref v i))
+      (i32vec->vec-go__ v out (+ i 1) n))))
 ;;; i32vec->vec -- copy a I32Vec into a fresh (Vec int32).
 ;;;
 ;;; Parameters:
@@ -3980,13 +3812,18 @@
     out))
 ;;; i32vec-show-loop__ -- internal: push "e0 e1 ..." onto the builder.
 
-(defn i32vec-show-loop__ [^borrow v : I32Vec i : int n : int b : StringBuilder] : StringBuilder
+(defn i32vec-show-loop__ [^borrow v : I32Vec
+                          i : int
+                          n : int
+                          b : StringBuilder] : StringBuilder
   (if (= i n)
     b
     (do
       (when (> i 0) (builder/push-cstr! b " "))
       (let [es (show (i32vec-ref v i))]
-        (do (builder/push-string! b es) (string/release es)))
+        (do
+          (builder/push-string! b es)
+          (string/release es)))
       (i32vec-show-loop__ v (+ i 1) n b))))
 ;;; i32vec-show -- render a I32Vec as an owned "#i32vec[a b c]" String.
 ;;;
@@ -4021,10 +3858,7 @@
 ;;;
 ;;; Since: Phase N1
 
-(defn i32vec-fill! [^borrow v : I32Vec x : int32]
-  #fx{}
-  #writes v
-  : nil
+(defn i32vec-fill! [^borrow v : I32Vec x : int32] #fx{} #writes v : nil
   ```c
   struct { int64_t len; int32_t *data; void *raw; } *a = (void*)(intptr_t)v;
   int64_t n = a->len;
@@ -4053,11 +3887,8 @@
 ;;;
 ;;; Since: Phase N1
 
-(defn i32vec-copy! [^borrow dst : I32Vec ^borrow src : I32Vec]
-  #fx{}
-  #writes dst
-  #reads src
-  : nil
+(defn i32vec-copy! [^borrow dst : I32Vec
+                    ^borrow src : I32Vec] #fx{} #writes dst #reads src : nil
   ```c
   struct { int64_t len; int32_t *data; void *raw; } *y = (void*)(intptr_t)dst;
   struct { int64_t len; int32_t *data; void *raw; } *x = (void*)(intptr_t)src;
@@ -4080,10 +3911,7 @@
 ;;;
 ;;; Since: Phase N1
 
-(defn i32vec-scale! [^borrow v : I32Vec s : int32]
-  #fx{}
-  #writes v
-  : nil
+(defn i32vec-scale! [^borrow v : I32Vec s : int32] #fx{} #writes v : nil
   ```c
   struct { int64_t len; int32_t *data; void *raw; } *a = (void*)(intptr_t)v;
   int64_t n = a->len;
@@ -4119,11 +3947,8 @@
 ;;;
 ;;; Since: Phase N1
 
-(defn i32vec-add! [^borrow dst : I32Vec ^borrow src : I32Vec]
-  #fx{}
-  #writes dst
-  #reads src
-  : nil
+(defn i32vec-add! [^borrow dst : I32Vec
+                   ^borrow src : I32Vec] #fx{} #writes dst #reads src : nil
   ```c
   struct { int64_t len; int32_t *data; void *raw; } *y = (void*)(intptr_t)dst;
   struct { int64_t len; int32_t *data; void *raw; } *x = (void*)(intptr_t)src;
@@ -4174,11 +3999,9 @@
 ;;;
 ;;; Since: Phase N1
 
-(defn i32vec-axpy! [^borrow dst : I32Vec s : int32 ^borrow src : I32Vec]
-  #fx{}
-  #writes dst
-  #reads src
-  : nil
+(defn i32vec-axpy! [^borrow dst : I32Vec
+                    s : int32
+                    ^borrow src : I32Vec] #fx{} #writes dst #reads src : nil
   ```c
   struct { int64_t len; int32_t *data; void *raw; } *y = (void*)(intptr_t)dst;
   struct { int64_t len; int32_t *data; void *raw; } *x = (void*)(intptr_t)src;
@@ -4236,11 +4059,8 @@
 ;;;
 ;;; Since: Phase N1
 
-(defn i32vec-sub! [^borrow dst : I32Vec ^borrow src : I32Vec]
-  #fx{}
-  #writes dst
-  #reads src
-  : nil
+(defn i32vec-sub! [^borrow dst : I32Vec
+                   ^borrow src : I32Vec] #fx{} #writes dst #reads src : nil
   ```c
   struct { int64_t len; int32_t *data; void *raw; } *y = (void*)(intptr_t)dst;
   struct { int64_t len; int32_t *data; void *raw; } *x = (void*)(intptr_t)src;
@@ -4291,11 +4111,8 @@
 ;;;
 ;;; Since: Phase N1
 
-(defn i32vec-mul! [^borrow dst : I32Vec ^borrow src : I32Vec]
-  #fx{}
-  #writes dst
-  #reads src
-  : nil
+(defn i32vec-mul! [^borrow dst : I32Vec
+                   ^borrow src : I32Vec] #fx{} #writes dst #reads src : nil
   ```c
   struct { int64_t len; int32_t *data; void *raw; } *y = (void*)(intptr_t)dst;
   struct { int64_t len; int32_t *data; void *raw; } *x = (void*)(intptr_t)src;
@@ -4345,10 +4162,7 @@
 ;;;
 ;;; Since: Phase N1
 
-(defn i32vec-add-scalar! [^borrow v : I32Vec s : int32]
-  #fx{}
-  #writes v
-  : nil
+(defn i32vec-add-scalar! [^borrow v : I32Vec s : int32] #fx{} #writes v : nil
   ```c
   struct { int64_t len; int32_t *data; void *raw; } *a = (void*)(intptr_t)v;
   int64_t n = a->len;
@@ -4391,10 +4205,7 @@
 ;;;
 ;;; Since: Phase N1
 
-(defn i32vec-sum [^borrow v : I32Vec]
-  #fx{}
-  #reads v
-  : int
+(defn i32vec-sum [^borrow v : I32Vec] #fx{} #reads v : int
   ```c
   struct { int64_t len; int32_t *data; void *raw; } *a = (void*)(intptr_t)v;
   int64_t n = a->len;
@@ -4431,10 +4242,8 @@
 ;;;
 ;;; Since: Phase N1
 
-(defn i32vec-dot [^borrow a : I32Vec ^borrow b : I32Vec]
-  #fx{}
-  #reads [a b]
-  : int
+(defn i32vec-dot [^borrow a : I32Vec
+                  ^borrow b : I32Vec] #fx{} #reads [a b] : int
   ```c
   struct { int64_t len; int32_t *data; void *raw; } *y = (void*)(intptr_t)a;
   struct { int64_t len; int32_t *data; void *raw; } *x = (void*)(intptr_t)b;
@@ -4477,10 +4286,7 @@
 ;;;
 ;;; Since: Phase N1
 
-(defn i32vec-min [^borrow v : I32Vec]
-  #fx{}
-  #reads v
-  : int32
+(defn i32vec-min [^borrow v : I32Vec] #fx{} #reads v : int32
   ```c
   struct { int64_t len; int32_t *data; void *raw; } *a = (void*)(intptr_t)v;
   int64_t n = a->len;
@@ -4531,10 +4337,7 @@
 ;;;
 ;;; Since: Phase N1
 
-(defn i32vec-max [^borrow v : I32Vec]
-  #fx{}
-  #reads v
-  : int32
+(defn i32vec-max [^borrow v : I32Vec] #fx{} #reads v : int32
   ```c
   struct { int64_t len; int32_t *data; void *raw; } *a = (void*)(intptr_t)v;
   int64_t n = a->len;
@@ -4587,10 +4390,8 @@
 ;;;
 ;;; Since: Phase N2
 
-(defn i32vec-ref-unchecked [^borrow v : I32Vec i : int]
-  #fx{Unsafe}
-  #reads v
-  : int32
+(defn i32vec-ref-unchecked [^borrow v : I32Vec
+                            i : int] #fx{Unsafe} #reads v : int32
   ```c
   struct { int64_t len; int32_t *data; void *raw; } *a = (void*)(intptr_t)v;
   return a->data[i];
@@ -4610,10 +4411,9 @@
 ;;;
 ;;; Since: Phase N2
 
-(defn i32vec-set-unchecked! [^borrow v : I32Vec i : int x : int32]
-  #fx{Unsafe}
-  #writes v
-  : nil
+(defn i32vec-set-unchecked! [^borrow v : I32Vec
+                             i : int
+                             x : int32] #fx{Unsafe} #writes v : nil
   ```c
   struct { int64_t len; int32_t *data; void *raw; } *a = (void*)(intptr_t)v;
   a->data[i] = x;
@@ -4639,10 +4439,7 @@
 ;;;
 ;;; Since: Phase N2
 
-(defn i32vec-view [^borrow v : I32Vec]
-  #fx{Unsafe}
-  #reads v
-  : I32View
+(defn i32vec-view [^borrow v : I32Vec] #fx{Unsafe} #reads v : I32View
   ```c
   struct { int64_t len; int32_t *data; void *raw; } *a = (void*)(intptr_t)v;
   return (int64_t)(intptr_t)a->data;
@@ -4664,9 +4461,7 @@
 ;;;
 ;;; Since: Phase N2
 
-(defn i32vec-view-ref [w : I32View i : int]
-  #fx{Unsafe}
-  : int32
+(defn i32vec-view-ref [w : I32View i : int] #fx{Unsafe} : int32
   ```c
   return ((int32_t *)(intptr_t)w)[i];
   ```)
@@ -4685,9 +4480,7 @@
 ;;;
 ;;; Since: Phase N2
 
-(defn i32vec-view-set! [w : I32View i : int x : int32]
-  #fx{Unsafe}
-  : nil
+(defn i32vec-view-set! [w : I32View i : int x : int32] #fx{Unsafe} : nil
   ```c
   ((int32_t *)(intptr_t)w)[i] = x;
   ```)
@@ -4903,10 +4696,8 @@
                    (set! ~i (+ ~i 1)))))))))))
 ;;; i32vec-same-len__ -- internal: the common length of two arrays, or a panic.
 
-(defn i32vec-same-len__ [^borrow a : I32Vec ^borrow b : I32Vec]
-  #fx{}
-  #reads [a b]
-  : int
+(defn i32vec-same-len__ [^borrow a : I32Vec
+                         ^borrow b : I32Vec] #fx{} #reads [a b] : int
   ```c
   struct { int64_t len; int32_t *data; void *raw; } *x = (void*)(intptr_t)a;
   struct { int64_t len; int32_t *data; void *raw; } *y = (void*)(intptr_t)b;
@@ -4953,9 +4744,7 @@
 ;;;
 ;;; Since: Phase N0
 
-(defn u8vec-new [n : int init : uint8]
-  #fx{}
-  : U8Vec
+(defn u8vec-new [n : int init : uint8] #fx{} : U8Vec
   ```c
   /* the data block is 32-byte aligned; n * sizeof wrapped for a huge n would
      leave a tiny block under a huge recorded len, so the bound is explicit. */
@@ -5002,9 +4791,7 @@
 ;;;
 ;;; Since: Phase N0
 
-(defn u8vec-free [v : U8Vec]
-  #fx{}
-  : nil
+(defn u8vec-free [v : U8Vec] #fx{} : nil
   ```c
   struct { int64_t len; uint8_t *data; void *raw; } *a = (void*)(intptr_t)v;
   if (a) { free(a->raw); free(a); }
@@ -5026,10 +4813,7 @@
 ;;;
 ;;; Since: Phase N0
 
-(defn u8vec-len [^borrow v : U8Vec]
-  #fx{}
-  #reads v
-  : int
+(defn u8vec-len [^borrow v : U8Vec] #fx{} #reads v : int
   ```c
   struct { int64_t len; uint8_t *data; void *raw; } *a = (void*)(intptr_t)v;
   return a->len;
@@ -5049,10 +4833,7 @@
 ;;;
 ;;; Since: Phase N0
 
-(defn u8vec-ref [^borrow v : U8Vec i : int]
-  #fx{}
-  #reads v
-  : uint8
+(defn u8vec-ref [^borrow v : U8Vec i : int] #fx{} #reads v : uint8
   ```c
   struct { int64_t len; uint8_t *data; void *raw; } *a = (void*)(intptr_t)v;
   if (i >= 0 && i < a->len) return a->data[i];
@@ -5071,10 +4852,7 @@
 ;;;
 ;;; Since: Phase N0
 
-(defn u8vec-set! [^borrow v : U8Vec i : int x : uint8]
-  #fx{}
-  #writes v
-  : nil
+(defn u8vec-set! [^borrow v : U8Vec i : int x : uint8] #fx{} #writes v : nil
   ```c
   struct { int64_t len; uint8_t *data; void *raw; } *a = (void*)(intptr_t)v;
   if (i >= 0 && i < a->len) { a->data[i] = x; return; }
@@ -5093,9 +4871,7 @@
 ;;;
 ;;; Since: Phase N0
 
-(defn u8vec-copy [^borrow v : U8Vec]
-  #fx{}
-  : U8Vec
+(defn u8vec-copy [^borrow v : U8Vec] #fx{} : U8Vec
   ```c
   struct { int64_t len; uint8_t *data; void *raw; } *a = (void*)(intptr_t)v;
   struct { int64_t len; uint8_t *data; void *raw; } *c = malloc(sizeof(*c));
@@ -5109,10 +4885,15 @@
   ```)
 ;;; u8vec->vec-go__ -- internal: push v[i..n) onto out.
 
-(defn u8vec->vec-go__ [^borrow v : U8Vec out : (Vec uint8) i : int n : int] : (Vec uint8)
+(defn u8vec->vec-go__ [^borrow v : U8Vec
+                       out : (Vec uint8)
+                       i : int
+                       n : int] : (Vec uint8)
   (if (>= i n)
     out
-    (do (vec-push! out (u8vec-ref v i)) (u8vec->vec-go__ v out (+ i 1) n))))
+    (do
+      (vec-push! out (u8vec-ref v i))
+      (u8vec->vec-go__ v out (+ i 1) n))))
 ;;; u8vec->vec -- copy a U8Vec into a fresh (Vec uint8).
 ;;;
 ;;; Parameters:
@@ -5162,13 +4943,18 @@
     out))
 ;;; u8vec-show-loop__ -- internal: push "e0 e1 ..." onto the builder.
 
-(defn u8vec-show-loop__ [^borrow v : U8Vec i : int n : int b : StringBuilder] : StringBuilder
+(defn u8vec-show-loop__ [^borrow v : U8Vec
+                         i : int
+                         n : int
+                         b : StringBuilder] : StringBuilder
   (if (= i n)
     b
     (do
       (when (> i 0) (builder/push-cstr! b " "))
       (let [es (show (u8vec-ref v i))]
-        (do (builder/push-string! b es) (string/release es)))
+        (do
+          (builder/push-string! b es)
+          (string/release es)))
       (u8vec-show-loop__ v (+ i 1) n b))))
 ;;; u8vec-show -- render a U8Vec as an owned "#u8vec[a b c]" String.
 ;;;
@@ -5203,10 +4989,7 @@
 ;;;
 ;;; Since: Phase N1
 
-(defn u8vec-fill! [^borrow v : U8Vec x : uint8]
-  #fx{}
-  #writes v
-  : nil
+(defn u8vec-fill! [^borrow v : U8Vec x : uint8] #fx{} #writes v : nil
   ```c
   struct { int64_t len; uint8_t *data; void *raw; } *a = (void*)(intptr_t)v;
   int64_t n = a->len;
@@ -5235,11 +5018,8 @@
 ;;;
 ;;; Since: Phase N1
 
-(defn u8vec-copy! [^borrow dst : U8Vec ^borrow src : U8Vec]
-  #fx{}
-  #writes dst
-  #reads src
-  : nil
+(defn u8vec-copy! [^borrow dst : U8Vec
+                   ^borrow src : U8Vec] #fx{} #writes dst #reads src : nil
   ```c
   struct { int64_t len; uint8_t *data; void *raw; } *y = (void*)(intptr_t)dst;
   struct { int64_t len; uint8_t *data; void *raw; } *x = (void*)(intptr_t)src;
@@ -5262,11 +5042,8 @@
 ;;;
 ;;; Since: Phase N1
 
-(defn u8vec-add! [^borrow dst : U8Vec ^borrow src : U8Vec]
-  #fx{}
-  #writes dst
-  #reads src
-  : nil
+(defn u8vec-add! [^borrow dst : U8Vec
+                  ^borrow src : U8Vec] #fx{} #writes dst #reads src : nil
   ```c
   struct { int64_t len; uint8_t *data; void *raw; } *y = (void*)(intptr_t)dst;
   struct { int64_t len; uint8_t *data; void *raw; } *x = (void*)(intptr_t)src;
@@ -5316,11 +5093,8 @@
 ;;;
 ;;; Since: Phase N1
 
-(defn u8vec-sub! [^borrow dst : U8Vec ^borrow src : U8Vec]
-  #fx{}
-  #writes dst
-  #reads src
-  : nil
+(defn u8vec-sub! [^borrow dst : U8Vec
+                  ^borrow src : U8Vec] #fx{} #writes dst #reads src : nil
   ```c
   struct { int64_t len; uint8_t *data; void *raw; } *y = (void*)(intptr_t)dst;
   struct { int64_t len; uint8_t *data; void *raw; } *x = (void*)(intptr_t)src;
@@ -5370,10 +5144,7 @@
 ;;;
 ;;; Since: Phase N1
 
-(defn u8vec-add-scalar! [^borrow v : U8Vec s : uint8]
-  #fx{}
-  #writes v
-  : nil
+(defn u8vec-add-scalar! [^borrow v : U8Vec s : uint8] #fx{} #writes v : nil
   ```c
   struct { int64_t len; uint8_t *data; void *raw; } *a = (void*)(intptr_t)v;
   int64_t n = a->len;
@@ -5416,10 +5187,7 @@
 ;;;
 ;;; Since: Phase N1
 
-(defn u8vec-sum [^borrow v : U8Vec]
-  #fx{}
-  #reads v
-  : int
+(defn u8vec-sum [^borrow v : U8Vec] #fx{} #reads v : int
   ```c
   struct { int64_t len; uint8_t *data; void *raw; } *a = (void*)(intptr_t)v;
   int64_t n = a->len;
@@ -5462,10 +5230,7 @@
 ;;;
 ;;; Since: Phase N1
 
-(defn u8vec-min [^borrow v : U8Vec]
-  #fx{}
-  #reads v
-  : uint8
+(defn u8vec-min [^borrow v : U8Vec] #fx{} #reads v : uint8
   ```c
   struct { int64_t len; uint8_t *data; void *raw; } *a = (void*)(intptr_t)v;
   int64_t n = a->len;
@@ -5516,10 +5281,7 @@
 ;;;
 ;;; Since: Phase N1
 
-(defn u8vec-max [^borrow v : U8Vec]
-  #fx{}
-  #reads v
-  : uint8
+(defn u8vec-max [^borrow v : U8Vec] #fx{} #reads v : uint8
   ```c
   struct { int64_t len; uint8_t *data; void *raw; } *a = (void*)(intptr_t)v;
   int64_t n = a->len;
@@ -5572,10 +5334,8 @@
 ;;;
 ;;; Since: Phase N2
 
-(defn u8vec-ref-unchecked [^borrow v : U8Vec i : int]
-  #fx{Unsafe}
-  #reads v
-  : uint8
+(defn u8vec-ref-unchecked [^borrow v : U8Vec
+                           i : int] #fx{Unsafe} #reads v : uint8
   ```c
   struct { int64_t len; uint8_t *data; void *raw; } *a = (void*)(intptr_t)v;
   return a->data[i];
@@ -5595,10 +5355,9 @@
 ;;;
 ;;; Since: Phase N2
 
-(defn u8vec-set-unchecked! [^borrow v : U8Vec i : int x : uint8]
-  #fx{Unsafe}
-  #writes v
-  : nil
+(defn u8vec-set-unchecked! [^borrow v : U8Vec
+                            i : int
+                            x : uint8] #fx{Unsafe} #writes v : nil
   ```c
   struct { int64_t len; uint8_t *data; void *raw; } *a = (void*)(intptr_t)v;
   a->data[i] = x;
@@ -5624,10 +5383,7 @@
 ;;;
 ;;; Since: Phase N2
 
-(defn u8vec-view [^borrow v : U8Vec]
-  #fx{Unsafe}
-  #reads v
-  : U8View
+(defn u8vec-view [^borrow v : U8Vec] #fx{Unsafe} #reads v : U8View
   ```c
   struct { int64_t len; uint8_t *data; void *raw; } *a = (void*)(intptr_t)v;
   return (int64_t)(intptr_t)a->data;
@@ -5649,9 +5405,7 @@
 ;;;
 ;;; Since: Phase N2
 
-(defn u8vec-view-ref [w : U8View i : int]
-  #fx{Unsafe}
-  : uint8
+(defn u8vec-view-ref [w : U8View i : int] #fx{Unsafe} : uint8
   ```c
   return ((uint8_t *)(intptr_t)w)[i];
   ```)
@@ -5670,9 +5424,7 @@
 ;;;
 ;;; Since: Phase N2
 
-(defn u8vec-view-set! [w : U8View i : int x : uint8]
-  #fx{Unsafe}
-  : nil
+(defn u8vec-view-set! [w : U8View i : int x : uint8] #fx{Unsafe} : nil
   ```c
   ((uint8_t *)(intptr_t)w)[i] = x;
   ```)
@@ -5888,10 +5640,8 @@
                    (set! ~i (+ ~i 1)))))))))))
 ;;; u8vec-same-len__ -- internal: the common length of two arrays, or a panic.
 
-(defn u8vec-same-len__ [^borrow a : U8Vec ^borrow b : U8Vec]
-  #fx{}
-  #reads [a b]
-  : int
+(defn u8vec-same-len__ [^borrow a : U8Vec
+                        ^borrow b : U8Vec] #fx{} #reads [a b] : int
   ```c
   struct { int64_t len; uint8_t *data; void *raw; } *x = (void*)(intptr_t)a;
   struct { int64_t len; uint8_t *data; void *raw; } *y = (void*)(intptr_t)b;
@@ -6100,7 +5850,9 @@
 (defn na-same-len__ [V] [(NumArray V)] [^borrow a : V ^borrow b : V] : int
   (if (= (na-len a) (na-len b))
     (na-len a)
-    (do (panic "na-for: length mismatch") 0)))
+    (do
+      (panic "na-for: length mismatch")
+      0)))
 ;;; na-for -- run body once per element of one or two arrays, in a generic.
 ;;;
 ;;; `-for` over the class: `(na-for [x v] body...)`, or `(na-for [x v y w]
@@ -6209,7 +5961,9 @@
            (set! ~i (+ ~i 1))))
       (let [y (first more)
             b (second more)]
-        `(let [~n      (do (na-same-len__ ~a ~b) (na-same-len__ ~dst ~a))
+        `(let [~n      (do
+                         (na-same-len__ ~a ~b)
+                         (na-same-len__ ~dst ~a))
                ~wd     (unsafe (na-view ~dst))
                ~wa     (unsafe (na-view ~a))
                ~wb     (unsafe (na-view ~b))

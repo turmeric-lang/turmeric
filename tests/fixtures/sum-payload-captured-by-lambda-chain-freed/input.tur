@@ -1,0 +1,60 @@
+;; let-bound-sum-payload-captured-by-lambda-leaks (2): a `let` local holding a
+;; fresh `(Option Pt)` keeps its payload in a malloc'd box, freed at the
+;; scope's exit when no lambda carries it out.  A lambda captured by another
+;; lambda of the same `let` read as leaving, even when that one is only
+;; called: `(let [o .. f (fn [] .. o ..) g (fn [] (+ 100 (f)))] (g))` leaked
+;; the box.  The capture is now followed: a later lambda of the `let` that only
+;; calls `f`, and is itself only called (or captured the same way, h), keeps
+;; nothing past the scope.  c-perf's g calls a performing function, so the
+;; CPS reap frees the box after every resume, multi-shot too.  c-perf-direct's
+;; g performs itself, which read as possible inline C until 2026-12-13 and
+;; left the box to leak (16 B a call).  c-kept stores
+;; g in a global, so the box stays live and the global still reads it.
+;; requires.leak-check holds it leak-clean.
+(defeffect Ask [] : int)
+(defstruct Pt [x : int y : int])
+(defn mko [k : int] : (Option Pt) (if (> k 0) (Some (Pt k (* k 10))) (None)))
+(def ^mut kept (:: (fn [] : int 0) (fn [] int)))
+(defn call0 [h : (fn [] int)] : int (+ 1 (h)))
+(defn asky [] : int (perform (Ask)))
+
+(defn c1 [k : int] : int
+  (let [o (mko k)
+        f (fn [] : int (match o (Some p) (.x p) (None) -1))
+        g (fn [] : int (+ 100 (f)))]
+    (g)))
+(defn c2 [k : int] : int
+  (let [o (mko k)
+        f (fn [] : int (match o (Some p) (.y p) (None) -1))
+        g (fn [] : int (+ 100 (f)))
+        h (fn [] : int (+ 1000 (g) (f)))]
+    (+ (h) (call0 g))))
+(defn c-perf [k : int] : int
+  (let [o (mko k)
+        f (fn [] : int (match o (Some p) (.x p) (None) -1))
+        g (fn [] : int (+ (asky) (f)))]
+    (g)))
+(defn c-perf-direct [k : int] : int
+  (let [o (mko k)
+        f (fn [] : int (match o (Some p) (.x p) (None) -1))
+        g (fn [] : int (+ (perform (Ask)) (f)))]
+    (g)))
+(defn c-kept [k : int] : int
+  (let [o (mko k)
+        f (fn [] : int (match o (Some p) (.x p) (None) -1))
+        g (fn [] : int (+ 100 (f)))]
+    (do (set! kept g) (kept))))
+
+(defn sum-to [f : (fn [int] int) i : int acc : int] : int
+  (if (= i 10) acc (sum-to f (+ i 1) (+ acc (f i)))))
+
+(defn main [] : int
+  (println (sum-to c1 0 0))
+  (println (sum-to c2 0 0))
+  (println (handle (c-perf 5) (Ask [] k) (resume k 7)))
+  (println (handle (c-perf 6) (Ask [] ^multishot k) (+ (resume k 1) (resume k 2))))
+  (println (handle (c-perf-direct 5) (Ask [] k) (resume k 7)))
+  (println (handle (c-perf-direct 6) (Ask [] ^multishot k) (+ (resume k 1) (resume k 2))))
+  (println (c-kept 4))
+  (println (kept))
+  0)

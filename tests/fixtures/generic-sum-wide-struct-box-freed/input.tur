@@ -1,0 +1,105 @@
+;; generic-sum-wide-struct-box-has-no-owner: a generic defdata's by-value
+;; monomorph, `(Hold int)`, keeps a struct wider than a word in a malloc'd
+;; box (types.c's monomorph typedef and constructor key on
+;; adt_field_is_wide_box), and a `let` local of a fresh one leaked it: the
+;; scope-exit free of a sum's payload box asked only the stdlib Option/Result
+;; rule.  That free, and its CPS reap, now count the wide box too.  Freed: a
+;; local built in place, one a fresh call returns, two boxes in one value
+;; `(Hold Pos)`, an `(Option Shape)` over a wide by-value sum (matched, and
+;; read through unwrap and option-map), and the same locals in a performing
+;; function, under a multi-shot resume too, and a local in a self-tail-call
+;; loop, freed before each jump (a 24-byte struct's binder borrows the box,
+;; so the arguments are read out first).  Kept: a local stored in a
+;; global, pushed into a global Vec, or captured by a lambda a global holds,
+;; each read back after the heap is reused.
+;; requires.leak-check holds it leak-clean.
+(defeffect Ask [] : int)
+(defstruct Pos [x : int y : int])
+(defstruct P3 [x : int y : int z : int])
+(defdata Hold [A] (Has Pos A) (Gone))
+(defdata H3 [A] (Has3 P3 A) (Gone3))
+(defdata Shape (Circle int) (Rect int int int))
+(def ^mut gh : (Hold int) (Gone))
+(def gv (:: (vec-new) (Vec (Hold int))))
+(def ^mut gf : (fn [] int) (fn [] : int 0))
+
+(defn mk [k : int] : (Hold int) (if (> k 0) (Has (Pos k 4) 5) (Gone)))
+(defn rd [h : (Hold int)] : int (match h (Has p v) (+ (. p x) v) (Gone) 0))
+(defn area [s : Shape] : int (match s (Circle r) r (Rect a b c) (+ a b c)))
+
+;; freed
+(defn built [k : int] : int
+  (let [h (Has (Pos k 4) 5)]
+    (match h (Has p v) (+ (. p y) v) (Gone) 0)))
+(defn called [k : int] : int
+  (let [h (mk k)]
+    (match h (Has p v) (+ (. p x) v) (Gone) 0)))
+(defn two-boxes [k : int] : int
+  (let [h (Has (Pos k 4) (Pos 9 9))]
+    (match h (Has p q) (+ (. p x) (. q y)) (Gone) 0)))
+(defn opt-match [k : int] : int
+  (let [o (Some (Rect k 2 3))]
+    (match o (Some s) (area s) (None) 0)))
+(defn opt-unwrap [k : int] : int
+  (let [o (Some (Rect k 2 3))] (area (unwrap o))))
+(defn opt-map [k : int] : int
+  (let [o (Some (Circle k))]
+    (unwrap-or (option-map o (fn [s : Shape] : int (area s))) 0)))
+(defn perf-built [k : int] : int
+  (let [h (Has (Pos k 4) 5)
+        j (perform (Ask))]
+    (match h (Has p v) (+ (. p y) v j) (Gone) 0)))
+(defn perf-called [k : int] : int
+  (let [j (perform (Ask))
+        h (mk (+ k j))]
+    (match h (Has p v) (+ (. p x) v) (Gone) 0)))
+(defn perf-opt [k : int] : int
+  (let [o (Some (Rect k 2 3))
+        j (perform (Ask))]
+    (match o (Some s) (+ (area s) j) (None) 0)))
+
+(defn tail-loop [n : int acc : int] : int
+  (if (= n 0)
+    acc
+    (let [h (Has (Pos n 2) 5)]
+      (match h (Has p v) (tail-loop (- n 1) (+ acc (. p y))) (Gone) 0))))
+(defn sum3 [p : P3] : int (+ (. p x) (. p y) (. p z)))
+(defn tail-borrow [n : int acc : int] : int
+  (if (= n 0)
+    acc
+    (let [h (Has3 (P3 n 2 3) 5)]
+      (match h (Has3 p v) (tail-borrow (- n 1) (+ acc (. p z) (sum3 p))) (Gone3) 0))))
+
+;; kept
+(defn stash [k : int] : int
+  (let [h (Has (Pos k 4) 5)] (do (set! gh h) (rd h))))
+(defn push [k : int] : int
+  (let [h (Has (Pos k 4) 5)] (do (vec-push! gv h) (rd h))))
+(defn capture [k : int] : int
+  (let [h (Has (Pos k 4) 5)] (do (set! gf (fn [] : int (rd h))) (rd h))))
+
+(defn sum-to [f : (fn [int] int) i : int acc : int] : int
+  (if (= i 10) acc (sum-to f (+ i 1) (+ acc (f i)))))
+
+(defn main [] : int
+  (println (sum-to built 0 0))        ; 90
+  (println (sum-to called 1 0))       ; 1..9 +5 each: 45+45=90
+  (println (two-boxes 3))             ; 12
+  (println (opt-match 1))             ; 6
+  (println (opt-unwrap 2))            ; 7
+  (println (opt-map 3))               ; 3
+  (println (handle (perf-built 1) (Ask [] k) (resume k 10)))                         ; 19
+  (println (handle (perf-called 1) (Ask [] k) (resume k 10)))                        ; 16
+  (println (handle (perf-opt 1) (Ask [] k) (resume k 10)))                           ; 16
+  (println (handle (perf-built 1) (Ask [] ^multishot k) (+ (resume k 1) (resume k 2)))) ; 21
+  (println (handle (perf-opt 1) (Ask [] ^multishot k) (+ (resume k 1) (resume k 2))))   ; 15
+  (println (tail-loop 1000 0))        ; 2000
+  (println (tail-borrow 1000 0))      ; 500500 + 8000 = 508500
+  (println (stash 6))                 ; 11
+  (println (push 7))                  ; 12
+  (println (capture 8))               ; 13
+  (println (sum-to built 0 0))        ; reuse the heap: 90
+  (println (rd gh))                   ; 11
+  (println (rd (vec-get gv 0)))        ; 12
+  (println (gf))                      ; 13
+  0)

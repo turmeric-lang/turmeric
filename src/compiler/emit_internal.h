@@ -500,6 +500,10 @@ typedef struct EmitCtx {
      * arm layout is per-monomorph); same mark/drain discipline. */
     char    **vsp_pending;
     Type     *vsp_pending_types;
+    /* generic-sum-wide-struct-box-has-no-owner: the entry was admitted for
+     * the box a generic defdata's monomorph keeps a wide struct in, so its
+     * drain frees with g_vsp_wide_box set. */
+    bool     *vsp_pending_wide;
     uint32_t  n_vsp_pending;
     uint32_t  cap_vsp_pending;
     /* value-struct-payload-sum-monomorph-box-has-no-owner (dictionary sites):
@@ -1343,6 +1347,13 @@ bool expr_contains_inline_c_block(const Expr *e);
 /* closure-stored-beyond-its-let-has-no-owner: may `lam`'s env own binding
  * `idx` of `let` (Closure.owned_capture_mask)? */
 bool closure_capture_can_be_owned(const Expr *let, uint32_t idx, const Expr *lam);
+/* closure-sum-field-handed-out-leaks (`cap`): a sum-of-closures local, or a
+ * struct local with closure-sum fields, a lambda's env may own (emit_expr.c). */
+bool emit_scp_capture_type(Type t);
+bool emit_scp_capture_ownable(const Expr *let, uint32_t idx, const struct Closure *c);
+bool emit_scp_env_owned(EmitCtx *ctx, const Binding *b);
+void emit_owned_capture_release_scp(EmitCtx *ctx, Buf *out, const struct Closure *c,
+                                    const Binding *cap);
 bool closure_cell_capture_can_be_owned(const Expr *lam, const Binding *cell);
 bool closure_cell_capture_can_be_counted(const Expr *lam, const Binding *cell);
 bool emit_mut_cell_counted(const Binding *cb);
@@ -1360,6 +1371,7 @@ bool emit_ccont_fresh_source(const Expr *x);
 bool emit_let_binding_ccont_owned(const Expr *let, uint32_t idx);
 /* Does any inline-C block occur under `e`?  (emit_core.c) */
 bool expr_subtree_has_inline_c(const Expr *e);
+bool expr_subtree_has_inline_c_cps(const Expr *e);   /* a `perform` is emitter code */
 /* catch-unwind-thunk-closure-leak scoped-free escape analysis: like
  * closure_binding_escapes, but a use of `b` as a read-only ok?/err?/ok-val
  * argument is not an escape.  See emit_core.c. */
@@ -1369,18 +1381,40 @@ bool sum_box_binding_escapes(const Expr *e, const Binding *b);
  * and the payload-box escape walk that counts such a match as a read. */
 bool match_copies_out_of_b(const Expr *m, const Binding *b);
 bool vsp_box_binding_escapes(const Expr *e, const Binding *b);
+bool vsp_box_binding_escapes_reaped(const Expr *e, const Binding *b);
 bool vsp_mut_box_binding_escapes(const Expr *e, const Binding *b, const Expr *ignore,
                                  bool (*set_ok)(const Expr *, void *), void *ud);
 /* mut-glued-sum-local-set-leaks: is `b` a `^mut` local whose `set!` frees the
  * payload box it replaces (registered by emit_let_value for its body)? */
 bool emit_vsp_set_frees(const Binding *b, Type *out_t);
-void emit_vsp_set_free_payload(EmitCtx *ctx, Buf *body, const char *name, Type t);
+void emit_scp_set_own_update(EmitCtx *ctx, Buf *body, const Expr *set);
+void emit_vsp_set_free_payload(EmitCtx *ctx, Buf *body, const char *name, Type t,
+                               const Binding *b);
+/* cps-closure-sum-across-signature-leaks (`^mut`, CPS): a store into a sum
+ * local whose closures the reap list owns registers a fresh value's too. */
+void emit_scp_set_register_reap(const Binding *b);
+bool emit_scp_set_reap_store(EmitCtx *ctx, Buf *body, const char *bn, const char *v,
+                             const Expr *set);
+/* mut-glued-sum-local-set-leaks item 3: a `^mut` boxed-payload sum local in
+ * a CPS-lowered function, its boxes owned by the entry boundary's reap. */
+bool emit_let_binding_vsp_mut_reapable(EmitCtx *ctx, const Expr *e, uint32_t i,
+                                       const char *bind_c);
+bool emit_let_binding_vsp_mut_reap_glue(EmitCtx *ctx, const Expr *e, uint32_t i);
+void emit_vsp_mut_reap_preregister(EmitCtx *ctx, const Expr *body);
 uint32_t emit_vsp_set_mark(void);
 void emit_vsp_set_pop(uint32_t mark);
 /* RM1: the read-only Option/Result accessor family -- shared between the
  * escape walk's whitelist and elab_call.c's drop-after stamp so the two
  * cannot drift. */
 bool sum_box_reader_name(const char *nm);
+extern bool g_esc_vsp_plain;   /* emit_core.c (generic-sum-wide-struct-box-has-no-owner) */
+bool sum_type_plain_data(Type rt);
+bool type_is_plain_struct(Type rt);
+bool sum_box_plain_binding_escapes(const Expr *e, const Binding *b, const Expr *ignore,
+                                   bool reaped,
+                                   bool (*set_ok)(const Expr *, void *), void *ud);
+bool vsp_param_is_nonretaining(const Expr *body, const Binding *p,
+                               bool result_cannot_carry);
 bool sum_param_is_nonretaining(const Expr *body, const Binding *p,
                                bool result_cannot_carry);
 /* byvalue-recursive-adt-boxes-are-never-freed (Residue 1): the same walk for
@@ -1418,12 +1452,22 @@ bool closure_env_drop_frees_box_only(const struct Closure *c);
  * lvalue into the env box (emit_core.c). */
 bool closure_body_inline_c_touches_env(const struct Closure *c);
 bool closure_env_drop_ok_under_scalar_result(const struct Closure *c);
+bool closure_result_free_of_env(const struct Closure *c);
+bool closure_thunk_clears_header(const struct Closure *c);
 /* closure_binding_escapes for an owner that frees at the outermost DK entry's
  * exit (the CPS reap list): a `perform` in the scope is not an escape. */
 bool closure_binding_escapes_reaped(const Expr *e, const Binding *b);
 /* Switch the escape walks' "a perform is no escape" mode (as the _reaped
  * walks set it) around a caller's own walk; returns the previous value. */
 bool esc_perform_ok_swap(bool v);
+/* generic-sum-wide-struct-box-has-no-owner: the arm tails through which a
+ * producer hands out the local an escape walk asks about, set aside for the
+ * walk like its `ignore` node; (NULL, 0) clears them. */
+void esc_set_ignored_tails(const Expr *const *v, uint32_t n);
+/* cps-recursive-sum-spine-never-dropped: may the CPS backend reap the let's
+ * binding `i`, flagged spine_reap_cps_lend, with performing callees' lend
+ * masks counted (emit_core.c)? */
+bool emit_let_spine_reapable_cps_lend(EmitCtx *ctx, const Expr *let, uint32_t i);
 bool  fn_def_panics_in_inline_c(const FnDef *fd);
 bool  binding_panics_in_inline_c(EmitCtx *ctx, const Binding *b);
 bool  fn_def_inline_c_cannot_panic(const FnDef *fd);
@@ -1663,6 +1707,10 @@ void emit_localvar_restore_ctype(const char *cname, char *prev);
  * the table's comment in emit_module.c. */
 void emit_owned_carrier_mark(const char *cname);
 bool emit_owned_carrier_is(const char *cname);
+void emit_owned_carrier_byval_mark(const char *cname);
+bool emit_owned_carrier_byval_is(const char *cname);
+void emit_owned_carrier_byval_clear(const char *cname);
+bool emit_call_takes_nested_sum_elem(EmitCtx *ctx, const Expr *e);
 char *emit_let_hoist_mark_take(const Expr *e, const char *iv);
 void emit_let_hoist_mark_give(char *hoist_src, const char *bn);
 /* Does a sum's owned carrier box nest a sum's builder box in its payload word
@@ -2087,6 +2135,24 @@ void emit_pending_drops_drain(EmitCtx *ctx, Buf *body, const uint32_t m[3]);
  * entry-boundary reap of that closure. */
 bool  emit_let_binding_sum_closure_freeable(EmitCtx *ctx, const Expr *e, uint32_t i);
 void  emit_sum_closure_payload_reap(EmitCtx *ctx, Buf *body, const char *name, Type t);
+bool  emit_sum_closure_payload_reap_once(EmitCtx *ctx, Buf *body, const char *name, Type t);
+/* cps-let-bound-sum-payload-box-leaks (emit_expr.c): does the let's binding
+ * `i`, declared `bind_c`, own a fresh sum's boxed value-struct payload that
+ * nothing outside the scope reaches; and that payload's reap-once release. */
+bool  emit_let_binding_vsp_box_reapable(EmitCtx *ctx, const Expr *e, uint32_t i,
+                                        const char *bind_c);
+void  emit_vsp_payload_reap(EmitCtx *ctx, Buf *body, const char *name, Type t);
+/* generic-sum-wide-struct-box-has-no-owner: the same, for the `let` local
+ * emit_let_binding_vsp_box_reapable admits (a generic monomorph's wide-struct
+ * box counts). */
+void  emit_vsp_payload_reap_let(EmitCtx *ctx, Buf *body, const char *name, Type t);
+/* sum-local-of-closure-struct-leaks: the reap above, each payload box whose
+ * struct owns closures released through the struct's drop glue
+ * (__dk_reap_glue_once), when emit_let_binding_vsp_glue_reapable says the
+ * local owns them. */
+bool  emit_let_binding_vsp_glue_reapable(EmitCtx *ctx, const Expr *e, uint32_t i,
+                                         const char *bind_c);
+void  emit_vsp_payload_reap_glue(EmitCtx *ctx, Buf *body, const char *name, Type t);
 bool fn_may_bounce(const struct FnDef *fd);
 const struct FnDef *tb_static_tail_callee(const struct Expr *e);
 void tb_register_fatbox(EmitCtx *ctx, const char *box, const char *fnptr);
@@ -2141,6 +2207,11 @@ void emit_any_scope_drops(EmitCtx *ctx, Buf *body);
 /* accumulate-and-return-self-tail-call-leaks: the token a loop-owned drop
  * spells for the word its `return` hands back (EmitCtx.cur_ret_word). */
 #define TCO_LRET_TOKEN "__TUR_LRET__"
+/* generic-sum-wide-struct-box-has-no-owner: the token a tail `let`'s hand-out
+ * drop spells for the VALUE its `return` hands back -- `(v)`, or a zero of the
+ * frame's return type where nothing is handed back (a back edge), whose boxes
+ * match none. */
+#define TCO_LRETV_TOKEN "__TUR_LRETV__"
 /* Before a `return` of `*val` fires any_scope_drops: when an entry compares
  * against the returned word, bind `*val` to a temp of the frame's return type
  * unless it is already a plain name, and point cur_ret_word at it. */
@@ -2168,6 +2239,9 @@ char *emit_let_binding_decl(EmitCtx *ctx, Buf *body, const Expr *e, uint32_t i,
  * than the `any` drop)?  Decided before emission, so it over-approximates the
  * two decisions that need the emitted declaration. */
 bool let_binding_may_need_scope_free(EmitCtx *ctx, const Expr *e, uint32_t i);
+/* generic-sum-wide-struct-box-has-no-owner: ...or only the drop of a local the
+ * `let` hands out from some arms, `(let [h (Has ..)] (if c h (Gone)))`? */
+bool let_binding_may_need_handout_free(EmitCtx *ctx, const Expr *e, uint32_t i);
 /* sum-payload-box-leaks-at-match: is that release ONLY the value-struct
  * payload box (so a copying match on the binding is a read)? */
 bool let_binding_scope_free_is_vsp_only(EmitCtx *ctx, const Expr *e, uint32_t i);
@@ -2175,7 +2249,7 @@ bool let_binding_scope_free_is_vsp_only(EmitCtx *ctx, const Expr *e, uint32_t i)
  * the `any` scope-drop channel, which a tail path's backedge and every
  * `return` fire.  The caller has proved each use of the binding is a plain
  * scalar read (emit_fns.c, tco_let_refusal), so firing early is safe. */
-void let_binding_push_scope_frees(EmitCtx *ctx, const Expr *e, uint32_t i,
+void let_binding_push_scope_frees(EmitCtx *ctx, Buf *body, const Expr *e, uint32_t i,
                                   const LetBindDecl *d);
 /* mut-glued-sum-local-set-leaks: a `^mut` local of a boxed-payload sum the
  * let hands out, every store fresh -- its stores free what they replace. */

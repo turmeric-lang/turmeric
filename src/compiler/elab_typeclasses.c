@@ -8341,7 +8341,14 @@ static Expr *elab_method_call_impl(Elab *e, const Form *call) {
                                 Expr *fs = elab_bind_fnfield_struct_temp(e, out);
                                 if (fs != out) return fs;
                             }
-                            return elab_hoist_control_operands(e, out);
+                            {
+                                Expr *h = elab_hoist_control_operands(e, out);
+                                /* rc-count-kept-by-fresh-arg-and-global-set:
+                                 * a scalar read through a fresh rc releases
+                                 * its count after. */
+                                if (h == out) elab_rc_release_fresh_field_read(e, out);
+                                return h;
+                            }
                         }
                     }
                 }

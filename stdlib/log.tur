@@ -82,9 +82,7 @@ static void __tur_log_simple_error(const char* msg) { fprintf(stderr, "[ERROR] %
 static void __tur_log_null(const char* msg) { (void)msg; }
 ```
 
-(defn Real-Logger []
-  #fx{Unsafe}
-  : int
+(defn Real-Logger [] #fx{Unsafe} : int
   ```c
   __tur_logger* logger = (__tur_logger*)malloc(sizeof(__tur_logger));
   logger->debug = __tur_log_real_debug;
@@ -101,9 +99,7 @@ static void __tur_log_null(const char* msg) { (void)msg; }
 ;;; Since: Phase 16
 ;; Free a Real-Logger
 
-(defn Real-Logger-free [log]
-  #fx{Unsafe}
-  : nil
+(defn Real-Logger-free [log] #fx{Unsafe} : nil
   ```c
   free((void*)(intptr_t)log);
   ```)
@@ -125,9 +121,7 @@ static void __tur_log_null(const char* msg) { (void)msg; }
 ;; Simple-Logger implementation - no timestamps, just writes to stderr/stdout
 
 
-(defn Simple-Logger []
-  #fx{Unsafe}
-  : int
+(defn Simple-Logger [] #fx{Unsafe} : int
   ```c
   __tur_logger* logger = (__tur_logger*)malloc(sizeof(__tur_logger));
   logger->debug = __tur_log_simple_debug;
@@ -144,9 +138,7 @@ static void __tur_log_null(const char* msg) { (void)msg; }
 ;;; Since: Phase 16
 ;; Free a Simple-Logger
 
-(defn Simple-Logger-free [log]
-  #fx{Unsafe}
-  : nil
+(defn Simple-Logger-free [log] #fx{Unsafe} : nil
   ```c
   free((void*)(intptr_t)log);
   ```)
@@ -167,9 +159,7 @@ static void __tur_log_null(const char* msg) { (void)msg; }
 ;; Null-Logger implementation - discards all messages
 
 
-(defn Null-Logger []
-  #fx{Unsafe}
-  : int
+(defn Null-Logger [] #fx{Unsafe} : int
   ```c
   __tur_logger* logger = (__tur_logger*)malloc(sizeof(__tur_logger));
   logger->debug = __tur_log_null;
@@ -186,9 +176,7 @@ static void __tur_log_null(const char* msg) { (void)msg; }
 ;;; Since: Phase 16
 ;; Free a Null-Logger
 
-(defn Null-Logger-free [log]
-  #fx{Unsafe}
-  : nil
+(defn Null-Logger-free [log] #fx{Unsafe} : nil
   ```c
   free((void*)(intptr_t)log);
   ```)
@@ -208,9 +196,7 @@ static void __tur_log_null(const char* msg) { (void)msg; }
 ;; Log a debug message
 
 
-(defn log-debug-direct [msg : cstr]
-  #fx{Unsafe IO}
-  : nil
+(defn log-debug-direct [msg : cstr] #fx{Unsafe IO} : nil
   ```c
   fprintf(stdout, "[DEBUG] %s\n", msg);
   fflush(stdout);
@@ -227,9 +213,7 @@ static void __tur_log_null(const char* msg) { (void)msg; }
 ;;; Since: Phase 16
 ;; Log an info message
 
-(defn log-info-direct [msg : cstr]
-  #fx{Unsafe IO}
-  : nil
+(defn log-info-direct [msg : cstr] #fx{Unsafe IO} : nil
   ```c
   fprintf(stdout, "[INFO] %s\n", msg);
   fflush(stdout);
@@ -246,9 +230,7 @@ static void __tur_log_null(const char* msg) { (void)msg; }
 ;;; Since: Phase 16
 ;; Log a warning message
 
-(defn log-warn-direct [msg : cstr]
-  #fx{Unsafe IO}
-  : nil
+(defn log-warn-direct [msg : cstr] #fx{Unsafe IO} : nil
   ```c
   fprintf(stderr, "[WARN] %s\n", msg);
   fflush(stderr);
@@ -265,9 +247,7 @@ static void __tur_log_null(const char* msg) { (void)msg; }
 ;;; Since: Phase 16
 ;; Log an error message
 
-(defn log-error-direct [msg : cstr]
-  #fx{Unsafe IO}
-  : nil
+(defn log-error-direct [msg : cstr] #fx{Unsafe IO} : nil
   ```c
   fprintf(stderr, "[ERROR] %s\n", msg);
   fflush(stderr);

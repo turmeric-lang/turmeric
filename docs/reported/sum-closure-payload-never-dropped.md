@@ -220,6 +220,54 @@ Each of these still leaks the env, as before. None is freed early.
    "nothing releases an Option's payload at scope exit". Not measured here:
    rc blocks sit in a global registry, so LeakSanitizer always reads them as
    reachable.
+6. ~~**A `return` from inside a `while` in the local's scope.**~~ **Fixed
+   2026-12-13.** In `(let [o (B (fn ..)) ^mut i 0] (while (< i 4) (if (= i k)
+   (return (match o ..)) 0) ..) (match o ..))` the local was never dropped, on
+   either exit, even without `^mut`: 24 B per call. Found 2026-12-13 beside
+   [cps-closure-sum-across-signature-leaks](../archive/cps-closure-sum-across-signature-leaks.md).
+   `emit_let_value` (`src/compiler/emit_expr.c`) collected the drop only for
+   a body with no `return` in it; a body with one took the early-exit branch,
+   which had the `any`, spine, box and env drops and not this one. It asks
+   `let_binding_sum_closure_freeable` there too now, pushes the drop onto the
+   early-exit channel as the local is bound -- the `return` arm puts its value
+   in a temp before the channel fires, and the escape walk reads a `return`'s
+   value as it reads the body's, so `(return h)` of a matched-out closure is
+   an escape -- and runs it trailing on the fall-through path. A performing
+   function was already covered by the entry boundary's reap. Pinned by
+   `sum-closure-local-return-in-scope-freed` (leak-checked: both exits of a
+   `while`, a `^mut` local, a nested let, a lambda that returns from its own
+   body, a performing function; 11640 B in 485 allocations before, 0 now);
+   `sum-closure-payload-kept` gained the must-keep half (the closure, the
+   Option and a struct holding the closure, each handed out by a `return`).
+   Still a leak, no early free: a `return` in a later binding's init, `(let [o
+   .. x (? (f))] ..)`, since only the body is asked whether it returns.
+7. **A `^mut` local the drop cannot own every store of** (2026-12-13). The
+   drop admits a `^mut` local only when every `set!` stores a fresh value
+   (`scp_mut_stores_ok`, `src/compiler/emit_expr.c`). Each store frees what it
+   replaces, so the old closure must be dead at the store. Refused, so each
+   leaks the closures the local built, as before: a store of a parameter, a
+   global or any other non-fresh value (before 2026-12-13 a `^borrow`
+   parameter stored here was FREED by the drop, a use-after-free); a store in
+   a `match` arm on the local whose closure binder the arm names; a store
+   while a `let` binds `(unwrap o)`; an alias of a `^mut` local; a `^mut`
+   local a lambda captures (a shared cell). An ownership flag per path,
+   cleared by a non-fresh store, would let the drop free what the local still
+   owns. (**Narrowed 2026-12-15:** that flag exists now for a store of a
+   value the local does not own -- a parameter, a global, any non-fresh
+   value that does not name the local -- and for an init that is one. The
+   local carries `int <name>__own`, set from the init; a store releases what
+   it replaces under the flag, then sets it to whether the new value is
+   fresh, and the scope drop runs under it (`scp_mut_needs_own_flag`,
+   `emit_scp_set_own_update`, `src/compiler/emit_expr.c`; both `let`
+   emitters). Pinned by `sum-closure-mut-local-nonfresh-store-freed`
+   (leak-checked). Still refused: a store in a match arm that names the
+   binder, beside a projection `let` (`(unwrap o)`), a value naming the
+   local, an alias, a captured local, a body with a `return`, and a
+   performing function's reap. Found on the way: a function whose arm
+   CALLS the payload, `(Some f) (f x)`, counted as a projector of it --
+   `expr_names_binding` missed a call through a binder (kept in
+   `call_.fn_binding`) -- so `(let [a (run-opt o 1)] ..)` refused every
+   store; fixed, `nested-*` in the fixture.)
 
 ## Fix directions
 

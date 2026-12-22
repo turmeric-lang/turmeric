@@ -1,0 +1,35 @@
+;; fnfield-struct-handed-on-still-leaks (b1): a struct local that owns its
+;; closure, lent to a callee that calls through it but performs,
+;; `(let [o (Only (fn ..))] (asky o))`, leaked the closure's env: the
+;; callee's parameter was not non-retaining, because a perform in its body
+;; counted as an escape.  The CPS backend frees the local at the DK entry
+;; boundary, after every resume, so the perform is no hazard there: a
+;; callee's struct parameter now carries a reaped mask
+;; (nonretain_fnfield_reaped_param_mask) that the reaped walk reads.  Handed
+;; on (pass-on), read twice under a multi-shot resume (twice) and through a
+;; self-call (rec) it is freed too.  The callees that keep the closure past
+;; the call are fnfield-struct-kept-by-performing-callee, a fixture of its own
+;; because --enable=owned-containers refuses their stores (TUR-E0719).
+;; requires.leak-check holds it leak-clean.
+(defeffect Ask [] : int)
+(defstruct Only [g : (fn [int] int)])
+
+(defn asky [o : Only] : int ((. o g) (perform (Ask))))
+(defn pass-on [o : Only] : int (+ 1 (asky o)))
+(defn twice [o : Only] : int
+  (+ ((. o g) (perform (Ask))) ((. o g) (perform (Ask)))))
+(defn rec [o : Only n : int] : int
+  (if (= n 0) ((. o g) (perform (Ask))) (rec o (- n 1))))
+
+(defn b1 [k : int] : int (let [o (Only (fn [x : int] : int (+ x k)))] (asky o)))
+(defn b2 [k : int] : int (let [o (Only (fn [x : int] : int (* x k)))] (pass-on o)))
+(defn b6 [k : int] : int (let [o (Only (fn [x : int] : int (+ x k 2)))] (twice o)))
+(defn b7 [k : int] : int (let [o (Only (fn [x : int] : int (+ x k 3)))] (rec o 3)))
+
+(defn main [] : int
+  (println (handle (b1 1) (Ask [] k) (resume k 10)))
+  (println (handle (b1 2) (Ask [] ^multishot k) (+ (resume k 1) (resume k 2))))
+  (println (handle (b2 2) (Ask [] k) (resume k 10)))
+  (println (handle (b6 6) (Ask [] ^multishot k) (+ (resume k 1) (resume k 2))))
+  (println (handle (b7 7) (Ask [] k) (resume k 10)))
+  0)

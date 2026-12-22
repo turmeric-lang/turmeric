@@ -1,0 +1,51 @@
+;; sum-with-container-arm-node-never-freed: a `let` local's `match` arm that
+;; builds a new node over the container it binds and only lends that node --
+;; `(let [e (Drag v (+ k 1))] (weight e))` -- leaked the local, node and
+;; Vec: the new node is released node-only, but the local's scope took the
+;; binder in it for a move and stepped back.  The node only holds the
+;; binder, as a parameter's does (ov_csum_holder), so the local is freed
+;; whole after it: a carrier sum node local, and a deep sum local whose arm
+;; also hands its rest out.
+(defdata D (Drag (Vec int) int) (Stop))
+(defdata L (Cons (Vec int) L) (Nil))
+
+(defn weight [^borrow d : D] : int
+  (match d
+    (Drag v k) (+ (vec-len v) k)
+    (Stop)     0))
+(defn mkf [n : int] : L (if (= n 0) (Nil) (Cons (vec-of n) (mkf (- n 1)))))
+(defn total [^borrow l : L] : int
+  (match l
+    (Nil)      0
+    (Cons v r) (+ (vec-len v) (total r))))
+
+(defn lent-node [n : int] : int
+  (let [d (Drag (vec-of 1 2) n)]
+    (match d
+      (Drag v k) (let [e (Drag v (+ k 1))] (weight e))
+      (Stop)     0)))
+
+(defn lent-node-list [n : int] : int
+  (let [l (mkf 3)]
+    (match l
+      (Cons x r) (let [e (Drag x n)] (+ (weight e) (total r)))
+      (Nil)      0)))
+
+(defn lent-node-rest [n : int] : L
+  (let [l (mkf 3)]
+    (match l
+      (Cons x r) (let [e (Drag x n)] (do (weight e) r))
+      (Nil)      (Nil))))
+
+(defn step [n : int] : int
+  (+ (lent-node n)
+     (lent-node-list n)
+     (total (lent-node-rest n))))
+
+(defn lp [i : int acc : int] : int
+  (if (< i 20) (lp (+ i 1) (+ acc (step i))) acc))
+
+(defn main [] : int
+  (println (step 2))
+  (println (lp 0 0))
+  0)

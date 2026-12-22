@@ -1,0 +1,77 @@
+;; sum-with-container-arm-node-never-freed, flag on: a sub-node handed out
+;; by a nested `match` -- `(match l (Cons x r) (match r (Cons y q) q ..) ..)`.
+;; The take hand-off took one level, so a deeper sub-node left the local's
+;; whole tree behind.  It now follows a `match` on a sub-node the arm binds
+;; (and on one of those, at any depth): the leaf that hands one out frees the
+;; rest of the tree, kept walk (`keep` at any depth), and the caller takes the
+;; value for fresh.  A fresh list (`second`, `third`, `either`), and a spine
+;; over a Vec the caller keeps and frees (`second-spine`).  Leak-checked.
+
+(defdata L (Nil) (Cons (Vec int) L))
+
+(defn mkf [n : int] : L
+  (if (= n 0) (Nil) (Cons (vec-of n) (mkf (- n 1)))))
+
+(defn mkl [n : int v : (Vec int)] : L
+  (if (= n 0) (Nil) (Cons v (mkl (- n 1) v))))
+
+(defn total [^borrow l : L] : int
+  (match l
+    (Nil)      0
+    (Cons v r) (+ (vec-len v) (total r))))
+
+(defn second [n : int] : L
+  (let [l (mkf n)]
+    (match l
+      (Cons x r) (match r
+                   (Cons y q) q
+                   (Nil)      (Nil))
+      (Nil)      (Nil))))
+
+(defn third [n : int] : L
+  (let [l (mkf n)]
+    (match l
+      (Cons x r) (match r
+                   (Cons y q) (match q
+                                (Cons z u) u
+                                (Nil)      (Nil))
+                   (Nil)      (Nil))
+      (Nil)      (Nil))))
+
+;; one level on one path, two on the other
+(defn either [n : int] : L
+  (let [l (mkf n)]
+    (match l
+      (Cons x r) (match r
+                   (Cons y q) (if (> n 4) q r)
+                   (Nil)      (Nil))
+      (Nil)      (Nil))))
+
+(defn second-spine [n : int v : (Vec int)] : L
+  (let [l (mkl n v)]
+    (match l
+      (Cons x r) (match r
+                   (Cons y q) q
+                   (Nil)      (Nil))
+      (Nil)      (Nil))))
+
+(defn fresh [n : int] : int
+  (+ (total (second (+ n 2)))
+     (total (third (+ n 3)))
+     (total (either (+ n 2)))))
+
+(defn spine [n : int] : int
+  (let [v (vec-of 1 2)
+        t (+ (total (second-spine (+ n 2) v)) (vec-len v))]
+    (vec-free v)
+    t))
+
+(defn run [f : (fn [int] int) i : int acc : int] : int
+  (if (< i 20) (run f (+ i 1) (+ acc (f (mod i 5)))) acc))
+
+(defn main [] : int
+  (println (fresh 2))
+  (println (run fresh 0 0))
+  (println (spine 2))
+  (println (run spine 0 0))
+  0)

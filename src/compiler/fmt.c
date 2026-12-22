@@ -31,6 +31,20 @@ typedef struct FmtState {
     Buf       *buf;
     uint32_t   col;   /* current column (0-based) */
     FmtOptions opts;
+    /* Blank-line preservation between the forms of a body (fmt_body_range,
+     * fmt_kw_pairs, fmt_map_block).  While `keep_blanks` is set,
+     * emit_comments_indented keeps one blank line in front of a comment the
+     * source separated by one, and leaves `blank_pending` set when the source
+     * had a blank line between the last thing it scanned and the next form. */
+    bool       keep_blanks;
+    bool       blank_pending;
+    /* Columns the form being printed must leave free on its last line: the
+     * closing delimiters of the forms it ends, and any header items printed
+     * after it on the same line (a defn's `: int` after its parameters).
+     * Every "does it fit on this line" check counts it (fs_fits), so a call
+     * that fits up to column 80 is not printed there and then followed by
+     * `)))`. */
+    uint32_t   trail;
 } FmtState;
 
 /* ---------------------------------------------------------------------------
@@ -50,6 +64,14 @@ static void fs_write(FmtState *s, const char *p, size_t n) {
 
 static void fs_puts(FmtState *s, const char *str) {
     fs_write(s, str, strlen(str));
+}
+
+/* True if a form `w` columns wide, printed flat from the cursor, still leaves
+ * room for what must follow it on the line (s->trail).  `w` is UINT32_MAX for
+ * an unmeasurable form, which never fits. */
+static bool fs_fits(const FmtState *s, uint32_t w) {
+    return w != UINT32_MAX &&
+           (uint64_t)s->col + w + s->trail <= s->opts.line_width;
 }
 
 /* Emit a newline then `col` spaces. */
@@ -449,16 +471,16 @@ static void fmt_form_flat(Buf *b, const Form *f) {
     }
 }
 
-static bool form_contains_multipair_let(const Form *f);
+static bool form_never_flat(const Form *f);
 
 /* Measure the flat width of a form.
  * Returns UINT32_MAX if the form contains a literal newline character, or if it
- * contains a multi-pair `let`/`loop` -- such a form must never be emitted flat
- * (the house style keeps each binding pair on its own line), so reporting it as
+ * contains a form that must never be emitted flat (form_never_flat: a
+ * multi-pair `let`/`loop`, or a body of two or more forms) -- reporting it as
  * unmeasurable forces every enclosing inline check to break and recurse down to
- * fmt_let. */
+ * that form's own layout. */
 static uint32_t fmt_measure(const Form *f) {
-    if (form_contains_multipair_let(f)) return UINT32_MAX;
+    if (form_never_flat(f)) return UINT32_MAX;
     Buf tmp;
     buf_init(&tmp);
     fmt_form_flat(&tmp, f);
@@ -536,10 +558,66 @@ static SpecialForm classify_list(const Form *f) {
     return SF_NONE;
 }
 
-/* True if f is -- or contains anywhere in its subtree -- a `let`/`let*`/`loop`
- * whose binding vector has two or more pairs (len > 2).  Used by fmt_measure to
- * mark such forms unmeasurable so they are never joined onto one line. */
-static bool form_contains_multipair_let(const Form *f) {
+static uint32_t defn_params_index(const Form *f);
+static bool is_caret_attr(const Form *f);
+
+/* An effect row (`#fx{IO}`, legacy `#{IO}`) or a `#reads v` / `#writes v`
+ * frame: the parts of a defn / fn signature that sit between the parameter
+ * vector and the result type. */
+static bool is_signature_effect(const Form *f) {
+    if (f->tag == F_MAP) return true;
+    return f->tag == F_LIST && (f->fx_prov == (uint8_t)PROV_READS ||
+                                f->fx_prov == (uint8_t)PROV_WRITES);
+}
+
+/* One past a defn / fn signature that ends with the parameter vector at
+ * `params_idx`: its effect rows and frames, then the result type (`: T`, or
+ * the fused `:T`).  Everything from here on is the body.  Without the effect
+ * skip a `(defn f [x] #fx{Unsafe} : int ...)` too long for one line printed
+ * `#fx{Unsafe}` and `: int` on lines of their own, as if they were body forms. */
+static uint32_t signature_end(const Form *f, uint32_t params_idx) {
+    uint32_t n = f->as.list.len, i = params_idx + 1;
+    while (i < n && is_signature_effect(f->as.list.items[i])) i++;
+    /* A result type can carry `^attr`s of its own: `[] ^fat :ptr<void>`. */
+    uint32_t r = i;
+    while (r < n && is_caret_attr(f->as.list.items[r])) r++;
+    if (r > i && r < n && (f->as.list.items[r]->tag == F_KEYWORD ||
+                           f->as.list.items[r]->tag == F_TYPE_ANN))
+        i = r;
+    if (i < n && (f->as.list.items[i]->tag == F_KEYWORD ||
+                  f->as.list.items[i]->tag == F_TYPE_ANN)) {
+        i++;
+        while (i < n && is_signature_effect(f->as.list.items[i])) i++;
+    }
+    return i;
+}
+
+/* Index of the first body form of a form that has a body (defn, defmacro,
+ * fn, let, let*, loop, do, when, unless, while), or UINT32_MAX for any other
+ * form. */
+static uint32_t body_start_index(const Form *f) {
+    const Symbol *h = list_head_sym(f);
+    if (!h) return UINT32_MAX;
+    if (sym_eq(h, "defn") || sym_eq(h, "defmacro"))
+        return signature_end(f, defn_params_index(f));
+    if (sym_eq(h, "fn")) return signature_end(f, 1);
+    if (sym_eq(h, "do")) return 1;
+    if (sym_eq(h, "let") || sym_eq(h, "let*") || sym_eq(h, "loop") ||
+        sym_eq(h, "when") || sym_eq(h, "unless") || sym_eq(h, "while"))
+        return 2;
+    return UINT32_MAX;
+}
+
+/* True if f is -- or contains anywhere in its subtree -- a form that must
+ * never be printed on one line:
+ *   - a `let`/`let*`/`loop` whose binding vector has two or more pairs
+ *     (len > 2): the house style keeps each binding pair on its own line;
+ *   - a form with a body (body_start_index) holding two or more body forms:
+ *     one line is one expression, so a sequence of statements -- a defn
+ *     that prints and then returns, a `do` of `set!`s -- is never joined.
+ * Used by fmt_measure to mark such forms unmeasurable, which also breaks
+ * every form that encloses one. */
+static bool form_never_flat(const Form *f) {
     if (!f) return false;
     if (f->tag == F_LIST) {
         const Symbol *h = list_head_sym(f);
@@ -548,12 +626,16 @@ static bool form_contains_multipair_let(const Form *f) {
             const Form *b = f->as.list.items[1];
             if (b->tag == F_VEC && b->as.list.len > 2) return true;
         }
+        uint32_t body = body_start_index(f);
+        if (body != UINT32_MAX && body < f->as.list.len &&
+            f->as.list.len - body >= 2)
+            return true;
     }
     /* Recurse into the child forms of list/vector nodes (a multi-pair let can be
      * nested inside a call, an if-branch, or a binding value). */
     if (f->tag == F_LIST || f->tag == F_VEC) {
         for (uint32_t i = 0; i < f->as.list.len; i++)
-            if (form_contains_multipair_let(f->as.list.items[i])) return true;
+            if (form_never_flat(f->as.list.items[i])) return true;
     }
     return false;
 }
@@ -565,9 +647,27 @@ static bool form_contains_multipair_let(const Form *f) {
 
 static void fmt_form(FmtState *s, const Form *f);
 static void fmt_list(FmtState *s, const Form *f);
+
+/* Print a child form that must leave `trail` columns free after it on its
+ * last line (FmtState.trail). */
+static void fmt_form_trail(FmtState *s, const Form *f, uint32_t trail) {
+    uint32_t saved = s->trail;
+    s->trail = trail;
+    fmt_form(s, f);
+    s->trail = saved;
+}
+
+/* The trail of item i of an n-item form whose own trail is `outer`: the last
+ * item carries the form's closing delimiter and everything after it; any
+ * other item is followed by a line break in a broken layout. */
+static uint32_t item_trail(uint32_t i, uint32_t n, uint32_t outer) {
+    return (i + 1 == n) ? outer + 1 : 0;
+}
 static uint32_t emit_comments_indented(FmtState *s, uint32_t from_off,
                                        uint32_t to_off, uint32_t col,
                                        bool *must_break);
+static void fmt_kw_pairs(FmtState *s, const Form *f, uint32_t start,
+                         uint32_t body_col, bool first_inline);
 static bool span_has_comment(FmtState *s, const Form *f);
 static void emit_trailing_gap_comments(FmtState *s, uint32_t prev_end,
                                        const Form *f, uint32_t col);
@@ -593,30 +693,65 @@ static uint32_t fmt_measure_src(FmtState *s, const Form *f) {
  * ---------------------------------------------------------------------------
  */
 
-/* Emit f's tail forms (indices [start, len)) one per line at body_col,
- * re-emitting any source comments that sit in the gaps between consecutive
- * forms (and between the last header item and the first body form).  This is
- * what keeps comments that live *inside* a form -- e.g. a ';;' note between a
- * defn signature and its body -- from being dropped, since the parsed AST
- * carries no comment nodes. */
+/* Start the next item of a body on a fresh line at `col`: re-emit the
+ * comments in the source gap [prev_end, to), keep one blank line wherever the
+ * source had one there (when `keep`), then break and indent.  A body's blank
+ * lines are how its author groups it -- the imports of a defmodule apart from
+ * its definitions, the definitions apart from each other -- so they survive
+ * formatting, capped at one. */
+static void fs_body_item_break(FmtState *s, uint32_t prev_end, uint32_t to,
+                               uint32_t col, bool keep) {
+    if (s->opts.src) {
+        if (to > (uint32_t)s->opts.src_len) to = (uint32_t)s->opts.src_len;
+        s->keep_blanks = keep;
+        s->blank_pending = false;
+        emit_comments_indented(s, prev_end, to, col, NULL);
+        bool blank = s->blank_pending;
+        s->keep_blanks = false;
+        s->blank_pending = false;
+        if (blank && s->col > 0) fs_putc(s, '\n');
+    }
+    fs_newline_indent(s, col);
+}
+
+/* Emit f's forms [start, end) one per line at body_col, re-emitting any
+ * source comments that sit in the gaps between consecutive forms (and between
+ * the last header item and the first body form), and keeping a blank line
+ * between two of them where the source had one.  This is what keeps comments
+ * that live *inside* a form -- e.g. a ';;' note between a defn signature and
+ * its body -- from being dropped, since the parsed AST carries no comment
+ * nodes. */
+static void fmt_body_range(FmtState *s, const Form *f, uint32_t start,
+                           uint32_t end, uint32_t body_col) {
+    uint32_t outer = s->trail;
+    bool have_src = (s->opts.src != NULL) && (start >= 1) && (start <= end);
+    uint32_t prev_end = have_src ? f->as.list.items[start - 1]->span.off_end : 0;
+    for (uint32_t i = start; i < end; i++) {
+        const Form *child = f->as.list.items[i];
+        if (have_src) fs_body_item_break(s, prev_end, child->span.off_start,
+                                         body_col, i > start);
+        else          fs_newline_indent(s, body_col);
+        fmt_form_trail(s, child, item_trail(i, f->as.list.len, outer));
+        if (have_src) prev_end = child->span.off_end;
+    }
+}
+
+/* Emit f's tail forms (indices [start, len)) one per line at body_col, as
+ * fmt_body_range does, and then any comment after the last one. */
 static void fmt_body_forms(FmtState *s, const Form *f, uint32_t start,
                            uint32_t body_col) {
     uint32_t n = f->as.list.len;
-    bool have_src = (s->opts.src != NULL) && (start >= 1) && (start <= n);
-    uint32_t prev_end = have_src ? f->as.list.items[start - 1]->span.off_end : 0;
-    for (uint32_t i = start; i < n; i++) {
-        const Form *child = f->as.list.items[i];
-        if (have_src) emit_comments_indented(s, prev_end, child->span.off_start, body_col, NULL);
-        fs_newline_indent(s, body_col);
-        fmt_form(s, child);
-        if (have_src) prev_end = child->span.off_end;
-    }
+    fmt_body_range(s, f, start, n, body_col);
     /* fmt-drops-comments-in-handle-and-binding-modifier-gaps: a comment
      * after the LAST body form, before the closing paren
      * (`(println @rm)))  ; deref` with the `)` on the next line), sits in
      * no inter-form gap and used to be dropped.  Re-emit it; the closing
      * paren then lands on its own line, which is where the source had it. */
-    if (have_src) emit_trailing_gap_comments(s, prev_end, f, body_col);
+    bool have_src = (s->opts.src != NULL) && (start >= 1) && (start <= n);
+    if (have_src) {
+        uint32_t prev_end = f->as.list.items[(n > start ? n : start) - 1]->span.off_end;
+        emit_trailing_gap_comments(s, prev_end, f, body_col);
+    }
 }
 
 /* Offset one past a collection's opening delimiter (`[`, `#{`, `#map{`, `#s(`,
@@ -722,6 +857,7 @@ static bool param_is_leading_modifier(const Form *f) {
  * across lines, honoring the CLAUDE.md rule against splitting name/type/value
  * triples. */
 static void fmt_vec_params_broken(FmtState *s, const Form *f) {
+    uint32_t outer = s->trail;
     uint32_t inner = s->col + 1; /* one past '[' */
     uint32_t n = f->as.list.len;
     uint32_t prev_end = collection_body_start(s, f);
@@ -740,7 +876,7 @@ static void fmt_vec_params_broken(FmtState *s, const Form *f) {
         } else {
             fs_newline_indent(s, inner);
         }
-        fmt_form(s, cur);
+        fmt_form_trail(s, cur, item_trail(i, n, outer));
         prev_end = cur->span.off_end;
     }
     emit_trailing_gap_comments(s, prev_end, f, inner);
@@ -753,7 +889,7 @@ static void fmt_vec_params_broken(FmtState *s, const Form *f) {
  * re-emits it) rather than being flattened, which would delete it. */
 static void fmt_param_vec(FmtState *s, const Form *vec) {
     uint32_t w = fmt_measure_src(s, vec);
-    if (w != UINT32_MAX && s->col + w <= s->opts.line_width) {
+    if (fs_fits(s, w)) {
         fmt_emit_inline(s, vec);
     } else {
         fmt_vec_params_broken(s, vec);
@@ -841,8 +977,10 @@ static uint32_t defn_params_index(const Form *f) {
 static void fmt_header_items(FmtState *s, const Form *f, uint32_t end,
                              uint32_t body_col, uint32_t params_idx) {
     uint32_t n = f->as.list.len;
+    uint32_t outer = s->trail;
     uint32_t prev_end = 0;
-    for (uint32_t i = 0; i < end && i < n; i++) {
+    if (end > n) end = n;
+    for (uint32_t i = 0; i < end; i++) {
         const Form *cur = f->as.list.items[i];
         if (i) {
             if (emit_gap_comments_before(s, prev_end, cur, body_col))
@@ -850,8 +988,17 @@ static void fmt_header_items(FmtState *s, const Form *f, uint32_t end,
             else
                 fs_putc(s, ' ');
         }
+        /* The header items after this one share its line. */
+        uint32_t trail = item_trail(end - 1, n, outer);
+        for (uint32_t j = i + 1; j < end; j++) {
+            uint32_t w = fmt_measure(f->as.list.items[j]);
+            if (w != UINT32_MAX) trail += 1 + w;
+        }
+        uint32_t saved = s->trail;
+        s->trail = trail;
         if (i == params_idx && cur->tag == F_VEC) fmt_param_vec(s, cur);
         else                                       fmt_form(s, cur);
+        s->trail = saved;
         prev_end = cur->span.off_end;
     }
 }
@@ -867,10 +1014,7 @@ static void fmt_defn(FmtState *s, const Form *f) {
     /* Header items: defn/defmacro, name, any type-parameter and constraint
      * vectors, params, optional :ret keyword or type annotation */
     uint32_t params_idx = defn_params_index(f);
-    uint32_t header_end = params_idx + 1;
-    if (n > header_end && (f->as.list.items[header_end]->tag == F_KEYWORD
-                        || f->as.list.items[header_end]->tag == F_TYPE_ANN))
-        header_end++;
+    uint32_t header_end = (params_idx < n) ? signature_end(f, params_idx) : n;
 
     fmt_header_items(s, f, header_end, body_col, params_idx);
 
@@ -887,10 +1031,9 @@ static void fmt_fn(FmtState *s, const Form *f) {
 
     fs_putc(s, '(');
 
-    /* Header: fn, params, optional :ret keyword or type annotation */
-    uint32_t header_end = 2;
-    if (n > 2 && (f->as.list.items[2]->tag == F_KEYWORD
-               || f->as.list.items[2]->tag == F_TYPE_ANN)) header_end = 3;
+    /* Header: fn, params, effect rows, optional :ret keyword or type
+     * annotation */
+    uint32_t header_end = (n > 1) ? signature_end(f, 1) : n;
 
     fmt_header_items(s, f, header_end, body_col, 1);
 
@@ -905,6 +1048,7 @@ static void fmt_fn(FmtState *s, const Form *f) {
  * on the widest name (so consecutive `name val` pairs read like a table).
  * If any value is itself multi-line, it wraps starting at that column. */
 static void fmt_vec_let_bindings_broken(FmtState *s, const Form *f) {
+    uint32_t outer = s->trail;
     uint32_t inner = s->col + 1; /* one past '[' */
     uint32_t n = f->as.list.len;
 
@@ -968,7 +1112,7 @@ static void fmt_vec_let_bindings_broken(FmtState *s, const Form *f) {
                 uint32_t pad = (value_col > s->col) ? (value_col - s->col) : 1;
                 for (uint32_t k = 0; k < pad; k++) fs_putc(s, ' ');
             }
-            fmt_form(s, val); i++;
+            fmt_form_trail(s, val, item_trail(i, n, outer)); i++;
             prev_end = val->span.off_end;
         }
     }
@@ -1005,11 +1149,12 @@ static void fmt_let(FmtState *s, const Form *f) {
             fs_newline_indent(s, body_col);
         else
             fs_putc(s, ' ');
+        uint32_t saved_trail = s->trail;
+        s->trail = item_trail(1, n, saved_trail);
         if (bindings->tag == F_VEC) {
             uint32_t w = fmt_measure_src(s, bindings);
             bool single_pair = bindings->as.list.len <= 2;
-            if (single_pair && w != UINT32_MAX &&
-                s->col + w <= s->opts.line_width) {
+            if (single_pair && fs_fits(s, w)) {
                 fmt_emit_inline(s, bindings);
             } else {
                 fmt_vec_let_bindings_broken(s, bindings);
@@ -1017,6 +1162,7 @@ static void fmt_let(FmtState *s, const Form *f) {
         } else {
             fmt_form(s, bindings);
         }
+        s->trail = saved_trail;
     }
 
     fmt_body_forms(s, f, 2, body_col);
@@ -1074,6 +1220,7 @@ static void fmt_do(FmtState *s, const Form *f) {
 /* (case expr\n  pat result\n  pat result...) */
 static void fmt_case(FmtState *s, const Form *f) {
     uint32_t n = f->as.list.len;
+    uint32_t outer = s->trail;
     uint32_t paren_col = s->col;
     uint32_t body_col  = paren_col + s->opts.indent_width;
 
@@ -1094,7 +1241,7 @@ static void fmt_case(FmtState *s, const Form *f) {
         const Form *pat = f->as.list.items[i];
         emit_gap_comments_before(s, prev_end, pat, body_col);
         fs_newline_indent(s, body_col);
-        fmt_form(s, pat);
+        fmt_form_trail(s, pat, 0);
         i++;
         prev_end = pat->span.off_end;
         if (i < n) {
@@ -1103,7 +1250,7 @@ static void fmt_case(FmtState *s, const Form *f) {
                 fs_newline_indent(s, body_col + s->opts.indent_width);
             else
                 fs_putc(s, ' ');
-            fmt_form(s, res);
+            fmt_form_trail(s, res, item_trail(i, n, outer));
             i++;
             prev_end = res->span.off_end;
         }
@@ -1122,6 +1269,7 @@ static void fmt_case(FmtState *s, const Form *f) {
  * inline case is handled by fmt_list before this runs. */
 static void fmt_cond(FmtState *s, const Form *f) {
     uint32_t n = f->as.list.len;
+    uint32_t outer = s->trail;
 
     fs_putc(s, '(');
     if (n >= 1) fmt_form(s, f->as.list.items[0]);   /* 'cond' */
@@ -1148,7 +1296,7 @@ static void fmt_cond(FmtState *s, const Form *f) {
         bool had_comment = emit_gap_comments_before(s, prev_end, test, test_col);
         if (i == 1 && !had_comment) fs_putc(s, ' ');
         else                        fs_newline_indent(s, test_col);
-        fmt_form(s, test); i++;
+        fmt_form_trail(s, test, 0); i++;
         prev_end = test->span.off_end;
         if (i < n) {
             const Form *body = f->as.list.items[i];
@@ -1160,7 +1308,7 @@ static void fmt_cond(FmtState *s, const Form *f) {
                 uint32_t pad = (value_col > s->col) ? (value_col - s->col) : 1;
                 for (uint32_t k = 0; k < pad; k++) fs_putc(s, ' ');
             }
-            fmt_form(s, body); i++;
+            fmt_form_trail(s, body, item_trail(i, n, outer)); i++;
             prev_end = body->span.off_end;
         }
     }
@@ -1249,11 +1397,34 @@ static uint32_t defeffect_name_index(const Form *f) {
     return i;
 }
 
+/* Where a call's trailing keyword arguments start: the smallest index k >= 1
+ * from which the arguments alternate `:keyword value` to the end -- `:refer
+ * [...]` in an import, `:as name`, an options tail.  UINT32_MAX when there
+ * are none. */
+static uint32_t call_kw_pairs_start(const Form *f) {
+    uint32_t n = f->as.list.len;
+    for (uint32_t k = 1; k + 1 < n; k++) {
+        if ((n - k) % 2 != 0) continue;
+        bool ok = true;
+        for (uint32_t j = k; j < n; j += 2) {
+            if (f->as.list.items[j]->tag != F_KEYWORD) { ok = false; break; }
+        }
+        if (ok) return k;
+    }
+    return UINT32_MAX;
+}
+
 /* Generic function call:
  *   (f a b c)          — if inline fits
  *   (f a               — if not: head+first-arg on same line,
  *     b                   remaining args indented by indent_width
  *     c)
+ *
+ * Trailing keyword arguments stay with their values, one pair per line:
+ *   (import raylib/core
+ *     :refer [init-window window-should-close begin-drawing end-drawing
+ *             clear-background])
+ * A call that starts with them keeps its first pair on the opening line.
  */
 static void fmt_call(FmtState *s, const Form *f) {
     uint32_t n = f->as.list.len;
@@ -1280,8 +1451,26 @@ static void fmt_call(FmtState *s, const Form *f) {
         /* The same for a defeffect, whose `^extends Parent` takes an argument. */
         uint32_t name_at = defeffect_name_index(f);
         on_first_line = (name_at + 1 < n) ? name_at + 1 : n;
+    } else {
+        uint32_t kw = call_kw_pairs_start(f);
+        if (kw == 1) {
+            /* (f :a 1\n  :b 2) -- head, then the pairs, the first one inline. */
+            fmt_form(s, f->as.list.items[0]);
+            fmt_kw_pairs(s, f, 1, body_col, true);
+            fs_putc(s, ')');
+            return;
+        }
+        if (kw != UINT32_MAX) {
+            /* Positional arguments as usual, then one pair per line. */
+            fmt_header_items(s, f, 2, body_col, UINT32_MAX);
+            fmt_body_range(s, f, 2, kw, body_col);
+            fmt_kw_pairs(s, f, kw, body_col, false);
+            fs_putc(s, ')');
+            return;
+        }
     }
     uint32_t prev_end = 0;
+    uint32_t outer = s->trail;
     for (uint32_t i = 0; i < on_first_line; i++) {
         const Form *cur = f->as.list.items[i];
         if (i) {
@@ -1291,7 +1480,7 @@ static void fmt_call(FmtState *s, const Form *f) {
                 fs_putc(s, ' ');
             }
         }
-        fmt_form(s, cur);
+        fmt_form_trail(s, cur, item_trail(i, n, outer));
         prev_end = cur->span.off_end;
     }
 
@@ -1314,7 +1503,60 @@ static void fmt_call(FmtState *s, const Form *f) {
  * list that overruns the line width is reprinted with every name and every
  * type on its own line, which splits the `name : type` pair the house style
  * says to keep together. */
+/* A vector whose elements are all single-line names, numbers and strings --
+ * an import's `:refer [...]`, a manifest's `:exports` list, a table of
+ * constants.  Keywords are left out on purpose: a defstruct field vector in
+ * the fused spelling `[x :int y :int]` is a vector of symbols and keywords,
+ * and filling it would split a field from its type. */
+static bool vec_is_fillable(const Form *f) {
+    if (f->tag != F_VEC || f->as.list.len < 2) return false;
+    for (uint32_t i = 0; i < f->as.list.len; i++) {
+        const Form *e = f->as.list.items[i];
+        switch (e->tag) {
+            case F_NIL: case F_BOOL: case F_INT: case F_FLOAT:
+            case F_STR: case F_SYM:
+                break;
+            default:
+                return false;
+        }
+        if (fmt_measure(e) == UINT32_MAX) return false;
+    }
+    return true;
+}
+
+/* [a b c\n d e] -- fill layout: as many elements per line as fit, later lines
+ * aligned one past the '['.  One element per line spends a screen on a list
+ * of fifteen imported names; filling them reads like the prose list it is. */
+static void fmt_vec_fill(FmtState *s, const Form *f) {
+    uint32_t outer = s->trail;
+    uint32_t inner = s->col + 1; /* one past '[' */
+    uint32_t n = f->as.list.len;
+    uint32_t prev_end = collection_body_start(s, f);
+    fs_putc(s, '[');
+    for (uint32_t i = 0; i < n; i++) {
+        const Form *cur = f->as.list.items[i];
+        uint32_t w = fmt_measure(cur);
+        /* The last element carries the closing ']' with it. */
+        uint32_t need = w + item_trail(i, n, outer);
+        if (emit_gap_comments_before(s, prev_end, cur, inner)) {
+            fs_newline_indent(s, inner);
+        } else if (i == 0) {
+            /* first element sits right after '[' */
+        } else if (s->col + 1 + need <= s->opts.line_width) {
+            fs_putc(s, ' ');
+        } else {
+            fs_newline_indent(s, inner);
+        }
+        fmt_form(s, cur);
+        prev_end = cur->span.off_end;
+    }
+    emit_trailing_gap_comments(s, prev_end, f, inner);
+    fs_putc(s, ']');
+}
+
 static void fmt_vec_broken(FmtState *s, const Form *f) {
+    if (vec_is_fillable(f)) { fmt_vec_fill(s, f); return; }
+    uint32_t outer = s->trail;
     uint32_t inner = s->col + 1; /* one past '[' */
     uint32_t n = f->as.list.len;
     uint32_t prev_end = collection_body_start(s, f);
@@ -1331,21 +1573,24 @@ static void fmt_vec_broken(FmtState *s, const Form *f) {
         } else {
             fs_newline_indent(s, inner);
         }
-        fmt_form(s, cur);
+        fmt_form_trail(s, cur, item_trail(i, n, outer));
         prev_end = cur->span.off_end;
     }
     emit_trailing_gap_comments(s, prev_end, f, inner);
     fs_putc(s, ']');
 }
 
-/* #{k v\n  k v} */
+static void fmt_map_value(FmtState *s, const Form *val, uint32_t key_col);
+
+/* #map{k v\n     k v} -- the hanging layout of a map that does not fit on its
+ * line: entries aligned one past the opening brace.  A value that is itself a
+ * map and does not fit goes through fmt_map_value, which opens a block under
+ * its key rather than hanging it further right. */
 static void fmt_map_broken(FmtState *s, const Form *f) {
-    /* `#map{...}` (F_MAP_LITERAL) shares this layout -- it is the canonical
-     * manifest spelling, and a `:spices #map{...}` with several deps is exactly
-     * the case that overruns the line width. */
     const char *open = (f->tag == F_MAP_LITERAL) ? "#map{" : fx_map_open(f);
     uint32_t inner = s->col + (uint32_t)strlen(open); /* past the '#{'/'#fx{' */
     uint32_t n = f->as.list.len;
+    uint32_t outer = s->trail;
     uint32_t prev_end = collection_body_start(s, f);
     fs_puts(s, open);
     uint32_t i = 0;
@@ -1354,7 +1599,8 @@ static void fmt_map_broken(FmtState *s, const Form *f) {
         if (emit_gap_comments_before(s, prev_end, key, inner) || i) {
             fs_newline_indent(s, inner);
         }
-        fmt_form(s, key); i++;
+        uint32_t key_col = s->col;
+        fmt_form_trail(s, key, 0); i++;
         prev_end = key->span.off_end;
         if (i < n) {
             const Form *val = f->as.list.items[i];
@@ -1365,7 +1611,10 @@ static void fmt_map_broken(FmtState *s, const Form *f) {
             } else {
                 fs_putc(s, ' ');
             }
-            fmt_form(s, val); i++;
+            s->trail = item_trail(i, n, outer);
+            fmt_map_value(s, val, key_col);
+            s->trail = outer;
+            i++;
             prev_end = val->span.off_end;
         }
     }
@@ -1375,6 +1624,7 @@ static void fmt_map_broken(FmtState *s, const Form *f) {
 
 /* #s(a\n   b) */
 static void fmt_set_broken(FmtState *s, const Form *f) {
+    uint32_t outer = s->trail;
     uint32_t inner = s->col + 3; /* three past '#s(' */
     uint32_t prev_end = collection_body_start(s, f);
     fs_puts(s, "#s(");
@@ -1383,55 +1633,145 @@ static void fmt_set_broken(FmtState *s, const Form *f) {
         if (emit_gap_comments_before(s, prev_end, cur, inner) || i) {
             fs_newline_indent(s, inner);
         }
-        fmt_form(s, cur);
+        fmt_form_trail(s, cur, item_trail(i, f->as.list.len, outer));
         prev_end = cur->span.off_end;
     }
     emit_trailing_gap_comments(s, prev_end, f, inner);
     fs_putc(s, ')');
 }
 
-/* Emit a non-empty F_MAP in block style:
- *   #{
- *     k v           ← at entry_col
- *     k v
- *   }               ← closing at close_col
- * Used by fmt_defpackage for :spices / :cmake-deps values. */
-static void fmt_map_block(FmtState *s, const Form *f,
-                           uint32_t entry_col, uint32_t close_col) {
+/* A map with key/value entries: `#map{...}`, or a plain `#{...}`.  An effect
+ * row (`#fx{IO}`) is an F_MAP too, but never a map. */
+static bool is_entry_map(const Form *f) {
+    if (f->tag == F_MAP_LITERAL) return f->as.list.len > 0 && f->as.list.len % 2 == 0;
+    if (f->tag == F_MAP) return f->fx_prov != PROV_FX_EXPLICIT &&
+                                f->as.list.len > 0 && f->as.list.len % 2 == 0;
+    return false;
+}
+
+/* The block layout of a map that is the value of a key -- a map entry, a
+ * keyword argument, a manifest field -- and does not fit on its line:
+ *
+ *   :spices #map{
+ *     "raylib"   #map{:url "..." :ref "main"}
+ *     "manifold" #map{
+ *       :url    "https://github.com/turmeric-lang/turmeric-spices"
+ *       :subdir "spices/manifold"}}
+ *
+ * The brace stays on the key's line, the entries go one indent past the key,
+ * and the values line up in a column after the widest key, so the entries
+ * read as a table (the same rule as a let's bindings).  Hanging the entries
+ * off the brace instead moves every level of nesting right by the key's width
+ * plus the brace's: a manifest of three levels ran past 100 columns before a
+ * single URL was written. */
+static void fmt_map_block(FmtState *s, const Form *f, uint32_t entry_col) {
+    const char *open = (f->tag == F_MAP_LITERAL) ? "#map{" : fx_map_open(f);
     uint32_t n = f->as.list.len;
-    fs_puts(s, "#{");
+    uint32_t outer = s->trail;
+
+    uint32_t max_key = 0;
+    for (uint32_t i = 0; i < n; i += 2) {
+        uint32_t w = fmt_measure(f->as.list.items[i]);
+        if (w != UINT32_MAX && w > max_key) max_key = w;
+    }
+    uint32_t value_col = entry_col + max_key + 1;
+
+    fs_puts(s, open);
     uint32_t prev_end = collection_body_start(s, f);
     uint32_t i = 0;
     while (i < n) {
         const Form *key = f->as.list.items[i];
-        emit_gap_comments_before(s, prev_end, key, entry_col);
-        fs_newline_indent(s, entry_col);
-        fmt_form(s, key); i++;
+        if (s->opts.src) fs_body_item_break(s, prev_end, key->span.off_start,
+                                            entry_col, i > 0);
+        else             fs_newline_indent(s, entry_col);
+        fmt_form_trail(s, key, 0); i++;
         prev_end = key->span.off_end;
         if (i < n) {
             const Form *val = f->as.list.items[i];
-            if (emit_gap_comments_before(s, prev_end, val, entry_col))
-                fs_newline_indent(s, entry_col + s->opts.indent_width);
-            else
-                fs_putc(s, ' ');
-            fmt_form(s, val); i++;
+            /* A comment between a key and its value goes above the value. */
+            if (emit_gap_comments_before(s, prev_end, val, entry_col)) {
+                fs_newline_indent(s, value_col);
+            } else {
+                uint32_t pad = (value_col > s->col) ? (value_col - s->col) : 1;
+                for (uint32_t k = 0; k < pad; k++) fs_putc(s, ' ');
+            }
+            s->trail = item_trail(i, n, outer);
+            fmt_map_value(s, val, entry_col);
+            s->trail = outer;
+            i++;
             prev_end = val->span.off_end;
         }
     }
-    emit_gap_comments_range(s, prev_end, f->span.off_end, entry_col);
-    fs_newline_indent(s, close_col);
+    emit_trailing_gap_comments(s, prev_end, f, entry_col);
     fs_putc(s, '}');
+}
+
+/* The value of a key whose key starts at `key_col`, the cursor already past
+ * the key and its separating space.  A map that fits stays on the line; one
+ * that does not opens a block one indent past the key (fmt_map_block).
+ * Anything else lays itself out from where it starts. */
+static void fmt_map_value(FmtState *s, const Form *val, uint32_t key_col) {
+    if (is_entry_map(val)) {
+        uint32_t w = fmt_measure_src(s, val);
+        if (fs_fits(s, w))
+            fmt_emit_inline(s, val);
+        else
+            fmt_map_block(s, val, key_col + s->opts.indent_width);
+        return;
+    }
+    fmt_form(s, val);
+}
+
+/* Keyword/value pairs: f's items [start, len) alternate `:key value`.  Each
+ * pair goes on a line of its own at body_col, the value on its keyword's line
+ * (a map value that does not fit opens a block under the keyword).  With
+ * `first_inline`, the first pair continues the current line instead.  Blank
+ * lines between pairs, and the comments in every gap, are kept. */
+static void fmt_kw_pairs(FmtState *s, const Form *f, uint32_t start,
+                         uint32_t body_col, bool first_inline) {
+    uint32_t n = f->as.list.len;
+    uint32_t outer = s->trail;
+    uint32_t prev_end = (start >= 1 && start <= n)
+                            ? f->as.list.items[start - 1]->span.off_end : 0;
+    uint32_t i = start;
+    while (i < n) {
+        const Form *kw = f->as.list.items[i];
+        if (i == start && first_inline) {
+            if (emit_gap_comments_before(s, prev_end, kw, body_col))
+                fs_newline_indent(s, body_col);
+            else
+                fs_putc(s, ' ');
+        } else {
+            fs_body_item_break(s, prev_end, kw->span.off_start, body_col,
+                               i > start);
+        }
+        uint32_t kw_col = s->col;
+        fmt_form_trail(s, kw, 0);
+        i++;
+        prev_end = kw->span.off_end;
+        if (i < n) {
+            const Form *val = f->as.list.items[i];
+            if (emit_gap_comments_before(s, prev_end, val, body_col))
+                fs_newline_indent(s, kw_col + s->opts.indent_width);
+            else
+                fs_putc(s, ' ');
+            s->trail = item_trail(i, n, outer);
+            fmt_map_value(s, val, kw_col);
+            s->trail = outer;
+            i++;
+            prev_end = val->span.off_end;
+        }
+    }
+    emit_trailing_gap_comments(s, prev_end, f, body_col);
 }
 
 /* (defpackage name        also handles (deflockfile ...)
  *   :key1 val1
- *   :spices #{
- *     "name" #{...}
- *   }) */
+ *   :spices #map{
+ *     "name" #map{...}}) */
 /* `n_head` is how many items share the opening line: the head and the
  * package name for defpackage (2), the head alone for defscript (1). */
 static void fmt_keyword_block(FmtState *s, const Form *f, uint32_t n_head) {
-    uint32_t n = f->as.list.len;
     uint32_t paren_col = s->col;
     uint32_t body_col  = paren_col + s->opts.indent_width;
 
@@ -1442,40 +1782,7 @@ static void fmt_keyword_block(FmtState *s, const Form *f, uint32_t n_head) {
 
     /* keyword-value pairs after the header, re-emitting any comment in
      * the gaps (a `;; why this dep` above a :spices entry). */
-    uint32_t prev_end = (n >= n_head && n_head > 0)
-                            ? f->as.list.items[n_head - 1]->span.off_end : 0;
-    uint32_t i = n_head;
-    while (i < n) {
-        const Form *kw = f->as.list.items[i];
-        emit_gap_comments_before(s, prev_end, kw, body_col);
-        fs_newline_indent(s, body_col);
-        fmt_form(s, kw); /* keyword */
-        i++;
-        prev_end = kw->span.off_end;
-        if (i < n) {
-            const Form *val = f->as.list.items[i];
-            if (emit_gap_comments_before(s, prev_end, val, body_col))
-                fs_newline_indent(s, body_col + s->opts.indent_width);
-            else
-                fs_putc(s, ' ');
-            /* Non-empty map value: try inline, fall back to block */
-            if (val->tag == F_MAP && val->as.list.len > 0) {
-                uint32_t w = fmt_measure_src(s, val);
-                if (w != UINT32_MAX && s->col + w <= s->opts.line_width) {
-                    fmt_emit_inline(s, val);
-                } else {
-                    fmt_map_block(s, val,
-                                  body_col + s->opts.indent_width,
-                                  body_col);
-                }
-            } else {
-                fmt_form(s, val);
-            }
-            i++;
-            prev_end = val->span.off_end;
-        }
-    }
-    emit_trailing_gap_comments(s, prev_end, f, body_col);
+    fmt_kw_pairs(s, f, n_head, body_col, false);
 
     fs_putc(s, ')');
 }
@@ -1495,7 +1802,7 @@ static void fmt_list(FmtState *s, const Form *f) {
      * the comment would be silently dropped.  fmt_measure_src reports such a
      * form as unmeasurable, which is what makes the check below decline. */
     uint32_t w = fmt_measure_src(s, f);
-    if (w != UINT32_MAX && s->col + w <= s->opts.line_width) {
+    if (fs_fits(s, w)) {
         fmt_emit_inline(s, f);
         return;
     }
@@ -1606,9 +1913,7 @@ static void fmt_form(FmtState *s, const Form *f) {
             break;
         /* CT0: Contract type { var : T | pred } — format inline */
         case F_CONTRACT_TYPE: {
-            uint32_t w = fmt_measure(f);
-            if (s->col + w <= s->opts.line_width) fmt_emit_inline(s, f);
-            else fmt_emit_inline(s, f); /* always inline for now */
+            fmt_emit_inline(s, f); /* always inline for now */
             break;
         }
         /* The `w != UINT32_MAX` guard is load-bearing on all three: `s->col + w`
@@ -1617,19 +1922,19 @@ static void fmt_form(FmtState *s, const Form *f) {
          * around to a tiny number at any column > 0 and would be inlined. */
         case F_VEC: {
             uint32_t w = fmt_measure_src(s, f);
-            if (w != UINT32_MAX && s->col + w <= s->opts.line_width) fmt_emit_inline(s, f);
+            if (fs_fits(s, w)) fmt_emit_inline(s, f);
             else fmt_vec_broken(s, f);
             break;
         }
         case F_MAP: {
             uint32_t w = fmt_measure_src(s, f);
-            if (w != UINT32_MAX && s->col + w <= s->opts.line_width) fmt_emit_inline(s, f);
+            if (fs_fits(s, w)) fmt_emit_inline(s, f);
             else fmt_map_broken(s, f);
             break;
         }
         case F_SET: {
             uint32_t w = fmt_measure_src(s, f);
-            if (w != UINT32_MAX && s->col + w <= s->opts.line_width) fmt_emit_inline(s, f);
+            if (fs_fits(s, w)) fmt_emit_inline(s, f);
             else fmt_set_broken(s, f);
             break;
         }
@@ -1659,7 +1964,7 @@ static void fmt_form(FmtState *s, const Form *f) {
          * their line-per-element layout has no established shape. */
         case F_MAP_LITERAL: {
             uint32_t w = fmt_measure_src(s, f);
-            if (w != UINT32_MAX && s->col + w <= s->opts.line_width) fmt_emit_inline(s, f);
+            if (fs_fits(s, w)) fmt_emit_inline(s, f);
             else fmt_map_broken(s, f);
             break;
         }
@@ -1863,9 +2168,18 @@ static uint32_t emit_comments_indented(FmtState *s, uint32_t from_off,
      * the same source line as the preceding form.  Emitting one mid-line is
      * only possible when there *is* a current line to trail (s->col > 0). */
     bool same_line = (s->col > 0);
+    /* Newlines since the last thing emitted (or the start of the gap): two or
+     * more means the source had a blank line there, which a body keeps
+     * (s->keep_blanks).  KEEP_BLANK ends the current line early so the
+     * fs_newline_indent that follows leaves one empty line behind it. */
+    uint32_t nls = 0;
+    #define KEEP_BLANK() do {                                                 \
+            if (s->keep_blanks && nls >= 2 && s->col > 0) fs_putc(s, '\n'); \
+            nls = 0;                                                          \
+        } while (0)
 
     while (p < end) {
-        if (*p == '\n') { same_line = false; p++; continue; }
+        if (*p == '\n') { same_line = false; nls++; p++; continue; }
         if (*p == ' ' || *p == '\t' || *p == '\r') { p++; continue; }
 
         /* Line comment */
@@ -1878,8 +2192,10 @@ static uint32_t emit_comments_indented(FmtState *s, uint32_t from_off,
                 fs_putc(s, ' ');
                 same_line = false;
             } else {
+                KEEP_BLANK();
                 fs_newline_indent(s, col);
             }
+            nls = 0;
             fs_write(s, p, (size_t)(trim_end - p));
             count++;
             if (must_break) *must_break = true;
@@ -1895,6 +2211,7 @@ static uint32_t emit_comments_indented(FmtState *s, uint32_t from_off,
             p += 2;
             while (p + 1 < end && !(p[0] == '|' && p[1] == '#')) p++;
             if (p + 1 < end) p += 2;
+            KEEP_BLANK();
             fs_newline_indent(s, col);
             same_line = false;
             count++;
@@ -1953,10 +2270,12 @@ static uint32_t emit_comments_indented(FmtState *s, uint32_t from_off,
                 fs_putc(s, ' ');
                 if (must_break) *must_break = false;
             } else {
+                KEEP_BLANK();
                 fs_newline_indent(s, col);
                 same_line = false;
                 if (must_break) *must_break = true;
             }
+            nls = 0;
             fs_write(s, blk, (size_t)(p - blk));
             count++;
             /* A datum comment is self-delimiting, so unlike a ';' comment the
@@ -1970,6 +2289,10 @@ static uint32_t emit_comments_indented(FmtState *s, uint32_t from_off,
         /* Anything else is part of a form — stop */
         break;
     }
+    #undef KEEP_BLANK
+    /* A blank line between the last thing scanned and the next form: the
+     * caller adds it (fs_break_before_item) before starting that form. */
+    s->blank_pending = s->keep_blanks && nls >= 2;
     return count;
 }
 

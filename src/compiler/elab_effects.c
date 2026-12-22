@@ -2419,12 +2419,30 @@ static void ms2b_walk(const Expr *x, Ms2bState *st) {
         return;
     case EX_IF: {
         ms2b_walk(x->as.if_.cond, st);
+        /* A branch's `set!` freshens its target on that path only, so what
+         * the branches add to post[] is rolled back at the join (a branch's
+         * `let` locals are scoped to it anyway). */
+        int n_post0 = st->n_post;
         bool before = st->performed;
         ms2b_walk(x->as.if_.then_, st);
+        st->n_post = n_post0;
         bool after_then = st->performed;
         st->performed = before;
         ms2b_walk(x->as.if_.else_or_null, st);
+        st->n_post = n_post0;
         st->performed = st->performed || after_then;
+        return;
+    }
+    /* A `set!` after the perform gives its target a value each run makes for
+     * itself, as a `let` after it does -- what the target held before the
+     * perform is no longer what its scope exit drops. */
+    case EX_SET: {
+        ms2b_walk(x->as.set_.value, st);
+        Binding *tb = x->as.set_.target;
+        if (st->performed && tb && !tb->is_global) {
+            if (st->n_post < 64) st->post[st->n_post++] = tb;
+            else st->post_full = true;
+        }
         return;
     }
     case EX_CALL: {
@@ -2513,10 +2531,10 @@ static void ms2b_walk(const Expr *x, Ms2bState *st) {
      * continuation reaches it, and every run shares that value -- a `ref` or
      * an rc count is heap data, which the runs share -- so the second run
      * frees it again.  An owned container's drop is stripped from a CPS body
-     * (it leaks there), so it is no hazard. */
+     * (it leaks there), so it is no hazard; so is a resume_once_drop. */
     case EX_DEFER: {
         if (!st->performed || st->post_full || !x->as.defer_.is_drop_glue ||
-            x->as.defer_.owned_container_drop)
+            x->as.defer_.owned_container_drop || x->as.defer_.resume_once_drop)
             return;
         for (uint8_t i = 0; i < x->as.defer_.n_captures; i++) {
             Binding *b = x->as.defer_.captures[i];

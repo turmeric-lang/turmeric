@@ -132,9 +132,10 @@
 ;;;
 ;;; Since: Phase sum-types-either
 
-(defn either [L R C] [^fat on-left : (fn [L] C)
-                      ^fat on-right : (fn [R] C)
-                      e : (Either L R)] : C
+(defn either [L R
+              C] [^fat on-left : (fn [L] C)
+                  ^fat on-right : (fn [R] C)
+                  e : (Either L R)] : C
   (match e (Left l) (on-left l) (Right r) (on-right r)))
 ;;; either-map -- map a function over the Right arm (right-biased).
 ;;;
@@ -175,8 +176,8 @@
 ;;;
 ;;; Since: Phase sum-types-either
 
-(defn either-map-left [A B R] [^fat f : (fn [A] B) e : (Either A R)] : (Either B
-                                                                         R)
+(defn either-map-left [A B
+                       R] [^fat f : (fn [A] B) e : (Either A R)] : (Either B R)
   (match e (Left l) (Left (f l)) (Right r) (Right r)))
 ;; Functor instance for (Either E) -- right-biased: fmap runs f on the Right
 ;; payload and is the identity on Left.  Either owns this instance (it is its

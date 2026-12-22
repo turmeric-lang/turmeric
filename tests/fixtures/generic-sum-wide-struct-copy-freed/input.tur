@@ -1,0 +1,113 @@
+;; generic-sum-wide-struct-box-has-no-owner (a copy): a generic sum's
+;; by-value struct payload is boxed, and the box is owned by the let local
+;; bound to the fresh value.  A bare copy, `(let [h ... j h] ...)`, is
+;; another name for that local: when neither the copy nor the local escapes,
+;; the local's scope exit frees the box once.  A copy that is stored or
+;; returned keeps the box alive.
+(defeffect Ask [] : int)
+(defstruct Pos [x : int y : int])
+(defstruct Pt [x : int y : int])
+(defstruct P3 [x : int y : int z : int])
+(defdata Hold [A] (Has Pos A) (Gone))
+(defdata H3 [A] (Has3 P3 A) (Gone3))
+(def ^mut gh : (Hold int) (Gone))
+(def ^mut gr : (Hold int) (Gone))
+
+(defn rd [h : (Hold int)] : int
+  (match h
+    (Has p v) (+ (. p x) v)
+    (Gone)    0))
+
+;; The report's repro: a copy, matched.
+(defn copy-read [k : int] : int
+  (let [h (Has (Pos k 4) 5)
+        j h]
+    (match j
+      (Has p v) (+ (. p y) v)
+      (Gone)    0)))
+
+;; A chain of copies of an Option of a struct.
+(defn chain [k : int] : int
+  (let [o  (Some (Pt k 2))
+        o2 o
+        o3 o2]
+    (+ (match o2 (Some p) (. p x) (None) 0)
+       (match o3 (Some p) (. p y) (None) 0))))
+
+;; A lambda over the copy, called in the scope.
+(defn copy-lambda [k : int] : int
+  (let [h (Has (Pos k 4) 5)
+        j h
+        f (fn [] : int (match j (Has p v) v (Gone) 0))]
+    (+ (f) 1)))
+
+;; An ascribed copy.
+(defn copy-ascribed [k : int] : int
+  (let [h (Has (Pos k 4) 5)
+        j (:: h (Hold int))]
+    (match j
+      (Has p v) (+ (. p x) v)
+      (Gone)    0)))
+
+;; A 24-byte payload, read through a copy of a copy.
+(defn wide [k : int] : int
+  (let [h (Has3 (P3 k 2 3) 5)
+        j h
+        l j]
+    (+ (match l (Has3 p v) (. p x) (Gone3) 0)
+       (match j (Has3 p v) v (Gone3) 0))))
+
+;; A perform after the copy: the reap list frees the box after every resume.
+(defn copy-perform [k : int] : int
+  (let [h (Has (Pos k 4) 5)
+        j h
+        q (perform (Ask))]
+    (match j
+      (Has p v) (+ (. p y) q)
+      (Gone)    0)))
+
+;; Kept: the copy is stored in a global.
+(defn copy-stored [k : int] : int
+  (let [h (Has (Pos k 4) 5)
+        j h]
+    (do (set! gh j)
+        (rd h))))
+
+;; Kept: the copy is returned.
+(defn copy-returned [k : int] : (Hold int)
+  (let [h (Has (Pos k 4) 5)
+        j h]
+    (do (rd h)
+        j)))
+
+(defn churn [n : int acc : int] : int
+  (if (= n 0)
+    acc
+    (churn (- n 1)
+           (+ acc (+ (copy-read n)
+                     (+ (chain n)
+                        (+ (copy-lambda n)
+                           (+ (copy-ascribed n) (wide n)))))))))
+
+(defn perform-loop [n : int acc : int] : int
+  (if (= n 0)
+    acc
+    (perform-loop (- n 1)
+                  (+ acc (handle (copy-perform n)
+                           (Ask [] ^multishot k) (+ (resume k 1) (resume k 2)))))))
+
+(defn main [] : int
+  (println (copy-read 1))
+  (println (chain 3))
+  (println (copy-lambda 1))
+  (println (copy-ascribed 2))
+  (println (wide 7))
+  (println (handle (copy-perform 1)
+             (Ask [] ^multishot k) (+ (resume k 1) (resume k 2))))
+  (println (copy-stored 6))
+  (println (rd gh))
+  (set! gr (copy-returned 2))
+  (println (rd gr))
+  (println (churn 200 0))
+  (println (perform-loop 50 0))
+  0)

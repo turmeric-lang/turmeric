@@ -1,0 +1,22 @@
+;; owned-binder-moved-out-then-sum-read: the arm moves `v` out of `d` into a
+;; new node it pushes into `kk`.  `kk`'s `let` ends -- freeing the node and
+;; `v` with it -- before `weight` reads `d`, which still points at `v`.
+(defdata D (Drag (Vec int) int) (Stop))
+
+(defn weight [^borrow d : D] : int
+  (match d
+    (Drag v k) (+ (vec-len v) k)
+    (Stop)     0))
+
+(defn f [n : int] : int
+  (let [d (Drag (vec-of 1 2 3) n)]
+    (let [kk (:: (vec-new) (Vec D))]
+      (match d
+        (Drag v k) (vec-push! kk (Drag v 1))
+        (Stop)     nil)
+      0)
+    (weight d)))
+
+(defn main [] : int
+  (println (f 2))
+  0)

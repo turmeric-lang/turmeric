@@ -1,0 +1,36 @@
+;; A fresh rc read through its payload -- `@(rc/clone o)` of a scalar, a
+;; scalar field read `(.tag @(rc/clone r))`, `(.y (.p @(mk)))`, the
+;; auto-deref `(.tag (rc/clone r))` -- releases its count after the read.
+;; rc-count-kept-by-fresh-arg-and-global-set.
+(defstruct ^move Blob [tag : int])
+(defstruct Pt [x : int y : float])
+(defstruct Outer [p : Pt n : int])
+(def ^mut r : rc<Blob> (rc/of (make-struct Blob 7)))
+(def o : rc<int> (rc/of 41))
+(def f : rc<float> (rc/of 2.5))
+(def q : rc<Outer> (rc/of (make-struct Outer (make-struct Pt 3 4.25) 5)))
+(defn mk [] : rc<Outer> (rc/clone q))
+(defeffect Ask [] int)
+(defn asks [] #fx{Ask} : int
+  (let [n (perform (Ask))]
+    (+ (.tag @(rc/clone r)) (+ n (.x (.p @(mk)))))))
+(defn sum [i : int acc : int] : int
+  (if (= i 0) acc (sum (- i 1) (+ acc (.n @(mk))))))
+(defn main [] : int
+  (println (.tag @(rc/clone r)))
+  (println (rc/strong-count r))
+  (println (.tag (rc/clone r)))
+  (println (rc/strong-count r))
+  (println (+ 1 @(rc/clone o)))
+  (println (rc/strong-count o))
+  (println @(rc/clone f))
+  (println (rc/strong-count f))
+  (println (.y (.p @(mk))))
+  (println (.n @(rc/clone q)))
+  (println (rc/strong-count q))
+  (println (handle (asks) (Ask [] k) (resume k 5)))
+  (println (rc/strong-count r))
+  (println (rc/strong-count q))
+  (println (sum 100 0))
+  (println (rc/strong-count q))
+  0)

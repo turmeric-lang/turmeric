@@ -963,6 +963,135 @@ fi
 rm -rf "$TMPDIR_T"
 
 # ---------------------------------------------------------------------------
+# Layout rules (formatter-guide "Formatting rules"): 80 columns counting the
+# closers that follow a form, keyword arguments kept with their values, name
+# lists filled, a map value that breaks opening a block under its key, a body
+# of two forms never on one line, a defn signature (effect rows included) kept
+# on the opening line, and a body's blank lines kept.  Each case also checks
+# fmt(fmt(x)) == fmt(x).
+# ---------------------------------------------------------------------------
+fmt_layout_case() {
+    local name="$1" input="$2" want="$3" got again
+    got=$(printf '%s\n' "$input" | "$TUR" fmt --stdin 2>&1)
+    again=$(printf '%s\n' "$got" | "$TUR" fmt --stdin 2>&1)
+    if [ "$got" != "$want" ]; then
+        fail "$name" "got:
+$got
+want:
+$want"
+    elif [ "$again" != "$got" ]; then
+        fail "$name" "not idempotent; second pass:
+$again"
+    else
+        pass "$name"
+    fi
+}
+
+fmt_layout_case "fmt-layout-map-value-block" \
+'(defscript :spices #map{"raylib" #map{:url "https://github.com/turmeric-lang/turmeric-spices" :ref "main" :subdir "spices/raylib"} "test" #map{:path "../test"}})' \
+'(defscript
+  :spices #map{
+    "raylib" #map{
+      :url    "https://github.com/turmeric-lang/turmeric-spices"
+      :ref    "main"
+      :subdir "spices/raylib"}
+    "test"   #map{:path "../test"}})'
+
+fmt_layout_case "fmt-layout-legacy-map-block" \
+'(defpackage demo :name "demo" :spices #{"raylib" #{:url "https://github.com/turmeric-lang/turmeric-spices" :ref "main"}})' \
+'(defpackage demo
+  :name "demo"
+  :spices #{
+    "raylib" #{
+      :url "https://github.com/turmeric-lang/turmeric-spices"
+      :ref "main"}})'
+
+fmt_layout_case "fmt-layout-keyword-pairs-and-fill" \
+'(import raylib/core :refer [init-window window-should-close begin-drawing end-drawing clear-background set-target-fps])' \
+'(import raylib/core
+  :refer [init-window window-should-close begin-drawing end-drawing
+          clear-background set-target-fps])'
+
+fmt_layout_case "fmt-layout-leading-keyword-pairs" \
+'(make-window :title "a window with a title long enough to break" :width 800 :height 600)' \
+'(make-window :title "a window with a title long enough to break"
+  :width 800
+  :height 600)'
+
+fmt_layout_case "fmt-layout-call-args-indent-2" \
+'(defn greet [name : cstr] : void (println (str-concat "Hello there, my good friend " (str-concat name ", and welcome!"))))' \
+'(defn greet [name : cstr] : void
+  (println (str-concat "Hello there, my good friend "
+             (str-concat name ", and welcome!"))))'
+
+fmt_layout_case "fmt-layout-closers-count-toward-width" \
+'(defn report [gen : int g : int] : int (println (str-concat "generation " (str-concat (int->str gen) (str-concat ": " (int->str g))))) 0)' \
+'(defn report [gen : int g : int] : int
+  (println (str-concat "generation "
+             (str-concat (int->str gen) (str-concat ": " (int->str g)))))
+  0)'
+
+fmt_layout_case "fmt-layout-header-rest-counts-toward-width" \
+'(defn spawn-circles! [^borrow w : Scene n : int seed : int palette : (Vec Color)] : int seed)' \
+'(defn spawn-circles! [^borrow w : Scene
+                      n : int
+                      seed : int
+                      palette : (Vec Color)] : int
+  seed)'
+
+fmt_layout_case "fmt-layout-multi-form-body-breaks" \
+'(defn main [] : int (println "hi") 0)
+(defn add [x : int y : int] : int (+ x y))
+(defn f [] : int (when ok (a) (b)) (do (c) (d)))' \
+'(defn main [] : int
+  (println "hi")
+  0)
+
+(defn add [x : int y : int] : int (+ x y))
+
+(defn f [] : int
+  (when ok
+    (a)
+    (b))
+  (do
+    (c)
+    (d)))'
+
+fmt_layout_case "fmt-layout-signature-effects-stay-in-header" \
+'(defn cons-list-sum-with-a-long-name [lst : int] #fx{Unsafe} : int (+ lst 1000000000000))
+(defn vlen [^borrow v : (Vec int)] #reads v : int (vec-len v) (vec-len v))
+(defn pfail-raw [] ^fat :ptr<void> (fn [inp] (mzero)))' \
+'(defn cons-list-sum-with-a-long-name [lst : int] #fx{Unsafe} : int
+  (+ lst 1000000000000))
+
+(defn vlen [^borrow v : (Vec int)] #reads v : int
+  (vec-len v)
+  (vec-len v))
+
+(defn pfail-raw [] ^fat :ptr<void> (fn [inp] (mzero)))'
+
+fmt_layout_case "fmt-layout-body-blank-lines-kept" \
+'(defmodule demo
+  (export)
+  (import a/b)
+
+
+  ;; first
+  (defn f [] : int 1)
+
+  (defn g [] : int 2)
+  (defn h [] : int 3))' \
+'(defmodule demo
+  (export)
+  (import a/b)
+
+  ;; first
+  (defn f [] : int 1)
+
+  (defn g [] : int 2)
+  (defn h [] : int 3))'
+
+# ---------------------------------------------------------------------------
 # Summary
 # ---------------------------------------------------------------------------
 echo

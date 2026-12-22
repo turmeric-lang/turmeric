@@ -114,4 +114,4 @@ stay leak-clean, by these routes:
 `fnfield-struct-binder-shared-closure` and `fnfield-struct-holder-closure-freed`
 stay leak-checked and leak-clean. A closure handed back by a getter is still
 not freed (it was a use-after-free on `main` before the merge):
-[fnfield-getter-closure-has-no-owner](../reported/fnfield-getter-closure-has-no-owner.md).
+[fnfield-getter-closure-has-no-owner](fnfield-getter-closure-has-no-owner.md).

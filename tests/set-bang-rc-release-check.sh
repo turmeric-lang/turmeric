@@ -23,8 +23,8 @@ prelude='(defstruct ^move Node [next : rc<Node>])
   ```)
 (defn live [] : int
   ```c
-  extern uint32_t gc_all_blocks_count;
-  return (int64_t)gc_all_blocks_count;
+  extern uint32_t gc_thread_live_blocks(void);  /* this thread's registry */
+  return (int64_t)gc_thread_live_blocks();
   ```)
 (defn fresh [] : rc<Node>
   (rc/of (make-struct Node (null-rc-node))))'

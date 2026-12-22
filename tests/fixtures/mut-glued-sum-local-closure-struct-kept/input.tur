@@ -1,0 +1,32 @@
+;; mut-glued-sum-local-set-leaks (4), the other side: a `^mut (Option
+;; Handler)` local whose replaced struct's closure is still reachable -- the
+;; new value reuses it, a global keeps the struct, the local is handed out --
+;; is released without the glue, or not at all: nothing is freed early.
+(defstruct Handler [f : (fn [int] int) n : int])
+(def ^mut kept (Handler (fn [x : int] : int x) 0))
+
+;; the new value reuses the old one's closure
+(defn reuse [k : int] : int
+  (let [^mut out (Some (Handler (fn [x : int] : int (+ x k)) 1))]
+    (set! out (match out (Some h) (Some (Handler (. h f) 2)) (None) (None)))
+    (match out (Some h) ((. h f) 10) (None) -1)))
+
+;; a global keeps the first struct
+(defn keep [k : int] : int
+  (let [^mut out (Some (Handler (fn [x : int] : int (+ x k)) 1))]
+    (match out (Some h) (set! kept h) (None) (set! kept kept))
+    (set! out (Some (Handler (fn [x : int] : int (* x k)) 2)))
+    (match out (Some h) ((. h f) 10) (None) -1)))
+
+;; handed out
+(defn out2 [k : int] : (Option Handler)
+  (let [^mut out (Some (Handler (fn [x : int] : int (+ x k)) 1))]
+    (set! out (Some (Handler (fn [x : int] : int (* x k)) 2)))
+    out))
+
+(defn main [] : int
+  (println (reuse 4))                                           ; 14
+  (println (keep 3))                                            ; 30
+  (println ((. kept f) 1))                                      ; 4
+  (println (match (out2 6) (Some h) ((. h f) 10) (None) -1))    ; 60
+  0)

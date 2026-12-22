@@ -1,0 +1,48 @@
+;; per-thread-cycle-collector PC1: a collection with two threads.
+;;
+;; `(gc-auto!)` in main, then two workers that each build and abandon their OWN
+;; two-node rc cycles.  Nothing is shared.  With one process-wide collector
+;; this crashed 20 runs in 20: each worker's collection walked a registry the
+;; other was swap-removing from, and both collected at once.  Each thread now
+;; has its own record, so each collects its own cycles and nobody else's.
+(load "stdlib/thread.tur")
+
+(defstruct ^move S [next : rc<S>])
+
+(defn null-rc-s [] : ptr<void>
+  ```c
+  return NULL;
+  ```)
+
+(defn build-cycle [] : int
+  (let [s1 (rc/of (make-struct S (null-rc-s)))
+        s2 (rc/of (make-struct S (rc/clone s1)))]
+    (set! (.next s1) (rc/clone s2))
+    0))
+
+(defn churn [n : int] : int
+  (let [^mut i 0]
+    (while (< i n)
+      (build-cycle)
+      (set! i (+ i 1)))
+    i))
+
+;; The worker sweeps what AUTO left over before it exits, so its record holds
+;; nothing and goes with the thread.
+(defn worker [arg : ptr<void>] : ptr<void>
+  (churn 50000)
+  (gc!)
+  arg)
+
+(defn main [] : int
+  (gc-auto!)
+  (unsafe
+    (let [ta (thread-spawn-fn worker (null-rc-s))
+          tb (thread-spawn-fn worker (null-rc-s))]
+      (thread-join ta)
+      (thread-join tb)))
+  ;; 200,000 blocks were built across the two workers; every one was garbage.
+  (println (gc-live-blocks))
+  (println (gc-objects-freed))
+  (println (if (> (gc-collections) 2) "collected on both" "too few collections"))
+  0)

@@ -1,0 +1,130 @@
+;; closure-sum-field-handed-out-leaks (`get-second`): a sum local of more than
+;; one closure whose `match` at the let's value tail hands one payload binder
+;; out.  The caller frees what goes out (the function is stamped
+;; fresh-closure-returning), but the local's drop stood down because a
+;; binder left, so every OTHER closure of the live arm had no owner -- 24 B a
+;; call each.  The local now drops the live arm's closures but the one the
+;; match copied out: the walk skips that field.  Covered: the second or the
+;; first of two, the middle of three beside an `int`, the live arm of a
+;; two-constructor sum beside a named function's box (an arm for the other
+;; constructor hands out a binder too, and never runs), and steps between
+;; the constructor and the match that cannot suspend -- pure (get-after-step)
+;; or not (get-after-call prints, get-after-note calls a function that
+;; prints, get-noisy-arg builds the other field in a `do` that prints).
+;; An arm may run statements before its binder when they cannot suspend and
+;; keep nothing of it: get-call-first calls the other binder, get-call-self
+;; the one it hands out, get-fld-print prints over a struct's field.  (In a
+;; self-tail loop, spin-arm, the CPS path frees what they hand out too:
+;; closure-fresh-call-head-in-cps-loop-freed.)  get-local*: the match is the
+;; init of an
+;; outer let's local rather than the function's result -- that local owns
+;; what went out and frees it after its last call, whichever arm ran (the
+;; other arm's captureless lambda is a static box its drop keeps).
+;; get-local-return: that local is the function's result, so the function
+;; is stamped fresh-closure-returning and the caller frees it, a print after
+;; its binding included (get-local-return-after).  The
+;; must-keep shapes are closure-sum-sibling-of-handed-out-binder-kept.
+;; requires.leak-check holds it leak-clean.
+(defdata Two (T2 (fn [int] int) (fn [int] int)) (T0))
+(defdata Three (T3 (fn [int] int) int (fn [int] int) (fn [int] int)) (Z3))
+(defdata LR (L2 (fn [int] int) (fn [int] int)) (R2 (fn [int] int) (fn [int] int)))
+(defdata Box (B (fn [int] int)) (E))
+(defstruct V [b : Box n : int])
+(defn inc1 [x : int] : int (+ x 1))
+
+(defn get-second [k : int] : (fn [int] int)
+  (let [o (T2 (fn [x : int] : int (+ x k 30)) (fn [x : int] : int (+ x k 40)))]
+    (match o (T2 f g) g (T0) (fn [x : int] : int x))))
+(defn get-first [k : int] : (fn [int] int)
+  (let [o (T2 (fn [x : int] : int (* x k)) (fn [x : int] : int (- x k)))]
+    (match o (T2 f g) f (T0) (fn [x : int] : int x))))
+(defn get-mid [k : int] : (fn [int] int)
+  (let [o (T3 (fn [x : int] : int (+ x k)) (* k 2)
+              (fn [x : int] : int (+ x (* k 100)))
+              (fn [x : int] : int (+ x (* k 1000))))]
+    (match o (T3 a n b c) b (Z3) (fn [x : int] : int x))))
+(defn get-lr [k : int] : (fn [int] int)
+  (let [o (R2 (fn [x : int] : int (+ x k 7)) inc1)]
+    (match o (L2 f g) g (R2 p q) p)))
+(defn note [k : int] : int (do (println "note") k))
+(defn get-after-call [k : int] : (fn [int] int)
+  (let [o (T2 (fn [x : int] : int (+ x k 50)) (fn [x : int] : int (+ x k 60)))
+        z (do (println "side") 1)]
+    (match o (T2 f g) g (T0) (fn [x : int] : int x))))
+(defn get-after-note [k : int] : (fn [int] int)
+  (let [o (T2 (fn [x : int] : int (+ x k 20)) (fn [x : int] : int (+ x k 25)))
+        z (note k)]
+    (match o (T2 f g) f (T0) (fn [x : int] : int (+ x z)))))
+(defn get-noisy-arg [k : int] : (fn [int] int)
+  (let [o (T2 (fn [x : int] : int (+ x k 35)) (do (println "arg") inc1))]
+    (match o (T2 f g) f (T0) (fn [x : int] : int x))))
+(defn get-call-first [k : int] : (fn [int] int)
+  (let [o (T2 (fn [x : int] : int (+ x k 300)) (fn [x : int] : int (+ x k 400)))]
+    (match o (T2 f g) (do (println (f 1)) g) (T0) (fn [x : int] : int x))))
+(defn get-call-self [k : int] : (fn [int] int)
+  (let [o (T2 (fn [x : int] : int (+ x k 50)) (fn [x : int] : int (+ x k 60)))]
+    (match o (T2 f g) (do (println (g 0)) g) (T0) (fn [x : int] : int x))))
+(defn get-fld-print [k : int] : (fn [int] int)
+  (let [w (V (B (fn [x : int] : int (+ x k))) 3)]
+    (match (.b w) (B h) (do (println "fld") h) (E) (fn [x : int] : int x))))
+(defn spin-arm [i : int acc : int] : int
+  (if (= i 0)
+    acc
+    (spin-arm (- i 1) (+ acc ((get-call-self i) 1)))))
+(defn get-after-step [k : int] : (fn [int] int)
+  (let [o (T2 (fn [x : int] : int (+ x k 50)) (fn [x : int] : int (+ x k 60)))
+        z (* k 3)]
+    (match o (T2 f g) g (T0) (fn [x : int] : int (+ x z)))))
+
+(defn get-local [k : int] : int
+  (let [h (let [o (T2 (fn [x : int] : int (+ x k)) (fn [x : int] : int (* x k)))]
+            (match o (T2 f g) g (T0) (fn [x : int] : int x)))]
+    (h 3)))
+(defn get-local-other [k : int] : int
+  (let [h (let [o (T0)]
+            (match o (T2 f g) g (T0) (fn [x : int] : int (+ x 1000))))]
+    (h 3)))
+(defn get-local-first [k : int] : int
+  (let [h (let [o (T2 (fn [x : int] : int (+ x k 10)) (fn [x : int] : int (* x k)))]
+            (match o (T2 f g) f (T0) (fn [x : int] : int x)))
+        y (* k 2)]
+    (+ (h 3) y)))
+(defn get-local-return [k : int] : (fn [int] int)
+  (let [h (let [o (T2 (fn [x : int] : int (+ x k 90)) (fn [x : int] : int (* x k)))]
+            (match o (T2 f g) f (T0) (fn [x : int] : int x)))]
+    h))
+(defn get-local-return-after [k : int] : (fn [int] int)
+  (let [h (let [o (T2 (fn [x : int] : int (+ x k 80)) (fn [x : int] : int (* x k)))]
+            (match o (T2 f g) f (T0) (fn [x : int] : int x)))]
+    (println "after")
+    h))
+
+(defn spin [i : int acc : int] : int
+  (if (= i 0)
+    acc
+    (spin (- i 1)
+          (+ acc ((get-second i) 1) ((get-first i) 2) ((get-mid i) 3) ((get-lr i) 4)
+             (get-local i) (get-local-first i) ((get-local-return i) 1)))))
+
+(defn main [] : int
+  (println (spin 10 0))           ; sum of 159 + 111 i, i = 1..10 = 7695
+  (println ((get-second 8) 1))    ; 1 + 8 + 40   = 49
+  (println ((get-first 8) 2))     ; 2 * 8        = 16
+  (println ((get-mid 2) 3))       ; 3 + 200      = 203
+  (println ((get-lr 5) 4))        ; 4 + 5 + 7    = 16
+  (let [h (get-after-step 2)]
+    (println (h 1)))              ; 1 + 2 + 60   = 63
+  (println (get-local 4))         ; 3 * 4        = 12
+  (println (get-local-other 4))   ; 3 + 1000     = 1003
+  (println (get-local-first 4))   ; 3 + 4 + 10 + 8 = 25
+  (println ((get-local-return 4) 1))  ; 1 + 4 + 90 = 95
+  (let [e (get-after-call 2)]
+    (println (e 1)))              ; side, 1 + 2 + 60 = 63
+  (println ((get-after-note 2) 1))       ; note, 1 + 2 + 20 = 23
+  (println ((get-noisy-arg 2) 1))        ; arg, 1 + 2 + 35 = 38
+  (println ((get-local-return-after 2) 1))  ; after, 1 + 2 + 80 = 83
+  (println ((get-call-first 2) 1))   ; 1 + 2 + 300 = 303, then 1 + 2 + 400 = 403
+  (println ((get-call-self 2) 1))    ; 0 + 2 + 60 = 62, then 63
+  (println ((get-fld-print 2) 1))    ; fld, 3
+  (println (spin-arm 3 0))           ; 63 62 61, then (1 + i + 60) over 1..3 = 189
+  0)

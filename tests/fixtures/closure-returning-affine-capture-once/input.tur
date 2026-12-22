@@ -3,13 +3,14 @@
 ;;
 ;;   called  -- called once.  The let freed the env with its full glue, which
 ;;              dropped `w`; whoever held the result dropped it again (the
-;;              live count went to -1).  The let now keeps an env whose glue
-;;              releases a capture the result may be.
+;;              live count went to -1).
 ;;   spawned -- the same body spawned; the future's value is `w`.
 ;;
-;; Leak-checked as a known leak: the box (24 B) has no owner once the capture
-;; has left through the result.  The report's root -- the lambda can be
-;; called TWICE, handing out one affine value two times -- is still open.
+;; Leak-checked.  The lambda's thunk clears its env's glue header when it
+;; runs, so once the capture has left through the result the let (`called`)
+;; or the spawn (`spawned`) frees the box alone (call-once-closures-missing,
+;; costs 2 and 3, 2026-12-15).  A second call is refused (TUR-E0201) since
+;; 2026-12-06.
 ;;
 ;; Expected output:
 ;;   1

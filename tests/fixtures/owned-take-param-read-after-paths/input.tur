@@ -1,0 +1,82 @@
+;; sum-with-container-arm-node-never-freed: a consumed parameter whose
+;; statement `match` something after it reads, where the drop after the
+;; `do`'s value cannot know from the arm alone what it moved -- an arm whose
+;; `if` has a leaf on each branch, a move under `when`, two of them, one
+;; nested in another -- or where the later read is a second `match` on the
+;; parameter.  Each leaf sets a run-time mask of the fields it spared, each
+;; `when` clears its field on the path that did not move it, and the drop
+;; frees the fields whose bit is clear, then the node.
+(defdata D (Drag (Vec int) int) (Stop))
+(defdata E (Two (Vec int) (Vec int)) (No))
+
+(defn weight [^borrow d : D] : int
+  (match d
+    (Drag v k) (+ (vec-len v) k)
+    (Stop)     0))
+
+;; A second `match` on the parameter, reading binders of its arm.
+(defn match-again [e : E] : int
+  (let [kk (:: (vec-new) (Vec (Vec int)))]
+    (match e
+      (Two a b) (vec-push! kk a)
+      (No)      nil)
+    (+ (vec-len kk)
+       (match e
+         (Two a b) (+ (vec-len a) (vec-len b))
+         (No)      0))))
+
+;; An `if` whose branches are both leaves.
+(defn both-leaves [d : D n : int] : int
+  (let [kk (:: (vec-new) (Vec (Vec int)))]
+    (match d
+      (Drag v k) (if (> n 5) (vec-push! kk v) nil)
+      (Stop)     nil)
+    (+ (vec-len kk) (weight d))))
+
+;; A move under `when`.
+(defn under-when [d : D n : int] : int
+  (let [kk (:: (vec-new) (Vec (Vec int)))]
+    (match d
+      (Drag v k) (when (> n 5) (vec-push! kk v))
+      (Stop)     nil)
+    (+ (vec-len kk) (weight d))))
+
+;; Two `when`s, each moving its own field.
+(defn two-whens [e : E n : int] : int
+  (let [kk (:: (vec-new) (Vec (Vec int)))]
+    (match e
+      (Two a b) (do (when (> n 5) (vec-push! kk a))
+                    (when (> n 3) (vec-push! kk b))
+                    nil)
+      (No)      nil)
+    (+ (vec-len kk)
+       (match e
+         (Two a b) 1
+         (No)      0))))
+
+;; A `when` nested in another.
+(defn nested-when [e : E n : int] : int
+  (let [kk (:: (vec-new) (Vec (Vec int)))]
+    (match e
+      (Two a b) (when (> n 3) (when (> n 5) (vec-push! kk a)))
+      (No)      nil)
+    (+ (vec-len kk)
+       (match e
+         (Two a b) (vec-len b)
+         (No)      0))))
+
+(defn step [n : int] : int
+  (+ (match-again (Two (vec-of n) (vec-of 1 2)))
+     (both-leaves (Drag (vec-of 1 2 3) n) n)
+     (under-when (if (= n 4) (Stop) (Drag (vec-of 1 2) n)) n)
+     (two-whens (Two (vec-of n) (vec-of 1 2)) n)
+     (nested-when (Two (vec-of n) (vec-of 1 2)) n)))
+
+(defn lp [i : int acc : int] : int
+  (if (< i 20) (lp (+ i 1) (+ acc (step i))) acc))
+
+(defn main [] : int
+  (println (step 2))
+  (println (step 7))
+  (println (lp 0 0))
+  0)

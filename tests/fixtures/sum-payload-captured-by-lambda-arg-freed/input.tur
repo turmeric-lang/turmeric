@@ -1,0 +1,44 @@
+;; let-bound-sum-payload-captured-by-lambda-leaks (3): a `let` local holding a
+;; fresh `(Option Pt)` keeps its payload in a malloc'd box, freed at the
+;; scope's exit when nothing carries it out.  A lambda written as an argument,
+;; `(apply3 (fn [z] .. o ..))`, read as an escape: the elaborator hoists it
+;; into an inner `let`, and the sum-box walk took any capture as one.  That
+;; walk now follows a lambda an inner `let` binds as another name for the
+;; local: its body is walked as the local's uses, and its own uses must be
+;; calls or hand-offs to a parameter that only calls it (pass0 hands it on to
+;; call0).  A second lambda of the inner `let` that only calls the first is
+;; followed the same way.  The callee that keeps the lambda is
+;; sum-payload-captured-by-lambda-arg-kept.
+;; requires.leak-check holds it leak-clean.
+(defstruct Pt [x : int y : int])
+(defn mko [k : int] : (Option Pt) (if (> k 0) (Some (Pt k (* k 10))) (None)))
+(defn apply3 [f : (fn [int] int)] : int (+ (f 1) (f 2) (f 3)))
+(defn call0 [f : (fn [] int)] : int (+ 1 (f)))
+(defn pass0 [f : (fn [] int)] : int (call0 f))
+
+(defn i1 [k : int] : int
+  (let [o (mko k)]
+    (apply3 (fn [z : int] : int (match o (Some p) (+ z (.x p)) (None) z)))))
+(defn i2 [k : int] : int
+  (let [o (mko k)]
+    (pass0 (fn [] : int (match o (Some p) (+ 5 (.y p)) (None) -1)))))
+(defn i3 [k : int] : int
+  (let [o (mko k)]
+    (let [f (fn [] : int (match o (Some p) (+ 3 (.x p)) (None) -1))]
+      (+ (pass0 f) (f)))))
+(defn i4 [k : int] : int
+  (let [o (mko k)
+        n (* k 2)]
+    (let [f (fn [] : int (match o (Some p) (.y p) (None) -1))
+          g (fn [] : int (+ n (f)))]
+      (+ (g) (call0 g)))))
+
+(defn sum-to [f : (fn [int] int) i : int acc : int] : int
+  (if (= i 10) acc (sum-to f (+ i 1) (+ acc (f i)))))
+
+(defn main [] : int
+  (println (sum-to i1 0 0))
+  (println (sum-to i2 0 0))
+  (println (sum-to i3 0 0))
+  (println (sum-to i4 0 0))
+  0)

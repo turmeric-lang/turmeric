@@ -28,9 +28,7 @@
 ;;;   (async-read-stdin 1024)  ; => bytes-read count (0 on EOF)
 ;;;
 ;;; Since: Phase T24
-(defn async-read-stdin [buf-size : int]
-  #fx{Unsafe}
-  : int
+(defn async-read-stdin [buf-size : int] #fx{Unsafe} : int
   ```c
   /* Set stdin non-blocking */
   int flags = fcntl(STDIN_FILENO, F_GETFL, 0);
@@ -70,9 +68,7 @@
 ;;;
 ;;; Since: Phase T24
 
-(defn async-stdin-buf []
-  #fx{Unsafe}
-  : ptr<void>
+(defn async-stdin-buf [] #fx{Unsafe} : ptr<void>
   ```c
   if (!tur_current_fiber) return NULL;
   return (void*)(intptr_t)tur_fiber_local_get(tur_current_fiber, 0xA51C5D10);
@@ -88,9 +84,7 @@
 ;;;
 ;;; Since: Phase T24
 
-(defn async-stdin-len []
-  #fx{Unsafe}
-  : int
+(defn async-stdin-len [] #fx{Unsafe} : int
   ```c
   if (!tur_current_fiber) return 0;
   return tur_fiber_local_get(tur_current_fiber, 0xA51C5D11);
@@ -112,9 +106,7 @@
 ;;;
 ;;; Since: Phase T24
 
-(defn async-write-stdout [data : cstr len : int]
-  #fx{Unsafe}
-  : int
+(defn async-write-stdout [data : cstr len : int] #fx{Unsafe} : int
   ```c
   /* Set stdout non-blocking */
   int flags = fcntl(STDOUT_FILENO, F_GETFL, 0);

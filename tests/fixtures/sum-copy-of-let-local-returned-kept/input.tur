@@ -1,0 +1,36 @@
+;; sum-copy-of-let-local-returned-freed's declined shapes: a producer that
+;; returns a copy of a `let` local is not a fresh producer when the source
+;; is named again -- stored in a global, read after the copy, copied twice.
+;; The caller must not free the box these hand back.
+(defstruct Pos [x : int y : int])
+(defdata Hold [A] (Has Pos A) (Gone))
+(def ^mut keep : (Hold int) (Gone))
+(defn rd-h [h : (Hold int)] : int (match h (Has p v) (. p y) (Gone) 0))
+;; the source is stored in a global after the copy
+(defn stored [k : int] : (Hold int)
+  (let [h (Has (Pos k 4) 5)
+        j h]
+    (set! keep h)
+    j))
+;; the source is read after the copy
+(defn read-after [k : int] : (Hold int)
+  (let [h (Has (Pos k 4) 5)
+        j h]
+    (println (rd-h h))
+    j))
+;; two copies
+(defn two-copies [k : int] : (Hold int)
+  (let [h (Has (Pos k 4) 5)
+        j h
+        m h]
+    (set! keep m)
+    j))
+(defn use [r : (Hold int)] : int (match r (Has p v) (+ (. p x) v) (Gone) 0))
+(defn drive [i : int acc : int] : int
+  (if (= i 0) acc
+    (drive (- i 1) (+ acc (use (stored i)) (use keep) (use (read-after i))
+                      (use (two-copies i)) (use keep)))))
+(defn main [] : int
+  (println (drive 4 0))
+  (println (use keep))
+  0)

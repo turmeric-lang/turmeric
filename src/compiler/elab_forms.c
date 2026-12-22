@@ -22,6 +22,7 @@ bool closure_let_binding_escapes(const Expr *let, uint32_t idx);
 bool closure_let_binding_escapes_reaped(const Expr *let, uint32_t idx);
 bool closure_capture_can_be_owned(const Expr *let, uint32_t idx, const Expr *lam);
 bool closure_cell_capture_can_be_owned(const Expr *lam, const Binding *cell);
+bool emit_scp_capture_type(Type t);                              /* emit_expr.c */
 bool call_hands_back_arg(const Expr *c, uint32_t *idx);
 
 /* ---- file-local helper forward declarations ---- */
@@ -782,7 +783,30 @@ static bool fnfield_moves_are_call_args(const Expr *x, const Binding *b) {
                      * returning its parameter would give the closures to
                      * the result's binder too. */
                     if (a && a->kind == EX_VAR && a->as.var.binding == b) {
-                        if (fnfield_result_can_carry(x->type)) return false;
+                        /* (fnfield-struct-handed-on-still-leaks a7: a factory
+                         * whose fresh closure captures the struct and only
+                         * reads it holds no closure of it the binder does not
+                         * own; the escape walk then asks how long that result
+                         * lives: esc_factory_call_args) */
+                        const Binding *fb = x->as.call_.fn_binding;
+                        if (fb && !fb->returns_fresh_closure && fb->source_binding)
+                            fb = fb->source_binding;
+                        bool captured_only = fb && i < 32 && fb->returns_fresh_closure &&
+                                             (fb->fresh_closure_captured_struct_params &
+                                              (1u << i));
+                        /* (fnfield-struct-handed-on-still-leaks: a parameter
+                         * the callee only reads -- `b` of
+                         * `(defn pick [A] [a : A b : A] : A a)` -- is never
+                         * its result, whatever the result's type; nor is one
+                         * it reads across a perform, which the reaped mask
+                         * allows and the escape walks decide per backend) */
+                        const Binding *rb = x->as.call_.fn_binding;
+                        bool read_only = rb && i < 32 &&
+                                         ((rb->nonretain_fnfield_param_mask |
+                                           rb->nonretain_fnfield_reaped_param_mask) &
+                                          (1u << i));
+                        if (fnfield_result_can_carry(x->type) && !captured_only && !read_only)
+                            return false;
                         continue;
                     }
                     if (!fnfield_moves_are_call_args(a, b)) return false;
@@ -983,6 +1007,30 @@ static bool fnfield_struct_is_copy(Type t) {
     return !ad || ad->is_copy;
 }
 
+/* fnfield-struct-handed-on-still-leaks (a3): does `fb` return a bare type
+ * variable, `(defn idg [A] [x : A] : A x)`? */
+static bool fnfield_fn_returns_tyvar(const Binding *fb) {
+    return fb && fb->type.kind == TY_FN && fb->type.as.fn.result_full_type &&
+           fb->type.as.fn.result_full_type->kind == TY_TYVAR;
+}
+/* ...and of `need`, the parameters typed by that same variable. */
+static uint32_t fnfield_tyvar_params(const Binding *fb, Binding **params,
+                                     uint32_t n_params, uint32_t need) {
+    const Type *rt = fb->type.as.fn.result_full_type;
+    uint32_t m = 0;
+    for (uint32_t i = 0; i < n_params && i < 32; i++) {
+        if (!(need & (1u << i)) || !params[i]) continue;
+        const Type *pt = &params[i]->type;
+        if (pt->kind == TY_TYVAR && pt->as.tyvar_.name && rt->as.tyvar_.name &&
+            strcmp(pt->as.tyvar_.name, rt->as.tyvar_.name) == 0)
+            m |= 1u << i;
+    }
+    return m == need ? m : 0;
+}
+/* fnfield-struct-handed-on-still-leaks (`pickp`): set while the walk answers
+ * for the CPS reap (elab_fnfield_init_is_fresh_reaped): a generic that
+ * performs before it hands back its argument still hands it back. */
+static bool g_fnfield_fresh_reaped = false;
 static bool fnfield_fresh_walk(const Expr *e, bool tail, Binding **params,
                                uint32_t n_params, uint32_t *need,
                                const Expr *fn_body, int depth);
@@ -1040,6 +1088,12 @@ static bool fnfield_fresh_walk(const Expr *e, bool tail, Binding **params,
      * (vec-pop!, mutmap-take!, ...) hands the caller its closures. */
     if (g_opt_owned_containers && elab_owned_take_hands_over(e)) return true;
     switch (e->kind) {
+        /* fnfield-struct-handed-on-still-leaks (idg2): a carrier reinterpret
+         * hands the same word on -- a generic's call of another generic. */
+        case EX_REINTERPRET:
+            if (e->as.reinterpret_.retain) return false;
+            return fnfield_fresh_walk(e->as.reinterpret_.expr, tail, params, n_params, need,
+                                      fn_body, depth + 1);
         /* closure-stored-beyond-its-let-has-no-owner: a deep `handle`'s value
          * is its body's or one of its clauses' (fnfield_clause_fresh). */
         case EX_HANDLE: {
@@ -1062,9 +1116,36 @@ static bool fnfield_fresh_walk(const Expr *e, bool tail, Binding **params,
                    fnfield_fresh_walk(e->as.do_.items[e->as.do_.n - 1], tail, params,
                                       n_params, need, fn_body, depth + 1);
         case EX_LET:
-        case EX_LETREC:
-            return fnfield_fresh_walk(e->as.let_.body, tail, params, n_params, need,
-                                      fn_body, depth + 1);
+        case EX_LETREC: {
+            uint32_t need0 = need ? *need : 0;
+            if (fnfield_fresh_walk(e->as.let_.body, tail, params, n_params, need,
+                                   fn_body, depth + 1))
+                return true;
+            if (need) *need = need0;
+            /* fnfield-struct-handed-on-still-leaks (idg3): `(let [y (idg2 x)]
+             * y)` -- the value is a binding of this `let` that nothing else
+             * names, so it is whatever that binding's init is. */
+            if (e->kind != EX_LET) return false;
+            const Expr *t = e->as.let_.body;
+            while (t && (t->kind == EX_ASCRIBE || (t->kind == EX_DO && t->as.do_.n > 0)))
+                t = t->kind == EX_ASCRIBE ? t->as.ascribe_.inner
+                                          : t->as.do_.items[t->as.do_.n - 1];
+            const Binding *y = (t && t->kind == EX_VAR) ? t->as.var.binding : NULL;
+            if (!y || y->is_mut || y->is_mut_cell || y->is_global || y->is_param)
+                return false;
+            for (uint32_t j = 0; j < e->as.let_.n; j++) {
+                if (e->as.let_.bindings[j].binding != y) continue;
+                FnfieldUseUd u = { y, 0 };
+                (void)fnfield_use_visit(e->as.let_.body, &u);
+                for (uint32_t k = 0; k < e->as.let_.n; k++)
+                    if (u.n <= 1 && e->as.let_.bindings[k].init)
+                        (void)fnfield_use_visit(e->as.let_.bindings[k].init, &u);
+                if (u.n != 1) return false;
+                return fnfield_fresh_walk(e->as.let_.bindings[j].init, false, params,
+                                          n_params, need, fn_body, depth + 1);
+            }
+            return false;
+        }
         case EX_IF:
             return e->as.if_.else_or_null &&
                    fnfield_fresh_walk(e->as.if_.then_, tail, params, n_params, need,
@@ -1083,7 +1164,10 @@ static bool fnfield_fresh_walk(const Expr *e, bool tail, Binding **params,
             if (!b) return false;
             for (uint32_t i = 0; params && need && i < n_params && i < 32; i++) {
                 if (params[i] != b) continue;
-                if (fnfield_struct_is_copy(b->type)) return false;
+                /* (a type variable's copy question is the caller's: its
+                 * argument check reads the instantiated struct) */
+                if (b->type.kind != TY_TYVAR && fnfield_struct_is_copy(b->type))
+                    return false;
                 *need |= (1u << i);
                 return true;
             }
@@ -1123,6 +1207,14 @@ static bool fnfield_fresh_walk(const Expr *e, bool tail, Binding **params,
             if (!fb || e->as.call_.dict_arg) return false;
             if (fb->returns_fresh_fnfield) return true;
             uint32_t m = fb->fresh_fnfield_via_param_mask;
+            /* fnfield-struct-handed-on-still-leaks (a3): a generic identity,
+             * `(idg o)`, hands back the struct it is given -- but a generic
+             * body is not move-checked at its type variable, so it may also
+             * have stored it: only the parameters it keeps nowhere but its
+             * result count (resalias_fnfield_param_mask). */
+            if (fnfield_fn_returns_tyvar(fb))
+                m &= g_fnfield_fresh_reaped ? fb->resalias_fnfield_reaped_param_mask
+                                            : fb->resalias_fnfield_param_mask;
             if (!m) return false;
             for (uint32_t i = 0; i < 32; i++) {
                 if (!(m & (1u << i))) continue;
@@ -1607,6 +1699,16 @@ bool elab_call_result_takes_closure_arg(const Expr *c, uint32_t i) {
 bool elab_fnfield_init_is_fresh(const Expr *init) {
     return fnfield_fresh_walk(init, false, NULL, 0, NULL, NULL, 0);
 }
+/* ...the same question for the CPS backend's reap, which runs after every
+ * resume: a callee that keeps the struct nowhere but its result, a `perform`
+ * in its body aside (resalias_fnfield_reaped_param_mask), hands it back. */
+static bool elab_fnfield_init_is_fresh_reaped(const Expr *init) {
+    bool sv = g_fnfield_fresh_reaped;
+    g_fnfield_fresh_reaped = true;
+    bool r = fnfield_fresh_walk(init, false, NULL, 0, NULL, NULL, 0);
+    g_fnfield_fresh_reaped = sv;
+    return r;
+}
 
 typedef struct FnfieldPendingLet {
     struct FnfieldPendingLet *next;
@@ -1625,6 +1727,8 @@ typedef struct FnfieldPendingParams {
     uint32_t    candidates;
     uint32_t    eager_mask;
     uint32_t    eager_resalias;
+    uint32_t    eager_reaped;
+    uint32_t    eager_resalias_reaped;
 } FnfieldPendingParams;
 typedef struct FnfieldPendingFn {
     struct FnfieldPendingFn *next;
@@ -1677,7 +1781,8 @@ void elab_fnfield_own_arg_temp(Elab *e, Binding *b, const Expr *init, const Expr
     elab_fnfield_note_let(e, b, init, scope, guards_ok);
     if (guards_ok && b->fnfield_owner && !fnfield_struct_escapes(scope, b, init))
         b->drops_fn_fields = true;
-    if (guards_ok && b->fnfield_owner && !fnfield_struct_escapes_reaped(scope, b, init))
+    if (guards_ok && (b->fnfield_owner || elab_fnfield_init_is_fresh_reaped(init)) &&
+        !fnfield_struct_escapes_reaped(scope, b, init))
         b->drops_fn_fields_reaped = true;
 }
 
@@ -1753,10 +1858,16 @@ void elab_stamp_fnfield_freshness(Elab *e, Binding *b, Binding **params,
     b->returns_fresh_fnfield = false;
     b->fresh_fnfield_via_param_mask = 0;
     b->fnfield_ret_param_mask = 0;
-    if (b->type.kind != TY_FN || !b->type.as.fn.result_full_type ||
-        !elab_type_owns_boxed_fnfield(*b->type.as.fn.result_full_type))
+    /* fnfield-struct-handed-on-still-leaks (a3): a function whose result is
+     * a type variable may hand back a closure-owning struct it was given --
+     * the parameters of that variable it returns.  Only that: it cannot
+     * build one. */
+    bool tyvar = fnfield_fn_returns_tyvar(b);
+    if (!tyvar &&
+        (b->type.kind != TY_FN || !b->type.as.fn.result_full_type ||
+         !elab_type_owns_boxed_fnfield(*b->type.as.fn.result_full_type)))
         return;
-    if (body) (void)fnfield_mark_field_boxes_visit(body, NULL);
+    if (body && !tyvar) (void)fnfield_mark_field_boxes_visit(body, NULL);
     /* A self-recursive producer reads its own flag at the self-call: decide
      * it as a greatest fixed point, as elab_stamp_sum_freshness does. */
     uint32_t need = 0;
@@ -1767,9 +1878,9 @@ void elab_stamp_fnfield_freshness(Elab *e, Binding *b, Binding **params,
         need = 0;
         fresh = fnfield_fresh_walk(body, true, params, n_params, &need, body, 0);
     }
-    b->returns_fresh_fnfield = fresh && need == 0;
-    b->fresh_fnfield_via_param_mask = fresh ? need : 0;
-    b->fnfield_ret_param_mask = fnfield_ret_param_mask_of(params, n_params, body);
+    b->returns_fresh_fnfield = fresh && need == 0 && !tyvar;
+    b->fresh_fnfield_via_param_mask = fresh ? (tyvar ? fnfield_tyvar_params(b, params, n_params, need) : need) : 0;
+    b->fnfield_ret_param_mask = tyvar ? 0 : fnfield_ret_param_mask_of(params, n_params, body);
     if (e && e->arena && body) {
         FnfieldPendingFn *n =
             (FnfieldPendingFn *)arena_alloc(e->arena, sizeof(FnfieldPendingFn));
@@ -1821,16 +1932,70 @@ static bool fnfield_param_refine(Binding *b, Binding **params, uint32_t n_params
     }
     return changed;
 }
+/* fnfield-struct-handed-on-still-leaks: the reaped mask's step, once
+ * nonretain_fnfield_param_mask is settled.  Its candidates are the struct
+ * parameters that mask clears (a type variable only ever hands its struct
+ * back, which this mask does not model); a self-call reads the candidate. */
+static bool fnfield_param_refine_reaped(Binding *b, Binding **params,
+                                        uint32_t n_params, const Expr *body) {
+    bool changed = false;
+    for (uint32_t i = 0; i < n_params && i < 32; i++) {
+        uint32_t bit = 1u << i;
+        if (!(b->nonretain_fnfield_reaped_param_mask & bit) ||
+            (b->nonretain_fnfield_param_mask & bit) || !params[i])
+            continue;
+        if (fnfield_struct_escapes_reaped(body, params[i], NULL)) {
+            b->nonretain_fnfield_reaped_param_mask &= ~bit;
+            changed = true;
+        }
+    }
+    return changed;
+}
+/* ...and the reaped twin of resalias_fnfield_param_mask: the parameters
+ * kept nowhere but the result when a `perform` is no escape. */
+static bool fnfield_param_refine_resalias_reaped(Binding *b, Binding **params,
+                                                 uint32_t n_params, const Expr *body) {
+    bool changed = false;
+    for (uint32_t i = 0; i < n_params && i < 32; i++) {
+        uint32_t bit = 1u << i;
+        if (!(b->resalias_fnfield_reaped_param_mask & bit) ||
+            (b->resalias_fnfield_param_mask & bit) || !params[i])
+            continue;
+        if (!fnfield_struct_leaves_only_as_result(body, params[i])) {
+            b->resalias_fnfield_reaped_param_mask &= ~bit;
+            changed = true;
+        }
+    }
+    return changed;
+}
+static uint32_t fnfield_reaped_candidates(Binding **params, uint32_t n_params,
+                                          uint32_t cand) {
+    uint32_t m = 0;
+    for (uint32_t i = 0; i < n_params && i < 32; i++)
+        if ((cand & (1u << i)) && params[i] && params[i]->type.kind != TY_TYVAR)
+            m |= 1u << i;
+    return m;
+}
 void elab_stamp_fnfield_param_mask(Elab *e, Binding *b, Binding **params,
                                    uint32_t n_params, const Expr *body) {
     if (!b) return;
     b->nonretain_fnfield_param_mask = 0;
     b->resalias_fnfield_param_mask = 0;
+    b->nonretain_fnfield_reaped_param_mask = 0;
+    b->resalias_fnfield_reaped_param_mask = 0;
     uint32_t cand = fnfield_param_candidates(params, n_params);
     if (!cand || !body || expr_contains_inline_c_block(body)) return;
     b->nonretain_fnfield_param_mask = cand;
     b->resalias_fnfield_param_mask = cand;
     for (int r = 0; r < 64 && fnfield_param_refine(b, params, n_params, body); r++)
+        ;
+    b->nonretain_fnfield_reaped_param_mask =
+        b->nonretain_fnfield_param_mask | fnfield_reaped_candidates(params, n_params, cand);
+    for (int r = 0; r < 64 && fnfield_param_refine_reaped(b, params, n_params, body); r++)
+        ;
+    b->resalias_fnfield_reaped_param_mask = cand;
+    for (int r = 0; r < 64 &&
+                    fnfield_param_refine_resalias_reaped(b, params, n_params, body); r++)
         ;
     if (e && e->arena) {
         FnfieldPendingParams *n =
@@ -1842,6 +2007,8 @@ void elab_stamp_fnfield_param_mask(Elab *e, Binding *b, Binding **params,
         n->candidates = cand;
         n->eager_mask = b->nonretain_fnfield_param_mask;
         n->eager_resalias = b->resalias_fnfield_param_mask;
+        n->eager_reaped = b->nonretain_fnfield_reaped_param_mask;
+        n->eager_resalias_reaped = b->resalias_fnfield_reaped_param_mask;
         n->next = e->fnfield_pending_params;
         e->fnfield_pending_params = n;
     }
@@ -2000,6 +2167,29 @@ static bool fnfield_rebind_visit(const Expr *x, void *ud) {
     return cps_visit_children(x, fnfield_rebind_visit, ud);
 }
 
+/* The lambda literal that is `let`'s value -- through one-item `do`s and
+ * nested `let`s whose inits cannot perform -- or whatever stands there. */
+static const Expr *fnfield_let_result_lambda(const Expr *let) {
+    const Expr *lam = let->as.let_.body;
+    for (int d = 0; lam && d < 16; d++) {
+        lam = fnfield_peel_ascribe(lam);
+        if (lam && lam->kind == EX_DO && lam->as.do_.n == 1) {
+            lam = lam->as.do_.items[0];
+            continue;
+        }
+        if (lam && lam->kind == EX_LET) {
+            bool pure = true;
+            for (uint32_t j = 0; j < lam->as.let_.n; j++)
+                if (!fnfield_move_pure_arg(lam->as.let_.bindings[j].init)) pure = false;
+            if (!pure) return NULL;
+            lam = lam->as.let_.body;
+            continue;
+        }
+        break;
+    }
+    return lam;
+}
+
 void elab_fnfield_note_moves(Elab *e, const Expr *let) {
     if (!e || !e->arena || !let || let->kind != EX_LET || let->as.let_.n < 1) return;
     /* One candidate per `^mut` cell, for a single capturing lambda anywhere
@@ -2086,7 +2276,8 @@ void elab_fnfield_note_moves(Elab *e, const Expr *let) {
          * scope-end free (let_binding_mut_cell_freeable) can never fire. */
         bool cell = cb && cb->is_mut_cell && i + 1 == let->as.let_.n;
         if (!cb || !(cell || cb->type.kind == TY_FN ||
-                     elab_type_owns_boxed_fnfield(cb->type)))
+                     elab_type_owns_boxed_fnfield(cb->type) ||
+                     emit_scp_capture_type(cb->type)))
             continue;
         /* Not a `letrec` member, and not a lambda that captures a sibling: two
          * members capturing each other would each own the other (a cycle, so
@@ -2107,24 +2298,23 @@ void elab_fnfield_note_moves(Elab *e, const Expr *let) {
         const Expr *lam = NULL;
         if (i + 1 < let->as.let_.n) {
             lam = fnfield_peel_ascribe(let->as.let_.bindings[i + 1].init);
-        } else {
-            lam = let->as.let_.body;
-            for (int d = 0; lam && d < 16; d++) {
-                lam = fnfield_peel_ascribe(lam);
-                if (lam && lam->kind == EX_DO && lam->as.do_.n == 1) {
-                    lam = lam->as.do_.items[0];
-                    continue;
+            /* closure-sum-field-handed-out-leaks (`cap`): a closure-sum local
+             * followed only by plain bindings -- `(let [o (Some ..) z 2] (fn
+             * ..))`, the shape two nested `let`s can be flattened into --
+             * and captured by the `let`'s result. */
+            if (emit_scp_capture_type(cb->type) &&
+                !(lam && lam->kind == EX_CLOSURE && fnfield_lambda_captures(lam, cb))) {
+                bool plain = true;
+                for (uint32_t j = i + 1; j < let->as.let_.n && plain; j++) {
+                    const Expr *ij = fnfield_peel_ascribe(let->as.let_.bindings[j].init);
+                    if (!fnfield_move_pure_arg(ij) || ij->kind == EX_CLOSURE ||
+                        ij->kind == EX_VAR)
+                        plain = false;
                 }
-                if (lam && lam->kind == EX_LET) {
-                    bool pure = true;
-                    for (uint32_t j = 0; j < lam->as.let_.n; j++)
-                        if (!fnfield_move_pure_arg(lam->as.let_.bindings[j].init)) pure = false;
-                    if (!pure) { lam = NULL; break; }
-                    lam = lam->as.let_.body;
-                    continue;
-                }
-                break;
+                if (plain) lam = fnfield_let_result_lambda(let);
             }
+        } else {
+            lam = fnfield_let_result_lambda(let);
         }
         /* A `^mut` cell whose capturers are lambdas written in the closure
          * fields of the struct the `let` returns -- `(Counter (fn ...) (fn
@@ -2305,6 +2495,20 @@ static void fnfield_decide_capture(const FnfieldPendingMove *m) {
         if (j != m->idx) fnfield_skip_visit(let->as.let_.bindings[j].init, &u);
     if (u.n == 0) fnfield_skip_visit(let->as.let_.body, &u);
     if (u.n != 0) return;
+    /* closure-sum-field-handed-out-leaks (`cap`): a sum-of-closures local, or
+     * a struct local with closure-sum fields, captured by the lambda that is
+     * the `let`'s value -- which its own drop never frees.  Only the candidate
+     * here: the closures' effect rows are not known yet, so the emitter
+     * decides (emit_scp_env_owned) for the env's glue and the local's drop
+     * alike. */
+    if (emit_scp_capture_type(cb->type)) {
+        if (m->lam == fnfield_let_result_lambda(let) && !cb->is_mut && !cb->is_mut_cell) {
+            cb->scp_env_let = let;
+            cb->scp_env_idx = m->idx;
+            cb->scp_env_lam = m->lam;
+        }
+        return;
+    }
     if (!closure_capture_can_be_owned(let, m->idx, m->lam)) return;
     struct Closure *c = m->lam->as.closure_.closure;
     for (uint32_t i = 0; i < c->n_captures && i < 32; i++)
@@ -2768,6 +2972,46 @@ void elab_fnfield_resolve_pending(Elab *e) {
                 p->b->resalias_fnfield_param_mask |= p->eager_resalias;
             }
         }
+        /* fnfield-struct-handed-on-still-leaks: the reaped mask, over the
+         * settled one, the same way. */
+        for (FnfieldPendingParams *p = pfs; p; p = p->next)
+            p->b->nonretain_fnfield_reaped_param_mask =
+                p->b->nonretain_fnfield_param_mask |
+                fnfield_reaped_candidates(p->params, p->n_params, p->candidates);
+        bool rc = true;
+        for (int r = 0; rc && r < 4096; r++) {
+            rc = false;
+            for (FnfieldPendingParams *p = pfs; p; p = p->next)
+                if (fnfield_param_refine_reaped(p->b, p->params, p->n_params, p->body))
+                    rc = true;
+        }
+        for (FnfieldPendingParams *p = pfs; p; p = p->next) {
+            if (rc)
+                p->b->nonretain_fnfield_reaped_param_mask =
+                    p->b->nonretain_fnfield_param_mask | p->eager_reaped;
+            else
+                p->b->nonretain_fnfield_reaped_param_mask |=
+                    p->b->nonretain_fnfield_param_mask | p->eager_reaped;
+        }
+        /* ...and the reaped resalias mask, over the settled resalias one. */
+        for (FnfieldPendingParams *p = pfs; p; p = p->next)
+            p->b->resalias_fnfield_reaped_param_mask = p->candidates;
+        bool ac = true;
+        for (int r = 0; ac && r < 4096; r++) {
+            ac = false;
+            for (FnfieldPendingParams *p = pfs; p; p = p->next)
+                if (fnfield_param_refine_resalias_reaped(p->b, p->params, p->n_params,
+                                                         p->body))
+                    ac = true;
+        }
+        for (FnfieldPendingParams *p = pfs; p; p = p->next) {
+            if (ac)
+                p->b->resalias_fnfield_reaped_param_mask =
+                    p->b->resalias_fnfield_param_mask | p->eager_resalias_reaped;
+            else
+                p->b->resalias_fnfield_reaped_param_mask |=
+                    p->b->resalias_fnfield_param_mask | p->eager_resalias_reaped;
+        }
     }
     FnfieldPendingMove *mvs = e->fnfield_pending_moves;
     e->fnfield_pending_moves = NULL;
@@ -2795,6 +3039,113 @@ static uint32_t fnfield_all_mask(Type t) {
         if (elab_field_is_boxed_fnfield(ctor, fi)) m |= 1u << fi;
     return m;
 }
+/* closure-sum-field-handed-out-leaks: mentions of `b` in `x` other than a
+ * read of one of its plain scalar fields, `(.n w)`, or a call through one of
+ * its closure fields -- uses the struct keeps nothing for.  A capture or inline C counts as two
+ * (elab_binding_mention_count). */
+typedef struct { const Binding *b; uint32_t n; } FnfldScalarReads;
+static bool fnfld_scalar_read_visit(const Expr *c, void *ud) {
+    FnfldScalarReads *u = (FnfldScalarReads *)ud;
+    if (c->kind == EX_CLOSURE || c->kind == EX_FN_DEF) return false;
+    /* ...and a call through one of its closure fields, `((.f w) 1)`: an
+     * invocation keeps nothing either. */
+    if (c->kind == EX_CALL && c->as.call_.fn_expr &&
+        c->as.call_.fn_expr->kind == EX_GET_FIELD) {
+        const Expr *se = c->as.call_.fn_expr->as.get_field_.struct_expr;
+        while (se && se->kind == EX_ASCRIBE) se = se->as.ascribe_.inner;
+        if (se && se->kind == EX_VAR && se->as.var.binding == u->b) {
+            u->n++;
+            for (uint32_t i = 0; i < c->as.call_.n_args; i++)
+                if (c->as.call_.args[i]) fnfld_scalar_read_visit(c->as.call_.args[i], ud);
+            return false;
+        }
+    }
+    /* ...which the elaborator spells `(let [__call_head_N (.f w)] (__call_head_N
+     * 1))` (elab_call_head_expr_inner): the head binding is only called. */
+    if (c->kind == EX_LET && c->as.let_.n == 1 && c->as.let_.bindings[0].binding &&
+        c->as.let_.bindings[0].binding->name &&
+        strncmp(c->as.let_.bindings[0].binding->name->name, "__call_head", 11) == 0) {
+        const Expr *hi = c->as.let_.bindings[0].init;
+        while (hi && hi->kind == EX_ASCRIBE) hi = hi->as.ascribe_.inner;
+        const Expr *se = (hi && hi->kind == EX_GET_FIELD) ? hi->as.get_field_.struct_expr : NULL;
+        while (se && se->kind == EX_ASCRIBE) se = se->as.ascribe_.inner;
+        if (se && se->kind == EX_VAR && se->as.var.binding == u->b) {
+            u->n++;
+            if (c->as.let_.body) fnfld_scalar_read_visit(c->as.let_.body, ud);
+            return false;
+        }
+    }
+    if (c->kind == EX_GET_FIELD) {
+        const Expr *se = c->as.get_field_.struct_expr;
+        while (se && se->kind == EX_ASCRIBE) se = se->as.ascribe_.inner;
+        if (se && se->kind == EX_VAR && se->as.var.binding == u->b) {
+            switch (c->type.kind) {
+                case TY_INT: case TY_INT64: case TY_FLOAT: case TY_FLOAT64:
+                case TY_FLOAT32: case TY_BOOL:
+                    u->n++;
+                    break;
+                default:
+                    break;
+            }
+            return false;
+        }
+    }
+    cps_visit_children(c, fnfld_scalar_read_visit, ud);
+    return false;
+}
+uint32_t elab_fnfield_handout_mentions(const Expr *x, const Binding *b) {
+    if (!x) return 0;
+    uint32_t all = elab_binding_mention_count(x, b);
+    FnfldScalarReads u = { b, 0 };
+    fnfld_scalar_read_visit(x, &u);
+    return all > u.n ? all - u.n : 0;
+}
+
+/* closure-sum-field-handed-out-leaks (`get-g`): the `let` `scope` binds `b`
+ * to a constructor of lambdas and its value is a read of one of `b`'s
+ * closure fields, `(let [w (F2 (fn ..) (fn ..))] (.g w))`, `b`'s only
+ * mention but reads of its plain scalar fields.  That field goes out (the
+ * function returns a fresh closure: returns_fresh_closure), and nothing
+ * else holds the others.  The field handed out, or UINT32_MAX. */
+static uint32_t fnfield_tail_handout_field(const Expr *scope, const Binding *b,
+                                           const Expr *init) {
+    if (!scope || scope->kind != EX_LET || !init) return UINT32_MAX;
+    const Expr *c = init;
+    while (c && c->kind == EX_ASCRIBE) c = c->as.ascribe_.inner;
+    if (!c || c->kind != EX_CALL || !c->as.call_.ctor ||
+        c->as.call_.n_args != c->as.call_.ctor->n_fields)
+        return UINT32_MAX;
+    const CtorDef *ctor = c->as.call_.ctor;
+    for (uint32_t fi = 0; fi < ctor->n_fields; fi++) {
+        if (!elab_field_is_boxed_fnfield(ctor, fi)) continue;
+        const Expr *a = c->as.call_.args[fi];
+        while (a && a->kind == EX_ASCRIBE) a = a->as.ascribe_.inner;
+        if (!a || a->kind != EX_CLOSURE) return UINT32_MAX;
+    }
+    uint32_t j = UINT32_MAX;
+    for (uint32_t k = 0; k < scope->as.let_.n; k++)
+        if (scope->as.let_.bindings[k].binding == b) { j = k; break; }
+    if (j == UINT32_MAX) return UINT32_MAX;
+    const Expr *t = scope->as.let_.body;
+    for (int d = 0; t && d < 64; d++) {
+        if (t->kind == EX_ASCRIBE) t = t->as.ascribe_.inner;
+        else if (t->kind == EX_DO && t->as.do_.n > 0) t = t->as.do_.items[t->as.do_.n - 1];
+        else if (t->kind == EX_LET) t = t->as.let_.body;
+        else break;
+    }
+    if (!t || t->kind != EX_GET_FIELD || t->type.kind != TY_FN) return UINT32_MAX;
+    const Expr *se = t->as.get_field_.struct_expr;
+    while (se && se->kind == EX_ASCRIBE) se = se->as.ascribe_.inner;
+    if (!se || se->kind != EX_VAR || se->as.var.binding != b) return UINT32_MAX;
+    uint32_t fi = t->as.get_field_.field_idx;
+    if (fi >= 32 || fi >= ctor->n_fields || !elab_field_is_boxed_fnfield(ctor, fi))
+        return UINT32_MAX;
+    uint32_t n = elab_fnfield_handout_mentions(scope->as.let_.body, b);
+    for (uint32_t k = j + 1; k < scope->as.let_.n; k++)
+        n += elab_fnfield_handout_mentions(scope->as.let_.bindings[k].init, b);
+    return n == 1 ? fi : UINT32_MAX;
+}
+
 /* Which boxed closure fields of the struct `e` evaluates to are fresh on
  * every path -- the field-wise twin of fnfield_fresh_walk, for a value that
  * is not fresh as a whole.  A constructor's field is fresh when its argument
@@ -2922,6 +3273,10 @@ static void fnfield_resolve_ownership(FnfieldPendingLet *lets, FnfieldPendingFn 
                                             &need, f->body, 0);
             bool nf = fresh && need == 0;
             uint32_t nm = fresh ? need : 0;
+            if (fnfield_fn_returns_tyvar(b)) {   /* (a3: parameters only) */
+                nf = false;
+                nm = fnfield_tyvar_params(b, f->params, f->n_params, nm);
+            }
             if (nf != b->returns_fresh_fnfield ||
                 nm != b->fresh_fnfield_via_param_mask) {
                 b->returns_fresh_fnfield = nf;
@@ -2959,7 +3314,10 @@ static void fnfield_resolve_ownership(FnfieldPendingLet *lets, FnfieldPendingFn 
         if (l->b->fnfield_owner && l->guards_ok && !l->b->drops_fn_fields &&
             !(l->scope && fnfield_struct_escapes(l->scope, l->b, l->init)))
             l->b->drops_fn_fields = true;
-        if (l->b->fnfield_owner && l->guards_ok && !l->b->drops_fn_fields_reaped &&
+        /* fnfield-struct-handed-on-still-leaks (`pickp`): the CPS reap also
+         * owns what a callee that performs before handing it back returns. */
+        if ((l->b->fnfield_owner || elab_fnfield_init_is_fresh_reaped(l->init)) &&
+            l->guards_ok && !l->b->drops_fn_fields_reaped &&
             !l->b->owned_by_capture &&
             !(l->scope && fnfield_struct_escapes_reaped(l->scope, l->b, l->init)))
             l->b->drops_fn_fields_reaped = true;
@@ -2969,6 +3327,21 @@ static void fnfield_resolve_ownership(FnfieldPendingLet *lets, FnfieldPendingFn 
      * scope the copy walk can see, and never when the body moves a field
      * out. */
     fnfield_resolve_partial(lets, fns);
+    /* closure-sum-field-handed-out-leaks (`get-g`): a binder whose `let`
+     * hands one closure field out frees the others. */
+    for (FnfieldPendingLet *l = lets; l; l = l->next) {
+        Binding *b = l->b;
+        if (!b->fnfield_owner || b->drops_fn_fields || b->drops_fn_field_part ||
+            b->owned_by_capture || b->is_mut || b->is_mut_cell)
+            continue;
+        uint32_t keep = fnfield_tail_handout_field(l->scope, b, l->init);
+        if (keep == UINT32_MAX) continue;
+        uint32_t m = fnfield_all_mask(b->type) & ~(1u << keep);
+        if (!m) continue;
+        b->fnfield_part_mask = m;
+        b->drops_fn_field_part = true;
+        b->drops_fn_field_part_reaped = true;
+    }
     for (FnfieldPendingLet *l = lets; l; l = l->next) {
         Binding *b = l->b;
         if (b->fnfield_owner || !b->fnfield_part_mask || !l->guards_ok ||
@@ -3470,16 +3843,215 @@ static Expr *elab_spec_drop_glue_defer(Elab *e, Binding *b, Span span) {
  * keeps its hands off.  Refusing costs the old leak; guessing would cost a
  * double Drop. */
 typedef struct { const Binding *b; uint32_t fi; Elab *e; } DropFieldUseUd;
+/* DropFieldUseUd.fi for a struct root whose every owning field is watched (a
+ * match binder of `Box1`): any field read that can own a Drop value hands it
+ * on.  Needs `e`. */
+#define DROP_FI_ANY (UINT32_MAX - 1u)
 static bool drop_field_use_escapes(const Expr *x, const DropFieldUseUd *u);
+
+static const AdtDef *sum_drop_def(const Type *t);
+static bool sum_may_hold_drop(Elab *e, const Type *t, const AdtDef *ad);
+static Expr *sum_drop_defer_path(Elab *e, Binding *b, const char *const *path,
+                                 uint32_t np, const Type *t, const AdtDef *ad,
+                                 Span span);
+
+/* A non-generic, single-constructor by-value struct. */
+static const AdtDef *plain_struct_def(const Type *t) {
+    if (!t || t->kind != TY_ADT) return NULL;
+    const AdtDef *ad = t->as.adt_.def;
+    if (!ad || ad->n_ctors != 1 || ad->is_heap || ad->is_opaque ||
+        ad->n_type_params > 0 || !adt_is_byvalue_product(ad) || !ad->ctors[0])
+        return NULL;
+    return ad;
+}
+
+/* Can a value of `t` own a move-only Drop value: be one, be a sum that may
+ * hold one, or be a plain struct with a field that can -- `Box1`, or `Outer`
+ * holding a `Box1`?  Bounded, as a sum's payload may name the struct again. */
+static int g_owns_drop_depth = 0;
+static bool type_owns_drop_deep(Elab *e, const Type *t) {
+    if (!t || g_owns_drop_depth > 6) return false;
+    if (elab_sole_owner_drop_inst(e, t)) return true;
+    g_owns_drop_depth++;
+    bool r = false;
+    const AdtDef *sd = sum_drop_def(t);
+    if (sd) {
+        r = sum_may_hold_drop(e, t, sd);
+    } else {
+        const AdtDef *ad = plain_struct_def(t);
+        for (uint32_t fi = 0; ad && fi < ad->ctors[0]->n_fields && !r; fi++)
+            r = type_owns_drop_deep(e, ad->ctors[0]->fields[fi].full_type);
+    }
+    g_owns_drop_depth--;
+    return r;
+}
+
+bool elab_type_owns_drop_deep(Elab *e, const Type *t) {
+    return type_owns_drop_deep(e, t);
+}
+
+/* A non-generic by-value struct with a field that owns a move-only Drop value
+ * -- `Box1` [r : Res], or `Outer` [b : Box1] -- held as a sum's payload,
+ * `(Option Box1)`, bound by a match binder, or a struct local's field.
+ * Owning the struct is owning those fields: its drop is theirs. */
+static const AdtDef *struct_drop_fields_def(Elab *e, const Type *t) {
+    const AdtDef *ad = plain_struct_def(t);
+    if (!ad) return NULL;
+    for (uint32_t fi = 0; fi < ad->ctors[0]->n_fields; fi++)
+        if (type_owns_drop_deep(e, ad->ctors[0]->fields[fi].full_type)) return ad;
+    return NULL;
+}
+
+/* A fresh copy of `place`: a variable, or a chain of field reads over one. */
+static Expr *drop_place_clone(Elab *e, const Expr *place) {
+    if (!place) return NULL;
+    Expr *c = expr_new(e->arena, place->kind, place->type, place->span);
+    if (place->kind == EX_VAR) {
+        c->as.var.binding = place->as.var.binding;
+        return c;
+    }
+    if (place->kind != EX_GET_FIELD) return NULL;
+    c->as.get_field_ = place->as.get_field_;
+    c->as.get_field_.struct_expr = drop_place_clone(e, place->as.get_field_.struct_expr);
+    return c->as.get_field_.struct_expr ? c : NULL;
+}
+
+/* The release of everything `place` -- `root`, or a chain of field reads over
+ * it named by `path` -- owns, at type `t`: `(<Drop.drop> place)` for a Drop
+ * value; the scope drop's match for a sum (on a field path, or on `root`
+ * itself, which must be in scope); and, for a plain struct, the same over
+ * each field that owns one, in a `do`.  NULL: nothing to release, or no
+ * part that can be built, which is left to leak as before. */
+static Expr *deep_drop_of(Elab *e, Binding *root, const Expr *place, const Type *t,
+                          const char *const *path, uint32_t np, Span span, int depth) {
+    if (!t || !place || depth > 6) return NULL;
+    struct TypeClassInstance *di = elab_sole_owner_drop_inst(e, t);
+    if (di) {
+        Expr *call = expr_new(e->arena, EX_CALL, TYPE_NIL, span);
+        call->as.call_.fn_binding = di->method_impls[0]->binding;
+        call->as.call_.n_args = 1;
+        call->as.call_.args = (Expr **)arena_alloc(e->arena, sizeof(Expr *));
+        call->as.call_.args[0] = drop_place_clone(e, place);
+        return call->as.call_.args[0] ? call : NULL;
+    }
+    const AdtDef *sd = sum_drop_def(t);
+    if (sd) {
+        /* The match is elaborated from a form naming `root`; a match binder
+         * -- the struct a sum's payload is -- is not in the scope the drop
+         * is built in, so it is put in a scope of its own for the while. */
+        Scope tmp;
+        bool pushed = root && root->name && scope_lookup(e->scope, root->name) != root;
+        if (pushed) {
+            scope_init(&tmp, e->scope);
+            scope_add(&tmp, root);
+            e->scope = &tmp;
+        }
+        Expr *d = sum_drop_defer_path(e, root, path, np, t, sd, span);
+        if (pushed) {
+            e->scope = tmp.parent;
+            scope_free(&tmp);
+        }
+        return (d && d->kind == EX_DEFER) ? d->as.defer_.body : NULL;
+    }
+    const AdtDef *ad = plain_struct_def(t);
+    if (!ad || np >= 8) return NULL;
+    const CtorDef *ctor = ad->ctors[0];
+    Expr **its = (Expr **)arena_alloc(e->arena, (ctor->n_fields + 1) * sizeof(Expr *));
+    uint32_t n = 0;
+    const char *sub_path[8];
+    for (uint32_t k = 0; k < np; k++) sub_path[k] = path[k];
+    for (uint32_t fi = 0; fi < ctor->n_fields; fi++) {
+        const Type *ft = ctor->fields[fi].full_type;
+        if (!ft || !ctor->fields[fi].name || !type_owns_drop_deep(e, ft)) continue;
+        Expr *gf = expr_new(e->arena, EX_GET_FIELD, *ft, span);
+        gf->as.get_field_.struct_expr = drop_place_clone(e, place);
+        gf->as.get_field_.field_idx = fi;
+        gf->as.get_field_.adt_def = ad;
+        gf->as.get_field_.adt_ctor = ctor;
+        if (!gf->as.get_field_.struct_expr) continue;
+        sub_path[np] = ctor->fields[fi].name;
+        Expr *sub = deep_drop_of(e, root, gf, ft, sub_path, np + 1, span, depth + 1);
+        if (sub) its[n++] = sub;
+    }
+    if (n == 0) return NULL;
+    its[n++] = expr_new(e->arena, EX_NIL_LIT, TYPE_NIL, span);
+    Expr *d = expr_new(e->arena, EX_DO, TYPE_NIL, span);
+    d->as.do_.items = its;
+    d->as.do_.n = n;
+    return d;
+}
+
+/* `(defer <deep drop of (.fi b)>)`: the scope drop of a struct local's field
+ * that is itself a struct owning a Drop value (deep_drop_of). */
+static Expr *drop_field_deep_defer(Elab *e, Binding *b, const AdtDef *ad,
+                                   const CtorDef *ctor, uint32_t fi, const Type *ft,
+                                   Span span) {
+    if (!ctor->fields[fi].name) return NULL;
+    Expr *v = expr_new(e->arena, EX_VAR, b->type, span);
+    v->as.var.binding = b;
+    Expr *gf = expr_new(e->arena, EX_GET_FIELD, *ft, span);
+    gf->as.get_field_.struct_expr = v;
+    gf->as.get_field_.field_idx = fi;
+    gf->as.get_field_.adt_def = ad;
+    gf->as.get_field_.adt_ctor = ctor;
+    const char *path[1] = { ctor->fields[fi].name };
+    Expr *body = deep_drop_of(e, b, gf, ft, path, 1, span, 0);
+    if (!body) return NULL;
+    Expr *d = expr_new(e->arena, EX_DEFER, TYPE_NIL, span);
+    d->as.defer_.body = body;
+    Binding **caps = (Binding **)arena_alloc(e->arena, sizeof(Binding *));
+    caps[0] = b;
+    d->as.defer_.captures = caps;
+    d->as.defer_.n_captures = 1;
+    d->as.defer_.is_drop_glue = true;
+    return d;
+}
+
+/* Does match binder `rb` own a Drop value -- itself, or a Drop field of a
+ * struct it is -- that its arm hands on rather than only lends? */
+static bool binder_drop_escapes(Elab *e, const Binding *rb, const Expr *body,
+                                const Expr *guard) {
+    if (elab_sole_owner_drop_inst(e, &rb->type)) {
+        DropFieldUseUd u = { rb, UINT32_MAX, NULL };
+        return drop_field_use_escapes(body, &u) || drop_field_use_escapes(guard, &u);
+    }
+    const AdtDef *ad = struct_drop_fields_def(e, &rb->type);
+    if (!ad) return false;
+    if (rb->is_moved) return true;
+    for (uint32_t fi = 0; fi < ad->ctors[0]->n_fields; fi++) {
+        const Type *ft = ad->ctors[0]->fields[fi].full_type;
+        if (!ft || !type_owns_drop_deep(e, ft)) continue;
+        DropFieldUseUd u = { rb, fi, e };
+        if (drop_field_use_escapes(body, &u) || drop_field_use_escapes(guard, &u))
+            return true;
+    }
+    return false;
+}
+
+/* The drop of what binder `rb` owns: `(<Drop.drop> rb)`, or, for a struct,
+ * `(do (<Drop.drop> (.f rb)) ...)` over its Drop fields.  NULL: nothing. */
+static Expr *binder_drop_call(Elab *e, Binding *rb, Span span) {
+    Expr *v = expr_new(e->arena, EX_VAR, rb->type, span);
+    v->as.var.binding = rb;
+    return deep_drop_of(e, rb, v, &rb->type, NULL, 0, span, 0);
+}
 static bool drop_field_use_visit(const Expr *x, void *ud) {
     return drop_field_use_escapes(x, (const DropFieldUseUd *)ud);
+}
+/* The root of a chain of field reads, and the field read straight off it. */
+static const Expr *drop_field_chain_root(const Expr *x, uint32_t *first) {
+    while (x && x->kind == EX_GET_FIELD) {
+        if (first) *first = x->as.get_field_.field_idx;
+        x = x->as.get_field_.struct_expr;
+    }
+    return x;
 }
 static bool drop_field_is_view_of(const Expr *a, const DropFieldUseUd *u) {
     if (!a) return false;
     if (a->kind == EX_VAR) return a->as.var.binding == u->b;
-    return a->kind == EX_GET_FIELD && a->as.get_field_.struct_expr &&
-           a->as.get_field_.struct_expr->kind == EX_VAR &&
-           a->as.get_field_.struct_expr->as.var.binding == u->b;
+    if (a->kind != EX_GET_FIELD) return false;
+    const Expr *r = drop_field_chain_root(a, NULL);
+    return r && r->kind == EX_VAR && r->as.var.binding == u->b;
 }
 static bool drop_field_use_escapes(const Expr *x, const DropFieldUseUd *u) {
     if (!x) return false;
@@ -3489,7 +4061,17 @@ static bool drop_field_use_escapes(const Expr *x, const DropFieldUseUd *u) {
     case EX_GET_FIELD: {
         const Expr *s = x->as.get_field_.struct_expr;
         if (s && s->kind == EX_VAR && s->as.var.binding == u->b)
-            return x->as.get_field_.field_idx == u->fi;   /* another field: a read */
+            return u->fi == DROP_FI_ANY
+                       ? (u->e && type_owns_drop_deep(u->e, &x->type))
+                       : x->as.get_field_.field_idx == u->fi;   /* another field: a read */
+        /* A deeper read, `(.n (.b o))`, under field fi hands on only what
+         * the value it selects can own: a scalar beside a Drop field is a
+         * read. */
+        uint32_t first = UINT32_MAX;
+        const Expr *r = drop_field_chain_root(x, &first);
+        if (u->e && r && r->kind == EX_VAR && r->as.var.binding == u->b)
+            return (first == u->fi || u->fi == DROP_FI_ANY) &&
+                   type_owns_drop_deep(u->e, &x->type);
         return drop_field_use_escapes(s, u);
     }
     case EX_CALL: {
@@ -3522,17 +4104,25 @@ static bool drop_field_use_escapes(const Expr *x, const DropFieldUseUd *u) {
          * owns the payload at its scope exit. */
         const Expr *sc = x->as.match_.scrutinee;
         while (sc && sc->kind == EX_ASCRIBE) sc = sc->as.ascribe_.inner;
-        if (!(u->e && sc && sc->kind == EX_VAR && sc->as.var.binding == u->b))
+        /* So does a match on the struct local's sum-typed field itself,
+         * `(match (.o b) (Some r) (peek r) ...)`. */
+        bool own_field = u->fi != UINT32_MAX && sc && sc->kind == EX_GET_FIELD &&
+                         sc->as.get_field_.field_idx == u->fi &&
+                         sc->as.get_field_.struct_expr &&
+                         sc->as.get_field_.struct_expr->kind == EX_VAR &&
+                         sc->as.get_field_.struct_expr->as.var.binding == u->b;
+        if (!(u->e && sc && (own_field ||
+                             (sc->kind == EX_VAR && sc->as.var.binding == u->b))))
             return cps_visit_children(x, drop_field_use_visit, (void *)u);
         for (uint32_t ai = 0; ai < x->as.match_.n_arms; ai++) {
             const MatchArm *a = &x->as.match_.arms[ai];
             if (a->pattern.is_var && a->pattern.var_binding) return true;
             for (uint32_t bi = 0; bi < a->pattern.n_bindings; bi++) {
                 Binding *rb = a->pattern.bindings[bi];
-                if (!rb || !elab_sole_owner_drop_inst(u->e, &rb->type)) continue;
-                DropFieldUseUd ru = { rb, UINT32_MAX, NULL };
-                if (rb->is_moved || drop_field_use_escapes(a->body, &ru) ||
-                    drop_field_use_escapes(a->guard, &ru))
+                if (!rb || (!elab_sole_owner_drop_inst(u->e, &rb->type) &&
+                            !struct_drop_fields_def(u->e, &rb->type)))
+                    continue;
+                if (rb->is_moved || binder_drop_escapes(u->e, rb, a->body, a->guard))
                     return true;
             }
             if (drop_field_use_escapes(a->guard, u) ||
@@ -3648,15 +4238,9 @@ static bool byval_capture_escapes_let(const Expr *body, const LetBinding *binds,
  * lends (a `^borrow` argument) is dropped at the arm's end.  A binder the
  * arm uses in any other way has handed the payload on, and keeps the old
  * answer (no drop). */
-static Expr *drop_binder_defer(Elab *e, Binding *rb, struct TypeClassInstance *di,
-                               Span span) {
-    Expr *v = expr_new(e->arena, EX_VAR, rb->type, span);
-    v->as.var.binding = rb;
-    Expr *call = expr_new(e->arena, EX_CALL, TYPE_NIL, span);
-    call->as.call_.fn_binding = di->method_impls[0]->binding;
-    call->as.call_.n_args = 1;
-    call->as.call_.args = (Expr **)arena_alloc(e->arena, sizeof(Expr *));
-    call->as.call_.args[0] = v;
+static Expr *drop_binder_defer(Elab *e, Binding *rb, Span span) {
+    Expr *call = binder_drop_call(e, rb, span);
+    if (!call) return NULL;
     Expr *d = expr_new(e->arena, EX_DEFER, TYPE_NIL, span);
     d->as.defer_.body = call;
     Binding **caps = (Binding **)arena_alloc(e->arena, sizeof(Binding *));
@@ -3680,13 +4264,12 @@ void elab_match_drop_owned_binders(Elab *e, const Expr *scrutinee,
         for (uint32_t bi = 0; bi < a->pattern.n_bindings && n < 16; bi++) {
             Binding *rb = a->pattern.bindings[bi];
             if (!rb || rb->is_moved || rb->is_global) continue;
-            struct TypeClassInstance *di = elab_sole_owner_drop_inst(e, &rb->type);
-            if (!di) continue;
-            DropFieldUseUd u = { rb, UINT32_MAX, NULL };
-            if (drop_field_use_escapes(a->body, &u) ||
-                drop_field_use_escapes(a->guard, &u))
+            if (!elab_sole_owner_drop_inst(e, &rb->type) &&
+                !struct_drop_fields_def(e, &rb->type))
                 continue;
-            drops[n++] = drop_binder_defer(e, rb, di, a->body->span);
+            if (binder_drop_escapes(e, rb, a->body, a->guard)) continue;
+            Expr *d = drop_binder_defer(e, rb, a->body->span);
+            if (d) drops[n++] = d;
         }
         if (n == 0) continue;
         Expr **items = (Expr **)arena_alloc(e->arena, (n + 1) * sizeof(Expr *));
@@ -3724,24 +4307,45 @@ static const AdtDef *sum_drop_def(const Type *t) {
 static bool sum_may_hold_drop(Elab *e, const Type *t, const AdtDef *ad) {
     if (t->kind == TY_APP) {
         for (const Type *x = t; x && x->kind == TY_APP; x = x->as.app.fn)
-            if (x->as.app.arg && elab_sole_owner_drop_inst(e, x->as.app.arg)) return true;
+            if (x->as.app.arg && (elab_sole_owner_drop_inst(e, x->as.app.arg) ||
+                                  struct_drop_fields_def(e, x->as.app.arg)))
+                return true;
         return false;
     }
     for (uint32_t ci = 0; ci < ad->n_ctors; ci++)
         for (uint32_t fi = 0; ad->ctors[ci] && fi < ad->ctors[ci]->n_fields; fi++) {
             const Type *ft = ad->ctors[ci]->fields[fi].full_type;
-            if (ft && elab_sole_owner_drop_inst(e, ft)) return true;
+            if (ft && (elab_sole_owner_drop_inst(e, ft) || struct_drop_fields_def(e, ft)))
+                return true;
         }
     return false;
 }
 
-static Expr *sum_drop_defer(Elab *e, Binding *b, const AdtDef *ad, Span span) {
-    if (!sum_may_hold_drop(e, &b->type, ad)) return NULL;
+/* `(defer (match <scrut> (C __sd ...) (<Drop.drop> __sd) ...))`: the scope
+ * drop of a sum's Drop payload.  `scrut` is the local `b` itself, or, with
+ * `field` set, `(.field b)` -- a struct local's field of sum type `t`. */
+static Expr *sum_drop_defer_path(Elab *e, Binding *b, const char *const *path,
+                                 uint32_t np, const Type *t, const AdtDef *ad,
+                                 Span span) {
+    if (!sum_may_hold_drop(e, t, ad)) return NULL;
     if (!b->name || scope_lookup(e->scope, b->name) != b) return NULL;
     Form **items = (Form **)arena_alloc(e->arena, (2 + 2 * ad->n_ctors) * sizeof(Form *));
     uint32_t n = 0;
     items[n++] = form_sym(e->arena, span, e->sym_match);
-    items[n++] = form_sym(e->arena, span, b->name);
+    {
+        Form *cur = form_sym(e->arena, span, b->name);
+        for (uint32_t k = 0; k < np; k++) {
+            char acc[128];
+            if (!path[k] ||
+                snprintf(acc, sizeof acc, ".%s", path[k]) >= (int)sizeof acc)
+                return NULL;
+            Form **get = (Form **)arena_alloc(e->arena, 2 * sizeof(Form *));
+            get[0] = form_sym(e->arena, span, intern_cstr(e->st, acc));
+            get[1] = cur;
+            cur = form_list(e->arena, span, get, 2);
+        }
+        items[n++] = cur;
+    }
     for (uint32_t ci = 0; ci < ad->n_ctors; ci++) {
         const CtorDef *c = ad->ctors[ci];
         if (!c || !c->name) return NULL;
@@ -3769,16 +4373,8 @@ static Expr *sum_drop_defer(Elab *e, Binding *b, const AdtDef *ad, Span span) {
         uint32_t nc = 0;
         for (uint32_t bi = 0; bi < a->pattern.n_bindings && nc < 16; bi++) {
             Binding *rb = a->pattern.bindings[bi];
-            struct TypeClassInstance *di =
-                rb ? elab_sole_owner_drop_inst(e, &rb->type) : NULL;
-            if (!di) continue;
-            Expr *v = expr_new(e->arena, EX_VAR, rb->type, span);
-            v->as.var.binding = rb;
-            Expr *call = expr_new(e->arena, EX_CALL, TYPE_NIL, span);
-            call->as.call_.fn_binding = di->method_impls[0]->binding;
-            call->as.call_.n_args = 1;
-            call->as.call_.args = (Expr **)arena_alloc(e->arena, sizeof(Expr *));
-            call->as.call_.args[0] = v;
+            Expr *call = rb ? binder_drop_call(e, rb, span) : NULL;
+            if (!call) continue;
             calls[nc++] = call;
         }
         if (nc == 0) continue;
@@ -3802,6 +4398,233 @@ static Expr *sum_drop_defer(Elab *e, Binding *b, const AdtDef *ad, Span span) {
     return d;
 }
 
+static Expr *sum_drop_defer_at(Elab *e, Binding *b, const char *field, const Type *t,
+                               const AdtDef *ad, Span span) {
+    const char *path[1] = { field };
+    return sum_drop_defer_path(e, b, path, field ? 1 : 0, t, ad, span);
+}
+
+static Expr *sum_drop_defer(Elab *e, Binding *b, const AdtDef *ad, Span span) {
+    return sum_drop_defer_at(e, b, NULL, &b->type, ad, span);
+}
+
+/* `(defer (<Drop.drop> (.fi b)))`, the scope-exit drop of `b`'s Drop field. */
+static Expr *drop_field_defer(Elab *e, Binding *b, const AdtDef *ad, const CtorDef *ctor,
+                              uint32_t fi, const Type *ft, struct TypeClassInstance *di,
+                              Span span) {
+    Expr *var_expr = expr_new(e->arena, EX_VAR, b->type, span);
+    var_expr->as.var.binding = b;
+    Expr *gf = expr_new(e->arena, EX_GET_FIELD, *ft, span);
+    gf->as.get_field_.struct_expr = var_expr;
+    gf->as.get_field_.field_idx = fi;
+    gf->as.get_field_.adt_def = ad;
+    gf->as.get_field_.adt_ctor = ctor;
+    Expr *call = expr_new(e->arena, EX_CALL, TYPE_NIL, span);
+    call->as.call_.fn_binding = di->method_impls[0]->binding;
+    call->as.call_.n_args = 1;
+    call->as.call_.args = (Expr **)arena_alloc(e->arena, sizeof(Expr *));
+    call->as.call_.args[0] = gf;
+    Expr *d = expr_new(e->arena, EX_DEFER, TYPE_NIL, span);
+    d->as.defer_.body = call;
+    Binding **caps = (Binding **)arena_alloc(e->arena, sizeof(Binding *));
+    caps[0] = b;
+    d->as.defer_.captures = caps;
+    d->as.defer_.n_captures = 1;
+    d->as.defer_.is_drop_glue = true;
+    return d;
+}
+
+/* matched-drop-payload-of-temporary-never-dropped (a payload moved on one
+ * path only): `b`'s Drop field escapes somewhere in the `let` body, so the
+ * scope cannot drop it -- but when every escape sits in the arms of the
+ * body's tail `if` / `match`, an arm that neither hands the field on nor
+ * names the struct whole still owns it at its end.  Such an arm becomes
+ * `(do <arm> (defer <drop>))`, as elab_branch_with_scope_drop releases a
+ * Drop local another arm handed on.  An arm that escapes is walked into when
+ * it is a join of its own; anything else -- an arm that leaves, an `if`
+ * with no else, a struct named in a scrutinee -- is left to leak, as before.
+ * A drop goes only on a path that never hands the field on, so it is never
+ * a second one. */
+typedef struct {
+    Binding *b; const AdtDef *ad; const CtorDef *ctor;
+    uint32_t fi; const Type *ft; struct TypeClassInstance *di; Span span;
+    bool sum;   /* drop the whole sum local (sum_drop_defer), not field fi */
+    bool deep;  /* field fi is a struct owning a Drop value (drop_field_deep_defer) */
+    bool binder;   /* b is a match binder: drop what it owns (drop_binder_defer) */
+} DropFieldArmMk;
+static bool drop_field_into_arms(Elab *e, Expr **slot, const DropFieldUseUd *u,
+                                 const DropFieldArmMk *mk, int depth) {
+    Expr *x = slot ? *slot : NULL;
+    if (!x || depth > 16) return false;
+    if (!drop_field_use_escapes(x, u)) {
+        if (x->type.kind == TY_NEVER || elab_tail_leaves(x)) return false;
+        Expr **items = (Expr **)arena_alloc(e->arena, 2 * sizeof(Expr *));
+        items[0] = x;
+        items[1] = mk->binder ? drop_binder_defer(e, mk->b, mk->span)
+                 : mk->sum ? (mk->fi == UINT32_MAX
+                                  ? sum_drop_defer(e, mk->b, mk->ad, mk->span)
+                                  : sum_drop_defer_at(e, mk->b, mk->ctor->fields[mk->fi].name,
+                                                      mk->ft, mk->ad, mk->span))
+                           : mk->deep ? drop_field_deep_defer(e, mk->b, mk->ad, mk->ctor,
+                                                              mk->fi, mk->ft, mk->span)
+                           : drop_field_defer(e, mk->b, mk->ad, mk->ctor, mk->fi, mk->ft,
+                                              mk->di, mk->span);
+        if (!items[1]) return false;
+        /* Before this drop the field leaked on every path, and no ^multishot
+         * program was refused for it: under a multi-resuming handler CPS
+         * strips it again rather than TUR-E0500 refusing the program. */
+        items[1]->as.defer_.resume_once_drop = true;
+        Expr *d = expr_new(e->arena, EX_DO, x->type, mk->span);
+        d->as.do_.items = items;
+        d->as.do_.n = 2;
+        *slot = d;
+        return true;
+    }
+    bool any = false;
+    switch (x->kind) {
+    case EX_IF:
+        if (!x->as.if_.else_or_null || drop_field_use_escapes(x->as.if_.cond, u))
+            return false;
+        any |= drop_field_into_arms(e, &x->as.if_.then_, u, mk, depth + 1);
+        any |= drop_field_into_arms(e, &x->as.if_.else_or_null, u, mk, depth + 1);
+        return any;
+    case EX_MATCH: {
+        /* A match on the sum local itself: its arms' binders hold the payload.
+         * Each binder that owns a Drop value is walked on its own, as a root:
+         * the paths of its arm that never hand it on drop it, and an arm that
+         * lends it throughout drops it at its end.  An arm binding the whole
+         * value, or naming the local, is left alone. */
+        const Expr *sc = x->as.match_.scrutinee;
+        while (sc && sc->kind == EX_ASCRIBE) sc = sc->as.ascribe_.inner;
+        if (mk->sum && !mk->binder && mk->fi == UINT32_MAX && sc &&
+            sc->kind == EX_VAR && sc->as.var.binding == mk->b) {
+            for (uint32_t i = 0; i < x->as.match_.n_arms; i++) {
+                MatchArm *a = &x->as.match_.arms[i];
+                if (a->pattern.is_var && a->pattern.var_binding) continue;
+                if (drop_field_use_escapes(a->guard, u) ||
+                    drop_field_use_escapes(a->body, u))
+                    continue;
+                for (uint32_t bi = 0; bi < a->pattern.n_bindings; bi++) {
+                    Binding *rb = a->pattern.bindings[bi];
+                    if (!rb) continue;
+                    bool whole = elab_sole_owner_drop_inst(e, &rb->type) != NULL;
+                    if (!whole && !struct_drop_fields_def(e, &rb->type)) continue;
+                    DropFieldUseUd ub = { rb, whole ? UINT32_MAX : DROP_FI_ANY, e };
+                    if (rb->is_moved || drop_field_use_escapes(a->guard, &ub)) continue;
+                    DropFieldArmMk mb = *mk;
+                    mb.b = rb;
+                    mb.binder = true;
+                    any |= drop_field_into_arms(e, &a->body, &ub, &mb, depth + 1);
+                }
+            }
+            return any;
+        }
+        if (drop_field_use_escapes(x->as.match_.scrutinee, u)) return false;
+        for (uint32_t i = 0; i < x->as.match_.n_arms; i++)
+            if (drop_field_use_escapes(x->as.match_.arms[i].guard, u)) return false;
+        for (uint32_t i = 0; i < x->as.match_.n_arms; i++)
+            any |= drop_field_into_arms(e, &x->as.match_.arms[i].body, u, mk, depth + 1);
+        return any;
+    }
+    case EX_DO: {
+        uint32_t n = x->as.do_.n;
+        if (n == 0) return false;
+        const Expr *last = x->as.do_.items[n - 1];
+        if (!last || last->kind == EX_DEFER) return false;
+        for (uint32_t i = 0; i + 1 < n; i++)
+            if (drop_field_use_escapes(x->as.do_.items[i], u)) return false;
+        return drop_field_into_arms(e, &x->as.do_.items[n - 1], u, mk, depth + 1);
+    }
+    case EX_LET:
+        for (uint32_t i = 0; i < x->as.let_.n; i++)
+            if (drop_field_use_escapes(x->as.let_.bindings[i].init, u)) return false;
+        return drop_field_into_arms(e, &x->as.let_.body, u, mk, depth + 1);
+    default:
+        return false;
+    }
+}
+
+/* matched-drop-payload-of-temporary-never-dropped (`set!`): store `set` (an
+ * EX_SET) only after `drop` -- the drop-glue `(defer ...)` releasing the
+ * value it overwrites -- and only after the new value is computed: it may
+ * perform, or read the old value through a borrow.
+ *   (let [__setv value] (do (do nil (defer <drop>)) (set! b __setv)))
+ * The defer trails its own `do` (the `nil` is the value a CPS-threaded block
+ * needs), so it fires as that block ends, i.e. at once.
+ * It is a resume_once_drop: a continuation resumed twice would run it twice
+ * on a value the runs share, so CPS strips it from a program that may, the
+ * interpreter skips it after a multi-shot resume, and TUR-E0500 does not
+ * count it -- the old value leaks there, as every overwrite did before. */
+Expr *elab_set_drop_old_first(Elab *e, Expr *set, Expr *drop) {
+    if (!set || set->kind != EX_SET || !drop || drop->kind != EX_DEFER) return set;
+    drop->as.defer_.resume_once_drop = true;
+    Expr **one = (Expr **)arena_alloc(e->arena, 2 * sizeof(Expr *));
+    one[0] = expr_new(e->arena, EX_NIL_LIT, TYPE_NIL, set->span);
+    one[1] = drop;
+    Expr *dd = expr_new(e->arena, EX_DO, TYPE_NIL, set->span);
+    dd->as.do_.items = one;
+    dd->as.do_.n = 2;
+    drop = dd;
+    Expr *value = set->as.set_.value;
+    LetBinding *lb = (LetBinding *)arena_alloc(e->arena, sizeof(LetBinding));
+    memset(lb, 0, sizeof(*lb));
+    char nm[48];
+    snprintf(nm, sizeof nm, "__setv_%u", elab_fresh_id(e));
+    const Symbol *sym = symtab_intern(e->st, strslice(nm, (uint32_t)strlen(nm)));
+    Binding *tb = binding_new(e, sym, value->type, false, false, value->span);
+    lb->binding = tb;
+    lb->init = value;
+    Expr *st = expr_new(e->arena, EX_SET, TYPE_NIL, set->span);
+    st->as.set_ = set->as.set_;
+    Expr *tv = expr_new(e->arena, EX_VAR, value->type, value->span);
+    tv->as.var.binding = tb;
+    st->as.set_.value = tv;
+    Expr **items = (Expr **)arena_alloc(e->arena, 2 * sizeof(Expr *));
+    items[0] = drop;
+    items[1] = st;
+    Expr *d = expr_new(e->arena, EX_DO, TYPE_NIL, set->span);
+    d->as.do_.items = items;
+    d->as.do_.n = 2;
+    Expr *let = expr_new(e->arena, EX_LET, TYPE_NIL, set->span);
+    let->as.let_.bindings = lb;
+    let->as.let_.n = 1;
+    let->as.let_.body = d;
+    return let;
+}
+
+/* A struct or sum local whose scope exit drops what it owns -- its Drop
+ * fields, or the Drop payload of the sum it is -- with no escape anywhere in
+ * its body owns, at every `set!` of it in that body, the whole old value.
+ * That `set!` used to overwrite it without a drop; it now releases the part
+ * `mk` names first (elab_set_drop_old_first).  A lambda that set!s the local
+ * captures it, which is an escape, so no `set!` here is inside one. */
+typedef struct {
+    Elab *e; Binding *b; int kind;   /* 0: sum local, 1: sum field, 2: Drop field,
+                                      * 3: a struct field owning one (deep) */
+    const AdtDef *ad; const CtorDef *ctor; uint32_t fi; const Type *ft;
+    struct TypeClassInstance *di; Span span;
+} SetDropOldUd;
+static bool set_drop_old_visit(const Expr *cx, void *ud) {
+    SetDropOldUd *u = (SetDropOldUd *)ud;
+    Expr *x = (Expr *)cx;
+    if (!x || x->kind == EX_FN || x->kind == EX_FN_DEF || x->kind == EX_CLOSURE)
+        return false;
+    if (x->kind != EX_SET || x->as.set_.target != u->b)
+        return cps_visit_children(x, set_drop_old_visit, ud);
+    (void)set_drop_old_visit(x->as.set_.value, ud);
+    Expr *d = u->kind == 0 ? sum_drop_defer(u->e, u->b, u->ad, u->span)
+            : u->kind == 1 ? sum_drop_defer_at(u->e, u->b, u->ctor->fields[u->fi].name,
+                                               u->ft, u->ad, u->span)
+            : u->kind == 3 ? drop_field_deep_defer(u->e, u->b, u->ad, u->ctor, u->fi,
+                                                   u->ft, u->span)
+                           : drop_field_defer(u->e, u->b, u->ad, u->ctor, u->fi, u->ft,
+                                              u->di, u->span);
+    if (!d || d->kind != EX_DEFER) return false;
+    Expr *w = elab_set_drop_old_first(u->e, x, d);
+    if (w != x) *x = *w;
+    return false;
+}
+
 Expr *elab_drop_field_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
                                   const bool *moved_during_init, Expr *body,
                                   Span span) {
@@ -3820,9 +4643,25 @@ Expr *elab_drop_field_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
             bool esc = drop_field_use_escapes(body, &u);
             for (uint32_t j = 0; j < n_binds && !esc; j++)
                 if (j != k) esc = drop_field_use_escapes(binds[j].init, &u);
-            if (esc) continue;
+            if (esc) {
+                bool sib = false;
+                for (uint32_t j = 0; j < n_binds && !sib; j++)
+                    if (j != k && drop_field_use_escapes(binds[j].init, &u)) sib = true;
+                if (!sib) {
+                    DropFieldArmMk mk = { b, sd, NULL, UINT32_MAX, NULL, NULL, span, true,
+                                          false, false };
+                    (void)drop_field_into_arms(e, &body, &u, &mk, 0);
+                }
+                continue;
+            }
             Expr *d = sum_drop_defer(e, b, sd, span);
-            if (d) drops[n_drops++] = d;
+            if (d) {
+                drops[n_drops++] = d;
+                if (b->is_mut) {
+                    SetDropOldUd su = { e, b, 0, sd, NULL, 0, NULL, NULL, span };
+                    (void)set_drop_old_visit(body, &su);
+                }
+            }
             continue;
         }
         if (b->type.kind != TY_ADT) continue;
@@ -3838,33 +4677,36 @@ Expr *elab_drop_field_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
         for (uint32_t fi = 0; fi < ctor->n_fields && n_drops < 32; fi++) {
             const Type *ft = ctor->fields[fi].full_type;
             struct TypeClassInstance *di = ft ? elab_sole_owner_drop_inst(e, ft) : NULL;
-            if (!di) continue;
+            /* A field that is a sum holding a Drop payload, `(Option Res)`:
+             * dropped through a match on the field, as a sum local is. */
+            const AdtDef *fsd = (!di && ft && ctor->fields[fi].name) ? sum_drop_def(ft) : NULL;
+            if (fsd && !sum_may_hold_drop(e, ft, fsd)) fsd = NULL;
+            /* A field that is itself a struct owning a Drop value, `Outer`'s
+             * `Box1`: released leaf by leaf (drop_field_deep_defer). */
+            bool deep = !di && !fsd && ft && struct_drop_fields_def(e, ft);
+            if (!di && !fsd && !deep) continue;
             DropFieldUseUd u = { b, fi, e };
-            if (drop_field_use_escapes(body, &u)) continue;
             bool sib = false;
             for (uint32_t j = 0; j < n_binds && !sib; j++)
                 if (j != k && drop_field_use_escapes(binds[j].init, &u)) sib = true;
             if (sib) continue;
-            Expr *var_expr = expr_new(e->arena, EX_VAR, b->type, span);
-            var_expr->as.var.binding = b;
-            Expr *gf = expr_new(e->arena, EX_GET_FIELD, *ft, span);
-            gf->as.get_field_.struct_expr = var_expr;
-            gf->as.get_field_.field_idx = fi;
-            gf->as.get_field_.adt_def = ad;
-            gf->as.get_field_.adt_ctor = ctor;
-            Expr *call = expr_new(e->arena, EX_CALL, TYPE_NIL, span);
-            call->as.call_.fn_binding = di->method_impls[0]->binding;
-            call->as.call_.n_args = 1;
-            call->as.call_.args = (Expr **)arena_alloc(e->arena, sizeof(Expr *));
-            call->as.call_.args[0] = gf;
-            Expr *d = expr_new(e->arena, EX_DEFER, TYPE_NIL, span);
-            d->as.defer_.body = call;
-            Binding **caps = (Binding **)arena_alloc(e->arena, sizeof(Binding *));
-            caps[0] = b;
-            d->as.defer_.captures = caps;
-            d->as.defer_.n_captures = 1;
-            d->as.defer_.is_drop_glue = true;
-            drops[n_drops++] = d;
+            if (drop_field_use_escapes(body, &u)) {
+                DropFieldArmMk mk = { b, fsd ? fsd : ad, ctor, fi, ft, di, span,
+                                      fsd != NULL, deep, false };
+                (void)drop_field_into_arms(e, &body, &u, &mk, 0);
+                continue;
+            }
+            Expr *d = fsd  ? sum_drop_defer_at(e, b, ctor->fields[fi].name, ft, fsd, span)
+                    : deep ? drop_field_deep_defer(e, b, ad, ctor, fi, ft, span)
+                           : drop_field_defer(e, b, ad, ctor, fi, ft, di, span);
+            if (d) {
+                drops[n_drops++] = d;
+                if (b->is_mut) {
+                    SetDropOldUd su = { e, b, fsd ? 1 : deep ? 3 : 2, fsd ? fsd : ad, ctor,
+                                        fi, ft, di, span };
+                    (void)set_drop_old_visit(body, &su);
+                }
+            }
         }
     }
     if (n_drops == 0) return body;
@@ -4732,6 +5574,14 @@ static bool cell_elem_type_ok(Type t) {
             return true;
         case TY_RC:
             return true;
+        case TY_REF:
+            /* aggregate-mut-captured-by-lambda-copied-compiled: a `ref` box
+             * joins, so a lambda derefs the box the local holds NOW.  The
+             * local's box moves into the cell; the cell frees what a `set!`
+             * replaces and its last box only while every read of it is a
+             * `deref` (elab_ref_cell_lent_only) -- a read that copies the box
+             * out keeps both (a leak, never a double free). */
+            return true;
         default:
             return false;
     }
@@ -4746,6 +5596,96 @@ static bool elab_mut_cell_holds_rc(const Binding *cb) {
     Type t = cb->type;
     return type_extract_adt_app(&t, &def, args, &n) && n == 1 &&
            args[0].kind == TY_RC;
+}
+
+/* aggregate-mut-captured-by-lambda-copied-compiled: does the `^mut` cell
+ * binding `cb` hold a `ref` box? */
+static bool elab_mut_cell_holds_ref(const Binding *cb) {
+    AdtDef *def = NULL;
+    Type args[16];
+    uint8_t n = 0;
+    Type t = cb->type;
+    return type_extract_adt_app(&t, &def, args, &n) && n == 1 &&
+           args[0].kind == TY_REF;
+}
+
+/* ...and is every use of it a lend?  A read of the cell, `(.v cell)`, only
+ * as the operand of `deref` or `set-deref!` (the int is copied out, the box
+ * stays put), and a write only `(set! r (ref ...))` of a fresh box -- in the
+ * `let` and in every lambda that captures the cell, wherever that lambda
+ * goes (the cell lives as long as the last closure over it, and its free is
+ * the env's then).  Then nothing but the cell ever holds a box, so the cell
+ * frees what a `set!` replaces and its last box.  Any other use -- a read
+ * bound, passed, returned or stored, a write of a box from elsewhere, a
+ * continuation capture -- leaves both to leak. */
+typedef struct { const Binding *cb; bool bad; } RefCellUd;
+static const Expr *ref_cell_peel(const Expr *x) {
+    while (x && x->kind == EX_ASCRIBE) x = x->as.ascribe_.inner;
+    return x;
+}
+static bool ref_cell_is_read(const Expr *x, const Binding *cb) {
+    x = ref_cell_peel(x);
+    if (!x || x->kind != EX_GET_FIELD) return false;
+    const Expr *r = ref_cell_peel(x->as.get_field_.struct_expr);
+    return r && r->kind == EX_VAR && r->as.var.binding == cb;
+}
+static bool ref_cell_v(const Expr *x, void *ud) {
+    RefCellUd *u = (RefCellUd *)ud;
+    if (u->bad || !x) return u->bad;
+    switch (x->kind) {
+        case EX_VAR:
+            if (x->as.var.binding == u->cb) u->bad = true;
+            return u->bad;
+        case EX_DEREF:
+            if (ref_cell_is_read(x->as.deref_.expr, u->cb)) return false;
+            break;
+        case EX_SET_DEREF:
+            if (ref_cell_is_read(x->as.set_deref_.ref, u->cb))
+                return ref_cell_v(x->as.set_deref_.value, ud);
+            break;
+        case EX_SET_FIELD: {
+            const Expr *r = ref_cell_peel(x->as.set_field_.receiver);
+            if (r && r->kind == EX_VAR && r->as.var.binding == u->cb) {
+                const Expr *v = ref_cell_peel(x->as.set_field_.value);
+                if (!x->as.set_field_.mut_cell_write || !v || v->kind != EX_REF) {
+                    u->bad = true;
+                    return true;
+                }
+                return ref_cell_v(v, ud);
+            }
+            break;
+        }
+        case EX_CLOSURE: {
+            const struct Closure *c = x->as.closure_.closure;
+            bool cap = false;
+            for (uint32_t i = 0; c && i < c->n_captures; i++)
+                if (c->captures[i] == u->cb) cap = true;
+            if (!cap) break;
+            if (!c->fn || !c->fn->body) {
+                u->bad = true;
+                return true;
+            }
+            if (ref_cell_v(c->fn->body, ud)) return true;
+            break;
+        }
+        case EX_SHIFT: case EX_SHIFT0: case EX_CALLCC: case EX_CLONEABLE_SHIFT:
+        case EX_INLINE_C:
+            u->bad = true;
+            return true;
+        default:
+            break;
+    }
+    return cps_visit_children(x, ref_cell_v, ud);
+}
+static void elab_ref_cell_lent_only(LetBinding *binds, uint32_t n_binds, uint32_t k,
+                                    const Expr *body) {
+    Binding *cb = binds[k].binding;
+    if (!cb || !cb->is_mut_cell || cb->is_letrec_binding || !elab_mut_cell_holds_ref(cb))
+        return;
+    RefCellUd u = {cb, false};
+    for (uint32_t j = k + 1; j < n_binds && !u.bad; j++) (void)ref_cell_v(binds[j].init, &u);
+    if (!u.bad) (void)ref_cell_v(body, &u);
+    cb->ref_cell_frees = !u.bad;
 }
 
 /* A read of an rc cell's value that the cell's own `let` hands out as its
@@ -4823,7 +5763,7 @@ static bool elab_let_mut_to_cell(Elab *e, Scope *inner, LetBinding **binds,
      * over, own_carry_for_arg), so the local's own scope-exit release must
      * not run: the cell's set! releases what it replaces, its free the last
      * (emit_mut_cell_box_free). */
-    if (b->type.kind == TY_RC) (void)binding_mark_moved(b, name_span);
+    if (b->type.kind == TY_RC || b->type.kind == TY_REF) (void)binding_mark_moved(b, name_span);
     b->is_mut = false;
     Binding *cb = binding_new(e, hidden_sym, cell_init->type, false, false, name_span);
     cb->is_mut_cell = true;
@@ -4889,6 +5829,72 @@ static bool elab_form_may_defer(Elab *e, const Form *f, int d) {
 
 /* Does the form `f` name any symbol of the binding vector `vec` (other than
  * `_`)?  An over-approximation: a binding's name, or a symbol of its init. */
+/* owned-unwrap-or-fresh-default-leaks: an argument `(Some x)` / `(some x)`,
+ * `x` one of `names` (the plain bindings of the enclosing vector ahead of
+ * here), of a call of a global function -- `r (hp (Some v))` -- is bound in
+ * the vector first, `__ov_so_N (Some v)`: an optional container local over
+ * an earlier local of its own `let` owns it (ov_optc_fresh_over_locals), and
+ * a call over that local is the shape the owned pass already frees.  The
+ * constructor is pure over a name no `set!` reaches, so it may run earlier.
+ * Only through calls of global functions and the arithmetic operators, never
+ * into a lambda or a form. */
+static Form *elab_ov_lift_some(Elab *e, Form *f, const Symbol *const *names, uint32_t n_names,
+                               const Form *ob, Form **nb, uint32_t *nn, uint32_t cap, int d) {
+    if (!f || f->tag != F_LIST || f->as.list.len < 2 || d > 4) return f;
+    const Form *hd = f->as.list.items[0];
+    if (!hd || hd->tag != F_SYM || !hd->as.sym) return f;
+    for (uint32_t q = 0; q < ob->as.list.len; q++)
+        if (ob->as.list.items[q] && ob->as.list.items[q]->tag == F_SYM &&
+            ob->as.list.items[q]->as.sym == hd->as.sym)
+            return f;
+    const Binding *hb = scope_lookup(e->scope, hd->as.sym);
+    /* (or an arithmetic or comparison operator, every argument evaluated) */
+    static const char *const ops[] = { "+", "-", "*", "/", "mod", "<", ">", "<=", ">=", "=",
+                                       "not=", "not" };
+    bool op = false;
+    for (uint32_t q = 0; !hb && q < sizeof ops / sizeof ops[0]; q++)
+        op = op || strcmp(hd->as.sym->name, ops[q]) == 0;
+    if (!op && (!hb || !hb->is_global || hb->type.kind != TY_FN)) return f;
+    Form **it = NULL;
+    for (uint32_t j = 1; j < f->as.list.len; j++) {
+        Form *a = f->as.list.items[j];
+        Form *na = a;
+        const Form *ah = a && a->tag == F_LIST && a->as.list.len == 2 ? a->as.list.items[0] : NULL;
+        const Form *ax = ah ? a->as.list.items[1] : NULL;
+        bool some = ah && ah->tag == F_SYM && ah->as.sym &&
+                    (strcmp(ah->as.sym->name, "Some") == 0 ||
+                     strcmp(ah->as.sym->name, "some") == 0) &&
+                    ax && ax->tag == F_SYM && ax->as.sym;
+        if (some) {
+            const Binding *sb = scope_lookup(e->scope, ah->as.sym);
+            bool named = false;
+            for (uint32_t q = 0; q < n_names; q++) named = named || names[q] == ax->as.sym;
+            for (uint32_t q = 0; q < ob->as.list.len; q++)
+                if (ob->as.list.items[q] && ob->as.list.items[q]->tag == F_SYM &&
+                    ob->as.list.items[q]->as.sym == ah->as.sym)
+                    named = false;
+            if (named && (!sb || sb->is_global) && *nn + 2 <= cap) {
+                char nm[40];
+                snprintf(nm, sizeof nm, "__ov_so_%u", elab_fresh_id(e));
+                Form *os = form_sym(e->arena, a->span, intern_cstr(e->st, nm));
+                nb[(*nn)++] = os;
+                nb[(*nn)++] = a;
+                na = os;
+            }
+        } else if (a && a->tag == F_LIST) {
+            na = elab_ov_lift_some(e, a, names, n_names, ob, nb, nn, cap, d + 1);
+        }
+        if (na != a) {
+            if (!it) {
+                it = (Form **)arena_alloc(e->arena, f->as.list.len * sizeof(Form *));
+                memcpy(it, f->as.list.items, f->as.list.len * sizeof(Form *));
+            }
+            it[j] = na;
+        }
+    }
+    return it ? form_list(e->arena, f->span, it, f->as.list.len) : f;
+}
+
 static bool elab_form_names_any_of(Elab *e, const Form *f, const Form *vec, int d) {
     if (!f || d > 64) return true;
     if (f->tag == F_SYM) {
@@ -4945,6 +5951,205 @@ Expr *elab_let(Elab *e, const Form *call) {
          * o D)` becomes the `let` it is rewritten to here, so its default
          * joins this `let`'s vector as a hand-written one would.  Only when
          * no name of this vector is one the rewrite looks up.) */
+        /* (owned-match-handoff-let-bound-leaks: `(let [.. v (match ..)] v)`,
+         * the last binding's value the `let`'s, is `(let [..] (match ..))`:
+         * the tail whose arms hand on a payload or a default local is the
+         * shape the conditional hand-off settles.) */
+        if (call->as.list.len == 3 && call->as.list.items[1]->tag == F_VEC &&
+            call->as.list.items[1]->as.list.len >= 2 &&
+            call->as.list.items[1]->as.list.len % 2 == 0 &&
+            call->as.list.items[2]->tag == F_SYM) {
+            const Form *ob = call->as.list.items[1];
+            uint32_t n0 = ob->as.list.len;
+            const Form *nm = ob->as.list.items[n0 - 2];
+            Form *init = ob->as.list.items[n0 - 1];
+            const Form *hd = init && init->tag == F_LIST && init->as.list.len >= 3
+                                 ? init->as.list.items[0] : NULL;
+            bool plain = true;
+            for (uint32_t q = 0; q + 2 < n0; q += 2) {
+                const Form *bn = ob->as.list.items[q];
+                if (!bn || bn->tag != F_SYM || !bn->as.sym || bn->as.sym->name[0] == '^' ||
+                    strcmp(bn->as.sym->name, ":") == 0 || bn->as.sym == nm->as.sym ||
+                    (hd && hd->tag == F_SYM && bn->as.sym == hd->as.sym))
+                    plain = false;
+            }
+            if (n0 >= 3) {
+                const Form *pv = ob->as.list.items[n0 - 3];
+                if (pv && pv->tag == F_SYM && pv->as.sym && strcmp(pv->as.sym->name, ":") == 0)
+                    plain = false;
+            }
+            if (plain && nm->tag == F_SYM && nm->as.sym && nm->as.sym->name[0] != '^' &&
+                nm->as.sym == call->as.list.items[2]->as.sym && hd && hd->tag == F_SYM &&
+                hd->as.sym && (strcmp(hd->as.sym->name, "match") == 0 ||
+                               strcmp(hd->as.sym->name, "unwrap-or") == 0)) {
+                /* (the one binding: the init is the whole `let`) */
+                if (n0 == 2) return elab_form(e, init);
+                Form **bi = (Form **)arena_alloc(e->arena, (n0 - 2) * sizeof(Form *));
+                memcpy(bi, ob->as.list.items, (n0 - 2) * sizeof(Form *));
+                Form *li[3] = { call->as.list.items[0], form_vec(e->arena, ob->span, bi, n0 - 2),
+                                init };
+                call = form_list(e->arena, call->span, li, 3);
+            }
+        }
+        /* (owned-match-handoff-let-bound-leaks: the `let`'s one body form a
+         * call of a function, `(vec-len (unwrap-or o D))` with `o` bound in
+         * this vector, binds that argument here first, `__ov_uwa_N (unwrap-or
+         * o D)`, for the splice below: the arguments ahead of it are atoms,
+         * so nothing runs in another order.) */
+        if (call->as.list.len == 3 && call->as.list.items[1]->tag == F_VEC &&
+            call->as.list.items[2]->tag == F_LIST && call->as.list.items[1]->as.list.len < 30) {
+            const Form *ob = call->as.list.items[1];
+            Form *tc = call->as.list.items[2];
+            const Form *hd = tc->as.list.len >= 2 ? tc->as.list.items[0] : NULL;
+            const Binding *hb = hd && hd->tag == F_SYM && hd->as.sym
+                                    ? scope_lookup(e->scope, hd->as.sym) : NULL;
+            bool fn_ok = hb && hb->is_global && hb->type.kind == TY_FN;
+            for (uint32_t q = 0; fn_ok && q < ob->as.list.len; q++)
+                if (ob->as.list.items[q] && ob->as.list.items[q]->tag == F_SYM &&
+                    ob->as.list.items[q]->as.sym == hd->as.sym)
+                    fn_ok = false;
+            for (uint32_t j = 1; fn_ok && j < tc->as.list.len; j++) {
+                Form *a = tc->as.list.items[j];
+                if (!a) break;
+                bool uw = a->tag == F_LIST && a->as.list.len == 3 &&
+                          a->as.list.items[0]->tag == F_SYM && a->as.list.items[0]->as.sym &&
+                          strcmp(a->as.list.items[0]->as.sym->name, "unwrap-or") == 0 &&
+                          a->as.list.items[1]->tag == F_SYM;
+                bool bound = false;
+                for (uint32_t q = 0; uw && q < ob->as.list.len; q++)
+                    bound = bound || (ob->as.list.items[q]->tag == F_SYM &&
+                                      ob->as.list.items[q]->as.sym == a->as.list.items[1]->as.sym);
+                if (uw && bound) {
+                    char nm[40];
+                    snprintf(nm, sizeof nm, "__ov_uwa_%u", elab_fresh_id(e));
+                    Form *as = form_sym(e->arena, a->span, intern_cstr(e->st, nm));
+                    uint32_t n0 = ob->as.list.len;
+                    Form **bi = (Form **)arena_alloc(e->arena, (n0 + 2) * sizeof(Form *));
+                    memcpy(bi, ob->as.list.items, n0 * sizeof(Form *));
+                    bi[n0] = as;
+                    bi[n0 + 1] = a;
+                    Form **ti = (Form **)arena_alloc(e->arena, tc->as.list.len * sizeof(Form *));
+                    memcpy(ti, tc->as.list.items, tc->as.list.len * sizeof(Form *));
+                    ti[j] = as;
+                    Form *li[3] = { call->as.list.items[0], form_vec(e->arena, ob->span, bi, n0 + 2),
+                                    form_list(e->arena, tc->span, ti, tc->as.list.len) };
+                    call = form_list(e->arena, call->span, li, 3);
+                    break;
+                }
+                bool atom = a->tag == F_INT || a->tag == F_FLOAT || a->tag == F_STR ||
+                            a->tag == F_BOOL || a->tag == F_KEYWORD || a->tag == F_NIL ||
+                            (a->tag == F_SYM && a->as.sym && a->as.sym->name[0] != '^');
+                if (!atom) break;
+            }
+        }
+        /* (owned-match-handoff-let-bound-leaks: a binding `v (unwrap-or o
+         * D)` is spliced into this vector as the `let` it is rewritten to,
+         * `__ov_uwd_N D v (match o (Some x) x (None) __ov_uwd_N)`: the
+         * default is then a local of this `let`, dropped where the arm takes
+         * `o`'s payload, and `v` owns whichever it holds.  Only over a vector
+         * of plain `name init` / `name : T init` bindings, ahead of the
+         * binding naming none of the names the rewrite looks up.) */
+        if (call->as.list.len >= 3 && call->as.list.items[1]->tag == F_VEC &&
+            call->as.list.items[1]->as.list.len <= 32) {
+            const Form *ob = call->as.list.items[1];
+            Form *nb[256];
+            const Symbol *names[16];
+            uint32_t nn = 0, i = 0, n_names = 0;
+            bool changed = false, plain = true;
+            while (i < ob->as.list.len && plain) {
+                Form *nm = ob->as.list.items[i];
+                /* (room: a lift stops at 200, a binding and its splice add 8) */
+                if (nn > 160 || !nm || nm->tag != F_SYM || !nm->as.sym ||
+                    nm->as.sym->name[0] == '^') {
+                    plain = false;
+                    break;
+                }
+                const char *nms = nm->as.sym->name;
+                bool ann = i + 1 < ob->as.list.len && ob->as.list.items[i + 1] &&
+                           ob->as.list.items[i + 1]->tag == F_SYM &&
+                           ob->as.list.items[i + 1]->as.sym &&
+                           strcmp(ob->as.list.items[i + 1]->as.sym->name, ":") == 0;
+                uint32_t vi = ann ? i + 3 : i + 1;
+                if (vi >= ob->as.list.len) {
+                    plain = false;
+                    break;
+                }
+                Form *init = ob->as.list.items[vi];
+                {
+                    uint32_t nn0 = nn;
+                    Form *li = elab_ov_lift_some(e, init, names, n_names, ob, nb, &nn, 200, 0);
+                    if (li != init) {
+                        init = li;
+                        changed = true;
+                    } else {
+                        nn = nn0;
+                    }
+                }
+                /* (`o` a call, bound here by the rewrite, or a name bound
+                 * ahead in this vector: its own hand-off is settled before
+                 * `v`'s, which reads it -- ov_mixed_leaves.  An outer `let`'s
+                 * local is settled after: over one the splice leaked more.) */
+                bool here = false;
+                if (init && init->tag == F_LIST && init->as.list.len == 3) {
+                    const Form *o = init->as.list.items[1];
+                    here = o && o->tag != F_SYM;
+                    for (uint32_t q = 0; !here && o && q < i; q++)
+                        here = ob->as.list.items[q] && ob->as.list.items[q]->tag == F_SYM &&
+                               ob->as.list.items[q]->as.sym == o->as.sym;
+                    /* (or a parameter of the function: no enclosing scope
+                     * settles it later) */
+                    bool shadowed = false;
+                    for (uint32_t q = 0; !here && o && o->tag == F_SYM && q < ob->as.list.len; q++)
+                        shadowed = shadowed || (ob->as.list.items[q] &&
+                                                ob->as.list.items[q]->tag == F_SYM &&
+                                                ob->as.list.items[q]->as.sym == o->as.sym);
+                    if (!here && !shadowed && o && o->tag == F_SYM && o->as.sym) {
+                        const Binding *ob_ = scope_lookup(e->scope, o->as.sym);
+                        here = ob_ && ob_->is_param && !ob_->owned_lambda_param &&
+                               !ob_->is_mut && !ob_->is_mut_cell;
+                    }
+                }
+                Form *uw = here ? elab_owned_unwrap_or_rewrite_at(e, init, ob, i) : NULL;
+                if (uw && uw->tag == F_LIST && uw->as.list.len == 3 &&
+                    uw->as.list.items[0]->tag == F_SYM &&
+                    uw->as.list.items[0]->as.sym == e->sym_let &&
+                    uw->as.list.items[1]->tag == F_VEC) {
+                    const Form *lv = uw->as.list.items[1];
+                    for (uint32_t q = 0; q < lv->as.list.len; q++) nb[nn++] = lv->as.list.items[q];
+                    init = uw->as.list.items[2];
+                    changed = true;
+                }
+                for (uint32_t q = i; q < vi; q++) nb[nn++] = ob->as.list.items[q];
+                nb[nn++] = init;
+                i = vi + 1;
+                if (n_names < 16) names[n_names++] = nm->as.sym;
+                else plain = false;
+                /* (a name the rewrite reads is rebound past here: stop) */
+                if (strcmp(nms, "unwrap-or") == 0 || strcmp(nms, "Some") == 0 ||
+                    strcmp(nms, "None") == 0) {
+                    plain = false;
+                    break;
+                }
+            }
+            /* (and the `let`'s one body form, over every name of the vector) */
+            Form *tail = NULL;
+            if (plain && call->as.list.len == 3) {
+                Form *t0 = call->as.list.items[2];
+                tail = elab_ov_lift_some(e, t0, names, n_names, ob, nb, &nn, 250, 0);
+                if (tail != t0) changed = true;
+                else tail = NULL;
+            }
+            if (plain && changed) {
+                Form **bi = (Form **)arena_alloc(e->arena, nn * sizeof(Form *));
+                memcpy(bi, nb, nn * sizeof(Form *));
+                uint32_t nl = call->as.list.len;
+                Form **li = (Form **)arena_alloc(e->arena, nl * sizeof(Form *));
+                memcpy(li, call->as.list.items, nl * sizeof(Form *));
+                if (tail) li[2] = tail;
+                li[1] = form_vec(e->arena, ob->span, bi, nn);
+                call = form_list(e->arena, call->span, li, nl);
+            }
+        }
         if (call->as.list.len >= 3 && call->as.list.items[1]->tag == F_VEC) {
             const Form *ob = call->as.list.items[1];
             Form *last = call->as.list.items[call->as.list.len - 1];
@@ -5517,6 +6722,19 @@ Expr *elab_let(Elab *e, const Form *call) {
                 }
             }
             free(moved_snapshot);
+        }
+        /* rc-drop-in-later-init-double-released: an explicit disposal of a
+         * preceding binding -- `(rc/drop r)`, `(ref/from-rc r)`, `(drop! r)`
+         * -- inside this init does not set is_moved, and the scope-exit
+         * auto-drops look for it only in the BODY (is_binding_consumed), so
+         * `(let [r (rc/of 1) z (do (rc/drop r) 0)] ...)` released `r` twice.
+         * owned-containers' let merge produces exactly that shape from a
+         * statement between two nested lets (`__ov_stmt_N`). */
+        if (init) {
+            for (uint32_t j = 0; j < n_binds; j++)
+                if (!binding_moved_during_init[j] &&
+                    is_binding_consumed(init, binds[j].binding))
+                    binding_moved_during_init[j] = true;
         }
 
         if (!init) { rc = -1; break; }
@@ -6269,9 +7487,9 @@ Expr *elab_let(Elab *e, const Form *call) {
          * rest of this let captures moves into a shared heap cell. */
         if (is_mut && !is_persistent && !is_linear_ann && !is_unique_ann &&
             !is_affine_ann && !is_relevant_ann && !is_fat_ann &&
-            !b->is_linear && !b->is_global &&
+            (!b->is_linear || b->type.kind == TY_REF) && !b->is_global &&
             (!b->is_unique || cell_plain_data_unique(b->type) ||
-             b->type.kind == TY_RC) &&
+             b->type.kind == TY_RC || b->type.kind == TY_REF) &&
             cell_elem_type_ok(b->type)) {
             bool captured = false;
             for (uint32_t bi = i; !captured && bi < bindings_form->as.list.len; bi++)
@@ -6963,7 +8181,10 @@ Expr *elab_let(Elab *e, const Form *call) {
         /* closure-stored-beyond-its-let-has-no-owner: and the CPS backend's
          * answer, where a `perform` in the `let` is no escape (its reap runs
          * after every resume). */
-        if (guards_ok && binds[k].binding->fnfield_owner && fnfield_scope &&
+        if (guards_ok && fnfield_scope &&
+            (binds[k].binding->fnfield_owner ||
+             (elab_type_owns_boxed_fnfield(binds[k].binding->type) &&
+              elab_fnfield_init_is_fresh_reaped(binds[k].init))) &&
             !fnfield_struct_escapes_reaped(fnfield_scope, binds[k].binding,
                                            binds[k].init))
             binds[k].binding->drops_fn_fields_reaped = true;
@@ -6993,8 +8214,18 @@ Expr *elab_let(Elab *e, const Form *call) {
         bool moved_for_real = lb->is_moved &&
                               !((lb->lent_to_nonretaining || lb->lent_pending) &&
                                 !lb->moved_owning);
-        if (binding_moved_during_init[k] || moved_for_real ||
-            is_binding_consumed(body, lb))
+        if (binding_moved_during_init[k] || is_binding_consumed(body, lb))
+            continue;
+        /* cps-recursive-sum-spine-never-dropped (a local lent to a performing
+         * callee): `(let [s (build 3)] (handle (sum-ticks s) ..))` reads as a
+         * real move -- `sum-ticks` performs, so its nonretain mask leaves the
+         * parameter out.  The CPS backend may still reap the spine when the
+         * callee's own_cps_lend_mask says it keeps nothing, which is only
+         * final at emit time; the strict walk it asks then treats every other
+         * hand-off as an escape.  So such a local stays a candidate for that
+         * reap alone (spine_reap_cps_lend), never for a direct drop. */
+        bool cps_lend_cand = moved_for_real && !g_interpret_mode;
+        if (moved_for_real && !cps_lend_cand)
             continue;
         /* any-widen-deep-drop-frees-borrowed-children: a FOURTH hand-off, a
          * widen to `any` stored into an owning aggregate, which the guards
@@ -7053,6 +8284,10 @@ Expr *elab_let(Elab *e, const Form *call) {
              * callee whose mask is not final waits for the end of the
              * program, when the move is known to be a lend or not and the
              * walk reads every callee's final mask. */
+            if (cps_lend_cand) {
+                lb->spine_reap_cps_lend = true;
+                continue;
+            }
             if (lb->lent_pending) {
                 elab_adt_lend_note_let(e, lb, body, scalar_result, later, n_later);
                 continue;
@@ -7070,6 +8305,7 @@ Expr *elab_let(Elab *e, const Form *call) {
                                                         later, n_later);
                     esc_perform_ok_swap(sv);
                     if (ok) lb->drops_local_owned_reaped = true;
+                    else lb->spine_reap_cps_lend = true;
                 }
                 continue;
             }
@@ -7296,6 +8532,8 @@ Expr *elab_let(Elab *e, const Form *call) {
         if (bcopy[k].binding && bcopy[k].binding->is_mut_cell &&
             elab_mut_cell_holds_rc(bcopy[k].binding))
             elab_rc_cell_tail_clone(e, &out->as.let_.body, bcopy[k].binding, 0);
+    for (uint32_t k = 0; k < n_binds; k++)
+        elab_ref_cell_lent_only(bcopy, n_binds, k, out->as.let_.body);
     any_let_move_drop_to_use(out);
     elab_fnfield_note_moves(e, out);
     /* fn-value-through-if-or-match-loses-its-representation: `(let [g f] g)`
@@ -10065,6 +11303,7 @@ Expr *elab_set(Elab *e, const Form *call) {
      * ^linear: the old value must be consumed by now -- before the `set!`,
      * or by the value expression itself -- or it is being overwritten with
      * no consumer, which is the TUR-E0100 a scope exit would report. */
+    bool drop_old = false;
     if (b->is_linear && !b->is_global && b->type.kind != TY_REF) {
         /* (A `ref<T>` is only INFERRED linear and is auto-dropped at scope
          * exit, so it keeps its old rule: `(set! a b)` is a plain store.) */
@@ -10090,11 +11329,25 @@ Expr *elab_set(Elab *e, const Form *call) {
          * overwritten without a drop.) */
         b->is_moved = false;
         b->usage_state = USAGE_UNUSED;
+    } else if (b->scope_drop_inst && !b->is_global && !moved_before_set &&
+               usage_before_set == b->usage_state && !b->is_moved) {
+        drop_old = true;
     }
 
     Expr *out = expr_new(e->arena, EX_SET, TYPE_NIL, call->span);
     out->as.set_.target = b;
     out->as.set_.value = value;
+    /* matched-drop-payload-of-temporary-never-dropped: a Drop-owning `^mut`
+     * local whose old value the new value's expression did not hand on still
+     * owns that old value -- a `set!` after a move is refused (TUR-E0150 /
+     * TUR-E0005), so here it is live.  The store used to overwrite it with no
+     * drop, and the scope exit released only the last value.  So the new
+     * value is computed first (it may perform, or read the old value through
+     * a borrow), then the old one is dropped, then the store runs:
+     *   (let [__setv value] (do (<Drop.drop> b) (set! b __setv))) */
+    if (drop_old)
+        out = elab_set_drop_old_first(
+            e, out, elab_drop_glue_defer(e, b, b->scope_drop_inst, call->span));
     /* rc-count-kept-by-fresh-arg-and-global-set: a `^mut` rc global holds a
      * count of its own (elab_def clones a shared-view initializer), so its
      * `set!` releases what it overwrites -- decided after Pass 2, once the

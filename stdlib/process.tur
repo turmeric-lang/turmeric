@@ -49,9 +49,7 @@
 ;;;
 ;;; Since: Phase B2
 
-(defn process/pid []
-  #fx{Proc}
-  : Pid
+(defn process/pid [] #fx{Proc} : Pid
   ```c
   #include <unistd.h>
   return (int64_t)getpid();
@@ -66,9 +64,7 @@
 ;;;
 ;;; Since: Phase B2
 
-(defn process/ppid []
-  #fx{Proc}
-  : Pid
+(defn process/ppid [] #fx{Proc} : Pid
   ```c
   #include <unistd.h>
   return (int64_t)getppid();
@@ -83,9 +79,7 @@
 ;;;
 ;;; Since: Phase B2
 
-(defn process/exit [code : int]
-  #fx{Proc}
-  : void
+(defn process/exit [code : int] #fx{Proc} : void
   ```c
   exit((int)code);
   ```)
@@ -150,9 +144,7 @@ static char **__tur_proc_argv(const char *path, int64_t args) {
 }
 ```
 ;;; process/exec-raw -- execvp with a cons-carrier arg list (internal).
-(defn process/exec-raw [path : cstr args : int]
-  #fx{Proc}
-  : IoError
+(defn process/exec-raw [path : cstr args : int] #fx{Proc} : IoError
   ```c
   #include <unistd.h>
   #include <errno.h>
@@ -179,9 +171,7 @@ static char **__tur_proc_argv(const char *path, int64_t args) {
 ;;;   (process/exec "/bin/ls" "-l")
 ;;;
 ;;; Since: Phase B2
-(defn process/exec [path : cstr & args : cstr]
-  #fx{Proc}
-  : IoError
+(defn process/exec [path : cstr & args : cstr] #fx{Proc} : IoError
   (process/exec-raw path args))
 ;;; process/spawn-raw -- start a child; its pid, or -errno on failure (internal).
 ;;
@@ -189,9 +179,7 @@ static char **__tur_proc_argv(const char *path, int64_t args) {
 ;; does not exist is an error from spawn (ENOENT) rather than a child that
 ;; exits 127.  The interpreter overrides this helper with a native of the same
 ;; contract (src/turi/interpreter_natives.c).
-(defn process/spawn-raw [path : cstr args : int]
-  #fx{Proc}
-  : int
+(defn process/spawn-raw [path : cstr args : int] #fx{Proc} : int
   ```c
   #include <errno.h>
   #include <process.h>  /* tur:optional -- Windows only (_spawnvp) */
@@ -264,19 +252,18 @@ static char **__tur_proc_argv(const char *path, int64_t args) {
 ;;;     (Err e)    (Err e))
 ;;;
 ;;; Since: Phase B2
-(defn process/spawn [path : cstr & args : cstr]
-  #fx{Proc}
-  : (Result ChildHandle IoError)
+(defn process/spawn [path : cstr
+                     & args : cstr] #fx{Proc} : (Result ChildHandle IoError)
   (let [r (process/spawn-raw path args)]
-    (if (< r 0) (Err (io-error/of-code (- 0 r))) (Ok (process/child-of-raw r)))))
+    (if (< r 0)
+      (Err (io-error/of-code (- 0 r)))
+      (Ok (process/child-of-raw r)))))
 ;;; process/wait-raw -- reap a child; an encoded status (internal).
 ;;
 ;; Answers code (0..255) for a normal exit, 256 + signo for a child a signal
 ;; terminated, and -errno when waiting failed.  process/wait decodes it.  The
 ;; interpreter overrides this helper with a native of the same contract.
-(defn process/wait-raw [child : ChildHandle]
-  #fx{Proc}
-  : int
+(defn process/wait-raw [child : ChildHandle] #fx{Proc} : int
   ```c
   #include <errno.h>
   #include <process.h>  /* tur:optional -- Windows only (_cwait) */
@@ -315,9 +302,7 @@ static char **__tur_proc_argv(const char *path, int64_t args) {
 ;;;   (process/wait child)  ; => (Ok (Exited 0))
 ;;;
 ;;; Since: Phase B2
-(defn process/wait [child : ChildHandle]
-  #fx{Proc}
-  : (Result ExitStatus IoError)
+(defn process/wait [child : ChildHandle] #fx{Proc} : (Result ExitStatus IoError)
   (process/decode-wait (process/wait-raw child)))
 ;;; process/run -- run a program to completion.
 ;;;
@@ -337,17 +322,15 @@ static char **__tur_proc_argv(const char *path, int64_t args) {
 ;;;   (process/run "/bin/ls" "-l" "/tmp")  ; => (Ok (Exited 0))
 ;;;
 ;;; Since: Phase B2
-(defn process/run [path : cstr & args : cstr]
-  #fx{Proc}
-  : (Result ExitStatus IoError)
+(defn process/run [path : cstr
+                   & args : cstr] #fx{Proc} : (Result ExitStatus IoError)
   (let [r (process/spawn-raw path args)]
     (if (< r 0)
       (Err (io-error/of-code (- 0 r)))
       (process/wait (process/child-of-raw r)))))
 ;;; process/capture-raw -- popen-based stdout capture (internal).
-(defn process/capture-raw [path : cstr args : int]
-  #fx{Proc}
-  : (Result cstr IoError)
+(defn process/capture-raw [path : cstr
+                           args : int] #fx{Proc} : (Result cstr IoError)
   ```c
   #include <errno.h>
   char **argv = __tur_proc_argv(path, args);
@@ -410,9 +393,8 @@ static char **__tur_proc_argv(const char *path, int64_t args) {
 ;;;   (process/capture "echo" "hi")  ; => (Ok "hi\n")
 ;;;
 ;;; Since: Phase B2
-(defn process/capture [path : cstr & args : cstr]
-  #fx{Proc}
-  : (Result cstr IoError)
+(defn process/capture [path : cstr
+                       & args : cstr] #fx{Proc} : (Result cstr IoError)
   (process/capture-raw path args))
 ;;; process/cwd -- return the current working directory.
 ;;;
@@ -424,9 +406,7 @@ static char **__tur_proc_argv(const char *path, int64_t args) {
 ;;;   (process/cwd)  ; => (Ok "/home/user/project")
 ;;;
 ;;; Since: Phase B2
-(defn process/cwd []
-  #fx{Proc}
-  : (Result cstr IoError)
+(defn process/cwd [] #fx{Proc} : (Result cstr IoError)
   ```c
   #include <unistd.h>
   #include <errno.h>
@@ -453,9 +433,7 @@ static char **__tur_proc_argv(const char *path, int64_t args) {
 ;;;   (process/chdir "/tmp")  ; => (Ok nil)
 ;;;
 ;;; Since: Phase B2
-(defn process/chdir [path : cstr]
-  #fx{Proc}
-  : (Result nil IoError)
+(defn process/chdir [path : cstr] #fx{Proc} : (Result nil IoError)
   ```c
   #include <unistd.h>
   #include <errno.h>
@@ -483,9 +461,7 @@ static char **__tur_proc_argv(const char *path, int64_t args) {
 #endif
   ```)
 ;;; process/kill-raw -- kill(2) with a signal number (internal).
-(defn process/kill-raw [pid : Pid signo : int]
-  #fx{Proc}
-  : (Result nil IoError)
+(defn process/kill-raw [pid : Pid signo : int] #fx{Proc} : (Result nil IoError)
   ```c
   #include <errno.h>
   #include <signal.h>
@@ -517,9 +493,7 @@ static char **__tur_proc_argv(const char *path, int64_t args) {
 ;;;   (process/kill (process/child-pid child) (SigKill))  ; => (Ok nil)
 ;;;
 ;;; Since: stdlib-os-surface P0
-(defn process/kill [pid : Pid sig : Signal]
-  #fx{Proc}
-  : (Result nil IoError)
+(defn process/kill [pid : Pid sig : Signal] #fx{Proc} : (Result nil IoError)
   (process/kill-raw pid (signal->number sig)))
 ;; ============================================================================
 ;; stdlib-os-surface-plan P3.4: signals outside the reactor
@@ -568,33 +542,25 @@ static int __tur_sig_install(int64_t signo, void (*h)(int)) {
 }
 ```
 ;;; signal/catch-raw -- catch signo with the flag-setting handler (internal).
-(defn signal/catch-raw [signo : int]
-  #fx{Proc}
-  : (Result nil IoError)
+(defn signal/catch-raw [signo : int] #fx{Proc} : (Result nil IoError)
   ```c
   int e = __tur_sig_install(signo, __tur_sig_catch);
   return e ? tur_err_int(e) : tur_ok_int(0);
   ```)
 ;;; signal/default-raw -- give signo its default action (internal).
-(defn signal/default-raw [signo : int]
-  #fx{Proc}
-  : (Result nil IoError)
+(defn signal/default-raw [signo : int] #fx{Proc} : (Result nil IoError)
   ```c
   int e = __tur_sig_install(signo, SIG_DFL);
   return e ? tur_err_int(e) : tur_ok_int(0);
   ```)
 ;;; signal/ignore-raw -- ignore signo (internal).
-(defn signal/ignore-raw [signo : int]
-  #fx{Proc}
-  : (Result nil IoError)
+(defn signal/ignore-raw [signo : int] #fx{Proc} : (Result nil IoError)
   ```c
   int e = __tur_sig_install(signo, SIG_IGN);
   return e ? tur_err_int(e) : tur_ok_int(0);
   ```)
 ;;; signal/flag-raw -- read the flag for signo, clearing it when take (internal).
-(defn signal/flag-raw [signo : int take : bool]
-  #fx{Proc}
-  : bool
+(defn signal/flag-raw [signo : int take : bool] #fx{Proc} : bool
   ```c
   if (signo <= 0 || signo >= __TUR_SIG_MAX) return false;
   if (!__tur_sig_flags[signo]) return false;
@@ -621,9 +587,7 @@ static int __tur_sig_install(int64_t signo, void (*h)(int)) {
 ;;;   (signal/handle (SigTerm))  ; => (Ok nil)
 ;;;
 ;;; Since: stdlib-os-surface P3
-(defn signal/handle [sig : Signal]
-  #fx{Proc}
-  : (Result nil IoError)
+(defn signal/handle [sig : Signal] #fx{Proc} : (Result nil IoError)
   (signal/catch-raw (signal->number sig)))
 ;;; signal/on-interrupt -- catch Ctrl+C (SIGINT) so the program can poll for it.
 ;;;
@@ -637,9 +601,7 @@ static int __tur_sig_install(int64_t signo, void (*h)(int)) {
 ;;;   (while (not (signal/interrupted?)) (step))
 ;;;
 ;;; Since: stdlib-os-surface P3
-(defn signal/on-interrupt []
-  #fx{Proc}
-  : (Result nil IoError)
+(defn signal/on-interrupt [] #fx{Proc} : (Result nil IoError)
   (signal/handle (SigInt)))
 ;;; signal/pending? -- has a caught signal arrived since it was last taken?
 ;;;
@@ -655,9 +617,7 @@ static int __tur_sig_install(int64_t signo, void (*h)(int)) {
 ;;;   (signal/pending? (SigTerm))  ; => false
 ;;;
 ;;; Since: stdlib-os-surface P3
-(defn signal/pending? [sig : Signal]
-  #fx{Proc}
-  : bool
+(defn signal/pending? [sig : Signal] #fx{Proc} : bool
   (signal/flag-raw (signal->number sig) false))
 ;;; signal/take! -- report and clear a caught signal.
 ;;;
@@ -672,9 +632,7 @@ static int __tur_sig_install(int64_t signo, void (*h)(int)) {
 ;;;   (when (signal/take! (SigHup)) (reload-config))
 ;;;
 ;;; Since: stdlib-os-surface P3
-(defn signal/take! [sig : Signal]
-  #fx{Proc}
-  : bool
+(defn signal/take! [sig : Signal] #fx{Proc} : bool
   (signal/flag-raw (signal->number sig) true))
 ;;; signal/interrupted? -- has Ctrl+C (SIGINT) arrived?
 ;;;
@@ -706,9 +664,7 @@ static int __tur_sig_install(int64_t signo, void (*h)(int)) {
 ;;;   (signal/ignore (SigHup))  ; => (Ok nil)
 ;;;
 ;;; Since: stdlib-os-surface P3
-(defn signal/ignore [sig : Signal]
-  #fx{Proc}
-  : (Result nil IoError)
+(defn signal/ignore [sig : Signal] #fx{Proc} : (Result nil IoError)
   (signal/ignore-raw (signal->number sig)))
 ;;; signal/reset -- give a signal back its default action.
 ;;;
@@ -725,9 +681,7 @@ static int __tur_sig_install(int64_t signo, void (*h)(int)) {
 ;;;   (signal/reset (SigInt))  ; => (Ok nil)
 ;;;
 ;;; Since: stdlib-os-surface P3
-(defn signal/reset [sig : Signal]
-  #fx{Proc}
-  : (Result nil IoError)
+(defn signal/reset [sig : Signal] #fx{Proc} : (Result nil IoError)
   (signal/default-raw (signal->number sig)))
 ;; ============================================================================
 ;; stdlib-os-surface-plan P2.3: richer child-process I/O
@@ -785,9 +739,7 @@ typedef struct __tur_proc_run { char *out; char *err; int64_t code; } __tur_proc
                           has-cwd : bool
                           cwd : cstr
                           has-env : bool
-                          env : (Vec cstr)]
-  #fx{Proc}
-  : (Result ProcRun IoError)
+                          env : (Vec cstr)] #fx{Proc} : (Result ProcRun IoError)
   ```c
   #include <errno.h>
   #include <signal.h>
@@ -956,9 +908,7 @@ typedef struct __tur_proc_run { char *out; char *err; int64_t code; } __tur_proc
                            path : cstr
                            args : int
                            has-input : bool
-                           input : cstr]
-  #fx{Proc}
-  : (Result ProcOutput IoError)
+                           input : cstr] #fx{Proc} : (Result ProcOutput IoError)
   (let [has-cwd (match (.cwd opts) (Some _) true (None) false)
         cwd     (match (.cwd opts) (Some d) d (None) "")]
     (match (.env opts)
@@ -986,9 +936,13 @@ typedef struct __tur_proc_run { char *out; char *err; int64_t code; } __tur_proc
                  false
                  none)
           (Ok r)
-          (do (vec-free-o none 0) (process/finish-output r))
+          (do
+            (vec-free-o none 0)
+            (process/finish-output r))
           (Err e)
-          (do (vec-free-o none 0) (Err e)))))))
+          (do
+            (vec-free-o none 0)
+            (Err e)))))))
 ;;; process/output -- run a program to completion and collect everything.
 ;;;
 ;;; The child's stdout and stderr are each captured in full, read together so
@@ -1011,9 +965,9 @@ typedef struct __tur_proc_run { char *out; char *err; int64_t code; } __tur_proc
 ;;;     (Err e) (println (io-error/message e)))
 ;;;
 ;;; Since: stdlib-os-surface P2
-(defn process/output [opts : ProcOpts path : cstr & args : cstr]
-  #fx{Proc}
-  : (Result ProcOutput IoError)
+(defn process/output [opts : ProcOpts
+                      path : cstr
+                      & args : cstr] #fx{Proc} : (Result ProcOutput IoError)
   (match (.input opts)
     (Some text)
     (process/output-with opts path args true text)

@@ -1,0 +1,64 @@
+;; sum-with-container-arm-node-never-freed: a consumed parameter whose
+;; statement `match` something after it reads -- `(match d (Drag v k)
+;; (vec-push! kk v) (Stop) nil) (+ (vec-len kk) (weight d))` -- leaked the
+;; node: a drop in the arm would free it before that read, so the hand-off
+;; stepped back.  When each later read only lends it to a call returning a
+;; number and each arm is one leaf, one drop after the `do`'s value frees
+;; what each constructor's arm did not name, then the node: the read in the
+;; value, a read in a statement before it, a push into a global, and an arm
+;; that keeps one field of two.
+(defdata D (Drag (Vec int) int) (Stop))
+(defdata E (Two (Vec int) (Vec int)) (No))
+(def ^mut keep : (Vec (Vec int)) (vec-new))
+
+(defn weight [^borrow d : D] : int
+  (match d
+    (Drag v k) (+ (vec-len v) k)
+    (Stop)     0))
+(defn size [^borrow e : E] : int
+  (match e
+    (Two a b) (+ (vec-len a) (vec-len b))
+    (No)      0))
+
+(defn in-value [d : D] : int
+  (let [kk (:: (vec-new) (Vec (Vec int)))]
+    (match d
+      (Drag v k) (vec-push! kk v)
+      (Stop)     nil)
+    (+ (vec-len kk) (weight d))))
+
+(defn in-statement [d : D] : int
+  (let [kk (:: (vec-new) (Vec (Vec int)))]
+    (match d
+      (Drag v k) (vec-push! kk v)
+      (Stop)     nil)
+    (weight d)
+    (+ (vec-len kk) (weight d))))
+
+(defn into-global [d : D] : int
+  (do (match d
+        (Drag v k) (vec-push! keep v)
+        (Stop)     nil)
+      (weight d)))
+
+(defn one-of-two [e : E] : int
+  (let [kk (:: (vec-new) (Vec (Vec int)))]
+    (match e
+      (Two a b) (vec-push! kk a)
+      (No)      nil)
+    (+ (vec-len kk) (size e))))
+
+(defn step [n : int] : int
+  (+ (in-value (Drag (vec-of 1 2 3) n))
+     (in-statement (if (> n 5) (Stop) (Drag (vec-of 1 2) n)))
+     (into-global (Drag (vec-of 4) n))
+     (one-of-two (Two (vec-of n) (vec-of 1 2)))))
+
+(defn lp [i : int acc : int] : int
+  (if (< i 20) (lp (+ i 1) (+ acc (step i))) acc))
+
+(defn main [] : int
+  (println (step 2))
+  (println (lp 0 0))
+  (println (vec-len keep))
+  0)

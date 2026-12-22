@@ -13,7 +13,10 @@
 > is built and what is left. The open leaks and refusals are filed in
 > `docs/reported/` (the README's "Found executing owned-containers-plan ..."
 > sections). P8 (graduation) is not started, and whether to graduate is the
-> project owner's call.
+> project owner's call. 2026-12-13: PR #1526 merged the 2026-12-10..13 work
+> (cells, `unwrap-or`, hand-on). Its forced-on gate result, and the
+> `unwrap-or` regression fixed before the merge, are in "What it will reject"
+> below.
 
 This plan is where two open reports end:
 
@@ -693,6 +696,253 @@ the flag forced on (a user experiments file enabling it for every fixture):
   effect-unit sweep: only the five known leaks. New fixtures:
   `owned-global-struct-byval-lend`, `owned-take-element-box-freed` and
   `owned-mutmap-take-box-freed` (the last two leak-checked).
+- **Re-measured over PR #1526's head (`54e874fa`, 2026-12-13).** The
+  leak-check gate forced on (756 fixtures, a user experiments file):
+  708 pass, 32 known, 16 fail. Of the 16, 9 are the same refused fixtures
+  as above, and on `main` (`08e289f9`) the forced-on gate has those 9 and
+  nothing else. `carrier-sum-tail-moved-out` runs clean, as its
+  `known-leak` (a flag-off marker) expects. The two fixtures #1526 adds for
+  the by-value container-arm sum (`sum-with-container-arm-byvalue`,
+  `-recursive-byvalue`) leak under the flag, the case
+  [sum-with-container-arm-node-never-freed](../reported/sum-with-container-arm-node-never-freed.md)
+  still lists as open. The remaining four are a regression from #1526's
+  `unwrap-or` rewrite, which fires on every `unwrap-or`, not only an
+  optional container: one false TUR-E0001 and three new leaks
+  ([owned-unwrap-or-rewrite-applies-to-any-option](../archive/owned-unwrap-or-rewrite-applies-to-any-option.md),
+  fixed before the merge by `d67edfe3`; the four pass on `main`).
+  No other ASan error. The whole suite was not re-run forced on.
+- **Whole suite and leak gate forced on (2026-12-15).** Suite: 5027
+  passed, 194 failed. 31 are refusals, all genuine and each recorded above
+  (TUR-E0719/E0720, and E0005 on a pushed or set local, `vec-of-tvec-eq`
+  included). `cli-run-program-args` prints the flag's warning. The other
+  162 are every `expected.c` snapshot, with identical stdout: the P5
+  nested-`let` merge folds the block `vec-of` expands to in the stdlib's
+  `schema/alt`, which is in every program, so every later temp number shifts
+  by one. That is churn for graduation's snapshot regen, not a behaviour
+  change. The JIT slice forced on has the same 31 refusals and nothing
+  else. Leak gate (823 fixtures): no ASan error. Besides the refused
+  builds, `carrier-sum-tail-moved-out` runs clean under its flag-off
+  `known-leak`, as before, and two flag-off fixtures leak a node whose Vec
+  is freed by hand or shared
+  ([sum-with-container-arm-node-never-freed](../reported/sum-with-container-arm-node-never-freed.md),
+  2026-12-15 status). Fixed by the run:
+  `cloneable-owning-in-scope-not-captured` released an `rc` twice, because
+  the merge turns `(rc/drop r)` into a later init and the auto-drop searched
+  only the body (`b9dd2a7b`, fixture `rc-drop-in-later-let-init-released-once`).
+  Also fixed: a carrier sum built over its `let`'s own fresh Vec local, `(let [v
+  (vec-of 1) d (Drag v 4)] ...)`, dropped neither (`ov_csum_fresh_over_locals`,
+  fixture `owned-csum-over-let-local`).
+- **Let-bound conditional hand-off (2026-12-16).** A `match` or
+  `unwrap-or` bound by a `let` vector name leaked the half its arm did not
+  take ([owned-match-handoff-let-bound-leaks](../archive/owned-match-handoff-let-bound-leaks.md)).
+  - The walk now reads a `match` as it reads an `if`, so the default local
+    is dropped at the scope's end (`ov_cond_alias_other`).
+  - The bound value is dropped where the arm that takes the payload ran
+    (`ov_mixed_leaves`).
+  - The let pre-rewrite splices an `unwrap-or` binding, or the tail call's
+    `unwrap-or` argument, into the vector as that `match`.
+  - Fixture `owned-match-handoff-let-bound`.
+  - Results: suite 5224/0; forced on, 5030 passed with the same 194
+    failures as above; turi 4019/0; forced-on leak gate over the 319
+    unwrap/option/match/hand-off fixtures, 307 passed, 0 failed.
+- **`(Some v)` handed to an unwrapping callee (2026-12-16).** `(f (Some
+  v))` over a local `v` of the caller's `let`, with `f` handing back its
+  parameter's payload or a fresh container, leaked the value on every call.
+  - The let pre-rewrite binds the argument first, `__ov_so_N (Some v)`
+    (`elab_ov_lift_some`), and a one-binding `let` valued its binding is that
+    init.
+  - Fixture `owned-unwrap-or-some-of-local`; the report's remaining items
+    are in
+    [owned-unwrap-or-fresh-default-leaks](../reported/owned-unwrap-or-fresh-default-leaks.md).
+  - Results: suite 5225/0; forced on, the same 194 failures; turi 4020/0;
+    forced-on leak gate over the same slice, 308/0.
+- **A callee that changes the unwrapped value (2026-12-16).** `(let [v
+  (unwrap-or o D)] (vec-push! v k) v)`, or the same with a hand `match`,
+  leaked the default inside the function and the value in every caller.
+  - Fixed by `ov_cond_later_init`, `ov_let_cond_init_fresh`,
+    `g_ov_rpay_walk`, and the `unwrap-or` splice over a parameter.
+  - Fixture `owned-unwrap-or-callee-changes-value`.
+  - Results: suite 5226/0; forced on, the same 194 failures; turi 4021/0;
+    forced-on leak slice 309/0.
+- **The Option read again, or `^mut` (2026-12-16).** `(let [o (maybe n) v
+  (unwrap-or o (vec-of 7))] (+ (vec-len v) (if (some? o) 1 0)))` leaked `o`'s
+  Vec, and the same conditional handed straight to a reader leaked the
+  default.
+  - With no take hand-off, the optional container or carrier sum local's
+    scope drop walks again, reading the `match` as a view of the local
+    (`g_ov_rpay_walk`). `ov_mut_optc_local` does the same for a `^mut` one.
+  - A conditional argument fresh on some leaves only, handed to a parameter
+    the callee lends, is bound by the fresh-argument hoist and freed where a
+    fresh leaf ran (`mixg`).
+  - Fixture `owned-unwrap-or-option-read-again` (7224 B in 258 allocations
+    before).
+- **A carrier node over a borrowed container (2026-12-16).** A carrier-sum
+  local whose node holds a container someone else owns (freed by hand, a
+  parameter's, shared by two nodes) is not fresh, and its node leaked.
+  - When its `let` built the node with a constructor and the scope only
+    lends it, the scope frees the node alone, `(tur-owned-node-release d)`
+    (`ov_csum_node_only_drop`). Not for a sum holding a closure or a node of
+    its own type: the recursive spine still leaks
+    ([sum-with-container-arm-node-never-freed](../reported/sum-with-container-arm-node-never-freed.md)).
+  - An optional container or carrier sum lent by value to a later binding's
+    call, `(let [d (Drag (vec-of 1 2) n) r (weight d)] r)`, reads as moved
+    during that init, and the scope drop gave up. It now walks as for the
+    same call in the body. 80 B a call before. A deep sum too, unless the
+    call hands back a sub-node of it.
+  - Fixture `owned-csum-node-over-borrowed-container` (7728 B in 302
+    allocations before).
+  - The recursive kind: a function that builds every node of its value
+    over containers it may not own -- `(Cons v (mk (- n 1) v))` -- has
+    `owned_dsum_spine_fresh` (`ov_spine_tail`). A caller that binds a call of
+    it and only lends the local frees the nodes alone with
+    `tur-owned-spine-walk` (`stdlib/vec.tur`), which reads the sum walk's
+    table and skips every container (`ov_dsum_spine_drop`). Fixture
+    `owned-dsum-spine-over-borrowed-containers` (6240 B in 260 allocations
+    before).
+  - A node a function builds over its own container parameter and only
+    reads, `(let [d (Drag v n)] (weight d))`, holds the parameter for the
+    rest of that `let` (`ov_csum_holder`, the carrier-sum twin of a struct
+    holder). The node's scope frees it alone, so the parameter is lent and
+    the caller frees a fresh Vec it handed in. The parameter walk accepts
+    the node's own node-only drop, which is in place by then
+    (`node_drop_ok`). Fixture `owned-csum-node-over-param-container` (8832 B
+    in 327 allocations before).
+  - A call of an identity over a fresh node, `(pass (Drag (vec-of 1) n))`,
+    is fresh (`ov_csum_fresh`, `ov_identity_param`).
+  - A spine local a `match` arm hands a sub-node out of takes the hand-off
+    in a spine mode (`ov_dsum_spine_take`): that arm frees the nodes above
+    the sub-node (`tur-owned-spine-walk`'s `keep`), the others the whole
+    spine, and the binder is a spine to `ov_spine_tail`
+    (`owned_take_spine`, apart from `owned_take_handoff`). A spine-fresh
+    call handed to a lending parameter is hoisted and walked after the
+    call. Fixture `owned-dsum-spine-over-borrowed-containers` (`direct`,
+    `tails`).
+  - The rest of the carrier-node shapes, fixture
+    `owned-csum-node-pass-and-step` (18144 B in 693 allocations before). A
+    copy of a node local is the walk's alias, so the node-only and spine
+    drops and the holder take it. A parameter a body only rebuilds from,
+    `(bump d)`, is a pass-through (`owned_csum_pass_mask`,
+    `ov_cpass_infer`): the caller releases a fresh argument's node after
+    the call and takes the value for fresh. A `match` of fresh arms is
+    fresh. A node built as a call argument over variables
+    (`ov_csum_node_arg`) is bound and released after the call when the
+    callee lends it. A self call handed such a node
+    (`elab_owned_self_node_args`) releases it after the call, behind a
+    strict tentative lend that program end empties unless the function
+    lends that parameter.
+  - A sub-node handed out at any depth of a nested `match` over the arm's
+    binders (`ov_take_leaves`, `OvTake.sub`): the leaf frees the rest with
+    the keep walk, and a spine local does the same (`ov_spine_held_arm`).
+    Fixture `owned-dsum-nested-subnode-handoff` (25872 B in 987 allocations
+    before).
+  - A rebuild's node is always the call's own (`ov_csum_pass_node`), so the
+    argument hoist, the self-call pass and the node-only drop release it
+    after a lending use, whatever it was built from. A node local handed to a
+    rebuild by a later binding, `e (bump d)`, is released alone at scope exit
+    (`ov_csum_pass_later`), and the call is fresh over it where it was
+    fresh. A node parameter handed to a rebuild whose value is only read is
+    lent (`ov_csum_holder`, `ov_ok`). Fixture
+    `owned-csum-node-handed-to-rebuild` (19432 B in 754 allocations before).
+  - A take leaf that builds a new node over the sub-node it hands out,
+    `(Cons (vec-of 1) r)`, is a part like the bare sub-node
+    (`ov_take_ctor_over_sub`): the keep walk runs after the leaf's value is
+    built, and the sub-node under the new node is taken (`ov_ds_node`).
+    Fixture `owned-dsum-take-rebuild-over-subnode` (36656 B in 1383
+    allocations before).
+  - A take leaf whose statements name a field beside the sub-node, a stack
+    pop `(do (vec-push! keep x) r)`, is a part too (`ov_take_stmt_binders`):
+    a named field is moved out or lent, and the drop after the leaf frees
+    the others, then the node (`ov_dsum_rest_free_keep`, the part's
+    `kmask`). Fixture `owned-dsum-take-moves-binder-out` (18552 B in 702
+    allocations before).
+  - A pass-through parameter whose container binders are named only as
+    direct arguments of leaf constructors is clean
+    (`owned_csum_pass_clean_mask`), so an arm may drop one: handed a fresh
+    node, the hoist binds the value and frees each container of the old
+    node the value does not hold (`tur-owned-csum-pass-release`). A chain of
+    rebuilds over a local or parameter lends it through the hoist's `let`s
+    (`ov_pass_chain_v`). Fixture `owned-csum-rebuild-drops-binder` (18424 B
+    in 717 allocations before).
+  - A fresh node local handed to a later binding's clean pass-through, `e
+    (tick d)`, is released after the loop, ahead of `e`'s plain drop or
+    with `e` the `let`'s value, freeing what `e` does not hold
+    (`ov_csum_pass_guard_release`). A later binding that is a chain of
+    rebuilds, `e (bump (bump d))`, is followed to `d`
+    (`ov_pass_chain_root`). Fixture `owned-csum-let-rebuild` (10384 B in
+    396 allocations before).
+  - A carrier sum or optional container parameter moved into an owner on
+    one path gets a Vec parameter's move hand-off: the other paths free it
+    (`ov_csum_param_droppable`). The take hand-off's statement path serves
+    a carrier sum node too (`ov_take_csum_stmt_ok`): a leaf that moves its
+    Vec out, or keeps a new node over it bound by the leaf's `let`, frees
+    the rest and releases the node, for a `let` local and for a consumed
+    parameter (statement takes only). R1 checks a binder in a local's
+    constructor as it checks one moved itself, so the parameter is consumed
+    and a global's value is refused. A local moved on one path no longer
+    fails with TUR-E0201. Fixture `owned-csum-param-kept-on-one-path` (4912
+    B in 191 allocations before).
+  - A new node over a parameter's binder, built inside the push, `(vec-push!
+    kd (Drag v (+ k 1)))`, consumes the parameter, as the binder moved itself
+    does (`ov_binder_move_consumes`). A global's binder is refused there, and
+    so is a binder of any place moved into another owner
+    ([owned-sum-place-binder-moved](../archive/owned-sum-place-binder-moved.md),
+    a use after free). The take hand-off serves a consumed parameter whose
+    one `match` is a statement of the body, or under the body's `let`, and
+    not only one in value position (`ov_take_stmt_scope`,
+    `ov_take_stmt_match`). Fixtures `owned-csum-param-node-over-binder`
+    (4696 B in 183 allocations before) and
+    `errors/owned-sum-place-binder-moved`.
+  - A take leaf whose statement `if` moves a binder on one branch gives
+    the other branch the free of that field (`ov_take_when_els`), so a
+    move under `when` or `unless` no longer leaks it on the path that
+    skips it. A new node over a `let` local's binder only holds the binder
+    (`ov_csum_holder`), so a node that is only lent no longer keeps the
+    local from its drop. A `let` init that only lends the parameter to a
+    call returning a scalar no longer stops the statement take
+    (`ov_only_lent_read`). A later binding that rebuilds a local on one
+    branch of an `if` is fresh when the other branches build fresh
+    (`ov_pass_if_branch`, `ov_csum_fresh_over_locals`), so the guarded
+    release frees the local on the other path; a test may lend the local
+    first. A chain of rebuilds through
+    a `let`'s bindings gets the guarded release at each step, last binding
+    first. Fixtures `owned-take-move-under-when` (14984 B in 574
+    allocations before), `owned-csum-node-over-local-binder` (12584 B in
+    476), `owned-take-param-let-read` (1320 B in 53),
+    `owned-csum-pass-on-one-path` (15096 B in 581) and
+    `owned-csum-pass-let-chain` (9680 B in 374).
+  - A consumed parameter's statement `match` that later items read, each
+    a lend to a call returning a number, is taken with one drop after the
+    `do`'s value (`OvTake.end_do`, `ov_dsum_rest_free_keeps`): each
+    constructor's fields its arm did not name, then the node. Each arm is
+    one leaf. Fixture `owned-take-param-read-after` (3112 B in 123
+    allocations before).
+  - That later read may be a second `match` on the parameter, whose arms
+    lend their container binders the same way (`ov_only_lent_read`); a
+    `defer` naming it is refused. An arm whose leaves name different fields
+    on different paths (an `if` with a leaf on each branch, moves under
+    `when`) gets a `^mut` mask instead of the static drop: each leaf sets
+    the fields it spared, each `when`'s other branch clears its own, and
+    the drop frees the fields whose bit is clear
+    (`ov_dsum_rest_free_flag`). Fixture
+    `owned-take-param-read-after-paths` (6816 B in 259 allocations
+    before).
+  - Such a read is safe only while the container that took the part still
+    holds it. A value whose part a `match` moved out now borrows that
+    element under R2 (`ov_moved_part_reads`, TUR-E0720). It may not be
+    kept, or read after the container may have dropped the part: an
+    operation on it, a call that may do one, or the end of its `let`. A
+    part moved into anything but a container leaves the value unreadable
+    after the move. That was a use-after-free, older than this work
+    ([owned-binder-moved-out-then-sum-read](../archive/owned-binder-moved-out-then-sum-read.md)).
+    Fixtures `errors/owned-binder-moved-out-then-sum-read`, `-then-sum-kept`,
+    `-receiver-popped`, `-in-new-node` and `-into-callee`.
+- **`tests/run.sh` ignores a user experiments file.** It sets
+  `XDG_CONFIG_HOME` to an empty temporary directory (UC-3), so
+  `XDG_CONFIG_HOME=<dir with the flag> TUR_FORCE=1 bash tests/run.sh` runs
+  with the flag **off** and reports 0 failed. A forced-on run needs a copy
+  of the script with that `export` pointed at the experiments directory.
+  `tests/run-jit.sh` and the leak-check script keep the caller's
+  `XDG_CONFIG_HOME`.
 - **Found by P6's probes:** an annotated fn-typed global initialised from a
   `let` that yields a capturing lambda segfaults at its first call, with or
   without the flag
@@ -2034,10 +2284,14 @@ Each phase lands with a leak-checked fixture for what it frees and an
      `tur-wide-byval?` to `mutmap-delete-o!` (both 0 where the element is a
      word, and under `--interpret`). A take also counts as a fresh owner of
      a glued sum's payload box (`emit_init_owns_fresh_sum`). Flag off the
-     same frees apply; the container itself is still not dropped there. Not
-     yet: a sum nesting a sum, `(Option (Option int))`, whose box the owned
-     readback would read with a builder's layout, keeps the leak
-     ([take-of-nested-sum-element-box-leaks](../reported/take-of-nested-sum-element-box-leaks.md)).
+     same frees apply; the container itself is still not dropped there. A
+     sum nesting a sum, `(Option (Option int))`, is marked too, with a
+     second mark saying its box holds the by-value layout, so the bridge
+     reads it with the plain deref rather than a builder's nested readback
+     ([take-of-nested-sum-element-box-leaks](../archive/take-of-nested-sum-element-box-leaks.md),
+     fixed 2026-12-16; fixture `owned-take-nested-sum-element`). Not yet: an
+     element built erased because an unannotated Vec fixes its type late
+     ([unannotated-vec-late-fixed-ctor-elements-leak](../reported/unannotated-vec-late-fixed-ctor-elements-leak.md)).
      Fixtures: `owned-take-element-box-freed` (leak-checked, the same output
      on all three engines and flag off), `owned-mutmap-take-box-freed`
      (leak-checked, compiled only).
@@ -3871,12 +4125,17 @@ Each phase lands with a leak-checked fixture for what it frees and an
        TUR-E0719, at a push, a closure place's `set!` and a struct place's
        closure field. A parameter's binder is unchanged -- moving it out
        makes the callee consume the parameter. Fixture
-       `errors/owned-global-binder-moved-into-owner`. A place's binder
-       is R2's only where the place walk follows binders (an optc, csum or
-       dsum place, and a struct place's optc/csum field); a `^mut` struct
+       `errors/owned-global-binder-moved-into-owner`. A `^mut` struct
        place's Vec-field binder is R1's, TUR-E0719 (2026-12-06,
        [owned-struct-place-binder-moved](../archive/owned-struct-place-binder-moved.md),
-       `errors/owned-mut-struct-place-binder-moved`).
+       `errors/owned-mut-struct-place-binder-moved`). So, since 2026-12-17,
+       is every place's binder: R2's place walk refuses only one held past a
+       `set!`, so a move into another owner went through for an optc, csum or
+       dsum place and a struct place's optc/csum field
+       ([owned-sum-place-binder-moved](../archive/owned-sum-place-binder-moved.md),
+       `errors/owned-sum-place-binder-moved`). The place's own value may
+       still take a part of itself back, a pop in the arm (`(match gl (Cons v
+       r) (set! gl r))`, `ov_ds_binder_of_g`).
 
      - **A global whose type owns closures and nothing else** (2026-12-05).
        `(defdata Ch (Link (fn [int] int) Ch) (End))` as `(def ^mut g : Ch
@@ -4088,7 +4347,7 @@ R1's own rule; any other local moved in (using it again is
        `known-leak`: a part call's result, a match binder or another `^mut`
        local holding a view across a `set!`). A lambda that reads such a
        local reads a copy compiled and the local under `tur --interpret`
-       ([aggregate-mut-captured-by-lambda-copied-compiled](../reported/aggregate-mut-captured-by-lambda-copied-compiled.md)).
+       ([aggregate-mut-captured-by-lambda-copied-compiled](../archive/aggregate-mut-captured-by-lambda-copied-compiled.md)).
      - **A deep sum local handed out on some paths** (2026-12-05). `(let [t
        (mk n)] (when d (return t)) (Nil))` leaked on both paths: a `return`
        of the local made the scope walk give up (the local leaked where it
@@ -4142,6 +4401,31 @@ R1's own rule; any other local moved in (using it again is
        Handing the cell's value to an `^own` slot is TUR-E0719
        (`errors/owned-mut-optc-captured-handed-to-own`): a lambda still
        reads it. Fixture `owned-mut-optc-local` (leak-checked).
+     - **A `^mut` carrier-sum local** (2026-12-16). `(let [^mut s (mk k)]
+       (set! s (mk 5)) (rl s))` over a `(Result (Vec int) cstr)` leaked
+       every Vec it held, as the optional container did. The same rewrite
+       takes it now, by the sum's own freshness (`ov_csum_fresh`) and free
+       (`ov_csum_free_named`): each `set!` to a fresh value frees the value
+       it replaces, and the scope frees the last -- in a loop, on a `when`,
+       on one arm of an `if`. Narrower than the optional container: a value
+       the scope hands on (the let's value, a `return`) is left as it was,
+       and so is the interpreter's R1 (no `mark_only` pass). A sum that also
+       holds closures frees its containers; its closures still leak
+       ([mixed-container-closure-sum-local-partly-leaks](../reported/mixed-container-closure-sum-local-partly-leaks.md)).
+       Fixed with it: `ov_mut_optc_local` and `ov_mut_dsum_local` ran their
+       tail-use test before setting the current function, so a tail call of
+       whichever function was checked last read as a self call (a back
+       edge), and the local was declined. Every other entry point the
+       elaborator calls while it elaborates a body now sets it first too
+       (`OV_ENTER`, 24 of them;
+       [owned-pass-stale-current-function](../archive/owned-pass-stale-current-function.md)).
+       Fixtures `owned-mut-container-sum-local-set` (leak-checked; 9536 B
+       in 342 allocations before), `owned-mut-container-sum-local-kept`
+       (values: a view across a `set!`, a value built from the old one, a
+       copy, a global, a stored binder, an early `return`) and
+       `owned-mut-local-tail-call-after-callee` (leak-checked: each local's
+       reader defined right before the function; 2296 B in 82 allocations
+       before).
      - **A container of `(Result C E)`, and a sum local of containers and
        closures** (2026-12-06). A `(Vec (Result (Vec int) cstr))` (or a
        MutableMap or Map of one) leaked every element's Vec: a by-value sum

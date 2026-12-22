@@ -1042,6 +1042,9 @@ typedef struct Elab {
      * (elab_nonretain_resolve_forward). */
     struct NonretainPending *nonretain_pending;
     uint32_t          n_nonretain_pending, cap_nonretain_pending;
+    /* rc-count-kept-by-fresh-arg-and-global-set: the same for the rc
+     * read-only masks (elab_rc_read_resolve_forward).  An arena list. */
+    struct RcReadPending *rc_read_pending;
     /* fnfield-struct-binder-frees-borrowed-closure (forward references): every
      * let local and function whose closure-field ownership was decided while
      * some callee was still unelaborated, kept to be decided again once the
@@ -2596,6 +2599,8 @@ typedef struct NonretainPending {
 } NonretainPending;
 void elab_nonretain_resolve_forward(Elab *e, Binding *b, Binding **params,
                                     uint32_t n_params, Expr *body);
+void elab_rc_read_resolve_forward(Elab *e, Binding *b, Binding **params,
+                                  uint32_t n_params, Expr *body);
 bool elab_borrow_check_write(Elab *e, const Expr *place, Span span, const char *what);
 void elab_borrow_note_use(Elab *e, Binding *b);
 bool elab_borrow_pending_flush(Elab *e, Binding *const *holders, uint32_t n, bool report);
@@ -2637,6 +2642,9 @@ Expr *elab_tailcall(Elab *e, const Form *call);
  * yields a fresh value of it, else NULL; and the `(defer (<Drop.drop> b))`
  * drop glue that releases such a local at scope exit. */
 struct TypeClassInstance *elab_sole_owner_drop_inst(Elab *e, const Type *t);
+/* Can a value of `t` own a move-only Drop value, directly or through a sum
+ * payload or a plain struct field? */
+bool elab_type_owns_drop_deep(Elab *e, const Type *t);
 Expr *elab_body_under_scope_drops(Elab *e, Expr *body, Span span);
 /* owned-containers-plan (elab_owned.c), --enable=owned-containers. */
 /* owned-signatures-spike-plan (elab_ownsig.c): the summary pass, and the
@@ -2680,6 +2688,11 @@ Expr *elab_owned_hoist_fresh_args(Elab *e, Expr *call);
  * drop the self-tail-call loop runs (Binding.owned_tco_mask). */
 void elab_owned_stamp_self_tail_drops(Elab *e, Binding *b, Binding *const *params,
                                       uint32_t n_params, Expr *body);
+/* sum-with-container-arm-node-never-freed: bind each carrier-sum node a
+ * self call of b hands a parameter the body lends, and release its node
+ * after the call (a tentative lend, checked once every fact is final). */
+void elab_owned_self_node_args(Elab *e, Binding *b, Binding *const *params, uint32_t n_params,
+                               Expr *body);
 /* named-let-loop-owned-container-leaks: infer the owned facts of a named
  * let's loop that is only called, and free what it accumulates. */
 void elab_owned_named_loop(Elab *e, Expr *letrec);
@@ -2704,6 +2717,7 @@ bool elab_type_is_closure_sum(const Type *t);
 /* How many times `x` names `b`; a lambda capture or an inline-C block counts
  * as two, so 1 is a single plain read (elab_owned.c). */
 uint32_t elab_binding_mention_count(const Expr *x, const Binding *b);
+uint32_t elab_fnfield_handout_mentions(const Expr *x, const Binding *b);
 Expr *elab_bind_closure_sum_struct_temp(Elab *e, Expr *gf);
 Expr *elab_bind_rc_struct_temp(Elab *e, Expr *gf);
 Expr *elab_bind_fnfield_struct_temp(Elab *e, Expr *gf);
@@ -2712,6 +2726,7 @@ bool elab_rc_operand_is_fresh(const Expr *a);
 void elab_affine_field_read_moves(Expr *gf);
 void elab_affine_field_read_unmove(Expr *gf);
 void elab_rc_release_fresh_operand(Elab *e, Expr *node, Expr **slot);
+void elab_rc_release_fresh_field_read(Elab *e, Expr *node);
 Expr *elab_hoist_localowned_scrutinee(Elab *e, Expr *m);   /* elab_forms.c */
 Expr *elab_owned_inline_chain_getter(Elab *e, Expr *x);
 Expr *elab_owned_hoist_fresh_field_src(Elab *e, Expr *x);
@@ -2758,6 +2773,9 @@ void elab_owned_note_global_def(Elab *e, Binding *b, const Expr *init,
                                 bool had_forward_refs);
 Form *elab_owned_place_rewrite_call(Elab *e, Form *call);
 Form *elab_owned_unwrap_or_rewrite(Elab *e, Form *call, const Form *letvec);
+/* ...for a call that is the init of binding `lim` of `letvec` (an index into
+ * its items): only the bindings ahead of it are looked up there. */
+Form *elab_owned_unwrap_or_rewrite_at(Elab *e, Form *call, const Form *letvec, uint32_t lim);
 const Form *elab_owned_place_skip_set(const Form *f);
 Form *elab_owned_place_rewrite_set(Elab *e, const Form *call, const Binding *b);
 bool elab_owned_check_place_value(const Binding *g, const Expr *value);
@@ -2804,6 +2822,7 @@ void elab_match_drop_owned_binders(Elab *e, const Expr *scrutinee,
 Expr *elab_drop_field_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
                                   const bool *moved_during_init, Expr *body,
                                   Span span);
+Expr *elab_set_drop_old_first(Elab *e, Expr *set, Expr *drop);
 Expr *elab_drop_glue_defer(Elab *e, Binding *b, struct TypeClassInstance *di,
                            Span span);
 Form *splice_internal_defines(Elab *e, Form **items, uint32_t n, Span span);

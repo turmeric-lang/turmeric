@@ -9,8 +9,8 @@
 ;;; - A record wider than two words comes back through the sret ABI; the
 ;;;   wrapper calls the thunk at its real prototype either way.
 ;;; - A sum whose payload is itself boxed -- `(Option Pt)`, `(Result Big
-;;;   cstr)` -- reads correctly; the inner box has no owner yet when the
-;;;   scrutinee is an await (await-of-boxed-sum-payload-inner-box-leaks).
+;;;   cstr)` -- reads correctly; a match on the await frees the inner box
+;;;   (await-of-boxed-sum-payload-inner-box-leaks, resolved 2026-12-13).
 ;;; - A task that panics rejects its future, and a CPS await re-raises the
 ;;;   panic for the catch-unwind around it instead of resuming its
 ;;;   continuation with a NULL box.

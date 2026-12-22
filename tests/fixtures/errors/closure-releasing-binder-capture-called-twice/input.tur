@@ -1,0 +1,28 @@
+;; closure-consuming-drop-capture-released-again: a lambda whose body
+;; releases a captured Drop value may be called at most once, also when the
+;; capture is a match binder or a parameter (neither carries an ^affine
+;; mark).  Each defn below would release the one `Res` twice.
+(defopaque ^affine Res :int)
+(defn mk [v : int] : Res (:: v Res))
+(defn rel [r : Res] : void (:: r int) nil)
+(definstance Drop [Res] (drop [x] : void (rel x)))
+
+;; a match binder, called twice
+(defn binder [k : int] : int
+  (let [o (Some (mk k))]
+    (match o
+      (Some r) (let [f (fn [] : int (do (rel r) 1))]
+                 (+ (f) (f)))
+      (None)   0)))
+
+;; a parameter, called twice
+(defn param [w : Res] : int
+  (let [f (fn [] : int (do (rel w) 1))]
+    (+ (f) (f))))
+
+;; a parameter, handed to a plain (fn ...) parameter
+(defn call2 [g : (fn [] int)] : int (+ (g) (g)))
+(defn viaparam [w : Res] : int
+  (call2 (fn [] : int (do (rel w) 1))))
+
+(defn main [] : int 0)

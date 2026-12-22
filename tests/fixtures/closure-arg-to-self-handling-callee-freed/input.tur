@@ -1,0 +1,58 @@
+;; closure-arg-to-self-handling-callee-kept: a capturing closure lent to a
+;; callee whose `perform`s are all handled by a `handle` in its own body, the
+;; continuation only resumed in place, is freed by the caller when its `let`
+;; ends.  The captured continuation ends inside the callee.
+(defmodule m
+  (defeffect Ask [] : int)
+  (defeffect Pick [] : int)
+  (defn a1 [x : int] : int (+ x 1))
+
+  ;; The report's repro: one-shot resume.
+  (defn own [^fat f : (fn [int] int)] : int
+    (handle (+ (perform (Ask)) (f 10)) (Ask [] r) (resume r 5)))
+
+  ;; A multi-shot resume runs `f` twice, still inside the call.
+  (defn twice [^fat f : (fn [int] int)] : int
+    (handle (f (perform (Pick)))
+      (Pick [] ^multishot k) (+ (resume k 1) (resume k 100))))
+
+  ;; Nested handles, the inner one for another effect.
+  (defn nested [^fat f : (fn [int] int)] : int
+    (handle (handle (+ (perform (Ask)) (perform (Pick)) (f 1))
+              (Pick [] k) (resume k 20))
+      (Ask [] r) (resume r 300)))
+
+  ;; The callee passes `f` on to another self-handling callee.
+  (defn relay [^fat f : (fn [int] int)] : int
+    (+ (own f) 1000))
+
+  (defn direct-caller [k : int] : int
+    (let [g  a1
+          cl (fn [x : int] : int (+ x k))]
+      (+ (own g) (own cl))))
+
+  (defn twice-caller [k : int] : int
+    (let [cl (fn [x : int] : int (* x k))]
+      (twice cl)))
+
+  (defn nested-caller [k : int] : int
+    (let [cl (fn [x : int] : int (+ x k))]
+      (nested cl)))
+
+  (defn relay-caller [k : int] : int
+    (let [cl (fn [x : int] : int (- x k))]
+      (relay cl)))
+
+  (defn loop [i : int acc : int] : int
+    (if (= i 0)
+      acc
+      (loop (- i 1) (+ acc (direct-caller i) (twice-caller i)
+                         (nested-caller i) (relay-caller i)))))
+
+  (defn main [] : int
+    (println (direct-caller 3))
+    (println (twice-caller 3))
+    (println (nested-caller 3))
+    (println (relay-caller 3))
+    (println (loop 50 0))
+    0))

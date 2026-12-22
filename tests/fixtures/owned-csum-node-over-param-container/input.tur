@@ -1,0 +1,61 @@
+;; sum-with-container-arm-node-never-freed, flag on: a function that builds a
+;; carrier-sum node over its Vec parameter and only reads the node -- `(let
+;; [d (Drag v n)] (weight d))` -- frees the node alone at its scope exit, so
+;; the Vec stays the caller's.  The parameter walk read the constructor as a
+;; move, though, so the caller never freed a fresh Vec it handed in.  A node
+;; local the rest of its `let` only lends now holds the parameter there
+;; (ov_csum_holder), and the parameter is lent.  Also: a fresh node handed
+;; through an identity is fresh (`through`).  Leak-checked.
+
+(defdata D (Drag (Vec int) int) (Stop))
+
+(defn weight [^borrow d : D] : int
+  (match d
+    (Drag v k) (+ (vec-len v) k)
+    (Stop)     0))
+
+;; the node read once
+(defn once [v : (Vec int) n : int] : int
+  (let [d (Drag v n)]
+    (weight d)))
+
+;; read by a later binding, the Vec read again
+(defn again [v : (Vec int) n : int] : int
+  (let [d (Drag v n)
+        w (weight d)]
+    (+ w (vec-len v))))
+
+;; matched on
+(defn matched [v : (Vec int) n : int] : int
+  (let [d (Drag v n)]
+    (match d
+      (Drag u k) (* k (vec-len u))
+      (Stop)     0)))
+
+(defn pass [d : D] : D d)
+
+;; a fresh node through an identity, bound and handed straight on
+(defn through [n : int] : int
+  (let [e (pass (Drag (vec-of 1 2) n))]
+    (+ (weight e) (weight (pass (Drag (vec-of 3) n))))))
+
+(defn fresh-arg [n : int] : int
+  (+ (once (vec-of 1 2 3) n)
+     (again (vec-of 4 5) n)
+     (matched (vec-of 6 7 8 9) n)))
+
+(defn local-arg [n : int] : int
+  (let [v (vec-of 1 2)
+        a (once v n)
+        b (matched v n)]
+    (+ a b (vec-len v))))
+
+(defn run [f : (fn [int] int) i : int acc : int] : int
+  (if (< i 20) (run f (+ i 1) (+ acc (f (mod i 5)))) acc))
+
+(defn main [] : int
+  (println (fresh-arg 2))
+  (println (run fresh-arg 0 0))
+  (println (run local-arg 0 0))
+  (println (run through 0 0))
+  0)

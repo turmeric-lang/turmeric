@@ -1,0 +1,77 @@
+;; matched-drop-payload-of-temporary-never-dropped, the "moved on one path
+;; only" shape: a struct local's Drop field, or a sum local's Drop payload,
+;; handed on by one arm of the body's tail `if` / `match` used to leak on
+;; every other arm -- the scope could not drop it, since one path had moved
+;; it.  Now each arm that neither moves it nor names the local whole drops it
+;; at its end.  `live` counts Res values made and not yet released: it must
+;; stay 0 after every call, on both engines.
+(defn ctr [op : int] : int
+  ```c
+  static int64_t a = 0, f = 0;
+  if (op == 0) return ++a;
+  if (op == 1) return ++f;
+  if (op == 2) return a;
+  return f;
+  ```)
+(defopaque ^affine Res :int)
+(defn mk [k : int] : Res (ctr 0) (:: k Res))
+(defn rel [w : Res] : void (ctr 1) (:: w int) nil)
+(definstance Drop [Res] (drop [x] : void (rel x)))
+(defn peek [^borrow w : Res] : int (:: w int))
+(defstruct Box1 [r : Res n : int])
+(defeffect Tick [] : int)
+(defn live [] : int (- (ctr 2) (ctr 3)))
+
+;; The report's shape: the field moved on the `then` arm only.
+(defn field-if [c : bool] : int
+  (let [b (Box1 (mk 3) 1)]
+    (if c (do (rel (.r b)) 1) 2)))
+
+;; Nested joins, and a scalar field read before them.
+(defn field-nested [c : int] : int
+  (let [b (Box1 (mk 3) 1)]
+    (println (.n b))
+    (if (= c 0) (do (rel (.r b)) 1)
+        (if (= c 1) (peek (.r b)) (do (rel (.r b)) 3)))))
+
+;; A `match` arm that lends the field, and one that moves it.
+(defn field-match [c : int] : int
+  (let [b (Box1 (mk 3) 1)]
+    (match c
+      0 (do (rel (.r b)) 1)
+      1 (+ (peek (.r b)) (.n b))
+      _ (.n b))))
+
+;; An arm that leaves by `return`, and a sibling binding reading a field.
+(defn field-return [c : int] : int
+  (let [b (Box1 (mk 3) 1)
+        n (.n b)]
+    (if (= c 0) (do (rel (.r b)) n) (if (= c 1) (return 5) n))))
+
+;; In a performing function, the perform before the join and inside an arm.
+(defn field-perform [c : bool] : int
+  (let [b (Box1 (mk 3) 1)]
+    (if c (do (rel (.r b)) 1) (let [k (perform (Tick))] (+ k (.n b))))))
+
+;; A sum local whose payload one arm matches out and moves.
+(defn sum-if [c : bool] : int
+  (let [o (Some (mk 3))]
+    (if c (match o (Some r) (do (rel r) 1) (None) 0) 2)))
+
+(defn main [] : int
+  (println (field-if true)) (println (live))
+  (println (field-if false)) (println (live))
+  (println (field-nested 0)) (println (live))
+  (println (field-nested 1)) (println (live))
+  (println (field-nested 2)) (println (live))
+  (println (field-match 0)) (println (live))
+  (println (field-match 1)) (println (live))
+  (println (field-match 2)) (println (live))
+  (println (field-return 0)) (println (live))
+  (println (field-return 1)) (println (live))
+  (println (field-return 2)) (println (live))
+  (println (handle (field-perform true) (Tick [] k) (resume k 7))) (println (live))
+  (println (handle (field-perform false) (Tick [] k) (resume k 7))) (println (live))
+  (println (sum-if true)) (println (live))
+  (println (sum-if false)) (println (live))
+  0)

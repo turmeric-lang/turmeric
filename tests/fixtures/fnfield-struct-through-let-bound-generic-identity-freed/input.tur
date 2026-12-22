@@ -1,0 +1,36 @@
+;; fnfield-struct-handed-on-still-leaks (idg3): a closure-owning struct
+;; handed through a generic that binds it before handing it back, `(defn idg3
+;; [A] [x : A] : A (let [y (idg2 x)] y))`, is the result's to free, as through
+;; `idg2` itself.  The resalias walk now takes a type-variable `let` local
+;; bound to a pass-through call (through its carrier reinterpret) as another
+;; name for the struct, and the freshness walk follows a `let` whose value is
+;; one of its own bindings, named nowhere else, to that binding's init.  The
+;; struct's closure leaked before (96 B in 4 allocations).  Stored in a
+;; global or returned, it is kept.  Leak-checked.
+(defeffect Ask [] : int)
+(defstruct Only [g : (fn [int] int)])
+(def ^mut kept (Only (fn [x : int] : int x)))
+(defn idg [A] [x : A] : A x)
+(defn idg2 [A] [x : A] : A (idg x))
+(defn idg3 [A] [x : A] : A (let [y (idg2 x)] y))
+
+(defn a1 [k : int] : int
+  (let [o (Only (fn [x : int] : int (+ x k))) p (idg3 o)] ((. p g) 1)))
+;; stored in a global: kept
+(defn a3 [k : int] : int
+  (let [o (Only (fn [x : int] : int (- x k))) p (idg3 o)] (do (set! kept p) 1)))
+;; returned: the caller's
+(defn a5 [k : int] : Only
+  (let [o (Only (fn [x : int] : int (+ x k 500))) p (idg3 o)] p))
+;; performing
+(defn c1 [k : int] : int
+  (let [o (Only (fn [x : int] : int (+ x k))) p (idg3 o) j (perform (Ask))] ((. p g) j)))
+
+(defn main [] : int
+  (println (a1 3))                                                 ; 4
+  (println (a3 4))                                                 ; 1
+  (println ((. kept g) 10))                                        ; 6
+  (println ((. (a5 1) g) 1))                                       ; 502
+  (println (handle (c1 4) (Ask [] k) (resume k 6)))                ; 10
+  (println (handle (c1 4) (Ask [] ^multishot k) (+ (k 1) (k 2))))  ; 5 + 6 = 11
+  0)

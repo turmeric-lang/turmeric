@@ -1,0 +1,58 @@
+;; sum-local-of-closure-struct-leaks: an unascribed `(Ok ..)` local whose
+;; error type nothing fixes is the erased carrier -- a heap node, with a
+;; struct payload boxed in it.  A copying match on the local reads it: the
+;; scope drop frees the node, the payload box, and the closures of a struct
+;; payload that nothing kept.
+(defstruct Handler [n : int f : (fn [int] int)])
+(defstruct Pt [x : int y : int])
+
+;; A scalar payload: the node alone.
+(defn u-int [k : int] : int
+  (let [r (Ok k)]
+    (match r (Ok v) v (Err e) 0)))
+
+;; A struct payload, copied out and returned by value.
+(defn u-pt [k : int] : Pt
+  (let [r (Ok (Pt k 2))]
+    (match r (Ok p) p (Err e) (Pt 0 0))))
+
+;; A struct of a closure: called through the binder, or only read.
+(defn u-call [k : int] : int
+  (let [r (Ok (Handler k (fn [x : int] : int (+ x k))))]
+    (match r
+      (Ok h) ((. h f) (. h n))
+      (Err e) e)))
+(defn u-read [k : int] : int
+  (let [r (Ok (Handler k (fn [x : int] : int (* x k))))]
+    (match r
+      (Ok h) (. h n)
+      (Err e) 0)))
+
+;; Two matches on the same local, from sibling bindings.
+(defn u-two [k : int] : int
+  (let [r (Ok (Pt k 3))
+        a (match r (Ok p) (. p x) (Err e) 0)
+        b (match r (Ok p) (. p y) (Err e) 0)]
+    (+ a b)))
+
+;; Under a self tail call: freed before the back edge.
+(defn u-loop [i : int acc : int] : int
+  (if (= i 0)
+    acc
+    (let [r (Ok (Pt i 1))]
+      (match r (Ok p) (u-loop (- i 1) (+ acc (. p x))) (Err e) acc))))
+
+(defn drive [i : int acc : int] : int
+  (if (= i 0)
+    acc
+    (drive (- i 1) (+ acc (u-int i) (. (u-pt i) x) (u-call i) (u-read i) (u-two i)))))
+
+(defn main [] : int
+  (println (u-int 3))
+  (println (. (u-pt 4) y))
+  (println (u-call 3))
+  (println (u-read 4))
+  (println (u-two 4))
+  (println (u-loop 100 0))
+  (println (drive 50 0))
+  0)

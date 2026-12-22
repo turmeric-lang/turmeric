@@ -1,0 +1,28 @@
+;; fnfield-struct-handed-on-still-leaks (idg3), the other side: a generic
+;; that binds the struct before handing it back keeps it when the binding is
+;; also stored -- pushed into a vector, directly or through a second name --
+;; so the caller must not free it.  Each kept closure is called after the
+;; heap has been reused.  Values only (flag off, the vector itself leaks).
+(defstruct Only [g : (fn [int] int)])
+(defn idg [A] [x : A] : A x)
+(defn idg2 [A] [x : A] : A (idg x))
+(defn idg3 [A] [x : A] : A (let [y (idg2 x)] y))
+;; kept: the alias is also pushed into a vector
+(defn keep3 [A] [v : (Vec A) x : A] : A (let [y (idg2 x)] (do (vec-push! v y) y)))
+;; kept: the alias is named twice (bound to a second name)
+(defn twice3 [A] [v : (Vec A) x : A] : A (let [y (idg2 x) z y] (do (vec-push! v z) y)))
+(defn a1 [k : int] : int
+  (let [o (Only (fn [x : int] : int (+ x k))) p (idg3 o)] ((. p g) 1)))
+(defn k1 [k : int v : (Vec Only)] : int
+  (let [o (Only (fn [x : int] : int (+ x k 10))) p (keep3 v o)] ((. p g) 1)))
+(defn k2 [k : int v : (Vec Only)] : int
+  (let [o (Only (fn [x : int] : int (+ x k 20))) p (twice3 v o)] ((. p g) 1)))
+(defn main [] : int
+  (let [v : (Vec Only) (vec-new)]
+    (println (k1 1 v))                         ;; 12
+    (println (k2 2 v))                         ;; 23
+    (println (a1 3))                           ;; 4
+    (println (a1 1000))                        ;; reuse the heap: 1001
+    (println ((. (vec-get v 0) g) 5))          ;; 16
+    (println ((. (vec-get v 1) g) 5))          ;; 27
+    0))

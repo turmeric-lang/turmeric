@@ -16,7 +16,7 @@ field, or in a global the thread's function reads, is accepted. Its count is
 a plain integer, so two threads cloning and dropping it race.
 
 Found 2026-12-17 on `main` fa5b2319 (v0.73.1) while measuring for
-[per-thread-cycle-collector-plan](../upcoming/per-thread-cycle-collector-plan.md),
+[per-thread-cycle-collector-plan](per-thread-cycle-collector-plan.md),
 whose PC0 phase is this fix.
 
 ## Repro

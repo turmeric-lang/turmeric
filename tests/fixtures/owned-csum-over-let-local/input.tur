@@ -1,0 +1,50 @@
+;; owned-containers-plan P5 (--enable=owned-containers): a carrier sum local
+;; built over an earlier local of its own `let` -- `(let [v (vec-of 1 2 3)
+;; d (Drag v 4)] ...)` -- owns that local's Vec, as `(Some v)` already did.
+;; Before, only a constructor over FRESH containers made the sum fresh, so
+;; this shape kept neither drop: the node and the Vec leaked every call.  Now
+;; d's scope drop frees node and Vec together and v's own refuses (the
+;; constructor keeps it).  Lent to a function, nested, and two locals in one
+;; constructor all hold; a local named again after the constructor is not
+;; taken (the sum is not fresh then, and v keeps its own drop).
+(defdata Mode (Idle) (Drag (Vec int) int) (Pick int))
+(defdata Two (Both (Vec int) (Vec int)) (None2))
+
+(defn weight [m : Mode] : int
+  (match m
+    (Pick k)   k
+    (Idle)     -1
+    (Drag v k) (+ k (vec-len v))))
+
+(defn flat [n : int] : int
+  (let [v (vec-of 1 2 n)
+        d (Drag v 4)]
+    (weight d)))
+
+(defn nested [n : int] : int
+  (let [v (vec-of n)]
+    (let [d (Drag v 10)]
+      (weight d))))
+
+(defn two [n : int] : int
+  (let [a (vec-of 1 n)
+        b (vec-of n)
+        t (Both a b)]
+    (match t
+      (Both x y) (+ (vec-len x) (vec-len y))
+      (None2)    0)))
+
+(defn shared [n : int] : int
+  (let [v (vec-of n 2)
+        d (Drag v 1)]
+    (+ (weight d) (vec-len v))))
+
+(defn main [] : int
+  (let [^mut i   0
+        ^mut acc 0]
+    (while (< i 200)
+      (set! acc (+ acc (flat i) (nested i) (two i)))
+      (set! i (+ i 1)))
+    (println acc))                     ; 200*(7+11+3) = 4200
+  (println (shared 5))                 ; 3 + 2 = 5
+  0)

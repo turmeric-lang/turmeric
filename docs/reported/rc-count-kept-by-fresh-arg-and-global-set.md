@@ -22,6 +22,27 @@ inference cannot prove, because its own body hands the parameter on to a
 function defined after it (`(defn later [x] (fwd x))` with `fwd` below);
 and an inline-C reader.
 
+**Narrowed again 2026-12-14.** A fresh rc read through its payload
+releases its count after the read: `@(rc/clone o)` of a scalar payload
+(`elab_deref`), and a field read whose result is a plain scalar, through
+`@` or the auto-deref and down any chain of by-value field reads --
+`(.tag @(rc/clone r))`, `(.y (.p @(mk)))`, `(.tag (rc/clone r))`
+(`elab_rc_release_fresh_field_read`, `elab_call.c`; fixture
+`rc-fresh-deref-read-released`). A function that hands its rc parameter
+on to one defined after it is now inferred after that one:
+`fwd_gen_order` orders a defn with an `rc<..>` parameter, or a struct one
+with an `rc`/`ref` field, like a lossy one (`fgo_ann_is_rc`,
+`elab_toplevel.c`), so it and its callers read the callee's final mask.
+Two functions that hand the parameter to each other are solved together
+once both are in (`elab_rc_read_resolve_forward`, `elab_fns.c`), the rc
+twin of `elab_nonretain_resolve_forward`. Fixture
+`rc-param-handed-to-later-callee-lent`; the TUR-E0005 that refused
+`(+ (later x) (later x))`, `x` read as moved into `later`, was the same
+hole. **Left:** a fresh rc derefed into anything but a scalar read --
+`(let [b @(rc/clone r)] ..)` and `(match @(rc/clone r) ..)` copy the
+struct out, which is safe to release after only when no field of it
+points into what the block's release frees -- and an inline-C reader.
+
 ## Repro
 
 ```turmeric

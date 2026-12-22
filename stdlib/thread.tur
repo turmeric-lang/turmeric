@@ -51,9 +51,8 @@
 ;;;
 ;;; Since: Phase T19-C
 
-(defn thread-spawn-fn [fn-ptr : ptr<void> arg : ptr<void>]
-  #fx{Unsafe}
-  : ThreadHandle
+(defn thread-spawn-fn [fn-ptr : ptr<void>
+                       arg : ptr<void>] #fx{Unsafe} : ThreadHandle
   ```c
   TurThreadState *state = (TurThreadState *)malloc(sizeof(TurThreadState));
   if (!state) { fprintf(stderr, "thread-spawn-fn: out of memory\n"); abort(); }
@@ -86,9 +85,7 @@
 ;;;
 ;;; Since: Phase T19-C
 
-(defn thread-join [t : ThreadHandle]
-  #fx{Unsafe}
-  : nil
+(defn thread-join [t : ThreadHandle] #fx{Unsafe} : nil
   ```c
   TurThreadHandle *h = (TurThreadHandle *)t;
   pthread_join(h->tid, NULL);
@@ -107,9 +104,7 @@
 ;;;
 ;;; Since: Phase T19-C
 
-(defn thread-detach [t : ThreadHandle]
-  #fx{Unsafe}
-  : nil
+(defn thread-detach [t : ThreadHandle] #fx{Unsafe} : nil
   ```c
   TurThreadHandle *h = (TurThreadHandle *)t;
   pthread_detach(h->tid);
@@ -128,9 +123,7 @@
 ;;;
 ;;; Since: Phase T19-C
 
-(defn thread-id []
-  #fx{Unsafe}
-  : int
+(defn thread-id [] #fx{Unsafe} : int
   ```c
   return (int64_t)(uintptr_t)pthread_self();
   ```)
@@ -151,9 +144,7 @@
 ;;; Since: Phase TC0
 
 
-(defn cancel-thread [t : ThreadHandle]
-  #fx{Unsafe}
-  : void
+(defn cancel-thread [t : ThreadHandle] #fx{Unsafe} : void
   ```c
   TurThreadHandle *h = (TurThreadHandle *)t;
   __atomic_store_n(&h->state->cancel_requested, 1, __ATOMIC_RELEASE);
@@ -171,9 +162,7 @@
 ;;;
 ;;; Since: Phase TC0
 
-(defn cancelled? []
-  #fx{Unsafe}
-  : bool
+(defn cancelled? [] #fx{Unsafe} : bool
   ```c
   return tur_thread_cancel_requested() != 0;
   ```)
@@ -199,9 +188,8 @@
 ;;;
 ;;; Since: Phase TC1
 
-(defn with-cancel-guard [^fat cleanup : (fn [] nil) ^fat body : (fn [] nil)]
-  #fx{Unsafe}
-  : nil
+(defn with-cancel-guard [^fat cleanup : (fn [] nil)
+                         ^fat body : (fn [] nil)] #fx{Unsafe} : nil
   ```c
   /* Save previous cancel jmpbuf state (supports nested guards) */
   int prev_valid = tur_cancel_jmpbuf_valid;
@@ -233,9 +221,7 @@
   ```)
 ;;; __yield-point-impl -- internal: check cancel and exit if cancelled.
 
-(defn __yield-point-impl []
-  #fx{Unsafe}
-  : void
+(defn __yield-point-impl [] #fx{Unsafe} : void
   ```c
   if (tur_thread_cancel_requested()) {
       tur_thread_do_cancel();

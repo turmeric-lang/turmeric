@@ -1,0 +1,102 @@
+;; sum-with-container-arm-node-never-freed, flag on: a node handed to a
+;; function that rebuilds its value from it (owned_csum_pass_mask) in the
+;; shapes the first pass-through fix left.  Leak-checked.
+;;
+;;   later     -- a node local handed to a rebuild by a later binding of its
+;;                `let`, `e (bump d)`: the local's node is released alone at
+;;                scope exit, and the value owns the Vec (ov_csum_pass_later).
+;;                Lent first, chained, and over a let-local Vec read after.
+;;   borrowed  -- the same over a Vec the caller keeps and frees: both nodes
+;;                released alone.
+;;   param     -- a node parameter handed to a rebuild whose value is only
+;;                read, `(let [e (bump d)] (weight e))`, `(weight (bump d))`:
+;;                the parameter is lent (ov_csum_holder), the rebuilt node
+;;                released (ov_csum_pass_node).
+;;   argument  -- a rebuild of a node built as the argument, over a Vec the
+;;                caller keeps, and a chain of them over a fresh one.
+;;   looped    -- a rebuild handed to a self-recursive call, `(lop (bump d)
+;;                ..)`, in a tail loop and with work after the call.
+
+(defdata D (Drag (Vec int) int) (Stop))
+
+(defn weight [^borrow d : D] : int
+  (match d
+    (Drag v k) (+ (vec-len v) k)
+    (Stop)     0))
+
+(defn bump [d : D] : D
+  (match d
+    (Drag v k) (Drag v (+ k 1))
+    (Stop)     (Stop)))
+
+;; a node local handed to a rebuild by a later binding
+(defn later [n : int] : int
+  (let [d (Drag (vec-of 1 2) n)
+        e (bump d)
+        a (weight e)
+        f (Drag (vec-of 3) n)
+        r (weight f)
+        g (bump f)
+        h (bump g)
+        v (vec-of 4 5)
+        i (Drag v n)
+        j (bump i)]
+    (+ a r (weight h) (weight j) (vec-len v))))
+
+;; over a Vec the caller keeps
+(defn borrowed-in [v : (Vec int) n : int] : int
+  (let [d (Drag v n)
+        e (bump d)]
+    (weight e)))
+
+(defn borrowed [n : int] : int
+  (let [v (vec-of 1 2 3)
+        r (borrowed-in v n)]
+    (vec-free v)
+    r))
+
+;; a node parameter handed to a rebuild
+(defn param-let [d : D] : int
+  (let [e (bump d)]
+    (weight e)))
+
+(defn param-arg [d : D] : int
+  (weight (bump d)))
+
+(defn param [n : int] : int
+  (+ (param-let (Drag (vec-of 1 2) n))
+     (param-arg (Drag (vec-of 1) n))))
+
+;; a rebuild of a node built as the argument
+(defn argument [n : int] : int
+  (let [v (vec-of 1 2)
+        r (weight (bump (Drag v n)))]
+    (vec-free v)
+    (+ r (weight (bump (bump (Drag (vec-of 7) n)))))))
+
+;; a rebuild handed to a self-recursive call
+(defn lop [d : D i : int] : int
+  (if (= i 0) (weight d) (lop (bump d) (- i 1))))
+
+(defn deep [d : D i : int] : int
+  (if (= i 0) (weight d) (+ 1 (deep (bump d) (- i 1)))))
+
+(defn looped [n : int] : int
+  (+ (lop (Drag (vec-of 1 2) n) 3)
+     (deep (Drag (vec-of 1) n) 2)))
+
+(defn run [f : (fn [int] int) i : int acc : int] : int
+  (if (< i 20) (run f (+ i 1) (+ acc (f (mod i 5)))) acc))
+
+(defn main [] : int
+  (println (later 2))
+  (println (run later 0 0))
+  (println (borrowed 2))
+  (println (run borrowed 0 0))
+  (println (param 2))
+  (println (run param 0 0))
+  (println (argument 2))
+  (println (run argument 0 0))
+  (println (looped 2))
+  (println (run looped 0 0))
+  0)

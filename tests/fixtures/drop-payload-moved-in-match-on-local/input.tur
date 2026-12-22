@@ -1,0 +1,63 @@
+;; matched-drop-payload-of-temporary-never-dropped (a move inside a match on
+;; the local itself): `(match o (Some r) (if c (do (rel r) 1) (peek r)) ..)`.
+;; The arm rule used to stop at a scrutinee naming the local, so the payload
+;; leaked on every path that did not move it.  Each binder that owns a Drop
+;; value is now walked on its own: the paths of its arm that never hand it on
+;; drop it -- a struct binder whose field is taken out included, and two
+;; binders of one arm each on their own paths.  `live` stays 0.
+(defn ctr [op : int] : int
+  ```c
+  static int64_t a = 0, f = 0;
+  if (op == 0) return ++a;
+  if (op == 1) return ++f;
+  if (op == 2) return a;
+  return f;
+  ```)
+(defopaque ^affine Res :int)
+(defn mk [k : int] : Res (ctr 0) (:: k Res))
+(defn rel [w : Res] : void (ctr 1) (:: w int) nil)
+(definstance Drop [Res] (drop [x] : void (rel x)))
+(defn peek [^borrow w : Res] : int (:: w int))
+(defn live [] : int (- (ctr 2) (ctr 3)))
+(defstruct Box1 [r : Res n : int])
+(defdata Two (Pair Res Res) (One Res) (Zero))
+(defn simple [c : bool] : int
+  (let [o (Some (mk 3))]
+    (match o
+      (Some r) (if c (do (rel r) 1) (peek r))
+      (None)   0)))
+(defn built-by-if [k : int] : int
+  (let [o (if (> k 0) (Some (mk k)) (None))]
+    (match o
+      (Some r) (if (> k 5) (do (rel r) 1) (peek r))
+      (None)   0)))
+(defn struct-binder [c : bool] : int
+  (let [o (Some (Box1 (mk 3) 1))]
+    (match o
+      (Some b) (if c (do (rel (.r b)) 1) (.n b))
+      (None)   0)))
+(defn two-binders [c : bool] : int
+  (let [t (Pair (mk 1) (mk 2))]
+    (match t
+      (Pair a b) (if c (do (rel a) (peek b)) (peek a))
+      (One a)    (peek a)
+      (Zero)     0)))
+(defn other-arm [c : bool] : int
+  (let [t (One (mk 1))]
+    (match t
+      (Pair a b) (peek a)
+      (One a)    (if c (do (rel a) 1) (peek a))
+      (Zero)     0)))
+(defn main [] : int
+  (println (simple true)) (println (live))
+  (println (simple false)) (println (live))
+  (println (built-by-if 7)) (println (live))
+  (println (built-by-if 2)) (println (live))
+  (println (built-by-if 0)) (println (live))
+  (println (struct-binder true)) (println (live))
+  (println (struct-binder false)) (println (live))
+  (println (two-binders true)) (println (live))
+  (println (two-binders false)) (println (live))
+  (println (other-arm true)) (println (live))
+  (println (other-arm false)) (println (live))
+  0)

@@ -4090,6 +4090,75 @@ static bool match_int_scrutinee_is_number(const Expr *s) {
     return dr ? dr->kind == TY_TYVAR : ft->as.fn.result_kind == TY_TYVAR;
 }
 
+/* closure-sum-field-handed-out-leaks: does a form of a match arm name one of
+ * `names` -- or call a user macro, whose expansion might? */
+static bool match_let_arms_name(Elab *e, const Form *f, const Symbol *const *names,
+                                uint32_t n, int depth) {
+    if (!f || depth > 64) return true;
+    if (f->tag == F_SYM || f->tag == F_KEYWORD) {
+        for (uint32_t i = 0; i < n; i++)
+            if (f->as.sym == names[i]) return true;
+        return false;
+    }
+    switch (f->tag) {
+        case F_LIST: case F_VEC: case F_MAP: case F_SET:
+        case F_QUASIQUOTE: case F_UNQUOTE: case F_UNQUOTE_SPLICING:
+        case F_TYPE_ANN: case F_CONTRACT_TYPE: case F_READER_COND:
+        case F_RANGE_VAR: case F_MAP_LITERAL: case F_SET_LITERAL:
+        case F_ROW_LITERAL:
+            break;
+        default:
+            return false;
+    }
+    if (f->tag == F_LIST && f->as.list.len > 0 && f->as.list.items[0]->tag == F_SYM) {
+        MacroDef *m = elab_lookup_macro(e, f->as.list.items[0]->as.sym);
+        if (m && (!m->body || !elab_file_is_stdlib(m->body->span.file_id))) return true;
+    }
+    for (uint32_t k = 0; k < f->as.list.len; k++)
+        if (match_let_arms_name(e, f->as.list.items[k], names, n, depth + 1)) return true;
+    return false;
+}
+
+/* closure-sum-field-handed-out-leaks: `(match (let [w ..] .. v) arms..)` ->
+ * `(let [w ..] .. (match v arms..))`.  Matched outside it, the `let`'s
+ * value is all its locals see of the match, so a closure the scrutinee
+ * hands out has no owner -- `(match (let [w (V (B (fn ..)) 3)] (.b w)) (B h)
+ * (h 1))` leaked the lambda.  Inside it, the arms are uses the `let`'s own
+ * frees see, as for `(let [o ..] (match o ..))`.  Only when no arm names a
+ * local of the `let` (it would shadow an outer one) and no user macro in an
+ * arm could; the locals then live until the match is done. */
+static Form *match_let_scrutinee_inward(Elab *e, const Form *call) {
+    if (call->as.list.len < 3 || lang_span_is_dynamic(call->span)) return NULL;
+    const Form *lf = call->as.list.items[1];
+    if (!lf || lf->tag != F_LIST || lf->as.list.len < 3 ||
+        lf->as.list.items[0]->tag != F_SYM || lf->as.list.items[0]->as.sym != e->sym_let)
+        return NULL;
+    const Form *bv = lf->as.list.items[1];
+    if (!bv || bv->tag != F_VEC || bv->as.list.len == 0 || bv->as.list.len % 2 != 0 ||
+        bv->as.list.len > 32)
+        return NULL;
+    const Symbol *names[16];
+    uint32_t nn = 0;
+    for (uint32_t k = 0; k < bv->as.list.len; k += 2) {
+        const Form *nm = bv->as.list.items[k];
+        if (nm->tag != F_SYM || !nm->as.sym->name || nm->as.sym->name[0] == '^' ||
+            nm->as.sym->name[0] == ':')
+            return NULL;
+        names[nn++] = nm->as.sym;
+    }
+    for (uint32_t k = 2; k < call->as.list.len; k++)
+        if (match_let_arms_name(e, call->as.list.items[k], names, nn, 0)) return NULL;
+    uint32_t nl = lf->as.list.len;
+    Form **mi = (Form **)arena_alloc(e->arena, call->as.list.len * sizeof(Form *));
+    for (uint32_t k = 0; k < call->as.list.len; k++) mi[k] = call->as.list.items[k];
+    mi[1] = lf->as.list.items[nl - 1];
+    Form *m = form_list(e->arena, call->span, mi, call->as.list.len);
+    Form **li = (Form **)arena_alloc(e->arena, nl * sizeof(Form *));
+    for (uint32_t k = 0; k < nl; k++) li[k] = lf->as.list.items[k];
+    li[nl - 1] = m;
+    return form_list(e->arena, lf->span, li, nl);
+}
+
 Expr *elab_match(Elab *e, const Form *call) {
     /* call->as.list.items[0] = "match"
      * call->as.list.items[1] = scrutinee
@@ -4109,6 +4178,10 @@ Expr *elab_match(Elab *e, const Form *call) {
             (void)elab_owned_place_skip_set(saved);
             return r;
         }
+    }
+    {
+        Form *rw = match_let_scrutinee_inward(e, call);
+        if (rw) return elab_form(e, rw);
     }
     /* Sum-types plan T6: optional `^non-exhaustive` opt-out marker.
      * Placed immediately after `match`, before the scrutinee:

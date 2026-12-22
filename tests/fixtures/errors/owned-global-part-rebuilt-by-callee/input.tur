@@ -1,0 +1,20 @@
+;; owned-containers-plan R1 (sum-with-container-arm-node-never-freed): a
+;; function that builds a new node over a container its parameter's `match`
+;; binds, and keeps the node, gives up a part of what its caller handed in --
+;; the parameter is consumed, as a push of the binder itself consumes it
+;; (errors/owned-global-part-taken-by-callee).  So a caller may not hand it a
+;; global's value: every call would put the global's Vec in another owner.
+(defdata D (Drag (Vec int) int) (Stop))
+
+(def d0 : D (Drag (vec-of 1 2) 3))
+(def ^mut kd : (Vec D) (vec-new))
+
+(defn bump-keep [d : D] : int
+  (match d
+    (Drag v k) (let [e (Drag v (+ k 1))] (do (vec-push! kd e) 1))
+    (Stop)     0))
+
+(defn main [] : int
+  (println (bump-keep d0))
+  (println (bump-keep d0))
+  0)

@@ -44,9 +44,7 @@
 ;;;
 ;;; Since: Phase TC2
 
-(defn set-new [A] []
-  #fx{}
-  : (Set A)
+(defn set-new [A] [] #fx{} : (Set A)
   ```c
   struct { void *hamt; } *s = malloc(sizeof(*s));
   s->hamt = tur_hamt_new();
@@ -68,9 +66,11 @@
 ;;; set-add-eq-o -- raw insert: explicit hash, boxed carrier element,
 ;;; comparator and ownership flag.
 
-(defn set-add-eq-o [A] [s (Set A) h :int x :int keyeq owned :int]
-  #reads s
-  : (Set A)
+(defn set-add-eq-o [A] [s (Set A)
+                        h :int
+                        x :int
+                        keyeq
+                        owned :int] #reads s : (Set A)
   ```c
   struct { void *hamt; } *set = (void*)(intptr_t)s;
   void *new_hamt = tur_hamt_set_eq_o(set->hamt, (uint64_t)h, x,
@@ -81,9 +81,11 @@
   ```)
 ;;; set-has-eq-o? -- raw membership test: explicit hash, boxed carrier element.
 
-(defn set-has-eq-o? [A] [s (Set A) h :int x :int keyeq owned :int]
-  #reads s
-  : bool
+(defn set-has-eq-o? [A] [s (Set A)
+                         h :int
+                         x :int
+                         keyeq
+                         owned :int] #reads s : bool
   ```c
   struct { void *hamt; } *set = (void*)(intptr_t)s;
   return tur_hamt_has_eq_o(set->hamt, (uint64_t)h, x,
@@ -91,9 +93,11 @@
   ```)
 ;;; set-del-eq-o -- raw removal: explicit hash, boxed carrier element.
 
-(defn set-del-eq-o [A] [s (Set A) h :int x :int keyeq owned :int]
-  #reads s
-  : (Set A)
+(defn set-del-eq-o [A] [s (Set A)
+                        h :int
+                        x :int
+                        keyeq
+                        owned :int] #reads s : (Set A)
   ```c
   struct { void *hamt; } *set = (void*)(intptr_t)s;
   void *new_hamt = tur_hamt_del_eq_o(set->hamt, (uint64_t)h, x,
@@ -197,10 +201,7 @@
 ;;;
 ;;; Since: Phase TC2
 
-(defn set-count [A] [s (Set A)]
-  #fx{}
-  #reads s
-  : int
+(defn set-count [A] [s (Set A)] #fx{} #reads s : int
   ```c
   struct { void *hamt; } *set = (void*)(intptr_t)s;
   return tur_hamt_count(set->hamt);
@@ -237,10 +238,7 @@
 ;; root the step before handed back, as set-intersect does (it used to leak
 ;; one root per element of b).  (Comments stay out of the C block: the
 ;; reachability scan reads inline-C text for function names.)
-(defn set-union [A] [a (Set A) b (Set A)]
-  #fx{}
-  #reads [a b]
-  : (Set A)
+(defn set-union [A] [a (Set A) b (Set A)] #fx{} #reads [a b] : (Set A)
   ```c
   struct { void *hamt; } *sa = (void*)(intptr_t)a;
   struct { void *hamt; } *sb = (void*)(intptr_t)b;
@@ -282,10 +280,7 @@
 
 ;; Each step's previous root is released: it started as this function's own
 ;; fresh tur_hamt_new, so it carries no key-release ops (it used to leak).
-(defn set-intersect [A] [a (Set A) b (Set A)]
-  #fx{}
-  #reads [a b]
-  : (Set A)
+(defn set-intersect [A] [a (Set A) b (Set A)] #fx{} #reads [a b] : (Set A)
   ```c
   struct { void *hamt; } *sa = (void*)(intptr_t)a;
   struct { void *hamt; } *sb = (void*)(intptr_t)b;
@@ -325,10 +320,7 @@
 ;;; Since: Phase TC2
 
 ;; As set-intersect: each step's previous root is released.
-(defn set-diff [A] [a (Set A) b (Set A)]
-  #fx{}
-  #reads [a b]
-  : (Set A)
+(defn set-diff [A] [a (Set A) b (Set A)] #fx{} #reads [a b] : (Set A)
   ```c
   struct { void *hamt; } *sa = (void*)(intptr_t)a;
   struct { void *hamt; } *sb = (void*)(intptr_t)b;
@@ -371,9 +363,7 @@
 ;; carrier and is an allowed Phase 5 bridge crossing.  See
 ;; docs/archive/phase4-carrier-helper-inventory.md.
 
-(defn set-eq? [a : int b : int]
-  #fx{}
-  : bool
+(defn set-eq? [a : int b : int] #fx{} : bool
   ```c
   struct { void *hamt; } *sa = (void*)(intptr_t)a;
   struct { void *hamt; } *sb = (void*)(intptr_t)b;
@@ -409,9 +399,9 @@
 ;;;
 ;;; Since: Phase F3-5 (cross-plan-followups)
 
-(defn set-eq-cmp? [A] [a : int b : int ^borrow ^fat cmp-fn : (fn [A A] bool)]
-  #fx{}
-  : bool
+(defn set-eq-cmp? [A] [a : int
+                       b : int
+                       ^borrow ^fat cmp-fn : (fn [A A] bool)] #fx{} : bool
   ```c
   /* O(n*m) comparison: iterate a's elements, scan b for a structural
    * match per element.  Bigger constant than set-eq?'s hash lookup
@@ -458,9 +448,7 @@
 ;;;
 ;;; Since: Phase TC2
 
-(defn set-free [A] [s (Set A)]
-  #fx{}
-  : void
+(defn set-free [A] [s (Set A)] #fx{} : void
   ```c
   struct { void *hamt; } *set = (void*)(intptr_t)s;
   if (!set) return;  /* the nothing a take found (vec-pop! of an empty Vec) */
@@ -474,9 +462,7 @@
   ```)
 ;;; set-hamt -- internal accessor returning the backing HAMT pointer.
 
-(defn set-hamt [A] [s (Set A)]
-  #fx{}
-  : ptr<void>
+(defn set-hamt [A] [s (Set A)] #fx{} : ptr<void>
   ```c struct { void *hamt; } *set = (void*)(intptr_t)s; return (__TUR_RET__)(intptr_t)set->hamt; ```)
 ;;; set-eq-loop -- pure-Turmeric structural-equality walk over s1's HAMT.
 ;;;
@@ -498,7 +484,9 @@
 ;;; Since: Phase TCO-Eq-MapSet
 
 
-(defn set-eq-loop [iter : ptr<void> s2-hamt : ptr<void> keyeq : ptr<void>] : bool
+(defn set-eq-loop [iter : ptr<void>
+                   s2-hamt : ptr<void>
+                   keyeq : ptr<void>] : bool
   (if (hamt/iter-advance! iter)
     (let [h (hamt/iter-cur-hash iter)
           k (hamt/iter-cur-key iter)]
@@ -515,7 +503,9 @@
   (let [iter   (hamt/iter-alloc (set-hamt s1))
         keyeq  (hamt/keyeq (set-hamt s1))
         result (set-eq-loop iter (set-hamt s2) keyeq)]
-    (do (hamt/iter-destroy! iter) result)))
+    (do
+      (hamt/iter-destroy! iter)
+      result)))
 ;;; Eq [Set] -- membership equality using the HAMT structure.
 ;; TCO-Eq-MapSet (pure-turmeric Eq [Map] / Eq [Set] follow-up): the instance
 ;; body now dispatches through the pure-Turmeric `set-eq-loop` (TCO'd inside

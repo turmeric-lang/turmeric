@@ -2084,6 +2084,15 @@ add_test(
 set_tests_properties(tur_gc_runtime_copy_parity PROPERTIES
   ENVIRONMENT "ASAN_OPTIONS=detect_leaks=0"
 )
+# per-thread-cycle-collector PC1: one collector record per thread.
+add_test(
+  NAME tur_gc_per_thread
+  COMMAND "${CMAKE_BINARY_DIR}/tur_gc_per_thread"
+  WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+)
+set_tests_properties(tur_gc_per_thread PROPERTIES
+  ENVIRONMENT "ASAN_OPTIONS=detect_leaks=0"
+)
 # SB0: sandboxed environment test harness
 add_test(
   NAME tur_eval_sandbox

@@ -77,7 +77,10 @@
 ;;;
 ;;; Since: markdown-library-plan M1
 (defn markdown/parse [src : String opts : MdOpts] : MdDoc
-  (let [d (md/-parse-blocks src opts)] (do (md/-parse-inlines! d) d)))
+  (let [d (md/-parse-blocks src opts)]
+    (do
+      (md/-parse-inlines! d)
+      d)))
 ;;; markdown/render-html -- the HTML for a document.
 ;;;
 ;;; Block structure as the CommonMark spec writes it: one line per block tag,
@@ -121,7 +124,9 @@
 ;;; Since: markdown-library-plan M1
 (defn markdown/escape-html [s : String] : String
   (let [b (builder/new)]
-    (do (md/-push-escaped! b s 0 (string/len s)) (builder/finish b))))
+    (do
+      (md/-push-escaped! b s 0 (string/len s))
+      (builder/finish b))))
 ;; ---- Walking the tree ----------------------------------------------------------
 ;;; MdBlockId -- a block of a parsed document.  Valid only with the MdDoc it came from.
 
@@ -172,7 +177,8 @@
 (defn md/-pool-copy [d : MdDoc i : int] : (Option String)
   (if (< i 0)
     (none)
-    (let [s (vec-get (.strs d) i)] (some (string/substring s 0 (string/len s))))))
+    (let [s (vec-get (.strs d) i)]
+      (some (string/substring s 0 (string/len s))))))
 ;;; md/-align -- internal: the MdAlign for alignment code a (1 left, 2 center, 3 right).
 
 (defn md/-align [a : int] : MdAlign
@@ -361,7 +367,9 @@
 ;;;   (markdown/render-block-html d id (markdown/default-html-opts))  ; => "<p>Hi</p>\n"
 ;;;
 ;;; Since: markdown-library-plan M5
-(defn markdown/render-block-html [d : MdDoc id : MdBlockId opts : MdHtmlOpts] : String
+(defn markdown/render-block-html [d : MdDoc
+                                  id : MdBlockId
+                                  opts : MdHtmlOpts] : String
   (md/-render-block d opts (.ix id)))
 ;;; md/-blocks-of -- internal: the blocks for which keep? holds, in document order, as MdBlockIds.
 
@@ -391,7 +399,8 @@
 ;;;
 ;;; Since: markdown-library-plan M3
 (defn markdown/headings [d : MdDoc] : (Vec MdBlockId)
-  (md/-blocks-of d (fn [k : MdKind] : bool (match k (MdKHeading) true _ false))))
+  (md/-blocks-of d
+    (fn [k : MdKind] : bool (match k (MdKHeading) true _ false))))
 ;;; markdown/heading-text -- a heading's content as plain text, for a table of contents.
 ;;;
 ;;; The text of its inlines: code spans' contents included, raw HTML and
@@ -437,7 +446,9 @@
 ;;;   ; => (some "Use <code>make</code>") for "## Use `make`"
 ;;;
 ;;; Since: markdown-library-plan M4
-(defn markdown/heading-html [d : MdDoc id : MdBlockId opts : MdHtmlOpts] : (Option String)
+(defn markdown/heading-html [d : MdDoc
+                             id : MdBlockId
+                             opts : MdHtmlOpts] : (Option String)
   (match (.kind (md/-node-of d id))
     (MdKHeading)
     (some (md/-heading-html d opts (.ix id)))

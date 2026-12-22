@@ -40,7 +40,11 @@
 ;;;   (assert-true (= 1 1))  ; => true
 
 (defn assert-true [x] : bool
-  (if (= x 1) true (do (println "Assertion failed: expected true") false)))
+  (if (= x 1)
+    true
+    (do
+      (println "Assertion failed: expected true")
+      false)))
 ;; Assert a condition is false (0=false convention)
 ;;; assert-false -- assert that x is falsy (0); print a failure message and return false if not.
 ;;;
@@ -54,7 +58,11 @@
 ;;;   (assert-false (= 1 2))  ; => true
 
 (defn assert-false [x] : bool
-  (if (= x 1) (do (println "Assertion failed: expected false") false) true))
+  (if (= x 1)
+    (do
+      (println "Assertion failed: expected false")
+      false)
+    true))
 ;; Assert a value is nil.
 ;; Current function-signature limits treat args as int in this path,
 ;; so nil convention is represented as 0 for now.
@@ -70,7 +78,11 @@
 ;;;   (assert-nil (no-op))  ; => true when no-op returns 0
 
 (defn assert-nil [x] : bool
-  (if (= x 0) true (do (println "Assertion failed: expected nil") false)))
+  (if (= x 0)
+    true
+    (do
+      (println "Assertion failed: expected nil")
+      false)))
 ;; Assert that invoking the callback raises a panic.
 ;; `thunk` must be a no-arg callback bridged through ptr<void>.  The
 ;; thunk is run inside (catch-unwind ...) so a `(panic ...)` (or any
@@ -90,9 +102,7 @@
 ;;; Example:
 ;;;   (assert-error (fn [] : int (panic "boom")))  ; => true
 
-(defn assert-error-result-is-err? [r : int]
-  #fx{Unsafe}
-  : bool
+(defn assert-error-result-is-err? [r : int] #fx{Unsafe} : bool
   ```c
   return !tur_is_ok(r);
   ```)
@@ -100,7 +110,9 @@
 (defn assert-error [^fat thunk] : bool
   (if (unsafe (assert-error-result-is-err? (catch-unwind thunk)))
     true
-    (do (println "Assertion failed: expected error") false)))
+    (do
+      (println "Assertion failed: expected error")
+      false)))
 ;; Run a single test result and print marker output.
 ;; Returns 1 on pass, 0 on fail.
 ;; `test-fn` is passed as an opaque callback pointer and invoked in-body.
@@ -117,7 +129,14 @@
 ;;;   (run-test "my test" (fn [] (assert 1 1)))  ; => 1
 
 (defn run-test [name : cstr ^fat test-fn] : int
-  (if (= (test-fn) 1) (do (println ".") 1) (do (println "F") (println name) 0)))
+  (if (= (test-fn) 1)
+    (do
+      (println ".")
+      1)
+    (do
+      (println "F")
+      (println name)
+      0)))
 ;; Register a named test callback for later execution via run-tests!.
 ;; Returns nonzero on success.
 ;;; register-test -- register a named test callback with the runtime for later batch execution.
@@ -163,4 +182,8 @@
 ;;; Example:
 ;;;   (deftest "addition" (assert 4 (+ 2 2)))
 
-(defmacro deftest [test-name & body] (register-test test-name (fn [] ~@body 1)))
+(defmacro deftest [test-name & body]
+  (register-test test-name
+    (fn []
+      ~@body
+      1)))

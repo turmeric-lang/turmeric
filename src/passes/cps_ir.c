@@ -1782,7 +1782,23 @@ static CTerm *cps_bind_let_init(CpsB *b, const Expr *let, uint32_t idx, CVar bx,
      * argument atomized, binding the same binder. */
     const Expr *pinit = ascribe_peel(init);
     bool init_ctor = pinit && pinit->kind == EX_CALL && pinit->as.call_.ctor;
+    /* (sum-local-of-closure-struct-leaks: `(match (mk k) ..)`, whose
+     * scrutinee the elaborator binds -- `(let [__sc_N (mk k)] (match __sc_N
+     * ..))` -- binds the local from the `match` under that `let`) */
+    const Expr *pjoin = pinit;
+    for (int d = 0; pjoin && pjoin->kind == EX_LET && d < 8; d++)
+        pjoin = ascribe_peel(pjoin->as.let_.body);
+    if (pjoin && pjoin != pinit && pjoin->kind != EX_IF && pjoin->kind != EX_MATCH &&
+        pjoin->kind != EX_DO)
+        pjoin = pinit;
     for (CTerm *u = t; u; ) {
+        /* cps-let-bound-sum-payload-box-leaks: an await that is the init
+         * binds the local itself, in its lifted continuation. */
+        if (u->kind == CT_AWAIT && u->as.await.x.id == bx.id) {
+            u->as.await.sum_let = let;
+            u->as.await.sum_let_idx = idx;
+            break;
+        }
         if (u->kind == CT_LETCALL && u->as.letcall.call_expr == init &&
             u->as.letcall.x.id == bx.id) {
             u->as.letcall.sum_let = let;
@@ -1796,6 +1812,16 @@ static CTerm *cps_bind_let_init(CpsB *b, const Expr *let, uint32_t idx, CVar bx,
             u->as.letraw.e->kind == EX_CALL &&
             (init_ctor ? u->as.letraw.e->as.call_.ctor == pinit->as.call_.ctor
                        : u->as.letraw.e == pinit)) {
+            u->as.letraw.sum_let = let;
+            u->as.letraw.sum_let_idx = idx;
+            break;
+        }
+        /* (sum-local-of-closure-struct-leaks: an `if` / `match` / `do` init
+         * that cannot suspend is delegated whole; the emitter asks whether
+         * every tail of it is a fresh sum) */
+        if (u->kind == CT_LETRAW && u->as.letraw.x.id == bx.id && pjoin &&
+            u->as.letraw.e == pjoin &&
+            (pjoin->kind == EX_IF || pjoin->kind == EX_MATCH || pjoin->kind == EX_DO)) {
             u->as.letraw.sum_let = let;
             u->as.letraw.sum_let_idx = idx;
             break;
@@ -1817,6 +1843,26 @@ static CTerm *cps_bind_let_init(CpsB *b, const Expr *let, uint32_t idx, CVar bx,
                 c->as.tailcall.kont.id == u->as.letcont.j.id) {
                 c->as.tailcall.sum_let = let;
                 c->as.tailcall.sum_let_idx = idx;
+                /* closure-sum-field-handed-out-leaks (call-head): a call of
+                 * a `returns_fresh_closure` function lands a fresh env in the
+                 * binder -- the elaborator's `__call_head` of `((mk i inc)
+                 * 1)`, or a `let` local -- which nothing freed.
+                 * cps_fresh_call_env_freeable's question without its
+                 * delegation test; the landing pad registers the env. */
+                if (pinit && pinit->kind == EX_CALL && pinit->as.call_.fn_binding &&
+                    pinit->as.call_.fn_binding->returns_fresh_closure &&
+                    !closure_let_binding_escapes_reaped(let, idx)) {
+                    u->as.letcont.reap_env = true;
+                    u->as.letcont.reap_at_backedge = cps_closure_only_invoked(let, idx);
+                }
+                break;
+            }
+            /* sum-local-of-closure-struct-leaks: an `if` / `match` init
+             * lowered into a join whose parameter is the binder.  The
+             * emitter reaps at a local join's landing pad only. */
+            if (pjoin && (pjoin->kind == EX_IF || pjoin->kind == EX_MATCH)) {
+                u->as.letcont.sum_let = let;
+                u->as.letcont.sum_let_idx = idx;
                 break;
             }
         }
@@ -3101,7 +3147,13 @@ static bool call_slot_nonretaining(const Expr *call, uint32_t i) {
     if (i < fb->type.as.fn.arity && fb->type.as.fn.arg_flags &&
         FN_ARG_FLAG(fb->type.as.fn, i, FA_BORROW))
         return true;
-    return i < 32 && (fb->nonretain_param_mask & (1u << i));
+    /* let-bound-sum-payload-captured-by-lambda-leaks item 3: the reap runs at
+     * the outermost DK entry's exit, after every resume that entry sees, so a
+     * callee whose only "escape" is its own `perform` keeps nothing past it
+     * (nonretain_box_param_mask, the reaped walk's mask) -- as a `let`-bound
+     * lambda handed to that slot is reaped (closure_let_binding_escapes_reaped)
+     * and a fat shim is (fat-shim-arg-to-performing-callee-leaks). */
+    return i < 32 && ((fb->nonretain_param_mask | fb->nonretain_box_param_mask) & (1u << i));
 }
 
 /* atomize() for argument `i` of `call`, recording whether its slot retains
@@ -3403,6 +3455,8 @@ static CTerm *build_await(CpsB *b, Expr *e, CVar x, CTerm *cont, Pending *p) {
      * is the await's to free (see cps_ir.h). */
     const Expr *fx = ascribe_peel(e->as.await_.fut_expr);
     t->as.await.fresh_fut = fx && fx->kind == EX_ASYNC;
+    t->as.await.sum_let = NULL;
+    t->as.await.sum_let_idx = 0;
     return t;
 }
 
@@ -5812,7 +5866,20 @@ static CTerm *build_direct_match_term(CpsB *b, Expr *e, CKont kont) {
     /* A delegated call runs once per match, so its box is freed like the
      * direct path's; one the CPS backend lowers can be delivered twice by a
      * multi-shot resume, so its box is reaped, once. */
-    t->as.match.fresh_scrut = (bind_scrut && ps && ps->kind == EX_CALL) ? scrut : NULL;
+    /* (await-of-boxed-sum-payload-inner-box-leaks: so is an await of a spawn
+     * written at it whose thunk mints the sum -- its value is delivered to
+     * the continuation once, and its box is reaped, once, the same way) */
+    /* (erased-capture-box-handed-out-by-lambda-result-leaks: and an await of
+     * a spawn whose thunk's result type is still open -- the emitter decides
+     * per monomorph, await_open_thunk_hands_capture_box; every consumer of
+     * fresh_scrut asks its own freshness question of it) */
+    const Expr *afx = (ps && ps->kind == EX_AWAIT) ? ascribe_peel(ps->as.await_.fut_expr) : NULL;
+    t->as.match.fresh_scrut =
+        (bind_scrut && ps &&
+         (ps->kind == EX_CALL ||
+          (ps->kind == EX_AWAIT && (await_returns_fresh_sum_box(ps) ||
+                                    (afx && afx->kind == EX_ASYNC)))))
+            ? scrut : NULL;
     t->as.match.fresh_scrut_reap = t->as.match.fresh_scrut && !safe_to_delegate(b, scrut);
     uint32_t n = e->as.match_.n_arms;
     t->as.match.n_arms = n;
@@ -5920,7 +5987,10 @@ static Expr *set_value_hoisted(CpsB *b, Expr *e, CVar *v) {
     *ns = *e;
     Expr *nv = cvar_expr(b, v, &val->type, val->span);
     if (field) ns->as.set_field_.value = nv;
-    else       ns->as.set_.value = nv;
+    else {
+        ns->as.set_.value = nv;
+        ns->as.set_.hoisted_from = val;
+    }
     if (!safe_to_delegate(b, ns)) return NULL;
     return ns;
 }
@@ -6880,6 +6950,24 @@ static CTerm *cps_tail(CpsB *b, Expr *e, CKont kont) {
 
 /* ---- cps_bind: bind e's value to x, then run rest --------------------- */
 
+/* let-bound-sum-payload-captured-by-lambda-leaks item 3: a capturing lambda
+ * written as the argument of a slot that keeps nothing (reap_closure_expr),
+ * packed for a CPS callee's rank-1 fn parameter (`tur_poly_fn_t`): reap the
+ * pack's env at the entry boundary, as cps_bind_let_init reaps a let-bound
+ * one (emit_letraw reads `.env` off a POLY_WRAP). */
+static CTerm *poly_wrap_letraw_mark_reap(CpsB *b, const Expr *e, CTerm *t) {
+    if (!t || t->kind != CT_LETRAW || !e || e->kind != EX_POLY_WRAP ||
+        !e->as.poly_wrap_.is_closure || !b->reap_closure_expr ||
+        ascribe_peel(b->reap_closure_expr) != e)
+        return t;
+    const Expr *in = ascribe_peel(e->as.poly_wrap_.inner);
+    const struct Closure *cl =
+        (in && in->kind == EX_CLOSURE) ? in->as.closure_.closure : NULL;
+    if (cl && cl->n_captures > 0 && !cl->is_shift_receiver && !cl->is_effect_payload)
+        t->as.letraw.reap_env = true;
+    return t;
+}
+
 static CTerm *cps_bind(CpsB *b, Expr *e, CVar x, CTerm *rest) {
     if (is_serial_resume(b, e)) {
         /* The rest is reified as a heap join the resumed chain runs into. */
@@ -6925,7 +7013,7 @@ static CTerm *cps_bind(CpsB *b, Expr *e, CVar x, CTerm *rest) {
         return t;
     }
     if (is_delegatable_owning(e) || is_delegatable_struct(e) || is_delegatable_value(e))
-        return build_letraw(b, e, x, rest);
+        return poly_wrap_letraw_mark_reap(b, e, build_letraw(b, e, x, rest));
     /* A field read or a construction over a value that carries control: bind
      * the operand(s) through the CPS path, then delegate the op on the atoms
      * (get_field_hoisted / make_struct_hoisted). */
@@ -7383,7 +7471,7 @@ static CTerm *cps_bind(CpsB *b, Expr *e, CVar x, CTerm *rest) {
             /* N6.1: delegate a control-op-free, colored-call-free form to the
              * direct emitter (binds x, continues rest). */
             if (safe_to_delegate(b, e))
-                return build_letraw(b, e, x, rest);
+                return poly_wrap_letraw_mark_reap(b, e, build_letraw(b, e, x, rest));
             /* cps-evicts-handle-in-operand-positions: a reinterpret whose
              * OPERAND carries a control op (a generic call with a `handle` in
              * its arguments, or a colored generic's erased result).  Translate

@@ -1,0 +1,53 @@
+;; mut-glued-sum-local-set-leaks item 3, the shapes the reap must leave
+;; alone: a `^mut` boxed-payload sum local of a performing function that is
+;; handed out, matched out and returned, aliased, or stored from a value
+;; something else owns, and a store that reuses the old value's closure.
+;; Each keeps what it must (values only: these leak).
+(defstruct Pos [x : int y : int])
+(defeffect Ask [] : int)
+
+(defn get-out [k : int] : (Option Pos)
+  (let [^mut out (None)
+        j        (perform (Ask))]
+    (set! out (Some (Pos k j)))
+    out))
+
+(defn get-p [k : int] : Pos
+  (let [^mut out (Some (Pos 1 2))
+        j        (perform (Ask))]
+    (set! out (Some (Pos k j)))
+    (match out (Some p) p (None) (Pos 0 0))))
+
+(defn via-alias [k : int] : (Option Pos)
+  (let [^mut out (Some (Pos 1 2))
+        j        (perform (Ask))]
+    (set! out (Some (Pos k j)))
+    (let [y out] y)))
+
+(defn from-param [k : int o : (Option Pos)] : int
+  (let [^mut out (Some (Pos 1 2))
+        j        (perform (Ask))]
+    (set! out o)
+    (match out (Some p) (+ (.x p) j) (None) -1)))
+
+;; a store that reuses the old value's closure: the box is reaped without
+;; the struct's glue, so the closure both values share is not freed twice
+(defstruct Handler [f : (fn [int] int) n : int])
+(defn reuse [k : int] : int
+  (let [^mut out (Some (Handler (fn [x : int] : int (+ x k)) 1))
+        j        (perform (Ask))]
+    (set! out (match out (Some h) (Some (Handler (. h f) j)) (None) (None)))
+    (match out (Some h) (+ ((. h f) 1) (. h n)) (None) -1)))
+
+(defn show [o : (Option Pos)] : int
+  (match o (Some p) (+ (* 100 (.x p)) (.y p)) (None) -1))
+
+(defn main [] : int
+  (println (show (handle (get-out 3) (Ask [] r) (resume r 10))))
+  (println (.y (handle (get-p 4) (Ask [] r) (resume r 11))))
+  (println (show (handle (via-alias 5) (Ask [] r) (resume r 12))))
+  (let [o (Some (Pos 7 8))]
+    (println (handle (from-param 6 o) (Ask [] r) (resume r 13)))
+    (println (show o)))
+  (println (handle (reuse 2) (Ask [] r) (resume r 14)))
+  0)

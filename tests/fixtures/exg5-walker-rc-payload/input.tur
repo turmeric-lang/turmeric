@@ -11,7 +11,7 @@
 ; gc_collect now skips the zombie sweep -- gc_mark_phase and
 ; gc_trial_deletion_phase -- when no zombie is left in the candidate buffer
 ; after the cycle phase has drained it, because that sweep is then a no-op
-; that still costs a full walk of gc_all_blocks.
+; that still costs a full walk of the registry.
 ;
 ; As originally written this program buffered nothing at all: an rc<int> is
 ; scalar, so gc_add_suspect filters it out, and the existential is never

@@ -1,0 +1,30 @@
+;; fnfield-getter-call-read-freed, the other side: a getter call's value is
+;; `a`'s closure, so where that value outlives `a`'s `let` the closure is
+;; kept -- a struct built around it that outlives `a`, a store into a global,
+;; the value handed out of the `let`, a lambda over it that escapes.  Each
+;; stays callable; what nothing owns still leaks, as for the direct field
+;; read.  Not leak-checked.  Flag-off: --enable=owned-containers refuses the
+;; store (TUR-E0719).
+(defstruct ^copy H [run : (fn [int] int)  tag : int])
+(defn get-run [h : H] : (fn [int] int) (.run h))
+(def ^mut keep : (fn [int] int) (fn [x : int] : int x))
+(defn outlive [k : int] : int
+  (let [b (let [a (H (fn [x : int] : int (+ x k)) 1)] (H (get-run a) 2))]
+    ((.run b) 1)))
+(defn stash [k : int] : int
+  (let [a (H (fn [x : int] : int (+ x k 100)) 1)]
+    (do (set! keep (get-run a)) ((.run a) 1))))
+(defn hand [k : int] : (fn [int] int)
+  (let [a (H (fn [x : int] : int (+ x k 200)) 1)]
+    (get-run a)))
+(defn capt [k : int] : (fn [int] int)
+  (let [a (H (fn [x : int] : int (+ x k 300)) 1)
+        g (get-run a)]
+    (fn [y : int] : int (g y))))
+(defn main [] : int
+  (println (outlive 1))
+  (println (stash 2))
+  (println (keep 1))
+  (println ((hand 3) 1))
+  (println ((capt 4) 1))
+  0)

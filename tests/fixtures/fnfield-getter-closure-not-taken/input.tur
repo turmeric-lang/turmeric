@@ -4,8 +4,9 @@
 ;; fnfield-struct-binder-frees-borrowed-closure took any call's closure as the
 ;; caller's, and this was a heap-use-after-free.)
 ;;
-;; Nothing frees it now, so it leaks (`known-leak`): see
-;; docs/reported/fnfield-getter-closure-has-no-owner.md.
+;; `a` frees it when its `let` ends, since 2026-12-13: the getter's call is
+;; read as the field read it is, so `b` is an alias of `a`
+;; (docs/archive/fnfield-getter-closure-has-no-owner.md).
 (defstruct ^copy H [run : (fn [int] int)  tag : int])
 (defn get-run [h : H] : (fn [int] int) (.run h))
 (defn main [] : int

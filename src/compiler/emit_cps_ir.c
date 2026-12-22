@@ -221,7 +221,24 @@ static bool byval_fnfield_only_product(const Type *t) {
     if (!type_is_byvalue_adt_product(*(Type *)t)) return false;
     const AdtDef *d = slot_agg_def(t);
     if (!d || !d->needs_drop_glue || d->n_ctors < 1) return false;
-    if (d->n_type_params > 0 || type_has_unresolved_tyvar(t)) return false;
+    if (type_has_unresolved_tyvar(t)) return false;
+    /* cps-sum-of-closure-struct-in-performing-fn-refused: a generic sum at
+     * plain scalar arguments, `(BoxF int)` -- its type-parameter fields are
+     * then words, and the struct it boxes is the erased word the monomorph
+     * shares with the non-generic def. */
+    if (d->n_type_params > 0) {
+        if (t->kind != TY_APP) return false;
+        AdtDef *ad = NULL; Type targs[16]; uint8_t nta = 0;
+        Type tt = *(Type *)t;
+        if (!type_extract_adt_app(&tt, &ad, targs, &nta) || ad != d || nta == 0)
+            return false;
+        for (uint8_t ai = 0; ai < nta; ai++) {
+            switch (targs[ai].kind) {
+                case TY_INT: case TY_BOOL: case TY_INT64: break;
+                default: return false;
+            }
+        }
+    }
     /* cps-byvalue-sum-of-closures-evicts: a by-value SUM of the same kind,
      * `(defdata Box (B (fn [int] int)) (E))`, is the same bundle of words
      * behind a tag.  Its owner is the `let` that binds it fresh (the reap of
@@ -244,6 +261,17 @@ static bool byval_fnfield_only_product(const Type *t) {
              * parameter, a copy into a continuation env or a slot box borrows
              * the head and never runs the spine's glue. */
             if (f->drop_inner_def == d) { any_fn = true; continue; }
+            /* cps-sum-of-closure-struct-in-performing-fn-refused: a field that
+             * boxes a struct whose only owning fields are closures, `(BN Fn1
+             * int)` over `(defstruct Fn1 [f : (fn [int] int) n : int])`, is
+             * one more word of the same bundle: the box is the sum's, freed
+             * with the struct's glue by the owner of the sum (the `let` that
+             * binds it fresh), and every copy borrows it. */
+            if (f->drop_inner_def && f->drop_inner_def != d &&
+                f->drop_inner_def->n_type_params == 0) {
+                Type it = type_adt((AdtDef *)f->drop_inner_def);
+                if (byval_fnfield_only_product(&it)) { any_fn = true; continue; }
+            }
             if (f->drop_inner_def) return false;
             switch (f->kind) {
                 case TY_FN: any_fn = true; break;
@@ -9529,9 +9557,9 @@ static void cps_site_clear(CE *ce, char *close) {
  * its own (reap kind 5), dropped once every resume has run.  `ct` is the
  * binder's C type, which must be the by-value aggregate itself.  A `^mut`
  * local is left alone: a `set!` may replace the value the copy records. */
-static void emit_binding_spine_reap(CE *ce, Buf *out, const Binding *rb, const char *ct,
-                                    const char *bn) {
-    if (!rb || !(rb->drops_local_owned || rb->drops_local_owned_reaped) ||
+static void emit_binding_spine_reap_x(CE *ce, Buf *out, const Binding *rb, const char *ct,
+                                      const char *bn, bool cps_lend_ok) {
+    if (!rb || !(rb->drops_local_owned || rb->drops_local_owned_reaped || cps_lend_ok) ||
         rb->is_mut || rb->is_mut_cell ||
         rb->type.kind != TY_ADT || !rb->type.as.adt_.def)
         return;
@@ -9552,11 +9580,53 @@ static void emit_binding_spine_reap(CE *ce, Buf *out, const Binding *rb, const c
     }
     free(mn);
 }
+static void emit_binding_spine_reap(CE *ce, Buf *out, const Binding *rb, const char *ct,
+                                    const char *bn) {
+    emit_binding_spine_reap_x(ce, out, rb, ct, bn, false);
+}
 static void emit_let_spine_reap(CE *ce, const Expr *let, uint32_t i, const char *ct,
                                 const char *bn) {
     if (!let || (let->kind != EX_LET && let->kind != EX_LETREC) || i >= let->as.let_.n)
         return;
-    emit_binding_spine_reap(ce, NULL, let->as.let_.bindings[i].binding, ct, bn);
+    const Binding *rb = let->as.let_.bindings[i].binding;
+    /* A local lent to a performing callee (spine_reap_cps_lend): reaped when
+     * the walk passes with the callees' CPS lend masks counted. */
+    bool lend_ok = rb && !rb->drops_local_owned && !rb->drops_local_owned_reaped &&
+                   rb->spine_reap_cps_lend &&
+                   emit_let_spine_reapable_cps_lend(ce->ctx, let, i);
+    emit_binding_spine_reap_x(ce, NULL, rb, ct, bn, lend_ok);
+}
+
+/* cps-let-bound-sum-payload-box-leaks: ...and a value-struct payload the
+ * sum keeps in a box, `(Option Pt)`, which the direct emitter frees at scope
+ * exit (let_binding_vsp_box_freeable): reap it here, once per box. */
+static void emit_let_vsp_box_reap(CE *ce, const Expr *let, uint32_t i, const char *ct,
+                                  const char *bn) {
+    if (!emit_let_binding_vsp_box_reapable(ce->ctx, let, i, ct)) {
+        /* mut-glued-sum-local-set-leaks item 3: a `^mut` local's init box
+         * (its fresh stores register theirs -- emit_scp_set_reap_store) */
+        if (emit_let_binding_vsp_mut_reapable(ce->ctx, let, i, ct)) {
+            int saved = ce->ctx->indent;
+            ce->ctx->indent = ce->indent;
+            if (emit_let_binding_vsp_mut_reap_glue(ce->ctx, let, i))
+                emit_vsp_payload_reap_glue(ce->ctx, ce->out, bn,
+                                           let->as.let_.bindings[i].binding->type);
+            else
+                emit_vsp_payload_reap(ce->ctx, ce->out, bn,
+                                      let->as.let_.bindings[i].binding->type);
+            ce->ctx->indent = saved;
+        }
+        return;
+    }
+    int saved = ce->ctx->indent;
+    ce->ctx->indent = ce->indent;
+    /* sum-local-of-closure-struct-leaks: a payload struct that owns closures
+     * is released through its glue. */
+    if (emit_let_binding_vsp_glue_reapable(ce->ctx, let, i, ct))
+        emit_vsp_payload_reap_glue(ce->ctx, ce->out, bn, let->as.let_.bindings[i].binding->type);
+    else
+        emit_vsp_payload_reap_let(ce->ctx, ce->out, bn, let->as.let_.bindings[i].binding->type);
+    ce->ctx->indent = saved;
 }
 
 static void emit_sum_let_closure_reap(CE *ce, const Expr *let, uint32_t i,
@@ -9565,8 +9635,11 @@ static void emit_sum_let_closure_reap(CE *ce, const Expr *let, uint32_t i,
     const char *bct = binder_ctype_full(ce->ctx, x.ty, x.type);
     if (!bct || strncmp(bct, "tur_adt_", 8) != 0 || strchr(bct, '*')) return;
     emit_let_spine_reap(ce, let, i, bct, bn);
+    emit_let_vsp_box_reap(ce, let, i, bct, bn);
     if (!emit_let_binding_sum_closure_freeable(ce->ctx, let, i)) return;
     emit_sum_closure_payload_reap(ce->ctx, ce->out, bn, let->as.let_.bindings[i].binding->type);
+    /* (a `^mut` local: its fresh stores register theirs too -- emit_set_stmt) */
+    emit_scp_set_register_reap(let->as.let_.bindings[i].binding);
 }
 static void emit_letcall_sum_closure_reap(CE *ce, const CTerm *t, const char *bn) {
     emit_sum_let_closure_reap(ce, t->as.letcall.sum_let, t->as.letcall.sum_let_idx,
@@ -9581,6 +9654,7 @@ static void emit_tailcall_sum_closure_reap(CE *ce, const CTerm *t, const char *d
     uint32_t i = t->as.tailcall.sum_let_idx;
     if (!let || !drt || strncmp(drt, "tur_adt_", 8) != 0 || strchr(drt, '*')) return;
     emit_let_spine_reap(ce, let, i, drt, tmp);
+    emit_let_vsp_box_reap(ce, let, i, drt, tmp);
     if (!emit_let_binding_sum_closure_freeable(ce->ctx, let, i)) return;
     emit_sum_closure_payload_reap(ce->ctx, ce->out, tmp, let->as.let_.bindings[i].binding->type);
 }
@@ -10745,7 +10819,8 @@ static void cps_deferred_capture(CE *ce, const CTerm *t,
         if (g_n_cps_deferred < 256) {
             CpsDeferredDrop *d = &g_cps_deferred[g_n_cps_deferred++];
             d->cvar_id = t->as.letraw.x.id; d->bind = t->as.letraw.x.bind;
-            d->kind = 2; d->t = ctx->vsp_pending_types[k]; d->owned = false;
+            d->kind = ctx->vsp_pending_wide[k] ? 3 : 2;
+            d->t = ctx->vsp_pending_types[k]; d->owned = false;
         }
     }
 }
@@ -11104,8 +11179,11 @@ static void emit_term_inner(CE *ce, const CTerm *t) {
                     rct_h && strcmp(rct_h, "int64_t") == 0 &&
                     hoist_consumed_inline(t->as.letcall.body) &&
                     emit_call_result_is_owned_carrier(ce->ctx, t->as.letcall.call_expr,
-                                                      "int64_t"))
+                                                      "int64_t")) {
                     emit_owned_carrier_mark(bn);
+                    if (emit_call_takes_nested_sum_elem(ce->ctx, t->as.letcall.call_expr))
+                        emit_owned_carrier_byval_mark(bn);
+                }
             }
             /* A by-value clone result is boxed and reaped above, so only the
              * unresolved callee's carrier word can owe the reader's drop. */
@@ -11693,7 +11771,39 @@ static void emit_term_inner(CE *ce, const CTerm *t) {
             indent_buf(ce->out, ce->indent);
             buf_printf(ce->out, "%sL%u:;\n", ce->lbl_pfx ? ce->lbl_pfx : "",
                        t->as.letcont.j.id);
+            /* sum-local-of-closure-struct-leaks: the binder of an `if` /
+             * `match` init lands here; its payload box goes on the reap list
+             * as a constructor init's does. */
+            if (t->as.letcont.sum_let && t->as.letcont.param.ty != TY_NIL &&
+                t->as.letcont.param.ty != TY_NEVER) {
+                const char *bct = binder_ctype_full(ce->ctx, t->as.letcont.param.ty,
+                                                    t->as.letcont.param.type);
+                if (bct && strncmp(bct, "tur_adt_", 8) == 0 && !strchr(bct, '*'))
+                    emit_let_vsp_box_reap(ce, t->as.letcont.sum_let,
+                                          t->as.letcont.sum_let_idx, bct, pn);
+            }
+            /* closure-sum-field-handed-out-leaks (call-head): the fresh closure
+             * the one cps->direct tail call into this pad delivered (the
+             * binder keeps nothing of it: cps_bind_let_init) -- reaped as
+             * letraw's reap_env is, at the outermost entry's exit, or at a
+             * self-tail backedge once every use was a call.  The slot is a
+             * function-scope local, so the backedge can name it. */
+            bool lc_loop_reap = false;
+            const char *rct = t->as.letcont.reap_env
+                ? binder_ctype_full(ce->ctx, t->as.letcont.param.ty, t->as.letcont.param.type)
+                : NULL;
+            size_t rL = rct ? strlen(rct) : 0;
+            if (rct && (strcmp(rct, "int64_t") == 0 || (rL >= 1 && rct[rL - 1] == '*'))) {
+                ce_line(ce, "__dk_reap_closure((tur_dkw)%s);", pn);
+                if (t->as.letcont.reap_at_backedge && ce->self_out &&
+                    ce->out == ce->self_out &&
+                    ce->n_loop_reaps < sizeof ce->loop_reaps / sizeof ce->loop_reaps[0]) {
+                    ce->loop_reaps[ce->n_loop_reaps++] = strdup(pn);
+                    lc_loop_reap = true;
+                }
+            }
             emit_term(ce, t->as.letcont.jbody);
+            if (lc_loop_reap) free(ce->loop_reaps[--ce->n_loop_reaps]);
             free(pn);
             break;
         }
@@ -12255,7 +12365,16 @@ static void emit_letraw(CE *ce, const CTerm *t) {
          * so reap it as a headered closure (kind 2 -> TUR_CLOSURE_DROP: recovers
          * the header, walks owning captures, frees the base) rather than a bare
          * interior free. */
-        ce_line(ce, "__dk_reap_closure((tur_dkw)%s);", bn);
+        {
+            /* (a closure packed as a `tur_poly_fn_t`: its env -- cps_ir.c's
+             * delegate case) */
+            const Expr *pw = t->as.letraw.e;
+            while (pw && pw->kind == EX_ASCRIBE) pw = pw->as.ascribe_.inner;
+            if (pw && pw->kind == EX_POLY_WRAP)
+                ce_line(ce, "__dk_reap_closure((tur_dkw)(intptr_t)(%s).env);", bn);
+            else
+                ce_line(ce, "__dk_reap_closure((tur_dkw)%s);", bn);
+        }
         if (t->as.letraw.reap_at_backedge && ce->self_out && ce->out == ce->self_out &&
             ce->n_loop_reaps < sizeof ce->loop_reaps / sizeof ce->loop_reaps[0]) {
             ce->loop_reaps[ce->n_loop_reaps++] = strdup(bn);
@@ -12893,6 +13012,16 @@ static const Binding *g_lh_resume_k = NULL;
  * the helper can register that local's closure fields (emit_fnfield_reap).
  * Consumed and cleared by emit_lifted, like g_lh_resume_k. */
 static const Binding *g_lh_x_bind = NULL;
+/* cps-let-bound-sum-payload-box-leaks: the `let` (and binding index) whose
+ * local the next emit_lifted call's value parameter is -- an await's -- so
+ * the helper can reap the sum's boxed payload (emit_let_binding_vsp_box_reapable).
+ * Consumed and cleared by emit_lifted, like g_lh_x_bind. */
+static const Expr *g_lh_x_let = NULL;
+static uint32_t g_lh_x_let_idx = 0;
+/* cps-closure-sum-across-signature-leaks: g_lh_x_let names the join of a
+ * cps->cps call (emit_letcont's heap join), not an await: the local's sum of
+ * closures is reaped there too. */
+static bool g_lh_x_let_join = false;
 
 /* fn-value-call-cps-frames-held-until-outer-entry: set by emit_heap_join for
  * the one emit_lifted call that renders its resume-frame join, and consumed
@@ -12934,6 +13063,11 @@ static void emit_lifted(CE *ce, const char *name, LHMode mode,
     g_lh_resume_k = NULL;
     const Binding *x_bind = g_lh_x_bind;
     g_lh_x_bind = NULL;
+    const Expr *x_let = g_lh_x_let;
+    uint32_t x_let_idx = g_lh_x_let_idx;
+    bool x_let_join = g_lh_x_let_join;
+    g_lh_x_let = NULL;
+    g_lh_x_let_join = false;
     /* fn-value-fat-normalization (effect-row increment): a lifted helper is its
      * OWN function -- captures arrive through its frame env (`__cap->fN`) as
      * raw-named locals, never through the enclosing closure's env pointer.
@@ -13047,6 +13181,32 @@ static void emit_lifted(CE *ce, const char *name, LHMode mode,
              * held across a multi-shot perform, which is the only way the
              * same one could arrive twice. */
             emit_binding_spine_reap(ce, &tmp, x_bind, xcty, xname);
+        }
+        /* cps-let-bound-sum-payload-box-leaks: a `let` local bound to an
+         * await arrives here; its boxed value-struct payload is the scope's
+         * to drop, reaped once (each run delivers the await's own value). */
+        if (x_let && emit_let_binding_vsp_box_reapable(ce->ctx, x_let, x_let_idx, xcty)) {
+            int saved_ind = ce->ctx->indent;
+            ce->ctx->indent = 4;
+            emit_vsp_payload_reap_let(ce->ctx, &tmp, xname,
+                                      x_let->as.let_.bindings[x_let_idx].binding->type);
+            ce->ctx->indent = saved_ind;
+        }
+        /* cps-closure-sum-across-signature-leaks: a `let` local bound to a
+         * performing callee's result -- `(let [o (mkp k)] ..)`, or the match
+         * scrutinee the elaborator binds, `(match (mkp k) ..)` -- arrives in
+         * the join; the closure its live arm holds is the scope's to drop, as
+         * the direct emitter's scope exit drops it.  Registered once: a
+         * multi-shot resume inside the callee, after it built the sum,
+         * delivers the same closure to this join again. */
+        if (x_let && x_let_join && xcty && strncmp(xcty, "tur_adt_", 8) == 0 &&
+            !strchr(xcty, '*') &&
+            emit_let_binding_sum_closure_freeable(ce->ctx, x_let, x_let_idx)) {
+            int saved_ind = ce->ctx->indent;
+            ce->ctx->indent = 4;
+            (void)emit_sum_closure_payload_reap_once(
+                ce->ctx, &tmp, xname, x_let->as.let_.bindings[x_let_idx].binding->type);
+            ce->ctx->indent = saved_ind;
         }
         xparam_prev = emit_localvar_save_ctype(xname);
         xparam_saved = true;
@@ -13354,6 +13514,9 @@ static void emit_heap_join(CE *ce, const CTerm *t) {
     if (caps || needs_kont) {
         g_lh_join_release = true;
         g_lh_x_bind = t->as.letcont.param.bind;
+        g_lh_x_let = call->as.tailcall.sum_let;
+        g_lh_x_let_idx = call->as.tailcall.sum_let_idx;
+        g_lh_x_let_join = true;
         emit_lifted(ce, jname, LH_RESUME_CONT, xn, t->as.letcont.param.ty,
                     t->as.letcont.param.type, t->as.letcont.jbody, NULL, caps);
         char uw[48], uwc[360]; unw_take(uw, sizeof uw, uwc, sizeof uwc);
@@ -13373,6 +13536,9 @@ static void emit_heap_join(CE *ce, const CTerm *t) {
         free(envexpr);
     } else {
         g_lh_x_bind = t->as.letcont.param.bind;
+        g_lh_x_let = call->as.tailcall.sum_let;
+        g_lh_x_let_idx = call->as.tailcall.sum_let_idx;
+        g_lh_x_let_join = true;
         emit_lifted(ce, jname, LH_PERFORM_CONT, xn, t->as.letcont.param.ty,
                     t->as.letcont.param.type, t->as.letcont.jbody, NULL, NULL);
         char uw[48], uwc[360]; unw_take(uw, sizeof uw, uwc, sizeof uwc);
@@ -15040,14 +15206,28 @@ static void emit_cloneable(CE *ce, const CTerm *t) {
                     "static void %s_skreginit%d_%u(void) { __sk_register(&%s_skreg%d_%u); }\n",
                     ce->fn_cn, id, i, ce->fn_cn, id, i);
             } else {
+                /* serial-cont-deserialized-cstr-env-leaks: a cstr env the callee
+                 * provably neither keeps nor hands back (its pointer-scalar
+                 * non-retaining bit, which an inline-C body never gets) is
+                 * owned by the frame a deserialize rebuilds, so the chain's
+                 * free releases the string.  A colored frame keeps the old
+                 * behaviour: its callee's `__cps` twin may park the argument in
+                 * a continuation a handler holds past the chain. */
+                int env_free = 0;
+                if (ekc == 1 && !colf) {
+                    uint32_t ei = env1 ? 0u : (fr->hole_left ? 1u : 0u);
+                    if (ei < 32 && fr->call_fn->nonretain_inferred &&
+                        ((fr->call_fn->nonretain_ptr_param_mask >> ei) & 1u))
+                        env_free = 1;
+                }
                 if (colf)
                     buf_printf(ce->helpers,
-                        "static SkReg %s_skreg%d_%u = { \"%s%s\", 0, %d, 0, 0, 0, %s_skcall%d_%u };\n",
+                        "static SkReg %s_skreg%d_%u = { \"%s%s\", 0, %d, 0, 0, 0, %s_skcall%d_%u, 0 };\n",
                         ce->fn_cn, id, i, cfn, side, ekc, ce->fn_cn, id, i);
                 else
                     buf_printf(ce->helpers,
-                        "static SkReg %s_skreg%d_%u = { \"%s%s\", %s_skcall%d_%u, %d, 0, 0, 0 };\n",
-                        ce->fn_cn, id, i, cfn, side, ce->fn_cn, id, i, ekc);
+                        "static SkReg %s_skreg%d_%u = { \"%s%s\", %s_skcall%d_%u, %d, 0, 0, 0, 0, %d };\n",
+                        ce->fn_cn, id, i, cfn, side, ce->fn_cn, id, i, ekc, env_free);
                 buf_printf(ce->helpers,
                     "static void %s_skreginit%d_%u(void) { __sk_register(&%s_skreg%d_%u); }\n",
                     ce->fn_cn, id, i, ce->fn_cn, id, i);
@@ -15919,6 +16099,8 @@ static void emit_await(CE *ce, const CTerm *t) {
         CapSet cs;
         bool ok = collect_caps(t->as.await.body, t->as.await.x.id, &cs);
         const CapSet *caps = (ok && cs.n > 0) ? &cs : NULL;
+        g_lh_x_let = t->as.await.sum_let;
+        g_lh_x_let_idx = t->as.await.sum_let_idx;
         g_lh_join_release = true;
         emit_lifted(ce, pname, LH_PERFORM_CONT, pxn, t->as.await.x.ty, t->as.await.x.type,
                     t->as.await.body, NULL, caps);
@@ -15985,6 +16167,8 @@ static void emit_await(CE *ce, const CTerm *t) {
         CapSet cs;
         bool ok = collect_caps(t->as.await.body, t->as.await.x.id, &cs);
         const CapSet *caps = (ok && cs.n > 0) ? &cs : NULL;
+        g_lh_x_let = t->as.await.sum_let;
+        g_lh_x_let_idx = t->as.await.sum_let_idx;
         g_lh_join_release = true;
         emit_lifted(ce, aname, LH_RESUME_CONT, axn, t->as.await.x.ty, t->as.await.x.type,
                     t->as.await.body, NULL, caps);
@@ -16863,7 +17047,18 @@ static bool r2_unthreaded_visit(const Expr *c, void *ud) {
 }
 
 static bool emit_cps_ir_try_fn_impl(EmitCtx *ctx, Buf *file, const Expr *e);
+static bool emit_cps_ir_try_fn_body(EmitCtx *ctx, Buf *file, const Expr *e);
+/* (the stores of a `^mut` local registered while the function -- its lifted
+ * joins included -- renders are this function's alone) */
 bool emit_cps_ir_try_fn(EmitCtx *ctx, Buf *file, const Expr *e) {
+    uint32_t vsp_set_mark = emit_vsp_set_mark();
+    if (e && e->kind == EX_FN_DEF && e->as.fn_def_.fn)
+        emit_vsp_mut_reap_preregister(ctx, e->as.fn_def_.fn->body);
+    bool r = emit_cps_ir_try_fn_body(ctx, file, e);
+    emit_vsp_set_pop(vsp_set_mark);
+    return r;
+}
+static bool emit_cps_ir_try_fn_body(EmitCtx *ctx, Buf *file, const Expr *e) {
     /* Mark the DK body for the direct emitter it delegates to: a value it
      * puts on the C stack (a stack fat box) may be read by a continuation
      * that runs after this frame has returned. */

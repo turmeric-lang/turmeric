@@ -40,9 +40,7 @@
 ;;;
 ;;; Since: Phase F5
 
-(defn mutmap-new [K V] []
-  #fx{}
-  : (MutableMap K V)
+(defn mutmap-new [K V] [] #fx{} : (MutableMap K V)
   ```c
   /* Backing storage layout:
    *   uint64_t cap;        capacity (power of two)
@@ -84,10 +82,7 @@
 ;;;
 ;;; Since: Phase F5
 
-(defn mutmap-len [K V] [m : (MutableMap K V)]
-  #fx{}
-  #reads m
-  : int
+(defn mutmap-len [K V] [m : (MutableMap K V)] #fx{} #reads m : int
   ```c
   struct __tur_mm_storage_l { uint64_t cap; uint64_t len; uint64_t tomb; };
   struct { void *storage; } *mm = (void*)(intptr_t)m;
@@ -110,10 +105,11 @@
 ;;;
 ;;; Since: Phase F5
 
-(defn mutmap-set! [K V] [m : (MutableMap K V) h : int key : K ^own val : V]
-  #fx{}
-  #writes m
-  : nil
+(defn mutmap-set! [K
+                   V] [m : (MutableMap K V)
+                       h : int
+                       key : K
+                       ^own val : V] #fx{} #writes m : nil
   ```c
   enum { TUR_MM_EMPTY=0, TUR_MM_OCCUPIED=1, TUR_MM_DELETED=2 };
   struct __tur_mm_slot { uint8_t tag; int64_t hash; int64_t key; int64_t value; };
@@ -194,10 +190,7 @@
 ;;;
 ;;; Since: Phase F5
 
-(defn mutmap-get [K V] [m : (MutableMap K V) h : int key : K]
-  #fx{}
-  #reads m
-  : V
+(defn mutmap-get [K V] [m : (MutableMap K V) h : int key : K] #fx{} #reads m : V
   ```c
   enum { TUR_MM_EMPTY=0, TUR_MM_OCCUPIED=1, TUR_MM_DELETED=2 };
   struct __tur_mm_slot { uint8_t tag; int64_t hash; int64_t key; int64_t value; };
@@ -230,10 +223,10 @@
 ;;;
 ;;; Since: Phase F5
 
-(defn mutmap-has? [K V] [m : (MutableMap K V) h : int key : K]
-  #fx{}
-  #reads m
-  : bool
+(defn mutmap-has? [K
+                   V] [m : (MutableMap K V)
+                       h : int
+                       key : K] #fx{} #reads m : bool
   ```c
   enum { TUR_MM_EMPTY=0, TUR_MM_OCCUPIED=1, TUR_MM_DELETED=2 };
   struct __tur_mm_slot { uint8_t tag; int64_t hash; int64_t key; int64_t value; };
@@ -267,10 +260,10 @@
 ;;;
 ;;; Since: Phase F5
 
-(defn mutmap-delete! [K V] [m : (MutableMap K V) h : int key : K]
-  #fx{}
-  #writes m
-  : bool
+(defn mutmap-delete! [K
+                      V] [m : (MutableMap K V)
+                          h : int
+                          key : K] #fx{} #writes m : bool
   ```c
   enum { TUR_MM_EMPTY=0, TUR_MM_OCCUPIED=1, TUR_MM_DELETED=2 };
   struct __tur_mm_slot { uint8_t tag; int64_t hash; int64_t key; int64_t value; };
@@ -293,14 +286,12 @@
   }
   ```)
 ;;; mutmap-set-o! -- internal (owned-containers-plan): mutmap-set! that frees the value it replaces -- owned bit 0 drops it (a closure), bit 1 frees it (a by-value struct's box), bit 4 frees it (a container, by the descriptor from bit 24), bit 3 hands it to the place table row in the bits from 8 up.
-(defn mutmap-set-o! [K V] [m : (MutableMap K V)
-                           h : int
-                           key : K
-                           ^own val : V
-                           owned : int]
-  #fx{}
-  #writes m
-  : nil
+(defn mutmap-set-o! [K
+                     V] [m : (MutableMap K V)
+                         h : int
+                         key : K
+                         ^own val : V
+                         owned : int] #fx{} #writes m : nil
   ```c
   enum { TUR_MM_EMPTY=0, TUR_MM_OCCUPIED=1, TUR_MM_DELETED=2 };
   struct __tur_mm_slot { uint8_t tag; int64_t hash; int64_t key; int64_t value; };
@@ -379,10 +370,11 @@
   }
   ```)
 ;;; mutmap-delete-o! -- internal (owned-containers-plan): mutmap-delete! that frees the value it removes, as mutmap-set-o! does.
-(defn mutmap-delete-o! [K V] [m : (MutableMap K V) h : int key : K owned : int]
-  #fx{}
-  #writes m
-  : bool
+(defn mutmap-delete-o! [K
+                        V] [m : (MutableMap K V)
+                            h : int
+                            key : K
+                            owned : int] #fx{} #writes m : bool
   ```c
   enum { TUR_MM_EMPTY=0, TUR_MM_OCCUPIED=1, TUR_MM_DELETED=2 };
   struct __tur_mm_slot { uint8_t tag; int64_t hash; int64_t key; int64_t value; };
@@ -468,10 +460,7 @@
 ;;;
 ;;; Since: Phase F5
 
-(defn mutmap-cap [K V] [m : (MutableMap K V)]
-  #fx{}
-  #reads m
-  : int
+(defn mutmap-cap [K V] [m : (MutableMap K V)] #fx{} #reads m : int
   ```c
   struct __tur_mm_storage_c { uint64_t cap; uint64_t len; uint64_t tomb; };
   struct { void *storage; } *mm = (void*)(intptr_t)m;
@@ -492,10 +481,9 @@
 ;;;
 ;;; Since: Phase F5
 
-(defn mutmap-slot-occupied? [K V] [m : (MutableMap K V) i : int]
-  #fx{}
-  #reads m
-  : bool
+(defn mutmap-slot-occupied? [K
+                             V] [m : (MutableMap K V)
+                                 i : int] #fx{} #reads m : bool
   ```c
   enum { TUR_MM_OCCUPIED=1 };
   struct __tur_mm_slot { uint8_t tag; int64_t hash; int64_t key; int64_t value; };
@@ -518,10 +506,7 @@
 ;;;
 ;;; Since: Phase F5
 
-(defn mutmap-slot-hash [K V] [m : (MutableMap K V) i : int]
-  #fx{}
-  #reads m
-  : int
+(defn mutmap-slot-hash [K V] [m : (MutableMap K V) i : int] #fx{} #reads m : int
   ```c
   struct __tur_mm_slot { uint8_t tag; int64_t hash; int64_t key; int64_t value; };
   struct __tur_mm_storage { uint64_t cap; uint64_t len; uint64_t tomb; struct __tur_mm_slot slots[]; };
@@ -543,10 +528,7 @@
 ;;;
 ;;; Since: Phase F5
 
-(defn mutmap-slot-key [K V] [m : (MutableMap K V) i : int]
-  #fx{}
-  #reads m
-  : K
+(defn mutmap-slot-key [K V] [m : (MutableMap K V) i : int] #fx{} #reads m : K
   ```c
   struct __tur_mm_slot { uint8_t tag; int64_t hash; int64_t key; int64_t value; };
   struct __tur_mm_storage { uint64_t cap; uint64_t len; uint64_t tomb; struct __tur_mm_slot slots[]; };
@@ -568,10 +550,7 @@
 ;;;
 ;;; Since: Phase F5
 
-(defn mutmap-slot-value [K V] [m : (MutableMap K V) i : int]
-  #fx{}
-  #reads m
-  : V
+(defn mutmap-slot-value [K V] [m : (MutableMap K V) i : int] #fx{} #reads m : V
   ```c
   struct __tur_mm_slot { uint8_t tag; int64_t hash; int64_t key; int64_t value; };
   struct __tur_mm_storage { uint64_t cap; uint64_t len; uint64_t tomb; struct __tur_mm_slot slots[]; };
@@ -591,9 +570,8 @@
 
 (defn mutmap-eq-storage? [V] [pa : ptr<void>
                               pb : ptr<void>
-                              ^borrow ^fat val-cmp : (fn [V V] bool)]
-  #fx{}
-  : bool
+                              ^borrow ^fat val-cmp : (fn [V V]
+                                                       bool)] #fx{} : bool
   ```c
   enum { TUR_MM_EMPTY=0, TUR_MM_OCCUPIED=1, TUR_MM_DELETED=2 };
   struct __tur_mm_slot { uint8_t tag; int64_t hash; int64_t key; int64_t value; };
@@ -656,11 +634,12 @@
 ;;;
 ;;; Since: Phase F5
 
-(defn mutmap-eq-loop [K V] [m1 : (MutableMap K V)
-                            m2 : (MutableMap K V)
-                            i : int
-                            cap : int
-                            ^fat val-cmp : (fn [V V] bool)] : bool
+(defn mutmap-eq-loop [K
+                      V] [m1 : (MutableMap K V)
+                          m2 : (MutableMap K V)
+                          i : int
+                          cap : int
+                          ^fat val-cmp : (fn [V V] bool)] : bool
   (if (= i cap)
     true
     (if (mutmap-slot-occupied? m1 i)
@@ -693,11 +672,10 @@
 ;;;
 ;;; Since: Phase F5
 
-(defn mutmap-eq? [K V W] [m1 : (MutableMap K V)
-                          m2 : (MutableMap K V)
-                          ^borrow ^fat val-cmp : (fn [W W] bool)]
-  #fx{}
-  : bool
+(defn mutmap-eq? [K V
+                  W] [m1 : (MutableMap K V)
+                      m2 : (MutableMap K V)
+                      ^borrow ^fat val-cmp : (fn [W W] bool)] #fx{} : bool
   (mutmap-eq-storage? (.storage m1) (.storage m2) val-cmp))
 ;;; mutmap-free -- free the storage and wrapper.
 ;;;
@@ -709,9 +687,7 @@
 ;;;
 ;;; Since: Phase F5
 
-(defn mutmap-free [K V] [m : (MutableMap K V)]
-  #fx{}
-  : void
+(defn mutmap-free [K V] [m : (MutableMap K V)] #fx{} : void
   ```c
   struct { void *storage; } *mm = (void*)(intptr_t)m;
   if (mm->storage) free(mm->storage);
@@ -738,9 +714,7 @@
 ;;;
 ;;; Since: owned-containers-plan P5
 
-(defn mutmap-free-o [K V] [m : (MutableMap K V) owned : int]
-  #fx{}
-  : void
+(defn mutmap-free-o [K V] [m : (MutableMap K V) owned : int] #fx{} : void
   ```c
   enum { TUR_MM_EMPTY=0, TUR_MM_OCCUPIED=1, TUR_MM_DELETED=2 };
   struct __tur_mm_slot { uint8_t tag; int64_t hash; int64_t key; int64_t value; };

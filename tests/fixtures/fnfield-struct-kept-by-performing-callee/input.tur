@@ -1,0 +1,31 @@
+;; fnfield-struct-handed-on-still-leaks: the other side of
+;; fnfield-struct-lent-to-performing-reader-freed.  A struct local that owns
+;; its closure is lent to a performing callee that keeps the closure past the
+;; call -- keepy stores it in a global (reached through keep-on), cap-perf
+;; stores a lambda capturing the struct -- so the reaped mask leaves the
+;; parameter out, nothing frees the closure, and the global still calls it
+;; after the handler has returned.
+;; (--enable=owned-containers refuses both stores: TUR-E0719.)
+(defeffect Ask [] : int)
+(defstruct Only [g : (fn [int] int)])
+(def ^mut kf (:: (fn [x : int] : int x) (fn [int] int)))
+(def ^mut kg (:: (fn [x : int] : int x) (fn [int] int)))
+
+(defn keepy [o : Only] : int
+  (let [j (perform (Ask))]
+    (do (set! kf (. o g)) j)))
+(defn keep-on [o : Only] : int (+ 100 (keepy o)))
+(defn cap-perf [o : Only] : int
+  (let [j (perform (Ask))
+        f (fn [y : int] : int ((. o g) y))]
+    (do (set! kg f) j)))
+
+(defn b4 [k : int] : int (let [o (Only (fn [x : int] : int (+ x k 50)))] (keep-on o)))
+(defn b5 [k : int] : int (let [o (Only (fn [x : int] : int (+ x k 70)))] (cap-perf o)))
+
+(defn main [] : int
+  (println (handle (b4 4) (Ask [] k) (resume k 10)))
+  (println (kf 1))
+  (println (handle (b5 5) (Ask [] k) (resume k 10)))
+  (println (kg 1))
+  0)

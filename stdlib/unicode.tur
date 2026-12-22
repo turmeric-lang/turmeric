@@ -181,7 +181,9 @@
     (none)
     (let [j (utf8/-start-before s i (- i 1))
           p (utf8/-step s j)]
-      (some (if (= (pair-snd p) i) (pair (pair-fst p) j) (utf8/-bad (- i 1)))))))
+      (some (if (= (pair-snd p) i)
+              (pair (pair-fst p) j)
+              (utf8/-bad (- i 1)))))))
 ;; ---- UTF-8 encoding --------------------------------------------------------
 ;; 1114111 is U+10FFFF, 55296-57343 the surrogates U+D800-U+DFFF; a lead
 ;; byte is 192, 224 or 240 (0xC0, 0xE0, 0xF0) plus the top bits, and each

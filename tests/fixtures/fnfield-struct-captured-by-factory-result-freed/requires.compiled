@@ -1,0 +1,1 @@
+the interpreter cannot take this ^multishot handler multi-shot (it falls back to the single-shot fiber runtime: a returned lambda is not work-stack capturable)

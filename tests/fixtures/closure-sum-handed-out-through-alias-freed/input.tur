@@ -1,0 +1,84 @@
+;; closure-sum-field-handed-out-leaks: a sum of closures a function hands out
+;; is fresh to its caller, which frees it, when it leaves through another name
+;; or past a lambda that only reads it.  Each used to leak.
+;;
+;;   copy-struct        -- `(let [w (V ..) w2 w] w2)`: a copy of the struct
+;;   alias-ret          -- `(let [o (B ..) p o] p)`: an alias of the sum
+;;   alias-alias        -- `(let [w .. x (.b w) z x] z)`: an alias of the
+;;                         field's alias
+;;   alias-alias-nested -- the same in a `let` that is the body's value
+;;   held-cap           -- a lambda the let only calls captured the sum first
+;;   held-alias         -- an alias of the sum was matched first
+;;   via-id / via-id2   -- the field through one or two identity calls,
+;;                         `(id-box (.b w))`
+;;   via-pick           -- through a callee that returns its first parameter
+;;   sum-id / ctor-id   -- a sum local, a constructor, through an identity call
+;;   struct-id          -- a struct built in an identity call's argument
+;;
+;; A move-only sum or struct cannot be named again after the alias takes it,
+;; so the alias shapes need no must-keep twin (held-alias uses an Option,
+;; which copies).  Leak-checked, both flag arms.
+(defdata Box (B (fn [int] int)) (E))
+(defstruct V [b : Box n : int])
+(defstruct W [b : (Option (fn [int] int)) n : int])
+(defn id-box [o : Box] : Box o)
+(defn id-v [v : V] : V v)
+(defn pick2 [a : (Option (fn [int] int)) b : int] : (Option (fn [int] int)) a)
+(defn copy-struct [k : int] : V
+  (let [w (V (B (fn [x : int] : int (+ x k 200))) 3) w2 w] w2))
+(defn alias-ret [k : int] : Box
+  (let [o (B (fn [x : int] : int (+ x k))) p o] p))
+(defn alias-alias [k : int] : Box
+  (let [w (V (B (fn [x : int] : int (* x k))) 3) x (.b w) z x] z))
+(defn alias-alias-nested [k : int] : Box
+  (let [w (V (B (fn [x : int] : int (- x k))) 3)]
+    (let [x (.b w) z x] z)))
+(defn held-cap [k : int] : Box
+  (let [o (B (fn [x : int] : int (+ x k 400)))
+        g (fn [y : int] : int (match o (B h) (h y) (E) 0))]
+    (do (println (g 1)) o)))
+(defn held-alias [k : int] : (Option (fn [int] int))
+  (let [o (some (fn [x : int] : int (+ x k 500)))
+        p o]
+    (do (println (match p (Some h) (h 1) (None) 0)) o)))
+(defn via-id [k : int] : Box
+  (let [w (V (B (fn [x : int] : int (+ x k 60))) 3)]
+    (id-box (.b w))))
+(defn via-id2 [k : int] : Box
+  (let [w (V (B (fn [x : int] : int (+ x k 70))) 3)]
+    (id-box (id-box (.b w)))))
+(defn via-pick [k : int] : (Option (fn [int] int))
+  (let [w (W (some (fn [x : int] : int (* x k))) 3)]
+    (pick2 (.b w) (.n w))))
+(defn sum-id [k : int] : Box
+  (let [o (B (fn [x : int] : int (- x k)))] (id-box o)))
+(defn ctor-id [k : int] : Box (id-box (B (fn [x : int] : int (+ x k 1)))))
+(defn struct-id [k : int] : V (id-v (V (B (fn [x : int] : int (+ x k 2))) 5)))
+(defn main [] : int
+  (println (match (.b (copy-struct 10)) (B h) (h 5) (E) 0))          ;; 215
+  (let [s (copy-struct 1)] (println (match (.b s) (B h) (h 1) (E) 0)))  ;; 202
+  (println (match (alias-ret 10) (B h) (h 2) (E) 0))                  ;; 12
+  (println (match (alias-alias 10) (B h) (h 3) (E) 0))                ;; 30
+  (println (match (alias-alias-nested 10) (B h) (h 30) (E) 0))        ;; 20
+  (println (match (held-cap 10) (B h) (h 2) (E) 0))                   ;; 411, 412
+  (println (match (held-alias 10) (Some h) (h 2) (None) 0))           ;; 511, 512
+  (println (match (via-id 10) (B h) (h 1) (E) 0))                     ;; 71
+  (println (match (via-id2 10) (B h) (h 1) (E) 0))                    ;; 81
+  (println (match (via-pick 10) (Some h) (h 2) (None) 0))             ;; 20
+  (println (match (sum-id 10) (B h) (h 30) (E) 0))                    ;; 20
+  (println (match (ctor-id 10) (B h) (h 1) (E) 0))                    ;; 12
+  (println (match (.b (struct-id 10)) (B h) (h 1) (E) 0))             ;; 13
+  (let [^mut n 0 ^mut acc 0]
+    (while (< n 40)
+      (set! acc (+ acc (match (.b (copy-struct n)) (B h) (h 1) (E) 0)
+                   (match (alias-ret n) (B h) (h 1) (E) 0)
+                   (match (alias-alias n) (B h) (h 1) (E) 0)
+                   (match (alias-alias-nested n) (B h) (h 1) (E) 0)
+                   (match (via-id n) (B h) (h 1) (E) 0)
+                   (match (via-pick n) (Some h) (h 1) (None) 0)
+                   (match (sum-id n) (B h) (h 1) (E) 0)
+                   (match (ctor-id n) (B h) (h 1) (E) 0)
+                   (match (.b (struct-id n)) (B h) (h 1) (E) 0)))
+      (set! n (+ n 1)))
+    (println acc))
+  0)

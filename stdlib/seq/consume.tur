@@ -109,7 +109,8 @@
         v (seq-out-vec-new)]
     (while (not (seq-gen-done g))
       (let [elem (seq-gen-next g)]
-        (when (seq-val-some? elem) (seq-out-vec-push! v (seq-val-unwrap elem)))))
+        (when (seq-val-some? elem)
+          (seq-out-vec-push! v (seq-val-unwrap elem)))))
     v))
 ;;; seq/into-list -- materialise a Seq into a singly-linked list (head first).
 ;;;
@@ -375,7 +376,8 @@
       (let [v (seq-gen-next g)]
         (when (seq-val-some? v)
           (let [elem (seq-val-unwrap v)]
-            (when (seq-call-bool-fn1 pred elem) (return (seq-make-some elem)))))))
+            (when (seq-call-bool-fn1 pred elem)
+              (return (seq-make-some elem)))))))
     (seq-make-none)))
 ;;; seq/find-index -- return the 0-based index of the first element satisfying pred, or None.
 ;;;

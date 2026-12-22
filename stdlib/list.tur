@@ -181,9 +181,7 @@
 ;;;
 ;;; Since: Phase TC1
 
-(defn list-length [l : int]
-  #fx{}
-  : int
+(defn list-length [l : int] #fx{} : int
   ```c
   struct __tur_cell_t { int64_t head; void *tail; };
   struct __tur_cell_t *cell = (void*)(intptr_t)l;

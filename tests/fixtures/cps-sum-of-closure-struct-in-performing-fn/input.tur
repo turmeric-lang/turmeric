@@ -1,0 +1,66 @@
+;; cps-sum-of-closure-struct-in-performing-fn-refused: a performing function
+;; that hands a sum whose payload is a struct owning a closure, `(BN Fn1
+;; int)`, to a call was evicted from the CPS backend -- "this effect
+;; operation has no lowering here" -- generic or not.  The sum crosses a slot
+;; as a bundle of borrowed words now, like a sum of bare closures, and the
+;; `let` that binds it fresh reaps its box through the struct's glue.  The
+;; shape that hands the closure out is in ...-kept.
+(defstruct Fn1 [f : (fn [int] int) n : int])
+(defdata BoxN (BN Fn1 int) (EN))
+(defdata BoxG [A] (BG Fn1 A) (EG))
+(defeffect Ask [] int)
+(defeffect Pick [] int)
+
+(defn use [r : BoxN] : int
+  (match r
+    (BN h v) (+ ((. h f) 1) v)
+    (EN)     0))
+
+(defn useg [r : (BoxG int)] : int
+  (match r
+    (BG h v) (+ ((. h f) 1) v)
+    (EG)     0))
+
+(defn mk [i : int] : BoxN (BN (Fn1 (fn [x : int] : int (* x i)) 1) i))
+(defn mkg [i : int] : (BoxG int) (BG (Fn1 (fn [x : int] : int (* x i)) 1) i))
+
+;; a temporary argument after the perform
+(defn p1 [i : int] #fx{Ask} : int
+  (+ (perform (Ask))
+     (use (BN (Fn1 (fn [x : int] : int (+ x i)) 2) 3))
+     (useg (BG (Fn1 (fn [x : int] : int (+ x i)) 2) 3))))
+
+;; let-bound, built before the perform
+(defn p2 [i : int] #fx{Ask} : int
+  (let [r (BN (Fn1 (fn [x : int] : int (+ x i)) 2) 3)
+        g (BG (Fn1 (fn [x : int] : int (- x i)) 2) 3)
+        a (use r)
+        b (perform (Ask))]
+    (+ a b (useg g))))
+
+;; a perform inside the reading arm
+(defn p3 [i : int] #fx{Ask} : int
+  (let [r (mk i)]
+    (match r
+      (BN h v) (+ ((. h f) (perform (Ask))) v)
+      (EN)     0)))
+
+;; multi-shot: each resume builds its own
+(defn p4 [i : int] #fx{Pick} : int
+  (let [c (perform (Pick))
+        r (BN (Fn1 (fn [x : int] : int (+ x (* 10 i))) 2) 3)]
+    (+ c (use r) (useg (mkg i)))))
+
+;; a loop
+(defn p6 [i : int acc : int] #fx{Ask} : int
+  (if (= i 0)
+    acc
+    (p6 (- i 1) (+ acc (perform (Ask)) (use (mk i)) (useg (mkg i))))))
+
+(defn main [] : int
+  (println (handle (p1 4) (Ask [] c) (resume c 1)))
+  (println (handle (p2 4) (Ask [] c) (resume c 1)))
+  (println (handle (p3 4) (Ask [] c) (resume c 2)))
+  (println (handle (p4 2) (Pick [] ^multishot c) (+ (resume c 1) (resume c 100))))
+  (println (handle (p6 5 0) (Ask [] c) (resume c 1)))
+  0)

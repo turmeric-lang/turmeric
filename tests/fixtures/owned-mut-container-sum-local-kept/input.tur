@@ -1,0 +1,65 @@
+;; `^mut` locals of a carrier sum of containers that the `set!` frees must
+;; leave alone: a view of the old value read after the `set!`, a new value
+;; built from the old, a value handed on, a binder stored elsewhere, a copy,
+;; a global that took the value, and an early `return`.  Values only.
+
+(def ^mut gs : (Result (Vec int) cstr) (Err "x"))
+
+(defn mk [n : int] : (Result (Vec int) cstr)
+  (if (> n 0) (ok (vec-of n n)) (err "z")))
+
+(defn rl [r : (Result (Vec int) cstr)] : int
+  (match r (Ok v) (vec-len v) (Err e) -1))
+
+(defn grow [r : (Result (Vec int) cstr)] : (Result (Vec int) cstr)
+  (match r (Ok v) (do (vec-push! v 1) (Ok v)) (Err e) (Err e)))
+
+(defn view-across [k : int] : int
+  (let [^mut s (mk k)]
+    (match s (Ok v) (do (set! s (mk 9)) (vec-len v)) (Err e) 0)))
+
+(defn from-self [k : int] : int
+  (let [^mut s (mk k)]
+    (set! s (grow s))
+    (rl s)))
+
+(defn handed [k : int] : (Result (Vec int) cstr)
+  (let [^mut s (mk k)]
+    (set! s (mk 5))
+    s))
+
+(defn binder-stored [k : int] : int
+  (let [^mut s (mk k)
+        w : (Vec (Vec int)) (vec-new)]
+    (match s (Ok v) (vec-push! w v) (Err e) nil)
+    (set! s (mk 6))
+    (+ (vec-len w) (rl s))))
+
+(defn copied [k : int] : int
+  (let [^mut s (mk k)
+        t s]
+    (set! s (mk 5))
+    (+ (rl t) (rl s))))
+
+(defn to-global [k : int] : int
+  (let [^mut s (mk k)]
+    (set! gs s)
+    (set! s (mk 5))
+    (+ (rl gs) (rl s))))
+
+(defn early [k : int] : (Result (Vec int) cstr)
+  (let [^mut s (mk k)]
+    (when (> k 5) (return s))
+    (set! s (mk 5))
+    (mk (rl s))))
+
+(defn main [] : int
+  (println (view-across 2))
+  (println (from-self 2))
+  (println (rl (handed 2)))
+  (println (binder-stored 2))
+  (println (copied 2))
+  (println (to-global 2))
+  (println (rl (early 2)))
+  (println (rl (early 7)))
+  0)

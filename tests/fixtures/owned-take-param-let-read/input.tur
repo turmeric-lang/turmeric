@@ -1,0 +1,40 @@
+;; sum-with-container-arm-node-never-freed: a consumed parameter whose `let`
+;; reads it before the `match` that takes a field of it -- `(let [w (weight
+;; d) kk ..] (match d (Drag v k) (vec-push! kk v) ..) ..)` -- leaked the
+;; node: a binding naming the parameter stopped the statement take.  A read
+;; that only lends it to a call returning a scalar is done before the arm
+;; runs, so the arm frees what it keeps nothing of.
+(defdata D (Drag (Vec int) int) (Stop))
+
+(defn weight [^borrow d : D] : int
+  (match d
+    (Drag v k) (+ (vec-len v) k)
+    (Stop)     0))
+
+(defn read-first [d : D] : int
+  (let [w  (weight d)
+        kk (:: (vec-new) (Vec (Vec int)))]
+    (match d
+      (Drag v k) (vec-push! kk v)
+      (Stop)     nil)
+    (+ w (vec-len kk))))
+
+(defn read-twice [d : D] : int
+  (let [w  (+ (weight d) (weight d))
+        kk (:: (vec-new) (Vec (Vec int)))]
+    (match d
+      (Drag v k) (when (> k 4) (vec-push! kk v))
+      (Stop)     nil)
+    (+ w (vec-len kk))))
+
+(defn step [n : int] : int
+  (+ (read-first (Drag (vec-of 1 2 3) n))
+     (read-twice (Drag (vec-of 1 2) n))))
+
+(defn lp [i : int acc : int] : int
+  (if (< i 20) (lp (+ i 1) (+ acc (step i))) acc))
+
+(defn main [] : int
+  (println (step 2))
+  (println (lp 0 0))
+  0)

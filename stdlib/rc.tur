@@ -41,6 +41,43 @@
   if (r->reserved[2]) return (int64_t)(intptr_t)rc_get_value(r);
   return *(int64_t *)rc_get_value(r);
   ```)
+;;; rc/adopt! -- take over an rc graph handed over from another thread.
+;;;
+;;; An `rc` is not `Send`, so safe code never moves one between threads. Unsafe
+;;; code can -- as a `ptr<void>` thread argument, or through a channel of
+;;; pointers -- and then every block in the graph still belongs to the
+;;; collector of the thread that allocated it. With the cycle collector on, that
+;;; thread's collections keep walking the graph, and if the receiving thread
+;;; changes it (stores into it, drops parts of it) the old owner follows
+;;; pointers into memory the receiver is freeing.
+;;;
+;;; The receiving thread calls `rc/adopt!` on what it was handed, BEFORE it
+;;; touches it. Every block reachable from `r` moves into the calling thread's
+;;; collector: the old owner never walks it again, and cycles in it are
+;;; collected by the caller's `(gc!)` from then on. The sending thread must not
+;;; use the graph after handing it over -- that is what "move" means. Dropping or
+;;; reading a handed-over `rc` without adopting it is safe; changing it is not.
+;;; Costs one walk of the reachable graph.
+;;;
+;;; Parameters:
+;;;   r -- the root of the handed-over graph (borrowed, not consumed)
+;;;
+;;; Returns:
+;;;   The number of blocks moved into this thread's collector (0 when the
+;;;   graph was already this thread's).
+;;;
+;;; Example:
+;;;   ;; First thing on the receiving thread, with `r` the handed-over rc:
+;;;   (rc/adopt! r)   ; => 1 for a lone block; the graph is now this thread's
+;;;   ;; Fixture rc-adopted-graph-changed-while-owner-collects has the whole
+;;;   ;; hand-off, including the ptr<void> round trip.
+;;;
+;;; Since: gc-owner-walks-rc-graph-moved-to-another-thread
+(defn rc/adopt! [A] [^borrow r : rc<A>] : int
+  ```c
+  return (int64_t)gc_adopt_graph(r);
+  ```)
+
 ;; Functor instance for rc
 ;; KB-027: dispatch on the built-in rc<T> type constructor (kind * -> *), not
 ;; on ptr<void> (kind *).  rc is rc.tur's home type, so the instance is not an

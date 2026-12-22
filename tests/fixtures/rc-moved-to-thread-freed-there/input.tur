@@ -1,0 +1,84 @@
+;; per-thread-cycle-collector 2.3 / 2.4: an rc block freed by a thread that did
+;; not allocate it, and a block that outlives the thread that allocated it.
+;;
+;; Every rc block sits in the registry of the thread that allocated it, and
+;; registration is unconditional -- collector on or off.  So a free on another
+;; thread has to find and lock the OWNER's registry, not its own; and a thread
+;; that exits with live blocks has to leave its registry behind (an orphan)
+;; until the last of them is freed.  The blocks are handed over as ptr<void>
+;; through inline C, the route the Send check cannot see.
+(load "stdlib/thread.tur")
+
+(defn null-arg [] : ptr<void>
+  ```c
+  return NULL;
+  ```)
+
+;; n scalar rc blocks in a malloc'd array: { n, b0, b1, ... }.
+(defn alloc-blocks [n : int] : ptr<void>
+  ```c
+  int64_t *a = (int64_t *)malloc((size_t)(n + 1) * sizeof(int64_t));
+  a[0] = n;
+  for (int64_t i = 0; i < n; i++)
+      a[i + 1] = (int64_t)(intptr_t)rc_cb_alloc(sizeof(int64_t), 0, NULL);
+  return (void *)a;
+  ```)
+
+(defn drop-blocks [p : ptr<void>] : nil
+  ```c
+  int64_t *a = (int64_t *)p;
+  for (int64_t i = 0; i < a[0]; i++)
+      rc_strong_decrement((RcControlBlock *)(intptr_t)a[i + 1]);
+  rc_free_queue_drain();
+  free(a);
+  ```)
+
+(defn dropper [arg : ptr<void>] : ptr<void>
+  (drop-blocks arg)
+  (null-arg))
+
+(defn slot-new [] : ptr<void>
+  ```c
+  return calloc(1, sizeof(void *));
+  ```)
+(defn slot-put [slot : ptr<void> v : ptr<void>] : nil
+  ```c
+  *(void **)slot = v;
+  ```)
+(defn slot-take [slot : ptr<void>] : ptr<void>
+  ```c
+  void *v = *(void **)slot; free(slot); return v;
+  ```)
+
+;; Allocates 3000 blocks, leaves them in the slot, and exits.
+(defn maker [slot : ptr<void>] : ptr<void>
+  (slot-put slot (alloc-blocks 3000))
+  slot)
+
+(defn moved-freed-there [] : int
+  (let [blocks (alloc-blocks 5000)]
+    (println (gc-live-blocks))
+    (unsafe
+      (let [t (thread-spawn-fn dropper blocks)]
+        (thread-join t)))
+    (println (gc-live-blocks))
+    0))
+
+(defn outlives-its-thread [] : int
+  (let [slot (slot-new)]
+    (unsafe
+      (let [t (thread-spawn-fn maker slot)]
+        (thread-join t)))
+    ;; The maker has exited; its registry still holds the 3000.
+    (println (gc-live-blocks))
+    (drop-blocks (slot-take slot))
+    (println (gc-live-blocks)))
+  0)
+
+(defn main [] : int
+  ;; Collector off (the default), then on: the registry path is the same.
+  (moved-freed-there)
+  (gc-enable!)
+  (moved-freed-there)
+  (outlives-its-thread)
+  0)

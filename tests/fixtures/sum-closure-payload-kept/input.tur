@@ -16,11 +16,18 @@
 ;;   recursive       -- handed to a self-recursive callee (never admitted)
 ;;   c-callee        -- handed to a callee whose body is inline C (which could
 ;;                      stash the closure where no walk can see it)
-;;   aliased         -- `(let [g ff] ...)`
+;;   aliased         -- `(let [g ff] ...)`; since 2026-12-13 dropped after all
+;;                      (both names only matched: cps-closure-sum-across-
+;;                      signature-leaks), kept here for its value
 ;;   unwrap-returned -- the closure `unwrap` projects is bound, then returned
 ;;   unwrap-stored   -- the projected closure is pushed into a vector
 ;;   unwrap-let-kept -- bound in a nested let, and that binding is stored
 ;;   unwrap-or-kept  -- `unwrap-or`'s result pushed into a vector
+;;   ret-closure / ret-sum / ret-struct -- a `return` from inside a `while`
+;;                      hands out the matched-out closure, the Option itself,
+;;                      or a struct holding the closure (item 6: a body that
+;;                      returns drops the local at each `return` since
+;;                      2026-12-13, so these must still count as escapes)
 
 (defn returned [k : int] : (Option (fn [int] int))
   (let [ff (some (fn [x : int] : int (+ x k)))]
@@ -100,6 +107,32 @@
     (vec-push! v (unwrap-or ff (fn [x : int] : int x)))
     1))
 
+(defstruct RetW [f : (fn [int] int) n : int])
+
+(defn ret-closure [k : int] : (fn [int] int)
+  (let [ff (some (fn [x : int] : int (+ x k)))
+        ^mut i 0]
+    (while (< i 4)
+      (if (= i k) (return (match ff (Some h) h (None) (fn [x : int] : int x))) 0)
+      (set! i (+ i 1)))
+    (fn [x : int] : int (- x 1))))
+
+(defn ret-sum [k : int] : (Option (fn [int] int))
+  (let [ff (some (fn [x : int] : int (* x k)))
+        ^mut i 0]
+    (while (< i 4)
+      (if (= i k) (return ff) 0)
+      (set! i (+ i 1)))
+    (none)))
+
+(defn ret-struct [k : int] : RetW
+  (let [ff (some (fn [x : int] : int (- x k)))
+        ^mut i 0]
+    (while (< i 4)
+      (if (= i k) (return (match ff (Some h) (RetW h 1) (None) (RetW (fn [x : int] : int x) 0))) 0)
+      (set! i (+ i 1)))
+    (RetW (fn [x : int] : int (+ x 100)) 2)))
+
 (defn main [] : int
   (println (match (returned 2) (Some f) (f 40) (None) 0))   ;; 42
   (println ((binder-escapes 40) 2))                          ;; 42
@@ -122,4 +155,11 @@
     (println ((vec-get v 2) 12))                             ;; 42
     (println ((vec-get v 3) 22))                             ;; 42
     (println ((vec-get v 4) 32))                             ;; 42
+    (let [rc (ret-closure 2)
+          rs (ret-sum 1)
+          rw (ret-struct 3)]
+      (println ((binder-escapes 1000) 0))                    ;; reuse the heap
+      (println (rc 40))                                      ;; 42
+      (println (match rs (Some f) (f 42) (None) 0))          ;; 42
+      (println (+ ((. rw f) 44) (. rw n))))                  ;; 41 + 1 = 42
     0))

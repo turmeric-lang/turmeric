@@ -257,7 +257,17 @@ struct CTerm {
                   * Read only on the cps->direct arm, which runs the callee
                   * once per delivery. */
                  const Expr *sum_let; uint32_t sum_let_idx; } tailcall;
-        struct { CVar j; CVar param; CTerm *jbody; CTerm *body; }         letcont;
+        /* sum_let / sum_let_idx: the `let` whose `if` / `match` init this
+         * join binds (sum-local-of-closure-struct-leaks); NULL otherwise. */
+        /* reap_env / reap_at_backedge (closure-sum-field-handed-out-leaks,
+         * call-head): the join binds the local a cps->direct tail call of a
+         * `returns_fresh_closure` function delivers -- `(mk i inc)`, whose body
+         * calls a closure value, so the backend does not delegate it -- and
+         * the local keeps nothing of the closure.  Its landing pad reaps it
+         * as letraw's reap_env does. */
+        struct { CVar j; CVar param; CTerm *jbody; CTerm *body;
+                 const Expr *sum_let; uint32_t sum_let_idx;
+                 bool reap_env; bool reap_at_backedge; }                  letcont;
         struct { CAtom cond; CTerm *then_; CTerm *else_; }                if_;
         /* is_catch (cps-catch-unwind-cannot-cross-an-effect-capture): the
          * reset is a `catch-unwind` / `catch-panic-of` whose thunk was written
@@ -325,7 +335,10 @@ struct CTerm {
          * `(await (async ...))`, so nothing else names the future and the
          * await owns it (emit_await marks it with __tur_await_own; the reader
          * that takes its value frees it). */
-        struct { CAtom fut; CVar x; CTerm *body; bool fresh_fut; }       await;
+        /* sum_let: the `let` (and binding index) whose local `x` is, when
+         * the await is that binding's init -- cps-let-bound-sum-payload-box-leaks */
+        struct { CAtom fut; CVar x; CTerm *body; bool fresh_fut;
+                 const Expr *sum_let; uint32_t sum_let_idx; }                await;
         /* raise (discontinue-plan): a `(discontinue k payload)` -- `v` is the
          * payload, of TypeKind raise_type, and the resume raises a panic at the
          * perform instead of delivering a value; raise_span is the form's site

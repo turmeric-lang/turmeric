@@ -169,13 +169,19 @@
 ;; ---------------------------------------------------------------------------
 ;;; vec-show-loop -- push "e0 e1 ..." element reprs into the builder.
 
-(defn vec-show-loop [^Show A] [v : (Vec A) i : int len : int b : StringBuilder] : StringBuilder
+(defn vec-show-loop [^Show
+                     A] [v : (Vec A)
+                         i : int
+                         len : int
+                         b : StringBuilder] : StringBuilder
   (if (= i len)
     b
     (do
       (when (> i 0) (builder/push-cstr! b " "))
       (let [es (show (:: (vec-get v i) A))]
-        (do (builder/push-string! b es) (string/release es)))
+        (do
+          (builder/push-string! b es)
+          (string/release es)))
       (vec-show-loop v (+ i 1) len b))))
 ;;; Show [Vec] -- render a Vec[A] as an owned "[a b c]" String.
 ;;;
@@ -194,15 +200,18 @@
         (builder/finish b)))))
 ;;; set-show-loop -- push the space-separated element reprs into b.
 
-(defn set-show-loop [^Show A] [s : (Set A)
-                               iter : ptr<void>
-                               first : bool
-                               b : StringBuilder] : StringBuilder
+(defn set-show-loop [^Show
+                     A] [s : (Set A)
+                         iter : ptr<void>
+                         first : bool
+                         b : StringBuilder] : StringBuilder
   (if (hamt/iter-advance! iter)
     (do
       (when (not first) (builder/push-cstr! b " "))
       (let [es (show (:: (hamt/iter-cur-key iter) A))]
-        (do (builder/push-string! b es) (string/release es)))
+        (do
+          (builder/push-string! b es)
+          (string/release es)))
       (set-show-loop s iter false b))
     b))
 ;;; Show [Set] -- render a Set[A] as an owned "#set{a b c}" String.
@@ -224,10 +233,11 @@
         (builder/finish b)))))
 ;;; map-show-loop -- push the space-separated "k v" reprs into b.
 
-(defn map-show-loop [^Show K ^Show V] [m : (Map K V)
-                                       iter : ptr<void>
-                                       first : bool
-                                       b : StringBuilder] : StringBuilder
+(defn map-show-loop [^Show K ^Show
+                     V] [m : (Map K V)
+                         iter : ptr<void>
+                         first : bool
+                         b : StringBuilder] : StringBuilder
   (if (hamt/iter-advance! iter)
     (do
       (when (not first) (builder/push-cstr! b " "))
@@ -359,9 +369,7 @@
 ;; never did anything, and stdout is not FS.
 ;;; show-string-fputs -- internal: write a cstr to stdout with no newline.
 
-(defn show-string-fputs [s : cstr]
-  #fx{IO}
-  : void
+(defn show-string-fputs [s : cstr] #fx{IO} : void
   ```c
   fputs((const char *)s, stdout);
   ```)
@@ -376,7 +384,9 @@
 
 (defn print-show [^Show a] [x : a] : void
   (let [s (show x)]
-    (do (show-string-fputs (string/to-cstr s)) (string/release s))))
+    (do
+      (show-string-fputs (string/to-cstr s))
+      (string/release s))))
 ;;; show-line -- render x via Show and print it with a trailing newline.
 ;;;
 ;;; Shows x to an owned String, prints its bytes plus a newline, releases it.
@@ -387,4 +397,7 @@
 ;;; Since: v2 (show-owned-result-plan)
 
 (defn show-line [^Show a] [x : a] : void
-  (let [s (show x)] (do (println (string/to-cstr s)) (string/release s))))
+  (let [s (show x)]
+    (do
+      (println (string/to-cstr s))
+      (string/release s))))

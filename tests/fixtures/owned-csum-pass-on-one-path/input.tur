@@ -1,0 +1,64 @@
+;; sum-with-container-arm-node-never-freed: a later binding that hands a
+;; `let` local to a rebuild on one path only -- `e (if c (bump d) (Stop))`
+;; -- leaked the local's Vec on the other path: the scope released its node
+;; alone, and `e` got no drop at all.  `e` is fresh now (each other branch
+;; builds its node fresh), so the scope frees what of `d` the value does not
+;; hold, which on the other path is all of it: the rebuild in either branch,
+;; under nested `if`s, a chain of rebuilds, a rebuild that drops the Vec
+;; itself, and a test that lends the local first.
+(defdata D (Drag (Vec int) int) (Stop))
+
+(defn weight [^borrow d : D] : int
+  (match d
+    (Drag v k) (+ (vec-len v) k)
+    (Stop)     0))
+(defn bump [d : D] : D
+  (match d
+    (Drag v k) (Drag v (+ k 1))
+    (Stop)     (Stop)))
+(defn tick [d : D] : D
+  (match d
+    (Drag v k) (if (> k 100) (Stop) (Drag v (+ k 1)))
+    (Stop)     (Stop)))
+
+(defn then-path [n : int] : int
+  (let [d (Drag (vec-of 1 2) n)
+        e (if (> n 5) (bump d) (Stop))]
+    (weight e)))
+
+(defn else-path [n : int] : int
+  (let [d (Drag (vec-of 1 2) n)
+        e (if (> n 5) (Stop) (bump d))]
+    (weight e)))
+
+(defn nested [n : int] : int
+  (let [d (Drag (vec-of 1 2) n)
+        e (if (> n 5) (if (> n 10) (bump d) (Drag (vec-of 9) 1)) (Stop))]
+    (weight e)))
+
+(defn chain [n : int] : int
+  (let [d (Drag (vec-of 1 2) n)
+        e (if (> n 5) (bump (bump d)) (Stop))]
+    (weight e)))
+
+(defn dropping [n : int] : int
+  (let [d (Drag (vec-of 1 2) (* n 20))
+        e (if (> n 5) (bump (tick d)) (Stop))]
+    (weight e)))
+
+(defn lent-test [n : int] : int
+  (let [d (Drag (vec-of 1 2) n)
+        e (if (> (weight d) 5) (if (< (weight d) 12) (Drag (vec-of 3) 1) (bump d)) (Stop))]
+    (weight e)))
+
+(defn step [n : int] : int
+  (+ (then-path n) (else-path n) (nested n) (chain n) (dropping n) (lent-test n)))
+
+(defn lp [i : int acc : int] : int
+  (if (< i 20) (lp (+ i 1) (+ acc (step i))) acc))
+
+(defn main [] : int
+  (println (step 2))
+  (println (step 7))
+  (println (lp 0 0))
+  0)
