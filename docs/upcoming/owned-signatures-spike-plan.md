@@ -1,6 +1,6 @@
 # Spike: container ownership from per-function summaries
 
-> **Status:** In progress, last measured 2026-12-22 (run 52). Behind
+> **Status:** In progress, last measured 2026-12-22 (run 53). Behind
 > `--enable=owned-sig` (prototype). Not yet a replacement for
 > `--enable=owned-containers`: see "What the numbers say" and "Known holes
 > and limits". Decided 2026-12-17: Turmeric may reject a program and ask for
@@ -811,6 +811,16 @@ Rules added after the first measurement:
   refusals are").
 - **A refusal over a lambda's own parameter of a type variable is
   reported** (hole 27), not turned into an unchecked lambda.
+- **A box around a parameter that a call's head is, is owned** (run 53).
+  `((if c f (fn [x] ...)) 10)`: the base compiler boxes the parameter arm
+  for the call (EX_POLY_TO_FAT), a fresh box that frees only itself, and
+  drops the head after the one call. The pass read the box as a view of
+  `f`, so the join with the lambda was "owned on one path and borrowed on
+  another". A box in a tail of a call's head -- or of the `__call_head`
+  binding the elaborator binds the head to -- around a view of a parameter
+  of this function is now owned. Bound to any other name, stored or
+  returned, it is still a view (probe `n418`). Probes `n415` to `n419`;
+  with the rule off, `n415` and `n416` are refused.
 
 ## How to reproduce
 
@@ -913,6 +923,7 @@ Score as rules were added (all on the same 304 programs):
 | a lambda may keep its `^fat` function parameter, TUR-W0726; a plain function parameter handed to a callee that may keep it is given up (runs 47, 48; every verdict and every leak's bytes the same as run 46's -- what it moves is in the whole-suite table) | 6,041 | 190 | 16 | 99 | 0 | 0 |
 | a `match` may take a lambda out of a sum with no free, in user code (runs 49, 50; every verdict and every leak's bytes the same as run 48's) | 6,050 | 190 | 16 | 99 | 0 | 0 |
 | a lambda's type variables are its host's; hole 27 (runs 51, 52; every verdict and every leak's bytes the same as run 50's) | 6,138 | 190 | 16 | 99 | 0 | 0 |
+| a box around a parameter that a call's head is, is owned (run 53; every verdict and every leak's bytes the same as run 50's) | 6,196 | 190 | 16 | 99 | 0 | 0 |
 
 The count does not only go up: closing a hole turns CLEAN or LEAK programs
 into refusals (rows 4, 5 and 9). The two UNSOUND left before row 9 were not
@@ -978,6 +989,7 @@ enable `owned-containers` themselves are left out, which leaves 4,834 at run 33 
 | 50 (the same, user code only; ASan; of 4,835) -- against run 48, the 3 stop being refused, each with the right output and no ASan error, leaking what flag off leaks or less; none is newly refused; one new timeout, `cps-tramp-resume-deep-1m` (the run-34 borderline: built alone with ASan at `-O1` it takes 74 s with the flag and 78 s without, against its 60 s limit); every other list the same as run 48's | 4,733 | 83 | 8 | 0 | 9 |
 | 51 (a lambda's type variables are its host's; hole 27's refusal, first version; ASan; of 4,835) -- `generic-lambda-in-record-field-float` stops being refused; **four new refusals**: two from the refusal reaching values a lambda captured (`generic-spawn-of-tyvar-sum-lambda`, `poly-combinator-application-element-inference`; narrowed in run 52), two discarded partial applications (kept, see hole 27); probes `n272` and `n275` refused, the host link registering a loop's lambda early (fixed in run 52); one new timeout, `cps-tramp-resume-multicase-500k` | 4,732 | 86 | 9 | 0 | 9 |
 | 52 (hole 27's refusal for a lambda's own parameters; ASan; of 4,835) -- against run 50: `generic-lambda-in-record-field-float` stops being refused; `discarded-partial-application-warns` and `heap-ascribed-to-ptr-void-arg` are newly refused (hole 27, wrongly: each discards a partial application); one new timeout, `cps-tramp-resume-multicase-500k` (built alone with ASan at `-O1`, 71 s with the flag and 71 s without, against its 60 s limit); every other list the same as run 50's | 4,733 | 84 | 9 | 0 | 9 |
+| 53 (a box around a parameter that a call's head is, is owned; ASan; of 4,835) -- against run 52, `fn-value-join-box-reclaimed` and `fn-value-through-if-or-match` stop being refused, each with the right output; the second leaks what flag off leaks (72 B), the first 1,272 B against 0, with TUR-W0726 (two of its functions store the borrowed parameter in a constructor and take it over, and the loop goes on using the lambda); every other list the same as run 52's | 4,736 | 82 | 9 | 0 | 9 |
 
 Run 44's first pass, before its last fix, had 21 WRONG: run 41's free of a
 global typed as a bare function read the global -- a `void *` in C -- as the
@@ -1233,7 +1245,8 @@ variable, not a function parameter. **Since run 50** 3 more: two of the
 (see each list). That leaves 83, and 44 checker limits. **Since run 52**
 one more (`generic-lambda-in-record-field-float`, function types), and two
 new refusals outside the 93 (hole 27's discarded partial applications):
-84 refused.
+84 refused. **Since run 53** two more, the drop-flag shape's
+`fn-value-join-box-reclaimed` and `fn-value-through-if-or-match`: 82.
 
 Each of the 93 fixtures run 46 refuses was read at its first error (the
 fixture's source around the line `tur --enable=owned-sig emit-c` names), most
@@ -1376,7 +1389,10 @@ global); zip-find-next (`zip/find-next` is opaque).
   (`handle`), nullary-generic-grounded-by-later-sibling (reinterpret),
   van-laarhoven-lens-show-deep.
 - Drop flag (3): fn-value-join-box-reclaimed, fn-value-through-if-or-match,
-  return-of-fn-value.
+  return-of-fn-value. The first two are accepted since run 53: their joins
+  were a borrowed parameter boxed for one call and a lambda, and the box is
+  the call's. `return-of-fn-value` returns a global's closure on one path
+  and a fresh lambda on another; that still needs a flag.
 - Other (3): fnfield-owner-struct-copy-kept (a scalar field read after the
   by-value struct was moved into a global), mut-closure-struct-captured-by-lambda
   (a `^mut` local moved out of its cell after the lambda sharing it is dead),
@@ -1535,9 +1551,9 @@ without the flag. The element-replacement leaks of the first measurement
 
 ## What the numbers say, and what they do not
 
-Numbers as of run 52 (2026-12-22). The tables in "Results" have every run.
+Numbers as of run 53 (2026-12-22). The tables in "Results" have every run.
 
-- **The placement half stays small.** `elab_ownsig.c` is 6,138 lines;
+- **The placement half stays small.** `elab_ownsig.c` is 6,196 lines;
   `elab_owned.c` is 34,154. The rules above are the whole of the pass. They
   moved programs in batches of five to forty, not one at a time.
 - **Nothing was unsound on these programs** at the end. Every earlier
@@ -1573,8 +1589,8 @@ Numbers as of run 52 (2026-12-22). The tables in "Results" have every run.
   The captured `^mut` cell shapes the count does not cover are open:
   [captured-mut-cell-uncounted-shapes-leak](../reported/captured-mut-cell-uncounted-shapes-leak.md).
 - **Ordinary programs mostly pass.** With the flag forced on and every
-  program built with ASan, 4,733 of 4,835 fixtures that never asked for
-  ownership pass (run 52; 4,702 at run 36). 84 are refused, and 9 differ only in
+  program built with ASan, 4,736 of 4,835 fixtures that never asked for
+  ownership pass (run 53; 4,702 at run 36). 82 are refused, and 9 differ only in
   `expected.c`. 9 are WRONG: run 33's 7, which are not this pass's, and two
   timeouts. `cps-tramp-resume-multicase-500k` took 71 s built alone with
   ASan at `-O1`, with the flag and without, against its 60 s limit.
@@ -1601,8 +1617,8 @@ Numbers as of run 52 (2026-12-22). The tables in "Results" have every run.
   found and closed (next section). Nearly all of them came from small
   programs written to attack the pass, or from the whole suite run with the
   flag on, not from the score (hole 26 came from generated programs).
-  `owned-probes.sh` keeps the 446 probe programs (446 of 446 as expected
-  at run 52; since run 44 its `warns: none` check covers TUR-W0730, which
+  `owned-probes.sh` keeps the 451 probe programs (451 of 451 as expected
+  at run 53; since run 44 its `warns: none` check covers TUR-W0730, which
   it missed in run 43). There are certainly more holes.
 - **Generated programs (2026-12-21).** `tools/spike/owned-fuzz.py` writes
   small ownership programs (vectors, a struct and an Option holding one, a
@@ -2145,7 +2161,7 @@ Behaviour:
 
 ## What is next
 
-At run 52, 16 programs leak and 99 are refused (see "What the numbers
+At run 53, 16 programs leak and 99 are refused (see "What the numbers
 say"). The account below follows the leaks down from 44, the count when it
 was written, and its figures are as of each step. Run 37 took the row "a
 struct or sum with no free" down for globals: a reassigned global's
