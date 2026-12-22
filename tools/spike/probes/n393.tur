@@ -1,0 +1,17 @@
+;; expect: leak
+;; warns: TUR-W0726
+;; a plain function parameter (a {code, data} pair) handed through a call
+;; nobody here has read to a lambda that keeps it: the box minted over the
+;; pair is marked never freed, its data is not, so the caller must give the
+;; pair up (main's base is never freed).  Without that, a use-after-free.
+;; Leaks what flag off leaks (112 B).
+(defn scale2 [x : float] : float (* x 2.0))
+(defn mk-sf [k : float] : (fn [(fn [float] float)] (fn [float] float))
+  (fn [^fat sig : (fn [float] float)] : (fn [float] float)
+    (fn [t : float] : float (* k (sig t)))))
+(defn through [g : (fn [float] float)] : (fn [float] float)
+  ((mk-sf 2.0) g))
+(defn main [] : int
+  (let [r (let [n 0.5 base (fn [t : float] : float (+ t n))] (through base))]
+    (println (r 7.1)))
+  0)

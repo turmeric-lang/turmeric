@@ -1,0 +1,15 @@
+;; expect: leak
+;; warns: TUR-W0726
+;; a named function kept by the result of a call made in a frame that
+;; returns before the result is called.  Leaks what flag off leaks (80 B).
+(defn scale2 [x : float] : float (* x 2.0))
+(defn mk-sf [k : float] : (fn [(fn [float] float)] (fn [float] float))
+  (fn [^fat sig : (fn [float] float)] : (fn [float] float)
+    (fn [t : float] : float (* k (sig t)))))
+(defn mk-r [] : (fn [float] float) ((mk-sf 2.0) scale2))
+(defn clobber [n : int] : int (if (= n 0) 0 (+ 1 (clobber (- n 1)))))
+(defn main [] : int
+  (let [r (mk-r)]
+    (clobber 50)
+    (println (r 7.1)))
+  0)

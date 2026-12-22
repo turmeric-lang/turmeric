@@ -1,0 +1,14 @@
+;; expect: leak
+;; warns: TUR-W0726
+;; a let-bound lambda `k` hands its own function parameter to a lambda
+;; that keeps it.  Accepted: flag on leaks what flag off leaks (80 B) and
+;; ASan finds nothing.
+(defn scale2 [x : float] : float (* x 2.0))
+(defn mk-sf [k : float] : (fn [(fn [float] float)] (fn [float] float))
+  (fn [^fat sig : (fn [float] float)] : (fn [float] float)
+    (fn [t : float] : float (* k (sig t)))))
+(defn main [] : int
+  (let [k (fn [g : (fn [float] float)] : (fn [float] float) ((mk-sf 3.0) g))
+        r (let [n 0.5 base (fn [t : float] : float (+ t n))] (k base))]
+    (println (r 7.1)))
+  0)

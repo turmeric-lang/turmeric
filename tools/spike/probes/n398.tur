@@ -1,0 +1,13 @@
+;; expect: leak
+;; warns: TUR-W0726
+;; a let-bound lambda that captures nothing (lifted to a plain function)
+;; keeping its ^fat parameter, called by name with a plain parameter.
+;; Leaks what flag off leaks (80 B).
+(defn through [g : (fn [float] float)] : (fn [float] float)
+  (let [sf (fn [^fat sig : (fn [float] float)] : (fn [float] float)
+             (fn [t : float] : float (* 2.0 (sig t))))]
+    (sf g)))
+(defn main [] : int
+  (let [r (let [n 0.5 base (fn [t : float] : float (+ t n))] (through base))]
+    (println (r 7.1)))
+  0)

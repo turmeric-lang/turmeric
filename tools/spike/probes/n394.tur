@@ -1,0 +1,13 @@
+;; expect: leak
+;; warns: TUR-W0726
+;; a let-bound lambda handed to a lambda that keeps its ^fat parameter,
+;; the let ending before the result is called: the mark where the keeper
+;; starts makes the let's free a no-op.  Leaks what flag off leaks (80 B).
+(defn scale2 [x : float] : float (* x 2.0))
+(defn mk-sf [k : float] : (fn [(fn [float] float)] (fn [float] float))
+  (fn [^fat sig : (fn [float] float)] : (fn [float] float)
+    (fn [t : float] : float (* k (sig t)))))
+(defn main [] : int
+  (let [r (let [n 0.5 base (fn [t : float] : float (+ t n))] ((mk-sf 2.0) base))]
+    (println (r 7.1)))
+  0)

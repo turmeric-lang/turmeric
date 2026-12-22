@@ -1,0 +1,14 @@
+;; expect: leak
+;; warns: TUR-W0726
+;; the same through a ^fat parameter of a defn (a box, which the keeper's
+;; mark reaches).  Leaks what flag off leaks (80 B).
+(defn scale2 [x : float] : float (* x 2.0))
+(defn mk-sf [k : float] : (fn [(fn [float] float)] (fn [float] float))
+  (fn [^fat sig : (fn [float] float)] : (fn [float] float)
+    (fn [t : float] : float (* k (sig t)))))
+(defn through2 [^fat g : (fn [float] float)] : (fn [float] float)
+  ((mk-sf 2.0) g))
+(defn main [] : int
+  (let [r (let [n 0.5 base (fn [t : float] : float (+ t n))] (through2 base))]
+    (println (r 7.1)))
+  0)

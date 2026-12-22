@@ -1258,7 +1258,80 @@ static void tv_owner_unfreed(Os *os, Binding *b, Span sp) {
                         "(said once per parameter; `tur explain TUR-W0729`)",
                         b->name ? b->name->name : "?");
 }
+/* a plain function-typed parameter, named (or boxed for a `^fat` slot): a
+ * {code, data} pair, no header */
+static bool plain_fn_pair(const Expr *a) {
+    /* (the box a `^fat` slot needs is minted over the pair: EX_POLY_TO_FAT) */
+    if (a && a->kind == EX_POLY_TO_FAT) a = a->as.poly_to_fat_.inner;
+    if (!a || a->kind != EX_VAR) return false;
+    const Binding *b = a->as.var.binding;
+    /* (such a parameter is the by-value poly carrier: is_poly_fn, typed as
+     * the word it travels in -- as is a rank-2 one) */
+    return b && b->is_param && !b->is_global && !b->is_fat && b->is_poly_fn;
+}
+/* the parameters of `fd` marked never-freed where it starts (keep_fat_param,
+ * share_fn) */
+static uint32_t rt_pin_mask(const FnDef *fd) {
+    uint32_t m = 0;
+    /* (bit k is parameter k, as osig_param_idx numbers it while a body is
+     * walked -- read here between walks, when that is cleared) */
+    for (uint32_t k = 0; fd && k < fd->n_params && k < 32; k++) {
+        const Binding *pk = fd->params[k];
+        if (pk && pk->osig_shared && pk->is_fat) m |= 1u << k;
+    }
+    return m;
+}
+/* ---- a lambda that keeps its `^fat` function parameter ----------------
+ *
+ *     (defn sine [freq : float]
+ *       (fn [^fat sig : (fn [float] float)] : ptr<void>
+ *         (fn [t : float] : float (* freq (sig t)))))
+ *
+ * The lambda's value holds `sig`, so it keeps it.  A defn that does so takes
+ * the parameter over (consumed); a lambda cannot, since it is called through
+ * a function type, which cannot say "takes over" (item 4).  A `^fat`
+ * parameter arrives as a box handle with a header, though, and that is what
+ * the two-holders rule marks (share_fn): the mark is written where the
+ * lambda starts, so every drop of the handle -- by the caller, by anyone it
+ * shared it with -- does nothing, and the value outlives whatever keeps it.
+ * The caller's lambda and what it captured leak, and TUR-W0726 says so once
+ * per parameter.  Not a plain function-typed parameter (a {code, data} pair
+ * with no header) or a `^mut` one, as for share_fn. */
+static const Binding **g_keepfat_warned;
+static uint32_t g_n_keepfat_warned, g_cap_keepfat_warned;
+static bool keep_fat_param(Os *os, Binding *p, Span sp) {
+    if (!p || !p->is_param || !p->is_fat || p->is_poly_fn || p->is_mut || p->is_borrow) return false;
+    if (p->type.kind != TY_FN || p->type.as.fn.cfnptr) return false;
+    p->osig_shared = true;
+    p->osig_given = true;
+    /* (a known caller reads it as "may be kept" and gives its value up:
+     * a plain parameter of the caller is not a box this mark reaches) */
+    if (p->osig_param_idx && p->osig_param_idx <= 32) os->pinned |= 1u << (p->osig_param_idx - 1);
+    if (!g_final || os->dry || !user_fn(os) || diag_file_is_stdlib(sp.file_id) ||
+        diag_file_is_stdlib(p->span.file_id))
+        return true;
+    for (uint32_t i = 0; i < g_n_keepfat_warned; i++) if (g_keepfat_warned[i] == p) return true;
+    if (g_n_keepfat_warned == g_cap_keepfat_warned) {
+        g_cap_keepfat_warned = g_cap_keepfat_warned ? g_cap_keepfat_warned * 2 : 16;
+        g_keepfat_warned = (const Binding **)realloc(g_keepfat_warned,
+                                                     g_cap_keepfat_warned * sizeof *g_keepfat_warned);
+    }
+    g_keepfat_warned[g_n_keepfat_warned++] = p;
+    diag_emit_with_code(DIAG_WARNING, sp, TUR_W0726_LAMBDA_SHARED_KEPT,
+                        "'%s' is kept by this lambda's value, and a function type cannot say "
+                        "so: it is marked never freed where the lambda starts, so a lambda "
+                        "passed for it is never freed and what it captured leaks (said once "
+                        "per parameter; `tur explain TUR-W0726`)",
+                        p->name ? p->name->name : "?");
+    return true;
+}
 static void consume_param(Os *os, Binding *p, Span sp, const Type *ty) {
+    /* (a lambda: one that captures nothing is lifted to a plain function,
+     * still called through its type) */
+    if (os->cur && (os->cur->is_closure ||
+                    (os->cur->fd->binding && os->cur->fd->binding->is_lifted_lambda)) &&
+        keep_fat_param(os, p, sp))
+        return;
     if (p->is_borrow || borrowy(&p->type) || (os->cur && os->cur->is_closure)) {
         refuse(os, sp, "a borrowed parameter is kept", p, ty);
         return;
@@ -1758,8 +1831,13 @@ static OVal finish(Os *os, Expr **slot, OVal v, SCtx ctx) {
          * only an owner may give.  (A lambda or a method is called through a
          * type, which cannot say "may be kept": consume_param refuses.) */
         Binding *gp = v.k == OM_VIEW ? v.root : NULL;
+        /* (a lambda lifted to a plain function is called through its type: a
+         * `^fat` parameter it keeps is marked where it starts instead) */
+        bool lifted_fat = os->cur && os->cur->fd->binding && os->cur->fd->binding->is_lifted_lambda &&
+                          gp && gp->is_fat;
         if (ctx == SX_HAND && gp && gp->osig_param_idx && gp->osig_param_idx <= 32 && os->cur &&
-            !os->cur->is_closure && !os->cur->is_method && !gp->is_borrow && !borrowy(&gp->type)) {
+            !os->cur->is_closure && !os->cur->is_method && !lifted_fat && !gp->is_borrow &&
+            !borrowy(&gp->type)) {
             os->pinned |= 1u << (gp->osig_param_idx - 1);
             gp->osig_given = true;
             return v;
@@ -3297,11 +3375,28 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
              * captured must outlive this scope */
             bool back = known && tr_res && (ret_params & bit) && ret != R_OWNED && ret != R_BOT;
             if (!known && i < 32 && erased_fn_param(c, i)) back = true;
+            /* A plain function-typed parameter (a {code, data} pair) handed to a
+             * callee nobody here has read: a lambda may keep it (keep_fat_param),
+             * through a box minted over the pair that its mark does not reach
+             * past -- the data is still the caller's.  So it may be kept. */
+            bool pair_hand = !takes && (!known || (c_given & bit)) && plain_fn_pair(*as);
+            if (pair_hand) {
+                const Expr *pa = (*as)->kind == EX_POLY_TO_FAT ? (*as)->as.poly_to_fat_.inner : *as;
+                Binding *gp = pa->as.var.binding;
+                bool lam = os->cur && (os->cur->is_closure || os->cur->is_method ||
+                                       (os->cur->fd->binding && os->cur->fd->binding->is_lifted_lambda));
+                if (gp->osig_param_idx && gp->osig_param_idx <= 32 && os->cur && !lam) {
+                    os->pinned |= 1u << (gp->osig_param_idx - 1);
+                    gp->osig_given = true;
+                } else {
+                    refuse(os, (*as)->span, "a borrowed parameter is kept", gp, &gp->type);
+                }
+            }
             /* (a callee that only may keep it: so may this function -- a
              * parameter of it is not taken over, as for a container below) */
             g_link_walk = (linked_m & bit) != 0;
             OVal fv = walk(os, as, takes ? SX_STORE : (opaque || back) ? SX_GIVE
-                                   : (c_given & bit) ? SX_HAND : SX_ARG);
+                                   : ((c_given & bit) || pair_hand) ? SX_HAND : SX_ARG);
             g_link_walk = false;
             g_c_disc = c_disc;
             garg_check(os, c_sets, fv, (*as)->span);
@@ -5487,7 +5582,12 @@ static void analyze_fn(Os *os, OsFn *f, bool apply) {
     }
     if (tr_ret && os->ret_null && !f->ret_null) { f->ret_null = true; g_changed = true; }
     if (os->frees && !f->frees) { f->frees = true; g_changed = true; }
-    if (!keeps && (os->pinned & ~f->pinned)) { f->pinned |= os->pinned; g_changed = true; }
+    {
+        /* (a function called through a type borrows -- except a `^fat` parameter
+         * it marks where it starts, which it may keep: keep_fat_param) */
+        uint32_t pin_add = keeps ? (os->pinned & rt_pin_mask(fd)) : os->pinned;
+        if (pin_add & ~f->pinned) { f->pinned |= pin_add; g_changed = true; }
+    }
     if ((os->gives_cap && !f->gives_cap) || (os->frees_cap && !f->frees_cap)) {
         f->gives_cap |= os->gives_cap;
         f->frees_cap |= os->frees_cap;
@@ -5882,7 +5982,8 @@ void elab_ownsig_program(Elab *e, Expr **items, uint32_t n_items) {
         if (f->addr_taken && !f->is_closure) {
             bool view_ret = f->fd->return_type.kind != TY_TYVAR &&
                             (f->ret == R_PARAM || f->ret == R_VIEW || f->ret == R_MIXED);
-            if (((f->consumed || f->pinned) && !plink_holds(f)) || view_ret) {
+            uint32_t rt_pin = rt_pin_mask(f->fd);   /* (pinned where it starts) */
+            if (((f->consumed || (f->pinned & ~rt_pin)) && !plink_holds(f)) || view_ret) {
                 os.cur = f;
                 os.dry = false;
                 refuse(&os, f->fd->body->span,
