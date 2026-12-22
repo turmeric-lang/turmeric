@@ -1,0 +1,13 @@
+;; expect: clean
+;; warns: none
+;; a struct of lambda sums and a container: the rest is freed.
+(defstruct W [a : (Option (fn [int] int)) b : (Option (fn [int] int)) v : (Vec int)])
+(defn id1 [x : int] : int x)
+(defn get [k : int] : (fn [int] int)
+  (let [w (W (some (fn [x : int] : int (+ x k))) (some (fn [x : int] : int (* x k))) (vec-of k 2))]
+    (match (.a w) (Some h) h (None) id1)))
+(defn main [] : int
+  (let [f (get 5) g (get 1)]
+    (println (f 2))
+    (println (g 2)))
+  0)

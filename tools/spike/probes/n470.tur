@@ -1,0 +1,10 @@
+;; expect: refused
+;; warns: none
+;; hole 29: `comp` (reached through a class) keeps both arguments in the
+;; lambda it hands back; the struct freed that lambda, which freed the caller's
+;; own twice (use after free before run 57).
+(load "stdlib/arrow.tur")
+(defstruct H [f : (fn [int] int) n : int])
+(defstruct W [a : (Option (fn [int] int)) n : int])
+(defn twice [^Arrow A] [f : A] : A (comp f f))
+(defn main [] : int (let [k 10 g (fn [x : int] : int (+ x k)) w (H (twice g) 1)] (println ((.f w) 5)) (println (g 1))) 0)

@@ -1,4 +1,4 @@
-;; expect: leak
+;; expect: clean
 ;; warns: none
 ;; a match takes a lambda out of a sum this pass has no free for (its payload
 ;; is a lambda), the arm handing it back: nobody frees the sum, so the take

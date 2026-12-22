@@ -474,7 +474,12 @@ static bool holds_closure_erased(const Type *t) {
 /* Is the binding a function value?  (A function-typed parameter passed as a
  * {code, data} pair is typed a plain word, and marked.) */
 static bool fn_bind(const Binding *b) {
-    return b && ((b->type.kind == TY_FN && !b->type.as.fn.cfnptr) || b->is_poly_fn);
+    /* (hole 29: a `^fat` parameter typed as nothing but a pointer -- an
+     * unannotated parameter of an instance method, `(comp [f g] (fn [x] (g
+     * (f x))))` -- is a function value held as one handle: a lambda that
+     * captures it releases it) */
+    return b && ((b->type.kind == TY_FN && !b->type.as.fn.cfnptr) || b->is_poly_fn ||
+                 (b->is_param && b->is_fat && b->type.kind == TY_PTR_VOID));
 }
 /* Is the expression a function value, whatever its node is typed?  (A
  * change of representation around one is typed a plain word.) */
@@ -945,12 +950,46 @@ static bool fn_global_free_ok(const Binding *g) {
      * thread may be running a lambda it held, unless each has its own) */
     return g && !gset_has(g) && !g_unk_performs && (!g_threads || g->is_thread_local);
 }
+/* A type whose lambdas are a local owner's to free: it holds one inside a
+ * sum or a struct, and the free its structure gives covers them
+ * (osig_set_fn_leaf).  The base compiler frees such a lambda only when it
+ * sees it written in place, `(W (some (fn ...)) 3)`, and never kept; one a
+ * call made was freed by nobody.  A local this pass frees, or moves on, is
+ * marked so the emitter leaves its lambdas alone (osig_frees_fns).
+ *
+ * Not in a function that performs: a free there takes it out of the forms
+ * the effect backend lowers (lambda_struct_in_effect_fn).  Not in the
+ * library.  Not a `^mut` local, whose replaced values the base compiler
+ * may have freed. */
+static bool local_fn_leaf(Os *os, const Type *t) {
+    return t && t->kind != TY_FN && !borrowy(t) && user_fn(os) && !os->performs &&
+           !(os->cur && os->cur->performs) && holds_closure(t, 0) &&
+           osig_type_droppable_fn(os->e, t);
+}
+static bool local_frees_fns(Os *os, const Binding *b) {
+    return b && !b->is_global && !b->is_mut && local_fn_leaf(os, &b->type);
+}
+static void frees_fns_mark(Os *os, Binding *b) {
+    if (!os->dry && local_frees_fns(os, b)) b->osig_frees_fns = true;
+}
+/* The fields of a struct that own memory, one holding a sum of lambdas,
+ * `(defstruct W [b : (Option (fn ...)) n : int])`, included. */
+static uint32_t owned_fields(Os *os, const Type *t) {
+    uint32_t m = osig_struct_owned_fields(os->e, t);
+    if (!local_fn_leaf(os, t)) return m;
+    osig_set_fn_leaf(true);
+    m |= osig_struct_owned_fields(os->e, t);
+    osig_set_fn_leaf(false);
+    return m;
+}
 static Expr *mk_drop_x(Os *os, Binding *b, Span sp);
 static Expr *mk_drop(Os *os, Binding *b, Span sp) {
-    bool leaf = g_drop_replaced == 2 && b->is_global && fn_global_free_ok(b);
+    bool leaf = (g_drop_replaced == 2 && b->is_global && fn_global_free_ok(b)) ||
+                local_frees_fns(os, b);
     if (leaf) osig_set_fn_leaf(true);
     Expr *r = mk_drop_x(os, b, sp);
     if (leaf) osig_set_fn_leaf(false);
+    if (r && leaf && !b->is_global) { frees_fns_mark(os, b); taken_add(b); }
     return r;
 }
 static Expr *mk_drop_x(Os *os, Binding *b, Span sp) {
@@ -1969,6 +2008,7 @@ static OVal finish(Os *os, Expr **slot, OVal v, SCtx ctx) {
         r->osig_moved = MV_YES;
         if (!os->dry && fn_bind(r)) r->osig_fn_fate = 2;
         if (!os->dry && !fn_bind(r)) taken_add(r);
+        frees_fns_mark(os, r);
         if (ctx == SX_RET) ret_note(os, R_OWNED, 0);
         return OV_OWNED;
     }
@@ -1978,6 +2018,7 @@ static OVal finish(Os *os, Expr **slot, OVal v, SCtx ctx) {
          * it go stale by the mask: view_check) */
         r->osig_fmoved |= 1u << (v.field - 1);
         if (!os->dry) taken_add(r);
+        frees_fns_mark(os, r);
         if (ctx == SX_RET) ret_note(os, R_OWNED, 0);
         return OV_OWNED;
     }
@@ -4167,6 +4208,13 @@ static void scope_end(Os *os, uint32_t from, Expr **bodyp, Span sp) {
             bool owned_here = b->osig_role == ROLE_OWNER && b->osig_moved == MV_NO &&
                               !b->osig_captured && b->type.kind == TY_FN && !b->is_poly_fn;
             b->osig_fn_fate = (owned_here && !b->osig_plain) ? 1 : 0;
+            /* The free goes through the lambda's header, which knows what
+             * its captured data needs released: right for any lambda whose
+             * one owner this is.  One that keeps a lambda its caller also
+             * holds found that lambda marked never-freed (share_fn, the
+             * parameter's pin), so releasing it does nothing. */
+            b->osig_fn_vouched = b->osig_fn_fate == 1 && !b->is_mut && user_fn(os) && !os->performs &&
+                                 !(os->cur && os->cur->performs);
         }
     if (!os->dry && !os->dead) {
         Binding *bs[64];
@@ -4201,6 +4249,7 @@ static OVal scope_value(Os *os, uint32_t from, OVal bv, Span sp, const Type *ty)
         bv.root->osig_moved = MV_YES;
         if (!os->dry && fn_bind(bv.root)) bv.root->osig_fn_fate = 2;
         if (!os->dry && !fn_bind(bv.root)) taken_add(bv.root);
+        frees_fns_mark(os, bv.root);
         return OV_OWNED;
     }
     if (bv.field && bv.field <= 31 && !bv.temp && !bv.root->osig_captured &&
@@ -4208,6 +4257,7 @@ static OVal scope_value(Os *os, uint32_t from, OVal bv, Span sp, const Type *ty)
         /* one field of a struct that ends here: it moves out as the value */
         bv.root->osig_fmoved |= 1u << (bv.field - 1);
         if (!os->dry) taken_add(bv.root);
+        frees_fns_mark(os, bv.root);
         return OV_OWNED;
     }
     refuse(os, sp, "the value of a scope views a local that ends with it", bv.root, ty);
@@ -4504,7 +4554,8 @@ static OVal match_arms(Os *os, Expr *x, OVal sv, bool take, bool boxed, SCtx ctx
             if (takes && tracked(os, &pb->type) && !borrowy(&pb->type)) {
                 pv = OV_OWNED;
                 took = true;
-                if (boxed && !os->dry && fn_bind(pb)) pb->osig_fn_fate = 3;
+                if ((boxed || local_frees_fns(os, sv.root)) && !os->dry && fn_bind(pb))
+                    pb->osig_fn_fate = 3;
             }
             else if (sv.k == OM_VIEW && sv.whole && sv.root && !sv.temp && arm->pattern.ctor &&
                      arm->pattern.ctor->n_fields == 1 && tracked(os, &pb->type) && !borrowy(&pb->type))
@@ -4519,7 +4570,7 @@ static OVal match_arms(Os *os, Expr *x, OVal sv, bool take, bool boxed, SCtx ctx
             bind_role(os, arm->pattern.var_binding, pv);
         }
         /* this arm's binders own the payload: the scrutinee is spent */
-        if (took) st_set(sv.root, ST_WHOLE);
+        if (took) { st_set(sv.root, ST_WHOLE); if (sv.root != &g_dry_owner) frees_fns_mark(os, sv.root); }
         if (arm->guard) (void)walk(os, &arm->guard, SX_USE);
         OVal a = walk(os, &arm->body, ctx);
         a = scope_value(os, live_arm, a, x->span, &x->type);
@@ -4615,6 +4666,7 @@ static OVal walk_match(Os *os, Expr **slot, SCtx ctx) {
          * would as a value (finish), and is then a fresh scrutinee. */
         sv.root->osig_fmoved |= 1u << (sv.field - 1);
         if (!os->dry) taken_add(sv.root);
+        frees_fns_mark(os, sv.root);
         tmp = temp_open(os, &x->as.match_.scrutinee);
         have_tmp = true;
         sv.root = tmp.b; sv.whole = true; sv.field = 0;
@@ -5126,7 +5178,7 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
         if (s.k == OM_BOT) return s;
         uint32_t fi = x->as.get_field_.field_idx;
         bool own_field = s.k == OM_VIEW && s.whole && s.root && fi < 31 &&
-                         (osig_struct_owned_fields(os->e, &se->type) & (1u << fi));
+                         (owned_fields(os, &se->type) & (1u << fi));
         if (own_field && s.root->osig_role == ROLE_OWNER && (s.root->osig_fmoved & (1u << fi)))
             refuse(os, x->span, "a field is used after it was moved out", s.root, &x->type);
         if (!tracked(os, &x->type)) {
@@ -5141,7 +5193,7 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
                    s.k == OM_VIEW && s.deep, false, s.k == OM_VIEW ? s.g : NULL };
         if (s.k == OM_OWNED) {
             v.temp = &x->as.get_field_.struct_expr;
-            if (fi < 31 && (osig_struct_owned_fields(os->e, &se->type) & (1u << fi))) v.field = fi + 1;
+            if (fi < 31 && (owned_fields(os, &se->type) & (1u << fi))) v.field = fi + 1;
         }
         if (own_field) v.field = fi + 1;
         return finish(os, slot, v, ctx);

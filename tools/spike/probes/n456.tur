@@ -1,0 +1,15 @@
+;; expect: clean
+;; warns: none
+;; a different field handed out on each branch.
+(defstruct W [a : (Option (fn [int] int)) b : (Option (fn [int] int)) n : int])
+(defn mk [k : int v : (Vec int)] : (fn [int] int) (fn [x : int] : int (+ x (+ k (vec-len v)))))
+(defn id1 [x : int] : int x)
+(defn get [k : int] : (fn [int] int)
+  (let [w (W (some (mk k (vec-of 1 2))) (some (mk k (vec-of 1 2 3))) 4)]
+    (if (> k 3)
+      (match (.a w) (Some h) h (None) id1)
+      (match (.b w) (Some h) h (None) id1))))
+(defn main [] : int
+  (println ((get 5) 2))
+  (println ((get 1) 2))
+  0)

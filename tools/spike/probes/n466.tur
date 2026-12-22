@@ -1,0 +1,10 @@
+;; expect: clean
+;; warns: none
+;; a program's own sum of a lambda and a container.
+(defstruct W [a : (Option (fn [int] int)) n : int])
+(defn mk [k : int v : (Vec int)] : (fn [int] int) (fn [x : int] : int (+ x (+ k (vec-len v)))))
+(defn id1 [x : int] : int x)
+(defn w1 [k : int] : W (W (some (mk k (vec-of 1 2))) k))
+(defn app [w : W x : int] : int (match (.a w) (Some h) (h x) (None) x))
+(defdata T (T2 (fn [int] int) (Vec int)) (T0))
+(defn main [] : int (let [t (T2 (mk 3 (vec-of 1)) (vec-of 1 2 3))] (println (match t (T2 h v) (+ (h 1) (vec-len v)) (T0) 0))) 0)

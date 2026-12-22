@@ -1,0 +1,9 @@
+;; expect: clean
+;; warns: none
+;; an Option of a lambda moved into a struct: freed once, by the struct.
+(defstruct W [a : (Option (fn [int] int)) n : int])
+(defn mk [k : int v : (Vec int)] : (fn [int] int) (fn [x : int] : int (+ x (+ k (vec-len v)))))
+(defn id1 [x : int] : int x)
+(defn w1 [k : int] : W (W (some (mk k (vec-of 1 2))) k))
+(defn app [w : W x : int] : int (match (.a w) (Some h) (h x) (None) x))
+(defn main [] : int (let [o (:: (some (mk 3 (vec-of 1))) (Option (fn [int] int))) w (W o 1)] (println (app w 1))) 0)

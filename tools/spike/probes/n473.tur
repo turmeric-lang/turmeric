@@ -1,0 +1,8 @@
+;; expect: refused
+;; warns: none
+;; hole 29, through an Option local.
+(load "stdlib/arrow.tur")
+(defstruct H [f : (fn [int] int) n : int])
+(defstruct W [a : (Option (fn [int] int)) n : int])
+(defn twice [^Arrow A] [f : A] : A (comp f f))
+(defn main [] : int (let [k 10 g (fn [x : int] : int (+ x k)) o (:: (some (twice g)) (Option (fn [int] int)))] (println (match o (Some h) (h 5) (None) 0)) (println (g 1))) 0)

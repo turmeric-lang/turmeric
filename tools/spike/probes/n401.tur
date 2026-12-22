@@ -1,8 +1,9 @@
-;; expect: leak
+;; expect: clean
 ;; warns: none
 ;; the same into a defn that only calls it, through an untyped `^fat`
 ;; parameter (a word, which a summary reads as may-keep): the box minted for
-;; it is given up.  Leaks 24 B that flag off frees -- as at run 46; not new.
+;; it was given up, and leaked 24 B, until run 57 read such a parameter as a
+;; function value.
 (defn call-bare [^fat g x : float] : float
   (g x))
 (defn keep-bare [^fat g] : ptr<void>

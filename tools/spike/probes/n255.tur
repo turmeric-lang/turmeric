@@ -1,4 +1,4 @@
-;; expect: leak
+;; expect: clean
 ;; A closure taken out of a container: a generic take wrapper instantiated at a function type
 (defn take-last [A] [v : (Vec A)] : A (vec-pop! v))
 (defn main [] : int

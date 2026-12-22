@@ -1341,6 +1341,10 @@ struct Binding {
                                           * on); 2 it does not (moved into another owner); 3 a `match`
                                           * binder that took a lambda out of a node the base compiler
                                           * frees nothing of: the owned-sig pass frees it */
+    bool                osig_fn_vouched; /* osig_fn_fate 1, and the value may be freed through its header
+                                          * whatever expression made it (scope_end) */
+    bool                osig_frees_fns;  /* a local whose lambdas (in a sum, or in a sum in a struct) the
+                                          * owned-sig pass frees or moved on: the emitter frees none */
     bool                osig_ret_lambda_ok; /* a function: every lambda it can hand back is one whose
                                           * free releases its box and what the owned-sig pass gave its
                                           * captured data, nothing else (ret_lambdas_settle) */

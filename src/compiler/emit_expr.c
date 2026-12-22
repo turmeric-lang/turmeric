@@ -3345,6 +3345,9 @@ static bool let_binding_env_freeable(const Expr *e, uint32_t idx) {
             bool osig_call_is_take(const Binding *fb);
             osig_call = osig_call_is_take(cb) || (sb && osig_call_is_take(sb));
         }
+        /* A lambda any other expression handed over, which the pass followed
+         * to this owner: a `match` payload, a struct's field, a call. */
+        if (b->osig_fn_vouched) osig_call = true;
     }
     if (init->kind != EX_CLOSURE && !fresh_call && !fresh_pap && !osig_call) return false;
     /* closure-stored-beyond-its-let-has-no-owner: moved into the next
@@ -6632,6 +6635,7 @@ static bool let_binding_sum_closure_freeable(EmitCtx *ctx, const Expr *e,
     /* (a lambda's env took it -- emit_scp_env_owned -- and its glue drops
      * it) */
     if (b->owned_by_capture || emit_scp_env_owned(ctx, b)) return false;
+    if (b->osig_frees_fns) return false;   /* (--enable=owned-sig frees them) */
     /* struct-field-closure-sum-never-dropped: a struct local whose field is
      * such a sum, `(let [w (W (Some (fn ..)) 3)] ..)`. */
     uint32_t smask = struct_scp_field_mask(ctx, b->type);
@@ -8218,7 +8222,7 @@ void emit_vsp_set_pop(uint32_t mark) { if (mark < g_n_vsp_set) g_n_vsp_set = mar
  * stored value build their closures right there and no use keeps them. */
 bool emit_let_binding_vsp_mut_reap_glue(EmitCtx *ctx, const Expr *e, uint32_t i) {
     const Binding *b = e->as.let_.bindings[i].binding;
-    if (!b || !vsp_bcs_ok(ctx, b->type)) return false;
+    if (!b || b->osig_frees_fns || !vsp_bcs_ok(ctx, b->type)) return false;
     g_scp_ctx = ctx;
     bool sv = g_scp_reap_mode;
     g_scp_reap_mode = true;
@@ -8321,7 +8325,7 @@ static bool let_binding_sum_box_freeable(EmitCtx *ctx, const Expr *e,
 static bool let_binding_sum_box_glue(EmitCtx *ctx, const Expr *e, uint32_t i,
                                      const LetBindDecl *d) {
     const Binding *b = e->as.let_.bindings[i].binding;
-    if (!b || g_scp_reap_mode || !carrier_bcs_ok(ctx, b->type) ||
+    if (!b || b->osig_frees_fns || g_scp_reap_mode || !carrier_bcs_ok(ctx, b->type) ||
         !let_binding_sum_box_freeable(ctx, e, i, d))
         return false;
     g_scp_ctx = ctx;
@@ -8337,7 +8341,7 @@ bool emit_let_binding_vsp_glue_reapable(EmitCtx *ctx, const Expr *e, uint32_t i,
                                         const char *bind_c) {
     if (!emit_let_binding_vsp_box_reapable(ctx, e, i, bind_c)) return false;
     const Binding *b = e->as.let_.bindings[i].binding;
-    if (!b || !vsp_bcs_ok(ctx, b->type)) return false;
+    if (!b || b->osig_frees_fns || !vsp_bcs_ok(ctx, b->type)) return false;
     g_scp_ctx = ctx;
     bool sv = g_scp_reap_mode;
     g_scp_reap_mode = true;

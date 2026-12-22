@@ -1,0 +1,12 @@
+;; expect: leak
+;; warns: TUR-W0726
+;; a lambda that keeps two the caller still calls: freeing it must
+;; not free those (they are marked, and leak).
+(defstruct W [a : (Option (fn [int] int)) n : int])
+(defstruct H [f : (fn [int] int) n : int])
+(defn mk [k : int v : (Vec int)] : (fn [int] int) (fn [x : int] : int (+ x (+ k (vec-len v)))))
+(defn twice [^fat f : (fn [int] int) ^fat g : (fn [int] int)] : (fn [int] int) (fn [x : int] : int (g (f x))))
+(defn two [f : (fn [int] int) g : (fn [int] int)] : (fn [int] int) (fn [x : int] : int (g (f x))))
+(defn app [w : W x : int] : int (match (.a w) (Some h) (h x) (None) x))
+(defn go [] : int (let [f (mk 1 (vec-of 1)) g (mk 2 (vec-of 1 2)) w (W (some (two f g)) 1)] (+ (app w 1) (+ (f 1) (g 1)))))
+(defn main [] : int (println (go)) (println (go)) 0)

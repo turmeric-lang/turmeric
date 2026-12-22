@@ -1,0 +1,10 @@
+;; expect: clean
+;; warns: none
+;; a struct in a struct, each holding a lambda sum.
+(defstruct W [a : (Option (fn [int] int)) n : int])
+(defn mk [k : int v : (Vec int)] : (fn [int] int) (fn [x : int] : int (+ x (+ k (vec-len v)))))
+(defn id1 [x : int] : int x)
+(defn w1 [k : int] : W (W (some (mk k (vec-of 1 2))) k))
+(defn app [w : W x : int] : int (match (.a w) (Some h) (h x) (None) x))
+(defstruct X [w : W b : (Option (fn [int] int))])
+(defn main [] : int (let [x (X (w1 3) (some (mk 9 (vec-of 1))))] (println (app (.w x) 1)) (println (match (.b x) (Some h) (h 1) (None) 0))) 0)

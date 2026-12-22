@@ -1,0 +1,19 @@
+;; expect: clean
+;; warns: none
+;; lambdas that capture a counted value, in structs and handed out.
+(load "stdlib/rc.tur")
+(defstruct B [n : int])
+(defstruct W [a : (Option (fn [int] int)) n : int])
+(defn app [w : W x : int] : int (match (.a w) (Some h) (h x) (None) x))
+(defn go [r : rc<B>] : int
+  (let [w (W (some (fn [x : int] : int (+ x (.n r)))) 1)
+        u (W (some (fn [x : int] : int (* x (.n r)))) 1)]
+    (+ (app w 1) (app u 2))))
+(defn ap [r : rc<B>] : (Option (fn [int] int)) (some (fn [x : int] : int (+ x (.n r)))))
+(defn main [] : int
+  (let [r (rc/of (B 5))
+        h (match (ap (rc/clone r)) (Some h) h (None) (fn [x : int] : int x))]
+    (println (go (rc/clone r)))
+    (println (h 1))
+    (println (.n r)))
+  0)

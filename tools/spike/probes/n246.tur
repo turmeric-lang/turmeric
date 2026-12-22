@@ -1,4 +1,4 @@
-;; expect: leak
+;; expect: clean
 ;; Leak B (a counted ^mut cell): lambdas in a struct field and an Option, from lets in tail position.
 (defstruct H [f : (fn [] int)])
 (defn mk [] : H
