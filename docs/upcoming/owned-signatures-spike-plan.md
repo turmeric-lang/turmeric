@@ -5,7 +5,9 @@
 > `--enable=owned-containers`: see "What the numbers say" and "Known holes
 > and limits". Decided 2026-12-17: Turmeric may reject a program and ask for
 > `^own` or a rewrite, so a refusal is an acceptable outcome and the work
-> continues past the spike.
+> continues past the spike. The `owned-containers` work this was built
+> beside is to be revisited and decided on, not left behind: item 9 of
+> "What is next".
 
 ## The question
 
@@ -2413,3 +2415,66 @@ function that cannot free the argument it does not return) and
 7. Port the by-design refusals in the fixtures, or keep those fixtures for
    the existing flag only.
 8. A check at emit time that every function body was walked.
+9. **Revisit `--enable=owned-containers`, and end it in a decision.** Two
+   analyses of the same frees, neither the default, is a cost every change
+   to ownership pays twice. The `owned-containers` work stopped on
+   2026-12-17, part way through. This item keeps it from drifting.
+
+   State on 2026-12-22:
+   - Its last 104 commits (branch `claude/gracious-cori-s6iqq8`) land
+     through PR #1548, open at the time of writing. Its own plan,
+     [owned-containers-plan](owned-containers-plan.md), still reads "In
+     progress, 2026-12-09".
+   - Its `EXPERIMENTS[]` row: introduced 0.74.0, `expires_at` 0.80.0.
+     `owned-sig`'s: 0.74.0, 0.76.0.
+   - 335 `owned-*` fixtures exercise it. 18 open reports in
+     `docs/reported/` name it: closure-stored-beyond-its-let-has-no-owner,
+     closure-sum-field-handed-out-leaks, container-elements-have-no-owner,
+     generic-sum-wide-struct-box-has-no-owner,
+     handler-continuation-captured-by-lambda-resumed-after-free,
+     mixed-container-closure-sum-local-partly-leaks,
+     mut-container-arg-read-after-later-argument-sets-it,
+     mut-glued-sum-local-set-leaks, owned-container-in-mut-cell-never-dropped,
+     owned-param-wrapped-in-sum-other-path-leaks,
+     owned-place-drop-orphans-captured-mut-cell,
+     owned-unwrap-or-fresh-default-leaks,
+     rebuild-with-part-from-elsewhere-leaks,
+     recursive-field-binder-pushed-into-vec-emits-bad-c,
+     struct-sum-field-handed-out-leaks, sum-local-of-closure-struct-leaks,
+     sum-with-container-arm-node-never-freed,
+     unannotated-vec-late-fixed-ctor-elements-leak.
+   - This pass depends on its code. `elab_ownsig.c` calls 23 `osig_*`
+     helpers defined in `elab_owned.c`: the drop builders
+     (`osig_build_drop`, `osig_build_closure_drop`, ...), the type
+     classifiers (`osig_type_droppable`, `osig_type_owns`, ...) and
+     `osig_patch_elem_op`. Retiring `owned-containers` cannot delete
+     `elab_owned.c` wholesale.
+
+   When: by the first of `owned-sig` reaching its `expires_at` (0.76.0), or
+   this spike being judged a replacement or not. Until then, each release
+   cut checks that this plan's status line and
+   [owned-containers-plan](owned-containers-plan.md)'s say where the
+   decision stands.
+
+   Steps:
+   1. Update [owned-containers-plan](owned-containers-plan.md)'s status
+      line: paused since 2026-12-17, with the decision made here.
+   2. Measure both on the same footing. Score each flag on
+      `tools/spike/owned-score.sh`'s fixtures and run the whole suite with
+      each forced on, under ASan. Record UNSOUND, LEAK and REFUSED for each,
+      beside the "What the existing work leaks on" table.
+   3. Decide one of:
+      - `owned-sig` replaces it. Move the 23 shared helpers out of
+        `elab_owned.c` into a file of their own, then delete the rest and
+        its `EXPERIMENTS[]` row. Port or retire its fixtures (the by-design
+        refusals are item 7).
+      - Keep both, for a reason written here, with `owned-containers`' plan
+        resumed and someone working on it.
+      - Keep `owned-containers` and shelve this spike.
+   4. Whatever is decided, settle each of the 18 reports. Archive one only
+      when its repro, run under the flag that survives, no longer shows the
+      defect. Otherwise re-point it at that flag. No report may be left
+      naming a flag that no longer exists.
+
+   Done when one `owned-*` flag remains, or this plan says why both do,
+   and both plans' status lines are current.
