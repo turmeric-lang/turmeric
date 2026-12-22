@@ -1,0 +1,20 @@
+;; expect: leak
+;; warns: none
+;; the same into a defn that only calls it, through an untyped `^fat`
+;; parameter (a word, which a summary reads as may-keep): the box minted for
+;; it is given up.  Leaks 24 B that flag off frees -- as at run 46; not new.
+(defn call-bare [^fat g x : float] : float
+  (g x))
+(defn keep-bare [^fat g] : ptr<void>
+  (:: g ptr<void>))
+(defstruct BoxW [A]
+  (raw :int))
+(defclass BoxMap [^f] (boxmap [container [fn :fn]] : float))
+(definstance BoxMap [BoxW]
+  (boxmap [container fn]
+    (call-bare fn 3.5)))
+(defn main [] : int
+  (let [k 0.1
+        b (:: (make-struct BoxW 0) (BoxW int))]
+    (println (.boxmap b (fn [x : float] : float (+ (* x 2.0) k)))))
+  0)

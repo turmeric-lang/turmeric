@@ -1,0 +1,23 @@
+;; expect: leak
+;; warns: none
+;; an instance method hands its plain function parameter to a defn that
+;; keeps it (schema/transform stores the box): the method is taken as
+;; written `^own` there, so its caller hands the lambda over, and the let
+;; that held it ends before the stored box is called.  Leaks what flag off
+;; leaks (152 B).
+(load "stdlib/json.tur")
+(load "stdlib/schema.tur")
+(defstruct SchemaW [A]
+  (raw :int))
+(definstance Functor [SchemaW]
+  (fmap [container fn]
+    (schema/transform (.raw container) fn)))
+(defn mk [s : (SchemaW int)] : (SchemaW int)
+  (let [delta 100
+        f     (fn [x : int] : int (+ x delta))]
+    (let [r (.fmap s f)] r)))
+(defn main [] : int
+  (let [s  (:: (make-struct SchemaW (schema/int)) (SchemaW int))
+        s2 (mk s)]
+    (println (schema-decode! s2 (json/int 21))))
+  0)

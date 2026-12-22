@@ -3385,9 +3385,15 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
                 Binding *gp = pa->as.var.binding;
                 bool lam = os->cur && (os->cur->is_closure || os->cur->is_method ||
                                        (os->cur->fd->binding && os->cur->fd->binding->is_lifted_lambda));
-                if (gp->osig_param_idx && gp->osig_param_idx <= 32 && os->cur && !lam) {
+                if (gp->osig_role == ROLE_OWNER) {
+                    /* (taken over -- a method read as `^own` there: handed on) */
+                } else if (gp->osig_param_idx && gp->osig_param_idx <= 32 && os->cur && !lam) {
                     os->pinned |= 1u << (gp->osig_param_idx - 1);
                     gp->osig_given = true;
+                } else if (os->cur && os->cur->is_method) {
+                    /* (an instance method: taken as written `^own`, so its
+                     * callers hand the lambda over) */
+                    consume_param(os, gp, (*as)->span, &gp->type);
                 } else {
                     refuse(os, (*as)->span, "a borrowed parameter is kept", gp, &gp->type);
                 }
