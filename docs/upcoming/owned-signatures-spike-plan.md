@@ -1,6 +1,6 @@
 # Spike: container ownership from per-function summaries
 
-> **Status:** In progress, last measured 2026-12-22 (run 53). Behind
+> **Status:** In progress, last measured 2026-12-22 (run 55). Behind
 > `--enable=owned-sig` (prototype). Not yet a replacement for
 > `--enable=owned-containers`: see "What the numbers say" and "Known holes
 > and limits". Decided 2026-12-17: Turmeric may reject a program and ask for
@@ -939,6 +939,7 @@ Score as rules were added (all on the same 304 programs):
 | a lambda's type variables are its host's; hole 27 (runs 51, 52; every verdict and every leak's bytes the same as run 50's) | 6,138 | 190 | 16 | 99 | 0 | 0 |
 | a box around a parameter that a call's head is, is owned (run 53; every verdict and every leak's bytes the same as run 50's) | 6,196 | 190 | 16 | 99 | 0 | 0 |
 | main merged (run 54): 28 more programs, 333 in all; the 305 keep their verdicts; of the 28, 14 clean, 1 leaks (`owned-unwrap-or-callee-changes-value`), 13 refused, 11 of them "used after it was moved" | 6,196 | 204 | 17 | 112 | 0 | 0 |
+| a loop may hand back the one variable it captured; hole 28 (run 55; every verdict and every leak's bytes the same as run 54's) | 6,256 | 204 | 17 | 112 | 0 | 0 |
 
 The count does not only go up: closing a hole turns CLEAN or LEAK programs
 into refusals (rows 4, 5 and 9). The two UNSOUND left before row 9 were not
@@ -1005,7 +1006,8 @@ enable `owned-containers` themselves are left out, which leaves 4,834 at run 33 
 | 51 (a lambda's type variables are its host's; hole 27's refusal, first version; ASan; of 4,835) -- `generic-lambda-in-record-field-float` stops being refused; **four new refusals**: two from the refusal reaching values a lambda captured (`generic-spawn-of-tyvar-sum-lambda`, `poly-combinator-application-element-inference`; narrowed in run 52), two discarded partial applications (kept, see hole 27); probes `n272` and `n275` refused, the host link registering a loop's lambda early (fixed in run 52); one new timeout, `cps-tramp-resume-multicase-500k` | 4,732 | 86 | 9 | 0 | 9 |
 | 52 (hole 27's refusal for a lambda's own parameters; ASan; of 4,835) -- against run 50: `generic-lambda-in-record-field-float` stops being refused; `discarded-partial-application-warns` and `heap-ascribed-to-ptr-void-arg` are newly refused (hole 27, wrongly: each discards a partial application); one new timeout, `cps-tramp-resume-multicase-500k` (built alone with ASan at `-O1`, 71 s with the flag and 71 s without, against its 60 s limit); every other list the same as run 50's | 4,733 | 84 | 9 | 0 | 9 |
 | 53 (a box around a parameter that a call's head is, is owned; ASan; of 4,835) -- against run 52, `fn-value-join-box-reclaimed` and `fn-value-through-if-or-match` stop being refused, each with the right output; the second leaks what flag off leaks (72 B), the first 1,272 B against 0, with TUR-W0726 (two of its functions store the borrowed parameter in a constructor and take it over, and the loop goes on using the lambda); every other list the same as run 52's | 4,736 | 82 | 9 | 0 | 9 |
-| 54 (main merged, with the owned-containers work of PR #1548; no change to this pass; ASan; of 4,942, 107 more) -- all 16 new refusals are fixtures main added; every other list the same as run 53's | 4,826 | 98 | 9 | 0 | 9 |
+| 54 (main merged, with the owned-containers work of PR #1548; no change to this pass; ASan; of 4,943, 108 more; one PASS line was garbled in the log, so 4,827) -- all 16 new refusals are fixtures main added; every other list the same as run 53's | 4,827 | 98 | 9 | 0 | 9 |
+| 55 (a loop may hand back the one variable it captured; hole 28; ASan; of 4,943) -- `cps-direct-ascribed-adt-int-bridge` and `cps-direct-tail-erasing-ascription` stop being refused, each with the right output and no ASan error; none is newly refused; `cps-tramp-resume-multicase-500k` finished inside its limit this time; every other list the same as run 54's | 4,830 | 96 | 8 | 0 | 9 |
 
 Run 44's first pass, before its last fix, had 21 WRONG: run 41's free of a
 global typed as a bare function read the global -- a `void *` in C -- as the
@@ -1263,6 +1265,10 @@ one more (`generic-lambda-in-record-field-float`, function types), and two
 new refusals outside the 93 (hole 27's discarded partial applications):
 84 refused. **Since run 53** two more, the drop-flag shape's
 `fn-value-join-box-reclaimed` and `fn-value-through-if-or-match`: 82.
+**Since run 55** two more, `cps-direct-ascribed-adt-int-bridge` and
+`cps-direct-tail-erasing-ascription` (function types). Main's merge (run 54)
+brought 16 refused fixtures that are not in this list and have not been
+read one by one: 96.
 
 Each of the 93 fixtures run 46 refuses was read at its first error (the
 fixture's source around the line `tur --enable=owned-sig emit-c` names), most
@@ -1567,22 +1573,24 @@ without the flag. The element-replacement leaks of the first measurement
 
 ## What the numbers say, and what they do not
 
-Numbers as of run 53 (2026-12-22). The tables in "Results" have every run.
+Numbers as of run 55 (2026-12-22). The tables in "Results" have every run.
 
-- **The placement half stays small.** `elab_ownsig.c` is 6,196 lines;
-  `elab_owned.c` is 34,154. The rules above are the whole of the pass. They
+- **The placement half stays small.** `elab_ownsig.c` is 6,256 lines;
+  `elab_owned.c` is 37,405. The rules above are the whole of the pass. They
   moved programs in batches of five to forty, not one at a time.
 - **Nothing was unsound on these programs** at the end. Every earlier
   unsoundness had a rule as its cause, not a shape: a summary stored in the
   wrong place, a missing consume, a missing "view goes stale".
-- **It is not at parity.** Of the 305 owned programs, 190 are clean against
-  `owned-containers`' 275 (its 274 of run 33's 304, plus the 305th,
+- **It is not at parity.** Of the 333 owned programs, 204 are clean (17
+  leak, 112 are refused). `owned-containers` has not been scored on the 28
+  that main's merge added. On the 305 before it, 190 are clean against its
+  275 (its 274 of run 33's 304, plus the 305th,
   `owned-place-drop-captured-mut-cell-released`, which its leak check
   passes). It leaks on fewer (16 against 30) but refuses 99,
   where `owned-containers` refuses none. Refusing is allowed (the 2026-12-17
   decision), but most of the gap is those refusals. The largest reason is
   ownership in function types (item 4 of "What is next").
-- **Of the 16 leaks** (run 44, the same as run 43's), all but one give a warning (runs 34 and 35 had
+- **Of the 16 leaks among those 305** (run 44, the same as run 43's), all but one give a warning (runs 34 and 35 had
   every one warning; run 33 had three that said nothing). The one that
   says nothing, `owned-hkt-generic-calls-generic` (refused until run 36),
   is the base compiler's own: with the flag off it leaks the same 1904 B,
@@ -1605,10 +1613,11 @@ Numbers as of run 53 (2026-12-22). The tables in "Results" have every run.
   The captured `^mut` cell shapes the count does not cover are open:
   [captured-mut-cell-uncounted-shapes-leak](../reported/captured-mut-cell-uncounted-shapes-leak.md).
 - **Ordinary programs mostly pass.** With the flag forced on and every
-  program built with ASan, 4,736 of 4,835 fixtures that never asked for
-  ownership pass (run 53; 4,702 at run 36). 82 are refused, and 9 differ only in
-  `expected.c`. 9 are WRONG: run 33's 7, which are not this pass's, and two
-  timeouts. `cps-tramp-resume-multicase-500k` took 71 s built alone with
+  program built with ASan, 4,830 of 4,943 fixtures that never asked for
+  ownership pass (run 55; 4,702 of 4,835 at run 36). 96 are refused, and 9
+  differ only in `expected.c`. 8 are WRONG: run 33's 7, which are not this
+  pass's, and a timeout, `cps-tramp-resume-deep-1m`. A second one comes and
+  goes: `cps-tramp-resume-multicase-500k` took 71 s built alone with
   ASan at `-O1`, with the flag and without, against its 60 s limit.
   `cps-tramp-resume-deep-1m` timed out at run 50 (it was WRONG at run 34
   too). Under ASan it takes about 58.5 s on both the run-33 and the
@@ -1629,12 +1638,12 @@ Numbers as of run 53 (2026-12-22). The tables in "Results" have every run.
   `sized-struct-field-share-accept`); none was added. (Run 34's own summary says 4,687:
   one `PASS` line ran into another.)
 - **`UNSOUND 0` here is not a soundness result.** The fixtures were written
-  for a different implementation and do not probe this one. 26 holes were
+  for a different implementation and do not probe this one. 28 holes were
   found and closed (next section). Nearly all of them came from small
   programs written to attack the pass, or from the whole suite run with the
   flag on, not from the score (hole 26 came from generated programs).
-  `owned-probes.sh` keeps the 451 probe programs (451 of 451 as expected
-  at run 53; since run 44 its `warns: none` check covers TUR-W0730, which
+  `owned-probes.sh` keeps the 475 probe programs (475 of 475 as expected
+  at run 55; since run 44 its `warns: none` check covers TUR-W0730, which
   it missed in run 43). There are certainly more holes.
 - **Generated programs (2026-12-21).** `tools/spike/owned-fuzz.py` writes
   small ownership programs (vectors, a struct and an Option holding one, a
@@ -2188,7 +2197,7 @@ Behaviour:
 
 ## What is next
 
-At run 53, 16 programs leak and 99 are refused (see "What the numbers
+At run 55, 17 programs leak and 112 are refused (see "What the numbers
 say"). The account below follows the leaks down from 44, the count when it
 was written, and its figures are as of each step. Run 37 took the row "a
 struct or sum with no free" down for globals: a reassigned global's
@@ -2412,11 +2421,11 @@ function that cannot free the argument it does not return) and
    whose argument is built from the parameter it replaces: freeing the old
    map after the call would grow the stack; in `-accumulator` the loop so
    takes its starting map over, and the caller's later read of that map is
-   refused too), and
-   `cps-direct-ascribed-adt-int-bridge` / `cps-direct-tail-erasing-ascription`
-   (the loop hands back a container it captured, a view of a capture, which
-   needs the summary to say which capture -- the closure check has one root
-   for all of them). A loop that captures a `^mut` cell is not a loop, and
+   refused too). 
+   `cps-direct-ascribed-adt-int-bridge` and
+   `cps-direct-tail-erasing-ascription` (the loop hands back a container it
+   captured) are accepted since run 55; each leaks 112 B with the flag and
+   without, and says nothing. A loop that captures a `^mut` cell is not a loop, and
    its cell leaks silently as before (shape 5 of
    [captured-mut-cell-uncounted-shapes-leak](../reported/captured-mut-cell-uncounted-shapes-leak.md)).
    **P5 done (run 36):** a method may own a parameter of its class's type
