@@ -1,6 +1,6 @@
 # Spike: container ownership from per-function summaries
 
-> **Status:** In progress, last measured 2026-12-22 (run 56). Behind
+> **Status:** In progress, last measured 2026-12-23 (run 58). Behind
 > `--enable=owned-sig` (prototype). Not yet a replacement for
 > `--enable=owned-containers`: see "What the numbers say" and "Known holes
 > and limits". Decided 2026-12-17: Turmeric may reject a program and ask for
@@ -848,8 +848,29 @@ Rules added after the first measurement:
   `(match (.o s) (Some v) v ...)`: the field moves out, as it does when read
   as a value, and is then matched as a fresh sum; the rest of the struct is
   freed (`n449`, `n451`, `n452`), and the field may not be read again
-  (`n450`, `n453`, `n454`). A struct with no free (one holding a sum of
-  lambdas) names no field, so it is not reached.
+  (`n450`, `n453`, `n454`). Since run 57 a struct
+  holding a sum of lambdas is one too.
+- **A local frees the lambdas it owns** (runs 57, 58). A local sum or struct
+  holding a lambda (`(W (some (mk k v)) 3)`) frees it with the rest of the
+  value, by its structure, and a let-bound lambda is freed where its scope
+  ends whatever expression handed it over: a `match` payload, a struct's
+  field, a call. The base compiler freed one only when it was written in
+  place, so one a call made was freed by nobody, and nothing said so. The
+  free goes through the lambda's header, which knows what its captured data
+  needs released; a lambda with a second holder is marked never-freed, so
+  releasing it there does nothing. This replaces the narrower rule above
+  ("when the pass can vouch for the callee") in the program's own functions;
+  the `comp` shape that made its first version unsound is hole 29. The
+  emitter is told not to free the same lambdas (`Binding.osig_frees_fns`).
+  Not in the library, in a function that performs, or for a `^mut` local
+  (`n455` to `n469`).
+- **A branch frees the lambda another branch handed on** (run 58). `(if c h
+  id1)`: the base compiler freed `h` on neither path (`n474`, `n476` to
+  `n483`).
+- **What no round has read yet is not nobody's** (run 58). A `match` on the
+  value of a function a later round reads (`some`) bound its payload as a
+  view of nobody in the first round, and the function's value kept that
+  answer. It is now unknown until read (`n475`).
 
 ## How to reproduce
 
@@ -956,6 +977,8 @@ Score as rules were added (all on the same 304 programs):
 | main merged (run 54): 28 more programs, 333 in all; the 305 keep their verdicts; of the 28, 14 clean, 1 leaks (`owned-unwrap-or-callee-changes-value`), 13 refused, 11 of them "used after it was moved" | 6,196 | 204 | 17 | 112 | 0 | 0 |
 | a loop may hand back the one variable it captured; hole 28 (run 55; every verdict and every leak's bytes the same as run 54's) | 6,256 | 204 | 17 | 112 | 0 | 0 |
 | an inner scope, and a `match` on a struct's field, may hand out a part (run 56) -- `owned-question-payload`, `owned-struct-result-field` and `owned-struct-sum-field-binder-handed-out` go from REFUSED to CLEAN; every leak's bytes the same as run 55's | 6,324 | 207 | 17 | 109 | 0 | 0 |
+| a local frees the lambdas it owns; hole 29 (run 57; every verdict and every leak's bytes the same as run 56's) | 6,376 | 207 | 17 | 109 | 0 | 0 |
+| ...and one another branch handed on; a payload not read yet is unknown (run 58) -- `owned-wrapped-local-arm-handed` goes from REFUSED to CLEAN; every leak's bytes the same as run 56's | 6,396 | 208 | 17 | 108 | 0 | 0 |
 
 The count does not only go up: closing a hole turns CLEAN or LEAK programs
 into refusals (rows 4, 5 and 9). The two UNSOUND left before row 9 were not
@@ -1025,6 +1048,8 @@ enable `owned-containers` themselves are left out, which leaves 4,834 at run 33 
 | 54 (main merged, with the owned-containers work of PR #1548; no change to this pass; ASan; of 4,943, 108 more; one PASS line was garbled in the log, so 4,827) -- all 16 new refusals are fixtures main added; every other list the same as run 53's | 4,827 | 98 | 9 | 0 | 9 |
 | 55 (a loop may hand back the one variable it captured; hole 28; ASan; of 4,943) -- `cps-direct-ascribed-adt-int-bridge` and `cps-direct-tail-erasing-ascription` stop being refused, each with the right output and no ASan error; none is newly refused; `cps-tramp-resume-multicase-500k` finished inside its limit this time; every other list the same as run 54's | 4,830 | 96 | 8 | 0 | 9 |
 | 56 (an inner scope, and a `match` on a struct's field, may hand out a part; ASan; of 4,943) -- `closure-sum-sibling-of-handed-out-binder-freed` stops being refused, with the right output, no ASan error and no leak; every other list the same as run 55's | 4,831 | 95 | 8 | 0 | 9 |
+| 57 (a local frees the lambdas it owns; hole 29; ASan; of 4,943) -- `struct-closure-sum-lent-to-reader-freed` stops being refused; **19 fixtures newly WRONG**, all one cause: the new free read a pointer as an integer in C (`-Wint-conversion`, which `tests/run.sh` fails a fixture on; no wrong output, no ASan error). Fixed in run 58, and `owned-probes.sh` now fails on those warnings; three snapshots differ by the new frees alone | 4,810 | 94 | 27 | 0 | 12 |
+| 58 (the fix; a branch frees what another handed on; ASan; of 4,943) -- against run 56: `struct-closure-sum-lent-to-reader-freed` stops being refused; three more snapshots (`arrow-compose-float`, `load-inside-defmodule-injects-names`, `sf-compose-typed`), each only a new `TUR_CLOSURE_DROP`; one new timeout, `cps-tramp-resume-multicase-500k`, whose C is the same with the flag and without (65 s and 84 s built alone with ASan at `-O1`, against its 60 s limit); every other list the same | 4,828 | 94 | 9 | 0 | 12 |
 
 Run 44's first pass, before its last fix, had 21 WRONG: run 41's free of a
 global typed as a bare function read the global -- a `void *` in C -- as the
@@ -1286,7 +1311,8 @@ new refusals outside the 93 (hole 27's discarded partial applications):
 `cps-direct-tail-erasing-ascription` (function types). Main's merge (run 54)
 brought 16 refused fixtures that are not in this list (read one by one
 below, "The 29 main's merge added"): 96. **Since run 56** one of those 16,
-`closure-sum-sibling-of-handed-out-binder-freed`: 95.
+`closure-sum-sibling-of-handed-out-binder-freed`: 95. **Since run 57**
+another, `struct-closure-sum-lent-to-reader-freed`: 94.
 
 Each of the 93 fixtures run 46 refuses was read at its first error (the
 fixture's source around the line `tur --enable=owned-sig emit-c` names), most
@@ -1484,8 +1510,12 @@ reading; nothing here was tried).
     sum-local-of-closure-struct-option-performing. Since run 56 the second
     is accepted, and the third (-kept) stops only at a closure that is both
     returned and held by a lambda stored in a global, which is rightly
-    refused. The other four hold lambdas in a sum inside a struct, or in a
-    struct inside a sum, which this pass has no free for;
+    refused. Since run 57 struct-closure-sum-lent-to-reader-freed is
+    accepted, and the first stops at one function (`get-cap-arm`): its
+    struct's field is a plain sum type stored behind a word, which `tracked`
+    does not see (see "Known limits"), and following it needs a free for the
+    box. The other two hold a struct of a lambda in a sum, one of them in a
+    function that performs;
   - a generic identity over a struct of lambdas (2):
     fnfield-struct-through-let-bound-generic-identity-freed,
     -through-nested-generic-identity-freed;
@@ -1639,20 +1669,20 @@ without the flag. The element-replacement leaks of the first measurement
 
 ## What the numbers say, and what they do not
 
-Numbers as of run 56 (2026-12-22). The tables in "Results" have every run.
+Numbers as of run 58 (2026-12-23). The tables in "Results" have every run.
 
-- **The placement half stays small.** `elab_ownsig.c` is 6,324 lines;
+- **The placement half stays small.** `elab_ownsig.c` is 6,396 lines;
   `elab_owned.c` is 37,405. The rules above are the whole of the pass. They
   moved programs in batches of five to forty, not one at a time.
 - **Nothing was unsound on these programs** at the end. Every earlier
   unsoundness had a rule as its cause, not a shape: a summary stored in the
   wrong place, a missing consume, a missing "view goes stale".
-- **It is not at parity.** Of the 333 owned programs, 207 are clean (17
-  leak, 109 are refused). `owned-containers` has not been scored on the 28
-  that main's merge added. On the 305 before it, 193 are clean against its
+- **It is not at parity.** Of the 333 owned programs, 208 are clean (17
+  leak, 108 are refused). `owned-containers` has not been scored on the 28
+  that main's merge added. On the 305 before it, 194 are clean against its
   275 (its 274 of run 33's 304, plus the 305th,
   `owned-place-drop-captured-mut-cell-released`, which its leak check
-  passes). It leaks on fewer (16 against 30) but refuses 96,
+  passes). It leaks on fewer (16 against 30) but refuses 95,
   where `owned-containers` refuses none. Refusing is allowed (the 2026-12-17
   decision), but most of the gap is those refusals. The largest reason is
   ownership in function types (item 4 of "What is next").
@@ -1679,11 +1709,11 @@ Numbers as of run 56 (2026-12-22). The tables in "Results" have every run.
   The captured `^mut` cell shapes the count does not cover are open:
   [captured-mut-cell-uncounted-shapes-leak](../reported/captured-mut-cell-uncounted-shapes-leak.md).
 - **Ordinary programs mostly pass.** With the flag forced on and every
-  program built with ASan, 4,831 of 4,943 fixtures that never asked for
-  ownership pass (run 56; 4,702 of 4,835 at run 36). 95 are refused, and 9
-  differ only in `expected.c`. 8 are WRONG: run 33's 7, which are not this
-  pass's, and a timeout, `cps-tramp-resume-deep-1m`. A second one comes and
-  goes: `cps-tramp-resume-multicase-500k` took 71 s built alone with
+  program built with ASan, 4,828 of 4,943 fixtures that never asked for
+  ownership pass (run 58; 4,702 of 4,835 at run 36). 94 are refused, and 12
+  differ only in `expected.c`. 9 are WRONG: run 33's 7, which are not this
+  pass's, and two timeouts. One is `cps-tramp-resume-deep-1m`. The other comes
+  and goes: `cps-tramp-resume-multicase-500k` took 71 s built alone with
   ASan at `-O1`, with the flag and without, against its 60 s limit.
   `cps-tramp-resume-deep-1m` timed out at run 50 (it was WRONG at run 34
   too). Under ASan it takes about 58.5 s on both the run-33 and the
@@ -1704,12 +1734,12 @@ Numbers as of run 56 (2026-12-22). The tables in "Results" have every run.
   `sized-struct-field-share-accept`); none was added. (Run 34's own summary says 4,687:
   one `PASS` line ran into another.)
 - **`UNSOUND 0` here is not a soundness result.** The fixtures were written
-  for a different implementation and do not probe this one. 28 holes were
+  for a different implementation and do not probe this one. 29 holes were
   found and closed (next section). Nearly all of them came from small
   programs written to attack the pass, or from the whole suite run with the
   flag on, not from the score (hole 26 came from generated programs).
-  `owned-probes.sh` keeps the 486 probe programs (486 of 486 as expected
-  at run 56; since run 44 its `warns: none` check covers TUR-W0730, which
+  `owned-probes.sh` keeps the 515 probe programs (515 of 515 as expected
+  at run 58; since run 44 its `warns: none` check covers TUR-W0730, which
   it missed in run 43). There are certainly more holes.
 - **Generated programs (2026-12-21).** `tools/spike/owned-fuzz.py` writes
   small ownership programs (vectors, a struct and an Option holding one, a
@@ -2060,6 +2090,18 @@ this pass, not by a test:
     three were built and run with the pass as of run 54: UNSOUND. The check
     now runs after all of that. In the tree since run 35, when loops became
     known callees.
+29. **A lambda that keeps a `^fat` parameter with no type was said to keep
+    nothing** (run 57). An instance method's unannotated parameters,
+    `(comp [f g] (fn [x] (g (f x))))` in `stdlib/arrow.tur`, are typed as a
+    bare pointer, so the pass did not read them as function values: the
+    summary said `comp` kept neither argument and handed back a fresh lambda.
+    Freeing that lambda releases both, and the caller freed its own again. A
+    struct field (`n470`) and the replaced value of a global struct (`n471`)
+    or global function value (`n472`) did that: built and run with the pass
+    as of run 56, all three used freed memory. Such a parameter is now a
+    function value like any other; `comp` is then opaque, as `>>>` was, and
+    those programs are refused. Found by `n111`, which run 57's first version
+    broke. It also stops one leak (`n401`).
 
 The rule that lets a lambda take the container it captures was attacked
 with probes before its first whole-suite run. Three use-after-frees, none
@@ -2240,7 +2282,10 @@ Behaviour:
   check that follows `erased_adt` for the warning only. Making `tracked`
   follow it changes what the pass frees, and was not done: a lambda behind
   such a box is exactly the "a call through the old value may still be
-  running" case. A local of such a type was not examined.
+  running" case. A local of such a type, or of a struct with a field of one,
+  is left to the base compiler, as with the flag off. Tracking it was tried
+  at run 57 and backed out: a struct keeps such a field as a pointer to a box
+  of its own, and once the lambda is taken out nothing here frees the box.
 - The box of a sum that boxes a struct of containers is still lost when a
   `match` takes the payload out of a reassigned local (probe `n73`), on an
   early `return` written before the local's first `set!` (probe `n74`), and
@@ -2263,7 +2308,7 @@ Behaviour:
 
 ## What is next
 
-At run 56, 17 programs leak and 109 are refused (see "What the numbers
+At run 58, 17 programs leak and 108 are refused (see "What the numbers
 say"). The account below follows the leaks down from 44, the count when it
 was written, and its figures are as of each step. Run 37 took the row "a
 struct or sum with no free" down for globals: a reassigned global's
