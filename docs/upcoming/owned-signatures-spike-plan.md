@@ -1,6 +1,6 @@
 # Spike: container ownership from per-function summaries
 
-> **Status:** In progress, last measured 2026-12-21 (run 46). Behind
+> **Status:** In progress, last measured 2026-12-22 (run 48). Behind
 > `--enable=owned-sig` (prototype). Not yet a replacement for
 > `--enable=owned-containers`: see "What the numbers say" and "Known holes
 > and limits". Decided 2026-12-17: Turmeric may reject a program and ask for
@@ -756,6 +756,29 @@ Rules added after the first measurement:
   `hkt-cata-wide-byvalue-carrier` before it was added).
 - The base compiler's own "free this fresh box after its reader" mark comes
   off any value this pass takes over (two owners otherwise).
+- **A lambda may keep its `^fat` function parameter** (runs 47 and 48; the
+  signal-function shape, `(fn [^fat sig : (fn [float] float)] (fn [t] (sig t)))`).
+  It used to be refused: a lambda is called through a function type, which
+  cannot say "takes over". The parameter arrives as a box with a header, so
+  the lambda marks it never freed where it starts (the two-holders mark of
+  run 27), and warns `TUR-W0726` once per parameter: the lambda passed for
+  it, and what that captured, leak. A captureless lambda is lifted to a
+  plain function and gets the same rule. Two more rules make it sound:
+  - **A plain function parameter** (a {code, data} pair with no header)
+    handed to a callee that may keep it -- one nobody here has read, or a
+    known one whose summary says "may keep" -- is given up by its holder:
+    the box minted over the pair for a `^fat` slot is marked, but the data
+    it points at is the caller's, and the mark does not reach it. The
+    caller's summary says "may keep" for that parameter, so its own caller
+    gives the value up. Probe `n393` was a heap-use-after-free under ASan
+    before this rule; with it removed, `n393` and `n398` turn UNSOUND.
+  - **In a lambda**, which cannot give a captured plain parameter up, that
+    is refused (`n397`). **In an instance method** it is taken as written
+    `^own` there (the run-19 rule), so its callers hand the lambda over
+    (`n400`, `n401`); refusing it there, as run 47 did, refused two fixtures
+    run 46 accepted.
+  Skipping the mark where the lambda starts turns `n394`, `n395` and
+  `n399` UNSOUND.
 
 ## How to reproduce
 
@@ -855,6 +878,7 @@ Score as rules were added (all on the same 304 programs):
 | a named function handed straight to a parameter its callee only calls is linked to it (item 4's first slice); a bare-function global is read into a local before its free (run 44; every verdict and warning count the same as run 43's -- what it moves is in the whole-suite table) | 5,785 | 190 | 16 | 99 | 0 | 0 |
 | a parameter handed back to its own function keeps its link; a cast of a fresh call holds the value; a dictionary call reads its function arguments' effects (run 45; every verdict the same as run 43's -- what it moves is in the whole-suite table) | 5,934 | 190 | 16 | 99 | 0 | 0 |
 | an opaque handle in a sum beside a container is a word (run 46; every verdict the same as run 43's) | 5,934 | 190 | 16 | 99 | 0 | 0 |
+| a lambda may keep its `^fat` function parameter, TUR-W0726; a plain function parameter handed to a callee that may keep it is given up (runs 47, 48; every verdict and every leak's bytes the same as run 46's -- what it moves is in the whole-suite table) | 6,041 | 190 | 16 | 99 | 0 | 0 |
 
 The count does not only go up: closing a hole turns CLEAN or LEAK programs
 into refusals (rows 4, 5 and 9). The two UNSOUND left before row 9 were not
@@ -914,6 +938,8 @@ enable `owned-containers` themselves are left out, which leaves 4,834 at run 33 
 | 44 (a named function linked to a parameter its callee only calls; ASan; of 4,835; runs 41 to 43 were not run on the whole suite, so this row carries them too) -- 12 fixtures stop being refused; one new refusal, `let-alias-of-mut-global-fn`, from run 41 (a local alias of a global's old lambda, read after a `set!` that now frees it: rightly refused); `cps-tramp-resume-deep-1m` passed this time; WRONG, ASan and SNAPSHOT lists otherwise the same as run 40's | 4,714 | 103 | 7 | 0 | 11 |
 | 45 (a parameter handed back to its own function; a cast of a fresh call; ASan; of 4,835) -- 6 fixtures stop being refused: `hkt-cata-captureless-fn-carrier-arm`, `hkt-cata-fn-arg-carrier`, `hkt-cata-fn-carrier-recursive`, `match-fn-result-thin-arm-first`, `cps-typed-pointer-into-carrier-slot`, `hrt-integration`; none is newly refused; three leave the SNAPSHOT list (`arrow-compose-float`, `load-inside-defmodule-injects-names`, `sf-compose-typed`); WRONG and ASan lists the same as run 44's | 4,723 | 97 | 7 | 0 | 8 |
 | 46 (an opaque handle in a sum is a word; ASan; of 4,835) -- 4 fixtures stop being refused: `fs-interp-basics`, `fs-process-typed-errors`, `fs-stream-walk`, `fs-symlink-perms`, each leaking the same bytes as with the flag off; none is newly refused; every other list the same as run 45's | 4,727 | 93 | 7 | 0 | 8 |
+| 47 (a lambda may keep its `^fat` function parameter; ASan; of 4,835) -- the 7 signal-function fixtures of "The 93 refused at run 46" stop being refused, each with the right output, no ASan error and the same leaked bytes as with the flag off; **two new refusals**, `hkt-instance-closure-to-fat` and `poly-to-fat-bare-fat-sink`: an instance method handing its plain function parameter on (fixed in run 48); `fat-shim-void-ptr-arrow-compose` joins the SNAPSHOT list (it is one of the 7 now accepted); every other list the same as run 46's | 4,730 | 88 | 7 | 0 | 9 |
+| 48 (an instance method handing its plain function parameter on owns it; ASan; of 4,835) -- the two run 47 refused pass again; against run 46, 7 fewer refused and none newly refused; WRONG, ASan and timeout lists the same as run 46's; SNAPSHOT as run 47's | 4,732 | 86 | 7 | 0 | 9 |
 
 Run 44's first pass, before its last fix, had 21 WRONG: run 41's free of a
 global typed as a bare function read the global -- a `void *` in C -- as the
@@ -1162,6 +1188,10 @@ rewrite today. That is a language change, not a rule in this pass.
 
 ### The 93 refused at run 46, one by one
 
+**Since run 48** 7 of these are accepted: the signal-function shape below
+(8), all but `parsec-generic-do-m-binder`, which keeps a value of a type
+variable, not a function parameter. That leaves 86, and 46 checker limits.
+
 Each of the 93 fixtures run 46 refuses was read at its first error (the
 fixture's source around the line `tur --enable=owned-sig emit-c` names), most
 of them in full. The library entries were confirmed with `TUR_OSIG_TRACE=1`.
@@ -1235,7 +1265,7 @@ global); zip-find-next (`zip/find-next` is opaque).
 | --- | --- | --- |
 | Function types carry no ownership: a function value that consumes or keeps its parameter, or whose result views its parameter or its env | 16 | 4 and P4 |
 | A part moved out of a value that dies (a match binder of a temporary or of a local not used again) | 9 | none yet |
-| A lambda keeps its function parameter in the lambda it returns (the signal-function shape) | 8 | 3 |
+| A lambda keeps its function parameter in the lambda it returns (the signal-function shape; 7 accepted at run 48) | 8 | 3 |
 | A struct or local that holds a view and stays in its scope | 7 | none yet |
 | A form this spike does not rewrite (`handle`, `open`, `set!` through `&mut`, `::` reinterpret) | 6 | unrewritten forms |
 | Owned on one path, borrowed on another (needs a drop flag) | 3 | none yet |
@@ -1260,7 +1290,10 @@ global); zip-find-next (`zip/find-next` is opaque).
   fat-captureless-closure-ptr-void, fat-shim-void-ptr-arrow-compose,
   parsec-generic-do-m-binder, sf-apply-fat-arg-bridge,
   sf-let-bind-with-inner-call, vec-captureless-fat-closure-readback,
-  vec-typed-fat-closure-readback.
+  vec-typed-fat-closure-readback. All but `parsec-generic-do-m-binder` are
+  accepted since run 48, each warning `TUR-W0726`. That one is still
+  refused: the lambda keeps `v`, whose type is a type variable `A`, and
+  that is not a `^fat` box the mark can reach.
 - A struct that holds a view (7): closure-handed-back-by-either-argument,
   closure-handed-back-by-either-argument-cps,
   fn-param-boxed-into-returned-holder-freed, fnfield-getter-closure-not-taken,
@@ -1431,9 +1464,9 @@ without the flag. The element-replacement leaks of the first measurement
 
 ## What the numbers say, and what they do not
 
-Numbers as of run 46 (2026-12-21). The tables in "Results" have every run.
+Numbers as of run 48 (2026-12-22). The tables in "Results" have every run.
 
-- **The placement half stays small.** `elab_ownsig.c` is 5,785 lines;
+- **The placement half stays small.** `elab_ownsig.c` is 6,041 lines;
   `elab_owned.c` is 34,154. The rules above are the whole of the pass. They
   moved programs in batches of five to forty, not one at a time.
 - **Nothing was unsound on these programs** at the end. Every earlier
@@ -1469,8 +1502,8 @@ Numbers as of run 46 (2026-12-21). The tables in "Results" have every run.
   The captured `^mut` cell shapes the count does not cover are open:
   [captured-mut-cell-uncounted-shapes-leak](../reported/captured-mut-cell-uncounted-shapes-leak.md).
 - **Ordinary programs mostly pass.** With the flag forced on and every
-  program built with ASan, 4,727 of 4,835 fixtures that never asked for
-  ownership pass (run 46; 4,702 at run 36). 93 are refused, and 8 differ only in
+  program built with ASan, 4,732 of 4,835 fixtures that never asked for
+  ownership pass (run 48; 4,702 at run 36). 86 are refused, and 9 differ only in
   `expected.c`. The 7 WRONG are not this pass's, and are run 33's.
   `cps-tramp-resume-deep-1m`, WRONG at run 34, passed this time: under
   ASan it takes about 58.5 s on both the run-33 and the run-34 compiler,
@@ -2000,10 +2033,25 @@ Behaviour:
   `match` takes the payload out of a reassigned local (probe `n73`), on an
   early `return` written before the local's first `set!` (probe `n74`), and
   for such a sum in a field of a struct local that is reassigned.
+- **A lambda passed for a parameter a lambda keeps is never freed**, nor
+  what it captured (runs 47, 48; `TUR-W0726` says so once per parameter).
+  The mark that makes it sound is a run-time one on the box, and nothing
+  counts who still holds it. Neither is a plain function parameter handed
+  to a callee that may keep it: its holder gives it up. On the 305 owned
+  programs and the whole suite this freed nothing less than run 46 did
+  (every verdict and every leak's bytes the same), but it is a new way to
+  leak, and the warning is on the keeping lambda, not on the caller that
+  gives up.
+- **A box minted for an untyped `^fat` parameter is given up even when the
+  callee only calls it**: `(defn call-bare [^fat g x : float] (g x))`
+  types `g` as a word, which a summary reads as "may keep". Through an
+  instance method that leaks the 24 B box that flag off frees (probe
+  `n401`, `poly-to-fat-bare-fat-sink`), silently. Run 46 leaked the same;
+  it is older than runs 47 and 48.
 
 ## What is next
 
-At run 46, 16 programs leak and 99 are refused (see "What the numbers
+At run 48, 16 programs leak and 99 are refused (see "What the numbers
 say"). The account below follows the leaks down from 44, the count when it
 was written, and its figures are as of each step. Run 37 took the row "a
 struct or sum with no free" down for globals: a reassigned global's
@@ -2167,8 +2215,13 @@ function that cannot free the argument it does not return) and
 3. "Kept, never freed" as its own fact in a summary, beside "owned".
    Half done (run 25): a function that hands its parameter to code the pass
    has not read says "may be kept", and the caller keeps using the value;
-   19 ordinary fixtures stopped being refused. Not done: a function that
-   only captures its parameter in a lambda it returns still has to own it.
+   19 ordinary fixtures stopped being refused. A lambda that keeps its
+   `^fat` function parameter in the lambda it returns is accepted since run
+   48, by the run-time mark and `TUR-W0726` (see "The rules"): 7 ordinary
+   fixtures stopped being refused. Not done: a defn that only captures its
+   parameter in a lambda it returns still has to own it, and a lambda that
+   keeps a value of a type variable (`parsec-generic-do-m-binder`) or a
+   captured plain function parameter (probe `n397`) is still refused.
 4. Ownership in function types (`^own` on a function type's parameter): about
    90 of the 251 refusals in ordinary programs when it was counted (127 are
    refused at run 33), with no rewrite today.
