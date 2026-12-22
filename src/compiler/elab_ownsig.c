@@ -4365,8 +4365,10 @@ static OVal walk_match(Os *os, Expr **slot, SCtx ctx) {
     /* A sum this pass has no free for (its payload is a lambda, or a struct
      * of one: osig_type_droppable): nobody frees the scrutinee, so an arm
      * that needs to own its payload may take it, and the node stays unfreed,
-     * as it would have. */
-    bool noglue = str && !unboxed && !boxed && sty->kind != TY_TYVAR &&
+     * as it would have.  Not in the library: a library function this
+     * makes checked would start to say it consumes what callers read
+     * again (`st-length`'s stream, read twice by `logic-unify-basic`). */
+    bool noglue = str && !unboxed && !boxed && sty->kind != TY_TYVAR && user_fn(os) &&
                   !osig_type_droppable(os->e, sty) && holds_closure(sty, 0);
     bool cand = (unboxed || boxed || noglue) && sv.k == OM_VIEW && sv.whole && sv.root &&
                 sv.root->osig_role == ROLE_OWNER && !sv.root->osig_captured && !cap_any(os, sv.root) &&
