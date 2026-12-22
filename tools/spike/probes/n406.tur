@@ -1,0 +1,20 @@
+;; expect: clean
+;; warns: none
+;; a struct holding a lambda taken out of an (Option S): the taken struct is
+;; an owner, so its lambda is freed (flag off leaks 48 B), once.
+(defstruct Handler [f : (fn [int] int) n : int])
+(defn mk [k : int] : (Option Handler) (Some (Handler (fn [x : int] : int (+ x k)) 2)))
+(defn local-drop [k : int] : int
+  (let [o (mk k)
+        r (match o (Some h) (let [hh h] ((. hh f) 1)) (None) 0)]
+    r))
+(defn ret-h [k : int] : Handler
+  (let [o (mk k)]
+    (match o (Some h) h (None) (Handler (fn [x : int] : int x) 0))))
+(defn main [] : int
+  (println (local-drop 3))
+  (let [h (ret-h 4)] (println ((. h f) 10)))
+  (let [o (mk 5)
+        h (match o (Some h) h (None) (Handler (fn [x : int] : int x) 0))]
+    (println ((. h f) 20)))
+  0)

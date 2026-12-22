@@ -1,0 +1,14 @@
+;; expect: refused
+;; warns: none
+;; the take stores the lambda in a global; a set! frees it; the sum is read
+;; after.  With the scrutinee not marked spent, a heap-use-after-free.
+(def ^mut keep : (fn [int] int) (fn [x : int] : int x))
+(defn mk [k : int] : (Option (fn [int] int)) (Some (fn [x : int] : int (+ x k))))
+(defn uaf [k : int] : int
+  (let [o (mk k)]
+    (match o (Some f) (set! keep f) (None) nil)
+    (set! keep (fn [x : int] : int (* x 2)))
+    (match o (Some g) (g 1) (None) 0)))
+(defn main [] : int
+  (println (uaf 5))
+  0)

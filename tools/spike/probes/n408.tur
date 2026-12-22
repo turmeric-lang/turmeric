@@ -1,0 +1,14 @@
+;; expect: refused
+;; warns: none
+;; the same, the sum read through a second name bound before the take.
+(def ^mut keep : (fn [int] int) (fn [x : int] : int x))
+(defn mk [k : int] : (Option (fn [int] int)) (Some (fn [x : int] : int (+ x k))))
+(defn uaf2 [k : int] : int
+  (let [o (mk k)
+        p o]
+    (match o (Some f) (set! keep f) (None) nil)
+    (set! keep (fn [x : int] : int (* x 2)))
+    (match p (Some g) (g 1) (None) 0)))
+(defn main [] : int
+  (println (uaf2 5))
+  0)

@@ -1,0 +1,12 @@
+;; expect: refused
+;; warns: none
+;; the sum captured by a lambda before a match would take its payload.
+(defn mk [k : int] : (Option (fn [int] int)) (Some (fn [x : int] : int (+ x k))))
+(defn cap [k : int] : (fn [int] int)
+  (let [o (mk k)
+        h (fn [y : int] : int (match o (Some g) (g y) (None) 0))]
+    (println (h 1))
+    (match o (Some f) f (None) (fn [x : int] : int x))))
+(defn main [] : int
+  (let [f (cap 5)] (println (f 2)))
+  0)

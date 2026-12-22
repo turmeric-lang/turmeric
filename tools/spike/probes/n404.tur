@@ -1,0 +1,13 @@
+;; expect: clean
+;; warns: none
+;; the take hands the lambda to a global; nothing reads the sum after.
+;; Clean, as flag off is.
+(def ^mut keep : (fn [int] int) (fn [x : int] : int x))
+(defn mk [k : int] : (Option (fn [int] int)) (Some (fn [x : int] : int (+ x k))))
+(defn stash [k : int] : int
+  (let [o (mk k)]
+    (match o (Some f) (do (set! keep f) 1) (None) 0)))
+(defn main [] : int
+  (println (stash 5))
+  (println (keep 2))
+  0)

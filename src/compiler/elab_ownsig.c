@@ -4362,10 +4362,17 @@ static OVal walk_match(Os *os, Expr **slot, SCtx ctx) {
      * always is; a named owner is when the arms need to own a part. */
     bool unboxed = str && sty->kind != TY_TYVAR && osig_type_unboxed_sum(os->e, sty);
     bool boxed = str && !unboxed && sty->kind != TY_TYVAR && osig_type_boxed_sum(os->e, sty);
-    bool cand = (unboxed || boxed) && sv.k == OM_VIEW && sv.whole && sv.root &&
+    /* A sum this pass has no free for (its payload is a lambda, or a struct
+     * of one: osig_type_droppable): nobody frees the scrutinee, so an arm
+     * that needs to own its payload may take it, and the node stays unfreed,
+     * as it would have. */
+    bool noglue = str && !unboxed && !boxed && sty->kind != TY_TYVAR &&
+                  !osig_type_droppable(os->e, sty) && holds_closure(sty, 0);
+    bool cand = (unboxed || boxed || noglue) && sv.k == OM_VIEW && sv.whole && sv.root &&
                 sv.root->osig_role == ROLE_OWNER && !sv.root->osig_captured && !cap_any(os, sv.root) &&
                 st_get(sv.root) == 0;
-    bool take = cand && (have_tmp || match_needs_take(os, x, sv, ctx));
+    bool take = cand && ((have_tmp && !noglue) || match_needs_take(os, x, sv, ctx));
+    if (g_trace && g_final && noglue) fprintf(stderr, "osig: noglue-match line %u take=%d\n", (unsigned)x->span.line, take);
     OVal r = match_arms(os, x, sv, take, boxed, ctx);
     if (have_tmp) {
         if (r.k == OM_VIEW && r.root == tmp.b && tmp.b != &g_dry_owner) {
