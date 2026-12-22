@@ -1,12 +1,13 @@
 ;; expect: refused
 ;; warns: none
-;; hole 28: an argument of the call moves what the loop captured.  The loop
-;; frees its parameter and reads the capture afterwards.  (The check that a
-;; loop's captures are still there ran before the arguments were walked.)
+;; an argument of the call moves what the loop captured: the loop frees its
+;; parameter and reads the capture afterwards.
+(defn eat [^own xs : (Vec int)] : int (vec-len xs))
 (defn main [] : int
   (let [out (vec-of 1 2 3)]
-    (letrec [go (fn [^own xs : (Vec int) i : int] : int
-                  (if (= i 0) (vec-len xs)
-                    (+ (go (vec-of i) (- i 1)) (vec-get out 0))))]
+    (letrec [go (fn [xs : (Vec int) i : int] : int
+                  (let [n (eat xs)]
+                    (if (= i 0) (+ n (vec-get out 0))
+                      (go (vec-of i) (- i 1)))))]
       (println (go out 2))))
   0)

@@ -1,5 +1,5 @@
-;; expect: refused
-;; P6 loop hands back the captured container itself (a view of a capture)
+;; expect: clean
+;; P6 loop hands back the captured container itself (a view of a capture): refused before run 54, now read as that variable
 (defn pick [v : (Vec int)] : (Vec int)
   (let loop [i 0]
     (if (< i 2) (loop (+ i 1)) v)))

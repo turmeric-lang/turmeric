@@ -1,0 +1,13 @@
+;; expect: clean
+;; warns: none
+;; the captured variable is a sum, and the loop's value is matched.
+(defn find [n : int] : int
+  (let [o (some (vec-of n 7))]
+    (letrec [go (fn [i : int] : (Option (Vec int))
+                  (if (= i 0) o (go (- i 1))))]
+      (match (go 3)
+        (Some v) (vec-get v 1)
+        (None) 0))))
+(defn main [] : int
+  (println (find 5))
+  0)

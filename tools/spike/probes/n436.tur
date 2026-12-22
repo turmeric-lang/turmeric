@@ -1,0 +1,15 @@
+;; expect: refused
+;; warns: none
+;; the loop's value stored once per turn of a `while`: the second turn stores
+;; what the first moved.
+(defn main [] : int
+  (let [out (vec-of 1 2 3)
+        all (:: (vec-new) (Vec (Vec int)))
+        ^mut k 0]
+    (letrec [go (fn [i : int] : (Vec int)
+                  (if (= i 0) out (go (- i 1))))]
+      (while (< k 2)
+        (vec-push! all (go 2))
+        (set! k (+ k 1))))
+    (println (vec-len all)))
+  0)

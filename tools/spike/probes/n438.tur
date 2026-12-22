@@ -1,0 +1,14 @@
+;; expect: clean
+;; warns: none
+;; the captured variable is a struct of a container, handed back whole.
+(defstruct Acc [xs : (Vec int) n : int])
+(defn run [n : int] : Acc
+  (let [a (Acc (vec-of 1) n)]
+    (letrec [go (fn [i : int] : Acc
+                  (if (= i 0) a
+                    (do (vec-push! (.xs a) i) (go (- i 1)))))]
+      (go n))))
+(defn main [] : int
+  (let [r (run 4)]
+    (println (vec-len (.xs r))))
+  0)

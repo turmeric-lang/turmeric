@@ -1,0 +1,13 @@
+;; expect: refused
+;; warns: none
+;; a loop's parameter on one path, what it captured on another.
+(defn build [n : int] : (Vec int)
+  (let [out (vec-of 5)
+        alt (vec-of 6)]
+    (letrec [go (fn [xs : (Vec int) i : int] : (Vec int)
+                  (if (= i 0) xs (if (= i 7) out (go xs (- i 1)))))]
+      (go alt n))))
+(defn main [] : int
+  (println (vec-get (build 4) 0))
+  (println (vec-get (build 9) 0))
+  0)

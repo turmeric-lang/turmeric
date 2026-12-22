@@ -1,0 +1,12 @@
+;; expect: refused
+;; warns: none
+;; the loop hands back what it captured; the caller frees it by handing it to
+;; an owner, then reads the variable by its own name.
+(defn eat [^own xs : (Vec int)] : int (vec-len xs))
+(defn main [] : int
+  (let [out (vec-of 1 2 3)]
+    (letrec [go (fn [i : int] : (Vec int)
+                  (if (= i 0) out (go (- i 1))))]
+      (do (println (eat (go 2)))
+          (println (vec-get out 0)))))
+  0)
