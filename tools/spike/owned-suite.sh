@@ -74,6 +74,15 @@ both = set()
 for f in glob.glob('tests/fixtures/*/flags') + glob.glob('tests/fixtures/errors/*/flags'):
     if 'owned-containers' in open(f).read():
         both.add(os.path.basename(os.path.dirname(f)))
+# A `--dump-*` fixture's stderr can run into another fixture's result line
+# (`cps-coloring: PASS name`), which would then be counted nowhere: break the
+# line before a result for a fixture that has none of its own.
+at_start = set(re.findall(r'^(?:PASS|FAIL) (\S+)', log, re.M))
+def unglue(m):
+    n = m.group(2)
+    known = n not in at_start and os.path.isdir(os.path.join('tests/fixtures', n))
+    return ('\n' if known else '') + m.group(0)
+log = re.sub(r'(?<=[^\n])(PASS|FAIL) (\S+)', unglue, log)
 blocks = re.split(r'\n(?=FAIL |PASS |summary:)', log)
 cls, reasons, n_pass = {}, collections.defaultdict(set), 0
 for b in blocks:

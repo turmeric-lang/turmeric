@@ -1,6 +1,6 @@
 # Spike: container ownership from per-function summaries
 
-> **Status:** In progress, last measured 2026-12-22 (run 55). Behind
+> **Status:** In progress, last measured 2026-12-22 (run 56). Behind
 > `--enable=owned-sig` (prototype). Not yet a replacement for
 > `--enable=owned-containers`: see "What the numbers say" and "Known holes
 > and limits". Decided 2026-12-17: Turmeric may reject a program and ask for
@@ -835,6 +835,21 @@ Rules added after the first measurement:
   the other, a function value (`n441`: a limit, not a hazard). Probes
   `n420` to `n443`, and `n283`, which this rule turned from refused to
   clean.
+- **An inner scope may hand out a part of its own local** (run 56).
+  `(let [h (let [o (T2 f g)] (match o (T2 a b) b ...))] ...)`: the inner
+  `let` was asked only for something to borrow, so the part was "the value of
+  a scope views a local that ends with it", though the same body as a
+  function's value moved it out. When such a scope's value is a `match` on
+  one of its own locals (or on a field of one), borrowing it would be
+  refused and owning it would not, it is walked as an owner. Both are tried
+  first, on a dry walk. In the program's own functions only (`n444` to
+  `n448`).
+- **A `match` may take a field out of a struct the function owns** (run 56).
+  `(match (.o s) (Some v) v ...)`: the field moves out, as it does when read
+  as a value, and is then matched as a fresh sum; the rest of the struct is
+  freed (`n449`, `n451`, `n452`), and the field may not be read again
+  (`n450`, `n453`, `n454`). A struct with no free (one holding a sum of
+  lambdas) names no field, so it is not reached.
 
 ## How to reproduce
 
@@ -940,6 +955,7 @@ Score as rules were added (all on the same 304 programs):
 | a box around a parameter that a call's head is, is owned (run 53; every verdict and every leak's bytes the same as run 50's) | 6,196 | 190 | 16 | 99 | 0 | 0 |
 | main merged (run 54): 28 more programs, 333 in all; the 305 keep their verdicts; of the 28, 14 clean, 1 leaks (`owned-unwrap-or-callee-changes-value`), 13 refused, 11 of them "used after it was moved" | 6,196 | 204 | 17 | 112 | 0 | 0 |
 | a loop may hand back the one variable it captured; hole 28 (run 55; every verdict and every leak's bytes the same as run 54's) | 6,256 | 204 | 17 | 112 | 0 | 0 |
+| an inner scope, and a `match` on a struct's field, may hand out a part (run 56) -- `owned-question-payload`, `owned-struct-result-field` and `owned-struct-sum-field-binder-handed-out` go from REFUSED to CLEAN; every leak's bytes the same as run 55's | 6,324 | 207 | 17 | 109 | 0 | 0 |
 
 The count does not only go up: closing a hole turns CLEAN or LEAK programs
 into refusals (rows 4, 5 and 9). The two UNSOUND left before row 9 were not
@@ -1008,6 +1024,7 @@ enable `owned-containers` themselves are left out, which leaves 4,834 at run 33 
 | 53 (a box around a parameter that a call's head is, is owned; ASan; of 4,835) -- against run 52, `fn-value-join-box-reclaimed` and `fn-value-through-if-or-match` stop being refused, each with the right output; the second leaks what flag off leaks (72 B), the first 1,272 B against 0, with TUR-W0726 (two of its functions store the borrowed parameter in a constructor and take it over, and the loop goes on using the lambda); every other list the same as run 52's | 4,736 | 82 | 9 | 0 | 9 |
 | 54 (main merged, with the owned-containers work of PR #1548; no change to this pass; ASan; of 4,943, 108 more; one PASS line was garbled in the log, so 4,827) -- all 16 new refusals are fixtures main added; every other list the same as run 53's | 4,827 | 98 | 9 | 0 | 9 |
 | 55 (a loop may hand back the one variable it captured; hole 28; ASan; of 4,943) -- `cps-direct-ascribed-adt-int-bridge` and `cps-direct-tail-erasing-ascription` stop being refused, each with the right output and no ASan error; none is newly refused; `cps-tramp-resume-multicase-500k` finished inside its limit this time; every other list the same as run 54's | 4,830 | 96 | 8 | 0 | 9 |
+| 56 (an inner scope, and a `match` on a struct's field, may hand out a part; ASan; of 4,943) -- `closure-sum-sibling-of-handed-out-binder-freed` stops being refused, with the right output, no ASan error and no leak; every other list the same as run 55's | 4,831 | 95 | 8 | 0 | 9 |
 
 Run 44's first pass, before its last fix, had 21 WRONG: run 41's free of a
 global typed as a bare function read the global -- a `void *` in C -- as the
@@ -1268,7 +1285,8 @@ new refusals outside the 93 (hole 27's discarded partial applications):
 **Since run 55** two more, `cps-direct-ascribed-adt-int-bridge` and
 `cps-direct-tail-erasing-ascription` (function types). Main's merge (run 54)
 brought 16 refused fixtures that are not in this list (read one by one
-below, "The 29 main's merge added"): 96.
+below, "The 29 main's merge added"): 96. **Since run 56** one of those 16,
+`closure-sum-sibling-of-handed-out-binder-freed`: 95.
 
 Each of the 93 fixtures run 46 refuses was read at its first error (the
 fixture's source around the line `tur --enable=owned-sig emit-c` names), most
@@ -1463,7 +1481,11 @@ reading; nothing here was tried).
   - a part taken out of a dying value (6): closure-handed-out-of-match-on-fresh-local-freed,
     closure-sum-sibling-of-handed-out-binder-freed, -kept,
     generic-sum-closure-struct-payload-kept, struct-closure-sum-lent-to-reader-freed,
-    sum-local-of-closure-struct-option-performing;
+    sum-local-of-closure-struct-option-performing. Since run 56 the second
+    is accepted, and the third (-kept) stops only at a closure that is both
+    returned and held by a lambda stored in a global, which is rightly
+    refused. The other four hold lambdas in a sum inside a struct, or in a
+    struct inside a sum, which this pass has no free for;
   - a generic identity over a struct of lambdas (2):
     fnfield-struct-through-let-bound-generic-identity-freed,
     -through-nested-generic-identity-freed;
@@ -1617,20 +1639,20 @@ without the flag. The element-replacement leaks of the first measurement
 
 ## What the numbers say, and what they do not
 
-Numbers as of run 55 (2026-12-22). The tables in "Results" have every run.
+Numbers as of run 56 (2026-12-22). The tables in "Results" have every run.
 
-- **The placement half stays small.** `elab_ownsig.c` is 6,256 lines;
+- **The placement half stays small.** `elab_ownsig.c` is 6,324 lines;
   `elab_owned.c` is 37,405. The rules above are the whole of the pass. They
   moved programs in batches of five to forty, not one at a time.
 - **Nothing was unsound on these programs** at the end. Every earlier
   unsoundness had a rule as its cause, not a shape: a summary stored in the
   wrong place, a missing consume, a missing "view goes stale".
-- **It is not at parity.** Of the 333 owned programs, 204 are clean (17
-  leak, 112 are refused). `owned-containers` has not been scored on the 28
-  that main's merge added. On the 305 before it, 190 are clean against its
+- **It is not at parity.** Of the 333 owned programs, 207 are clean (17
+  leak, 109 are refused). `owned-containers` has not been scored on the 28
+  that main's merge added. On the 305 before it, 193 are clean against its
   275 (its 274 of run 33's 304, plus the 305th,
   `owned-place-drop-captured-mut-cell-released`, which its leak check
-  passes). It leaks on fewer (16 against 30) but refuses 99,
+  passes). It leaks on fewer (16 against 30) but refuses 96,
   where `owned-containers` refuses none. Refusing is allowed (the 2026-12-17
   decision), but most of the gap is those refusals. The largest reason is
   ownership in function types (item 4 of "What is next").
@@ -1657,8 +1679,8 @@ Numbers as of run 55 (2026-12-22). The tables in "Results" have every run.
   The captured `^mut` cell shapes the count does not cover are open:
   [captured-mut-cell-uncounted-shapes-leak](../reported/captured-mut-cell-uncounted-shapes-leak.md).
 - **Ordinary programs mostly pass.** With the flag forced on and every
-  program built with ASan, 4,830 of 4,943 fixtures that never asked for
-  ownership pass (run 55; 4,702 of 4,835 at run 36). 96 are refused, and 9
+  program built with ASan, 4,831 of 4,943 fixtures that never asked for
+  ownership pass (run 56; 4,702 of 4,835 at run 36). 95 are refused, and 9
   differ only in `expected.c`. 8 are WRONG: run 33's 7, which are not this
   pass's, and a timeout, `cps-tramp-resume-deep-1m`. A second one comes and
   goes: `cps-tramp-resume-multicase-500k` took 71 s built alone with
@@ -1686,8 +1708,8 @@ Numbers as of run 55 (2026-12-22). The tables in "Results" have every run.
   found and closed (next section). Nearly all of them came from small
   programs written to attack the pass, or from the whole suite run with the
   flag on, not from the score (hole 26 came from generated programs).
-  `owned-probes.sh` keeps the 475 probe programs (475 of 475 as expected
-  at run 55; since run 44 its `warns: none` check covers TUR-W0730, which
+  `owned-probes.sh` keeps the 486 probe programs (486 of 486 as expected
+  at run 56; since run 44 its `warns: none` check covers TUR-W0730, which
   it missed in run 43). There are certainly more holes.
 - **Generated programs (2026-12-21).** `tools/spike/owned-fuzz.py` writes
   small ownership programs (vectors, a struct and an Option holding one, a
@@ -2241,7 +2263,7 @@ Behaviour:
 
 ## What is next
 
-At run 55, 17 programs leak and 112 are refused (see "What the numbers
+At run 56, 17 programs leak and 109 are refused (see "What the numbers
 say"). The account below follows the leaks down from 44, the count when it
 was written, and its figures are as of each step. Run 37 took the row "a
 struct or sum with no free" down for globals: a reassigned global's
