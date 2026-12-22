@@ -1,0 +1,17 @@
+;; expect: clean
+;; warns: none
+;; a loop inside a loop, each handing back the same variable.
+(defn grid [n : int] : (Vec int)
+  (let [out (:: (vec-new) (Vec int))]
+    (letrec [row (fn [i : int] : (Vec int)
+                   (if (>= i n) out
+                     (letrec [col (fn [j : int] : (Vec int)
+                                    (if (>= j n) out
+                                      (do (vec-push! out (+ (* i 10) j))
+                                          (col (+ j 1)))))]
+                       (do (println (vec-len (col 0)))
+                           (row (+ i 1))))))]
+      (row 0))))
+(defn main [] : int
+  (println (vec-get (grid 3) 8))
+  0)

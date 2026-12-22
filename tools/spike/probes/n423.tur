@@ -1,0 +1,15 @@
+;; expect: clean
+;; warns: none
+;; what it captured is a parameter: the function's value is that parameter,
+;; which the caller still owns.
+(defn fill [out : (Vec int) n : int] : (Vec int)
+  (letrec [go (fn [i : int] : (Vec int)
+                (if (>= i n) out
+                  (do (vec-push! out (* i 3))
+                      (go (+ i 1)))))]
+    (go 0)))
+(defn main [] : int
+  (let [v (:: (vec-new) (Vec int))]
+    (println (vec-len (fill v 4)))
+    (println (vec-get v 3)))
+  0)

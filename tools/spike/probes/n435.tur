@@ -1,0 +1,11 @@
+;; expect: refused
+;; warns: none
+;; a lambda that captured a view of a global assigns it, then reads the view.
+(def ^mut g (vec-of 1 2 3))
+(defn main [] : int
+  (let [v g
+        f (fn [i : int] : int
+            (do (set! g (vec-of i 7))
+                (vec-get v 0)))]
+    (println (f 2)))
+  0)

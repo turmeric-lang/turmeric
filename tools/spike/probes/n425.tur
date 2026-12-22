@@ -1,0 +1,12 @@
+;; expect: clean
+;; warns: none
+;; an element of what it captured, only read.
+(defn main [] : int
+  (let [vv (:: (vec-new) (Vec (Vec int)))]
+    (do (vec-push! vv (vec-of 1 2))
+        (vec-push! vv (vec-of 3 4 5))
+        (letrec [longest (fn [i : int] : (Vec int)
+                           (if (> (vec-len (vec-get vv i)) 2) (vec-get vv i)
+                             (longest (+ i 1))))]
+          (println (vec-len (longest 0))))))
+  0)

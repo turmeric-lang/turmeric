@@ -72,7 +72,9 @@ typedef struct {
                       * the container discards any */
     bool     nul;    /* BOT: the null of a tracked type, not a path that never
                       * gets here */
-    Binding *g;      /* VIEW with root g_groot: the global viewed; &g_gnone: no
+    Binding *g;      /* VIEW with root g_caproot: the captured variable viewed
+                      * (NULL: one of several).
+                      * VIEW with root g_groot: the global viewed; &g_gnone: no
                       * global (a value of unknown origin); NULL: any of them */
 } OVal;
 
@@ -96,6 +98,10 @@ typedef struct OsFn {
     bool     ret_g;       /* its value may view a global */
     Binding *ret_gb;      /* ... this one (OVal.g), when ret_gb_top is not set */
     bool     ret_gb_top;  /* ... any of them */
+    Binding *ret_cap;     /* a loop (loop_fn): the captured variable its value views,
+                           * when ret_cap_top is not set */
+    bool     ret_cap_top; /* ... one of several, or something this cannot name */
+    bool     ret_cap_part;/* ... a part of it, on some path */
     bool     gives_cap;   /* a lambda: it hands a variable it captured (or a part)
                            * to code this pass has not read, or aliases it */
     bool     frees_cap;   /* a lambda: it frees elements of a variable it captured */
@@ -145,8 +151,8 @@ typedef struct {
     bool     gen_give;
     uint32_t force_mask;   /* mk_drop: free exactly these fields of a struct */
     bool     g_sets, g_reads, calls_param, ret_g, performs;
-    Binding *ret_gb;
-    bool     ret_gb_top, gives_cap, frees_cap;
+    Binding *ret_gb, *ret_cap;
+    bool     ret_gb_top, ret_cap_top, ret_cap_part, gives_cap, frees_cap;
     struct OEop *eops; uint32_t n_eops, cap_eops;   /* element discards, settled at the function's end */
     uint32_t inval;
     bool     inval_cap, g_disc, ret_deep, ret_null;
@@ -1291,6 +1297,18 @@ static void ret_g_note(Os *os, Binding *g) {
     os->ret_g = true;
     gb_merge(&os->ret_gb, &os->ret_gb_top, g);
 }
+/* The function's value views `v`, which has no parameter as its root: which
+ * captured variable that is, if it is one. */
+static void ret_cap_note(Os *os, OVal v) {
+    if (v.root != &g_caproot) { if (v.root != &g_groot) os->ret_cap_top = true; return; }
+    gb_merge(&os->ret_cap, &os->ret_cap_top, v.g);
+    if (!v.whole || v.deep) os->ret_cap_part = true;
+}
+/* Does the loop `f` hand back one variable it captured, on every path that
+ * gives a value?  Its caller then reads the call as that variable. */
+static bool ret_one_cap(const OsFn *f) {
+    return f->tr_ret && f->ret == R_VIEW && !f->ret_params && !f->ret_g && f->ret_cap && !f->ret_cap_top;
+}
 /* Give a value up without saying to whom: it is never freed here. */
 static void refuse(Os *os, Span sp, const char *why, const Binding *b, const Type *t);
 /* The function needs to own parameter `p` (or a part of it): its summary
@@ -1897,7 +1915,7 @@ static OVal finish(Os *os, Expr **slot, OVal v, SCtx ctx) {
             if (br && br->osig_param_idx) { os->ret_deep |= v.deep; ret_note(os, R_VIEW, 1u << (br->osig_param_idx - 1)); }
             else if (br && br->osig_role == ROLE_OWNER)
                 refuse(os, sp, "the function's value views a local that ends with it", br, ty);
-            else { if (br == &g_groot) ret_g_note(os, v.g); ret_note(os, R_VIEW, 0); }
+            else { if (br == &g_groot) ret_g_note(os, v.g); ret_cap_note(os, v); ret_note(os, R_VIEW, 0); }
             return v;
         }
         g_give_span = sp;
@@ -2002,6 +2020,7 @@ static OVal finish(Os *os, Expr **slot, OVal v, SCtx ctx) {
             return v;
         }
         if (r == &g_groot) ret_g_note(os, v.g);
+        ret_cap_note(os, v);
         ret_note(os, R_VIEW, 0);
         return v;
     }
@@ -3373,18 +3392,6 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
     uint8_t ret;
     bool opaque;
     bool known = callee_summary(os, c, &consumed, &ret, &ret_params, &opaque);
-    {
-        /* a loop reads what it captured, at each call */
-        const struct Closure *lcl = call_loop_closure(c);
-        for (uint32_t k = 0; lcl && k < lcl->n_captures; k++) {
-            Binding *cap = lcl->captures[k];
-            if (!cap || cap->is_global || !tracked(os, &cap->type)) continue;
-            if (cap->osig_role == ROLE_OWNER && cap->osig_moved != MV_NO)
-                refuse(os, c->span, "a loop reads what it captured after it was moved", cap, &cap->type);
-            else if (cap->osig_role == ROLE_VIEW)
-                view_check(os, cap, c->span, &cap->type);
-        }
-    }
     bool c_null = g_cs_null;
     uint32_t c_field = g_cs_field;
     uint32_t c_given = known ? g_cs_given : 0;
@@ -3683,6 +3690,38 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
     if (c_sets || c_reads || c_disc) os->g_touch++;
     if (c_sets) g_groot.osig_gen = ++g_gen_ctr;
     if (c_disc) g_groot.osig_pgen = ++g_gen_ctr;
+    {
+        /* a loop reads what it captured, at each call -- while it runs, so
+         * after its arguments were computed (one may move what it captured)
+         * and after anything it assigns or discards itself */
+        const struct Closure *lcl = call_loop_closure(c);
+        for (uint32_t k = 0; lcl && k < lcl->n_captures; k++) {
+            Binding *cap = lcl->captures[k];
+            if (!cap || cap->is_global || !tracked(os, &cap->type)) continue;
+            if (cap->osig_role == ROLE_OWNER && cap->osig_moved != MV_NO)
+                refuse(os, c->span, "a loop reads what it captured after it was moved", cap, &cap->type);
+            else if (cap->osig_role == ROLE_VIEW)
+                view_check(os, cap, c->span, &cap->type);
+        }
+        /* its value is the one variable it captured that it hands back:
+         * what reading that variable here would be */
+        const OsFn *lf = lcl ? fn_find(lcl->fn) : NULL;
+        Binding *cap = (lf && tr_res && !opaque && ret_one_cap(lf)) ? lf->ret_cap : NULL;
+        if (cap && r.k == OM_VIEW && !r.root && !r.temp) {
+            if (cap->osig_role == ROLE_BOT) { r.k = OM_BOT; r.nul = cap->osig_deep || c_null; }
+            else if (cap->osig_role == ROLE_OWNER || (cap->osig_role == ROLE_VIEW && cap->osig_param_idx)) {
+                r.root = cap;
+                r.whole = !lf->ret_cap_part;
+                r.deep = lf->ret_cap_part;
+            } else if (cap->osig_role == ROLE_VIEW) {
+                r.root = cap->osig_root;
+                r.g = cap->osig_gsrc;
+                r.whole = !lf->ret_cap_part && cap->osig_whole;
+                r.deep = lf->ret_cap_part || cap->osig_deep;
+                r.field = (!lf->ret_cap_part && r.root) ? cap->osig_vfield : 0;
+            }
+        }
+    }
     /* a callee that performs: this function's remainder is a continuation */
     if (c_perf) pin_live(os, c->span, NULL, c);
     if (r.k == OM_VIEW && !r.root && !r.temp && res_g) { r.root = &g_groot; r.g = c_gb; }
@@ -4576,8 +4615,9 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
             }
             if (!lb->osig_loop_ok || lb->osig_loop_val) { plain = false; break; }
             /* One over a tracked capture may only read it: it hands none
-             * on, frees or discards no part of one, and its value is no
-             * view of one (a view of nobody the caller could name).  What
+             * on, frees or discards no part of one, and its value is a
+             * view of none or of exactly one, by name (ret_one_cap: the
+             * call is then a read of that variable).  What
              * the rounds find is checked here; a loop that fails is no
              * loop from then on, and the rounds start over without what
              * its callers took from it. */
@@ -4588,7 +4628,8 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
                     tr_cap = true;
             OsFn *pf = fn_find(cl->fn);
             if (tr_cap && pf && (pf->gives_cap || pf->frees_cap || pf->inval_cap || pf->opaque ||
-                                 (pf->tr_ret && (pf->ret == R_VIEW || pf->ret == R_MIXED)))) {
+                                 (pf->tr_ret && (pf->ret == R_VIEW || pf->ret == R_MIXED) &&
+                                  !ret_one_cap(pf)))) {
                 if (g_trace)
                     fprintf(stderr, "osig: no-loop %s: what it captures does not stay the caller's\n",
                             fn_name(lb));
@@ -5631,7 +5672,8 @@ static void analyze_fn(Os *os, OsFn *f, bool apply) {
     os->consumed = f->is_method ? class_own(f->tc, f->midx) : keeps ? 0 : f->consumed;
     os->g_sets = os->g_reads = os->calls_param = os->ret_g = os->performs = false;
     os->pinned = 0;
-    os->ret_gb = NULL;
+    os->ret_gb = os->ret_cap = NULL;
+    os->ret_cap_top = os->ret_cap_part = false;
     os->ret_gb_top = os->gives_cap = os->frees_cap = false;
     os->n_eops = 0;
     os->inval = 0;
@@ -5653,10 +5695,15 @@ static void analyze_fn(Os *os, OsFn *f, bool apply) {
         for (uint32_t i = 0; i < fd->closure->n_captures; i++) {
             Binding *c = fd->closure->captures[i];
             if (!c) continue;
+            /* (one that is a view of a part, where the lambda is made, is one
+             * here: it goes stale with what this lambda discards) */
+            bool deep = c->osig_role == ROLE_VIEW && c->osig_deep;
             c->osig_role = ROLE_NONE; c->osig_root = NULL; c->osig_param_idx = 0;
             if (tracked(os, &c->type) || fn_bind(c)) {
                 c->osig_role = ROLE_VIEW; c->osig_vfield = 0;
                 c->osig_root = &g_caproot;
+                c->osig_gsrc = c;
+                c->osig_deep = deep;
                 c->osig_whole = true;
                 c->osig_vgen = g_caproot.osig_gen;
                 c->osig_vpgen = g_caproot.osig_pgen;
@@ -5753,6 +5800,17 @@ static void analyze_fn(Os *os, OsFn *f, bool apply) {
         f->gives_cap |= os->gives_cap;
         f->frees_cap |= os->frees_cap;
         g_changed = true;
+    }
+    if (tr_ret && (os->ret_cap || os->ret_cap_top)) {
+        Binding *cur = f->ret_cap;
+        bool top = f->ret_cap_top || os->ret_cap_top;
+        if (os->ret_cap) gb_merge(&cur, &top, os->ret_cap);
+        if (cur != f->ret_cap || top != f->ret_cap_top || (os->ret_cap_part && !f->ret_cap_part)) {
+            f->ret_cap = cur;
+            f->ret_cap_top = top;
+            f->ret_cap_part |= os->ret_cap_part;
+            g_changed = true;
+        }
     }
     if (os->ret_g) {
         Binding *cur = f->ret_gb;
@@ -6118,6 +6176,8 @@ void elab_ownsig_program(Elab *e, Expr **items, uint32_t n_items) {
                 f->ret_params = 0;
                 f->ret_field = 0;
                 f->ret_null = false;
+                f->ret_cap = NULL;
+                f->ret_cap_top = f->ret_cap_part = false;
             }
             goto again;
         }

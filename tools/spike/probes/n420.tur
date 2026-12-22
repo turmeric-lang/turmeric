@@ -1,0 +1,16 @@
+;; expect: clean
+;; warns: none
+;; a loop that hands back the one variable it captured: the call is a read of
+;; that variable, so its owner moves out as the function's value (run 54).
+(defn build [n : int] : (Vec int)
+  (let [out (:: (vec-new) (Vec int))]
+    (letrec [go (fn [i : int] : (Vec int)
+                  (if (>= i n) out
+                    (do (vec-push! out (* i 3))
+                        (go (+ i 1)))))]
+      (go 0))))
+(defn main [] : int
+  (let [v (build 4)]
+    (println (vec-len v))
+    (println (vec-get v 3)))
+  0)

@@ -1,0 +1,15 @@
+;; expect: refused
+;; warns: none
+;; the loop's value stored twice: the second call reads what the first store
+;; moved.
+(defn main [] : int
+  (let [out (:: (vec-new) (Vec int))
+        all (:: (vec-new) (Vec (Vec int)))]
+    (letrec [go (fn [i : int] : (Vec int)
+                  (if (>= i 3) out
+                    (do (vec-push! out (* i 3))
+                        (go (+ i 1)))))]
+      (do (vec-push! all (go 0))
+          (vec-push! all (go 0))
+          (println (vec-len all)))))
+  0)
