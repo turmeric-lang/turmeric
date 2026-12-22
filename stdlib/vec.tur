@@ -1053,7 +1053,10 @@
 ;;; A container field of `old` is freed (tur-owned-drop-word) unless its word
 ;;; is one of `new`'s container fields: the callee put it in the value, or
 ;;; dropped it.  With no table, the node alone is freed.
-(defn tur-owned-csum-pass-release [otab : int old : int ntab : int new : int] : int
+(defn tur-owned-csum-pass-release [otab : int
+                                   old : int
+                                   ntab : int
+                                   new : int] : int
   ```c
   const int64_t *t = (const int64_t *)(intptr_t)otab, *u = (const int64_t *)(intptr_t)ntab;
   if (!old) return 0;
