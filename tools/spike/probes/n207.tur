@@ -1,7 +1,10 @@
-;; expect: leak
+;; expect: refused
 ;; hole 22: a partial application of a plain function, returned out of the
 ;; let that owns the vector it captured.  It read the vector after the let
-;; freed it; the vector is now given up (and leaks).
+;; freed it; the vector is now given up (and leaks).  Since run 52 `mk2` is
+;; refused: `(vec-push! v)`'s lambda types its parameter as a type variable,
+;; whatever the element, and keeps it -- with an element that owns, a
+;; heap-use-after-free at run 50 (probe n414).
 (defn at2 [v : (Vec int) i : int] : int (vec-get v i))
 (defn mk [] : (fn [int] int)
   (let [v (vec-of 4 5 6)]

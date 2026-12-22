@@ -490,6 +490,10 @@ static bool fnish(const Expr *x) {
 static bool fn_is_lambda(const OsFn *f) {
     return f && (f->is_closure || (f->fd->binding && f->fd->binding->is_lifted_lambda));
 }
+static bool fn_owns_param(const FnDef *fd, const Binding *b) {
+    for (uint32_t i = 0; fd && i < fd->n_params; i++) if (fd->params[i] == b) return true;
+    return false;
+}
 static bool fn_tv_plain(const OsFn *f) {
     for (int d = 0; f && d < 16; d++) {
         if (f->tv_plain) return true;
@@ -577,6 +581,24 @@ static const Expr **g_letrecs;   /* every letrec of the program (scan_visit) */
 static uint32_t g_n_letrecs, g_cap_letrecs;
 static bool g_loop_flip;          /* a loop was found not to be one: the rounds start over */
 static OsFn *g_scan_host;   /* the function whose body scan_visit is in */
+/* hosts noted for lifted lambdas named before their definition is scanned */
+static const FnDef **g_hn_fd;
+static OsFn **g_hn_host;
+static uint32_t g_n_hn, g_cap_hn;
+static void host_note(const FnDef *fd, OsFn *h) {
+    for (uint32_t i = 0; i < g_n_hn; i++) if (g_hn_fd[i] == fd) return;
+    if (g_n_hn == g_cap_hn) {
+        g_cap_hn = g_cap_hn ? g_cap_hn * 2 : 16;
+        g_hn_fd = (const FnDef **)realloc(g_hn_fd, g_cap_hn * sizeof *g_hn_fd);
+        g_hn_host = (OsFn **)realloc(g_hn_host, g_cap_hn * sizeof *g_hn_host);
+    }
+    g_hn_fd[g_n_hn] = fd;
+    g_hn_host[g_n_hn++] = h;
+}
+static OsFn *host_noted(const FnDef *fd) {
+    for (uint32_t i = 0; i < g_n_hn; i++) if (g_hn_fd[i] == fd) return g_hn_host[i];
+    return NULL;
+}
 static void scan_body(OsFn *f, const Expr *body, void *ud);
 static bool scan_visit(const Expr *x, void *ud) {
     if (!x) return false;
@@ -586,8 +608,12 @@ static bool scan_visit(const Expr *x, void *ud) {
      * and its site names it: the function it was written in is its host) */
     if (x->kind == EX_VAR && g_scan_host && x->as.var.binding && x->as.var.binding->is_lifted_lambda &&
         x->as.var.binding->source_fn_def) {
-        OsFn *lf = fn_register(x->as.var.binding->source_fn_def, false);
+        /* (only looked up: registering it here would settle how it is read
+         * before its own definition is scanned) */
+        const FnDef *lfd = x->as.var.binding->source_fn_def;
+        OsFn *lf = fn_find(lfd);
         if (lf && !lf->host && lf != g_scan_host) lf->host = g_scan_host;
+        else if (!lf) host_note(lfd, g_scan_host);
     }
     if (x->kind == EX_CLOSURE && x->as.closure_.closure)
         for (uint32_t i = 0; i < x->as.closure_.closure->n_captures; i++)
@@ -632,7 +658,7 @@ static bool scan_visit(const Expr *x, void *ud) {
     return false;
 }
 static void scan_body(OsFn *f, const Expr *body, void *ud) {
-    if (!f->host && f != g_scan_host) f->host = g_scan_host;
+    if (!f->host && f != g_scan_host) f->host = g_scan_host ? g_scan_host : host_noted(f->fd);
     OsFn *h0 = g_scan_host;
     g_scan_host = f;
     scan_visit(body, ud);
@@ -719,10 +745,12 @@ static void refuse(Os *os, Span sp, const char *why, const Binding *b, const Typ
         return;
     }
 
-    /* (not a lambda of the program: it is called through a function type,
-     * and its callers lend it their arguments whatever it is -- an unchecked
-     * one could keep one they free; so it is refused) */
-    bool lam_tv = !lib && t && t->kind == TY_TYVAR && fn_is_lambda(os->cur);
+    /* (not over a parameter of a lambda of the program: a lambda is called
+     * through a function type, and its callers lend it their arguments
+     * whatever it is -- an unchecked one could keep one they free, so it is
+     * refused; hole 27) */
+    bool lam_tv = !lib && t && t->kind == TY_TYVAR && fn_is_lambda(os->cur) && b &&
+                  fn_owns_param(os->cur->fd, b);
     if (os->cur && !os->cur->opaque && (lib || (t && t->kind == TY_TYVAR && !lam_tv))) {
         if (g_trace)
             fprintf(stderr, "osig: opaque-because %s: %s%s%s (line %u)\n", fn_name(os->cur->fd->binding), why,
