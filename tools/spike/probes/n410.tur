@@ -1,0 +1,14 @@
+;; expect: refused
+;; warns: none
+;; the same through a vector the lambda captured, its host called with the
+;; type variable bound to a vector: the host cannot be checked with it plain.
+(defn mk-push [A] [v : (Vec A)] : (fn [A] int)
+  (fn [y : A] : int (do (vec-push! v y) (vec-len v))))
+(defn main [] : int
+  (let [v (:: (vec-new) (Vec (Vec int)))
+        f (mk-push v)]
+    (let [w (:: (vec-new) (Vec int))]
+      (vec-push! w 9)
+      (println (f w)))
+    (println (vec-len (vec-get v 0))))
+  0)

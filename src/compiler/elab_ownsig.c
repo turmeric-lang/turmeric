@@ -86,6 +86,7 @@ typedef struct OsFn {
                            * (tv_call_plain), or it is opaque -- one body serves every
                            * instantiation */
     bool     is_method;   /* a typeclass instance method: reached through a dictionary */
+    struct OsFn *host;    /* a lambda: the function its body sits in (scan_visit) */
     const TypeClass *tc;  /* ... of this class */
     uint32_t midx;        /* ... in this method slot */
     uint32_t own_decl;    /* ... with these parameters written `^own` */
@@ -482,6 +483,26 @@ static bool fnish(const Expr *x) {
     }
     return false;
 }
+/* A lambda's type variables are its host's (the function its body sits in):
+ * plain when the host is checked with them plain and still holds to it --
+ * every call of the host binds them to plain values (tv_call_plain), so every
+ * value of one the lambda sees is plain too. */
+static bool fn_is_lambda(const OsFn *f) {
+    return f && (f->is_closure || (f->fd->binding && f->fd->binding->is_lifted_lambda));
+}
+static bool fn_tv_plain(const OsFn *f) {
+    for (int d = 0; f && d < 16; d++) {
+        if (f->tv_plain) return true;
+        if (!fn_is_lambda(f) || !f->host || f->host->opaque) return false;
+        f = f->host;
+    }
+    return false;
+}
+/* the function a lambda's type variables belong to: itself, or its host's */
+static OsFn *tv_home(OsFn *f) {
+    for (int d = 0; f && d < 16 && fn_is_lambda(f) && f->host; d++) f = f->host;
+    return f;
+}
 static bool tracked(Os *os, const Type *t) {
     if (!t) return false;
     /* (a function value: a lambda's captured data has one owner, like any
@@ -491,7 +512,7 @@ static bool tracked(Os *os, const Type *t) {
     if (borrowy(t)) return t->as.ref_borrow.target_full && tracked(os, t->as.ref_borrow.target_full);
     /* (a generic type that mentions a type parameter may own anything --
      * unless the function is checked with its type variables plain) */
-    if (t->kind == TY_TYVAR) return !(os->cur && os->cur->tv_plain);
+    if (t->kind == TY_TYVAR) return !(os->cur && fn_tv_plain(os->cur));
     /* (an opaque newtype applied to anything is its int64_t handle, its type
      * parameters phantom: it holds no value of them, ground or not) */
     if (t->kind == TY_APP) {
@@ -555,10 +576,19 @@ bool closure_body_inline_c_touches_env(const struct Closure *c);   /* emit_core.
 static const Expr **g_letrecs;   /* every letrec of the program (scan_visit) */
 static uint32_t g_n_letrecs, g_cap_letrecs;
 static bool g_loop_flip;          /* a loop was found not to be one: the rounds start over */
+static OsFn *g_scan_host;   /* the function whose body scan_visit is in */
+static void scan_body(OsFn *f, const Expr *body, void *ud);
 static bool scan_visit(const Expr *x, void *ud) {
     if (!x) return false;
     /* (a letrec-bound lambda read as a value anywhere is no loop: loop_fn) */
     if (x->kind == EX_VAR) loop_val(x->as.var.binding);
+    /* (a lambda that captures nothing is lifted to a file-scope function,
+     * and its site names it: the function it was written in is its host) */
+    if (x->kind == EX_VAR && g_scan_host && x->as.var.binding && x->as.var.binding->is_lifted_lambda &&
+        x->as.var.binding->source_fn_def) {
+        OsFn *lf = fn_register(x->as.var.binding->source_fn_def, false);
+        if (lf && !lf->host && lf != g_scan_host) lf->host = g_scan_host;
+    }
     if (x->kind == EX_CLOSURE && x->as.closure_.closure)
         for (uint32_t i = 0; i < x->as.closure_.closure->n_captures; i++)
             loop_val(x->as.closure_.closure->captures[i]);
@@ -571,14 +601,14 @@ static bool scan_visit(const Expr *x, void *ud) {
     }
     if ((x->kind == EX_FN_DEF || x->kind == EX_FN) && x->as.fn_.fn) {
         bool had = fn_find(x->as.fn_.fn) != NULL;
-        if (fn_register(x->as.fn_.fn, x->as.fn_.fn->closure != NULL) && !had)
-            scan_visit(x->as.fn_.fn->body, ud);
+        OsFn *f = fn_register(x->as.fn_.fn, x->as.fn_.fn->closure != NULL);
+        if (f && !had) scan_body(f, x->as.fn_.fn->body, ud);
         return false;
     }
     if (x->kind == EX_CLOSURE && x->as.closure_.closure && x->as.closure_.closure->fn) {
         bool had = fn_find(x->as.closure_.closure->fn) != NULL;
-        if (fn_register(x->as.closure_.closure->fn, true) && !had)
-            scan_visit(x->as.closure_.closure->fn->body, ud);
+        OsFn *f = fn_register(x->as.closure_.closure->fn, true);
+        if (f && !had) scan_body(f, x->as.closure_.closure->fn->body, ud);
         return false;
     }
     if (x->kind == EX_INSTANCE_DEF && x->as.instance_def_.instance) {
@@ -594,12 +624,19 @@ static bool scan_visit(const Expr *x, void *ud) {
             f->midx = i;
             for (uint32_t j = 0; j < m->n_params && j < 32; j++)
                 if (m->params[j] && m->params[j]->is_own) f->own_decl |= 1u << j;
-            if (!had) scan_visit(m->body, ud);
+            if (!had) scan_body(f, m->body, ud);
         }
         return false;
     }
     cps_visit_children(x, scan_visit, ud);
     return false;
+}
+static void scan_body(OsFn *f, const Expr *body, void *ud) {
+    if (!f->host && f != g_scan_host) f->host = g_scan_host;
+    OsFn *h0 = g_scan_host;
+    g_scan_host = f;
+    scan_visit(body, ud);
+    g_scan_host = h0;
 }
 
 /* ---- the owners in scope, and their state ------------------------------ */
@@ -648,11 +685,19 @@ static bool fn_generic(const FnDef *fd) {
  * and are emitted from it under other names, which the rewrite does not
  * follow -- class-var-applied-result-in-constrained-generic,
  * subword-payload-box-read-at-wrong-offset.) */
-static bool tv_can_plain(const Os *os) {
-    const OsFn *f = os->cur;
-    return f && !f->tv_plain && !f->is_closure && !f->is_method && !f->addr_taken && !g_final &&
-           user_fn(os) && fn_generic(f->fd) && f->fd->constraints.n_constraints == 0 &&
+static bool tv_can_plain_f(const Os *os, const OsFn *f) {
+    return f && !f->tv_plain && !f->opaque && !f->is_closure && !f->is_method && !f->addr_taken &&
+           !g_final && user_fn(os) && fn_generic(f->fd) && f->fd->constraints.n_constraints == 0 &&
            f->fd->n_dict_clone == 0;
+}
+/* make plain the function `os->cur`'s type variables belong to (a lambda's:
+ * its host's) */
+static bool tv_make_plain(Os *os) {
+    OsFn *h = os->cur ? tv_home(os->cur) : NULL;
+    if (!h || !tv_can_plain_f(os, h)) return false;
+    h->tv_plain = true;
+    g_changed = true;
+    return true;
 }
 static void refuse(Os *os, Span sp, const char *why, const Binding *b, const Type *t) {
     os->refusals++;
@@ -667,15 +712,18 @@ static void refuse(Os *os, Span sp, const char *why, const Binding *b, const Typ
     /* A refusal over a value of a type parameter in a generic function of
      * the program: check it again as if its type variables were plain
      * values (tv_plain).  Its calls then say whether that holds. */
-    if (os->cur && !os->cur->opaque && t && t->kind == TY_TYVAR && tv_can_plain(os)) {
+    if (os->cur && !os->cur->opaque && t && t->kind == TY_TYVAR && tv_make_plain(os)) {
         if (g_trace)
-            fprintf(stderr, "osig: tv-plain %s: %s (line %u)\n", fn_name(os->cur->fd->binding), why,
+            fprintf(stderr, "osig: tv-plain %s: %s (line %u)\n", fn_name(tv_home(os->cur)->fd->binding), why,
                     (unsigned)sp.line);
-        os->cur->tv_plain = true;
-        g_changed = true;
         return;
     }
-    if (os->cur && !os->cur->opaque && (lib || (t && t->kind == TY_TYVAR))) {
+
+    /* (not a lambda of the program: it is called through a function type,
+     * and its callers lend it their arguments whatever it is -- an unchecked
+     * one could keep one they free; so it is refused) */
+    bool lam_tv = !lib && t && t->kind == TY_TYVAR && fn_is_lambda(os->cur);
+    if (os->cur && !os->cur->opaque && (lib || (t && t->kind == TY_TYVAR && !lam_tv))) {
         if (g_trace)
             fprintf(stderr, "osig: opaque-because %s: %s%s%s (line %u)\n", fn_name(os->cur->fd->binding), why,
                     b && b->name ? " " : "", b && b->name ? b->name->name : "", (unsigned)sp.line);
@@ -1326,6 +1374,15 @@ static bool keep_fat_param(Os *os, Binding *p, Span sp) {
     return true;
 }
 static void consume_param(Os *os, Binding *p, Span sp, const Type *ty) {
+    /* (a lambda's parameter of its host's type variable: the host checked
+     * with it plain, a value of it owns nothing -- fn_tv_plain) */
+    if (p->type.kind == TY_TYVAR && fn_is_lambda(os->cur) && tv_make_plain(os)) {
+        if (g_trace)
+            fprintf(stderr, "osig: tv-plain %s: lambda %s keeps '%s' (line %u)\n",
+                    fn_name(tv_home(os->cur)->fd->binding), fn_name(os->cur->fd->binding),
+                    p->name ? p->name->name : "?", (unsigned)sp.line);
+        return;
+    }
     /* (a lambda: one that captures nothing is lifted to a plain function,
      * still called through its type) */
     if (os->cur && (os->cur->is_closure ||
@@ -1835,6 +1892,14 @@ static OVal finish(Os *os, Expr **slot, OVal v, SCtx ctx) {
          * `^fat` parameter it keeps is marked where it starts instead) */
         bool lifted_fat = os->cur && os->cur->fd->binding && os->cur->fd->binding->is_lifted_lambda &&
                           gp && gp->is_fat;
+        if (ctx == SX_HAND && gp && gp->is_param && gp->type.kind == TY_TYVAR && fn_is_lambda(os->cur) &&
+            tv_make_plain(os)) {
+            if (g_trace)
+                fprintf(stderr, "osig: tv-plain %s: lambda %s hands on '%s' (line %u)\n",
+                        fn_name(tv_home(os->cur)->fd->binding), fn_name(os->cur->fd->binding),
+                        gp->name ? gp->name->name : "?", (unsigned)sp.line);
+            return v;
+        }
         if (ctx == SX_HAND && gp && gp->osig_param_idx && gp->osig_param_idx <= 32 && os->cur &&
             !os->cur->is_closure && !os->cur->is_method && !lifted_fat && !gp->is_borrow &&
             !borrowy(&gp->type)) {
@@ -2654,13 +2719,8 @@ static bool tv_bind_plain(Os *os, const Type *pt, const Type *at, int depth) {
     while (at->kind == TY_TYVAR || pt->kind == TY_TYVAR) {
         if (pt->kind != TY_TYVAR) return false;
         if (at->kind == TY_TYVAR) {
-            if (os->cur && os->cur->tv_plain) return true;
-            if (tv_can_plain(os)) {
-                os->cur->tv_plain = true;
-                g_changed = true;
-                return true;
-            }
-            return false;
+            if (os->cur && fn_tv_plain(os->cur)) return true;
+            return tv_make_plain(os);
         }
         return tv_word_kind(at->kind);
     }

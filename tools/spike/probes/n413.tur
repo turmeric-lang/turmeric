@@ -1,0 +1,12 @@
+;; expect: refused
+;; warns: none
+;; the same, with one call of the host binding it to a vector.
+(defstruct Fs [A] (f (fn [A] (Cons A))))
+(defn mk-f [A] [x : A] : (Fs A)
+  (make-struct Fs :f (fn [y : A] : (Cons A) (tcons-of y (tnil)))))
+(defn main [] : int
+  (println (thead ((. (mk-f 2) f) 7)))
+  (let [w (:: (vec-new) (Vec int))]
+    (vec-push! w 3)
+    (println (vec-len (thead ((. (mk-f w) f) w)))))
+  0)

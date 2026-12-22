@@ -1,0 +1,12 @@
+;; expect: leak
+;; warns: none
+;; a lambda keeps its argument of its host's type variable, and every call of
+;; the host binds it to a number: the host is checked with it plain, so the
+;; lambda is too.  Leaks what flag off leaks (80 B).
+(defstruct Fs [A] (f (fn [A] (Cons A))))
+(defn mk-f [A] [x : A] : (Fs A)
+  (make-struct Fs :f (fn [y : A] : (Cons A) (tcons-of y (tnil)))))
+(defn main [] : int
+  (println (thead ((. (mk-f 2) f) 7)))
+  (println (thead ((. (mk-f 2.5) f) 7.1)))
+  0)

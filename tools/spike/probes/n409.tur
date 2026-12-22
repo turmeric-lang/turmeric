@@ -1,0 +1,16 @@
+;; expect: refused
+;; warns: none
+;; a generic lambda that keeps its argument of a type variable (it stores it
+;; in a global): refused.  Run 46 to run 50 made such a lambda unchecked
+;; without a word, and its caller lent it a vector and freed it after the
+;; call -- a heap-use-after-free under ASan (hole 27).
+(def ^mut gv : (Vec (Vec int)) (:: (vec-new) (Vec (Vec int))))
+(defn mk-push [A] [k : int] : (fn [A] int)
+  (fn [y : A] : int (do (vec-push! (:: gv (Vec A)) y) k)))
+(defn main [] : int
+  (let [f (mk-push 0)]
+    (let [w (:: (vec-new) (Vec int))]
+      (vec-push! w 9)
+      (println (f w))))
+  (println (vec-len (vec-get gv 0)))
+  0)

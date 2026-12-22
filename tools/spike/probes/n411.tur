@@ -1,0 +1,13 @@
+;; expect: refused
+;; warns: none
+;; the same, the vector never read again (the freed element is only
+;; dangling).
+(defn mk-push [A] [v : (Vec A)] : (fn [A] int)
+  (fn [y : A] : int (do (vec-push! v y) (vec-len v))))
+(defn main [] : int
+  (let [f (mk-push (:: (vec-new) (Vec (Vec int))))]
+    (let [w (:: (vec-new) (Vec int))]
+      (vec-push! w 9)
+      (println (f w)))
+    (println (f (:: (vec-new) (Vec int)))))
+  0)
