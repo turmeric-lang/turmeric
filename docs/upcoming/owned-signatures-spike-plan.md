@@ -2422,7 +2422,7 @@ function that cannot free the argument it does not return) and
 
    State on 2026-12-22:
    - Its last 104 commits (branch `claude/gracious-cori-s6iqq8`) land
-     through PR #1548, open at the time of writing. Its own plan,
+     through PR #1548, merged 2026-12-22. Its own plan,
      [owned-containers-plan](owned-containers-plan.md), still reads "In
      progress, 2026-12-09".
    - Its `EXPERIMENTS[]` row: introduced 0.74.0, `expires_at` 0.80.0.
