@@ -1,0 +1,29 @@
+;; expect: leak
+;; warns: none
+;; prints: 5 5
+;; OPEN, an unwarned leak the flag-off build does not have: a named lambda
+;; that is moved into a local struct (or handed through `ident`) has "left
+;; its scope" as far as the pass can say, so what it captured is given up
+;; and never freed -- here the struct's lambda, 24 B in each case.  The
+;; struct the lambda moved into is itself a local the pass frees, so the
+;; borrow could end there; the pass does not follow a lambda into its new
+;; owner.  With the flag off case-a is clean (the base compiler frees `v`
+;; at its scope end) and case-b leaks the same 24 B.
+;; Found by the capture matrix of run 62 (lambda shapes l8 and l5).
+(defstruct Hd [f : (fn [int] int) n : int])
+(defstruct WF [x : (fn [int] int) n : int])
+(defn mkh [k : int] : Hd (Hd (fn [x : int] : int (+ x k)) k))
+(defn ident [A] [x : A] : A x)
+(defn case-a [] : int
+  (let [v (mkh 3)]
+    (let [f (fn [x : int] : int (+ x ((. v f) 1)))]
+      (let [k (WF f 1)]
+        ((. k x) 1)))))
+(defn case-b [] : int
+  (let [v (mkh 3)]
+    (let [f (ident (fn [x : int] : int (+ x ((. v f) 1))))]
+      (f 1))))
+(defn main [] : int
+  (println (case-a))
+  (println (case-b))
+  0)
