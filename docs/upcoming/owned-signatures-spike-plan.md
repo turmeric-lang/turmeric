@@ -1124,7 +1124,7 @@ enable `owned-containers` themselves are left out, which leaves 4,834 at run 33 
 | 58 (the fix; a branch frees what another handed on; ASan; of 4,943) -- against run 56: `struct-closure-sum-lent-to-reader-freed` stops being refused; three more snapshots (`arrow-compose-float`, `load-inside-defmodule-injects-names`, `sf-compose-typed`), each only a new `TUR_CLOSURE_DROP`; one new timeout, `cps-tramp-resume-multicase-500k`, whose C is the same with the flag and without (65 s and 84 s built alone with ASan at `-O1`, against its 60 s limit); every other list the same | 4,828 | 94 | 9 | 0 | 12 |
 | 59 (hole 30: operands keep their order; ASan; of 4,943) -- against run 58: every list the same, but for two timeouts that did not recur (`cps-tramp-resume-deep-1m`, `cps-tramp-resume-multicase-500k`: load, as run 58 says); none of the new refusals fires in the suite. A first run of the fix had one new build failure (`typed/result-basic`): it bound an earlier operand where nothing is bound for the later one, which took the base compiler's own frees off the call; corrected before this row | 4,830 | 94 | 7 | 0 | 12 |
 | 60 (hole 31, a `perform`'s operands, hidden locals warned; ASan; of 4,943) -- against run 59: every list the same | 4,830 | 94 | 7 | 0 | 12 |
-| 61 (holes 32 and 33; ASan; of 4,943) -- against run 60: every list the same | 4,830 | 94 | 7 | 0 | 12 |
+| 61 (holes 32, 33 and 34; ASan; of 4,943) -- against run 60: every list the same, on the build with holes 32 and 33 closed and again on the one with hole 34 closed | 4,830 | 94 | 7 | 0 | 12 |
 
 Run 44's first pass, before its last fix, had 21 WRONG: run 41's free of a
 global typed as a bare function read the global -- a `void *` in C -- as the
