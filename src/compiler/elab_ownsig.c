@@ -818,7 +818,45 @@ static Expr *mk_do(Elab *e, Expr **items, uint32_t n, Type t, Span sp) {
  * lowers.  It is left to the base compiler, which frees the lambdas of such
  * a struct itself when it never leaves its scope -- unless this pass moves
  * it, when its new owner frees it (taken_add at the move). */
+/* Does a value of this type hold an `rc<T>`, a `ref<T>` or a `weak<T>`
+ * (through a struct's or a sum's fields)? */
+static bool holds_counted_in(const Type *t, int depth, const AdtDef **seen, uint32_t n_seen) {
+    if (!t) return false;
+    if (t->kind == TY_RC || t->kind == TY_REF || t->kind == TY_WEAK) return true;
+    if (depth > 12) return true;
+    if (t->kind == TY_APP)
+        return holds_counted_in(t->as.app.arg, depth + 1, seen, n_seen) ||
+               holds_counted_in(t->as.app.fn, depth + 1, seen, n_seen);
+    if (t->kind == TY_ADT && t->as.adt_.def) {
+        const AdtDef *d = t->as.adt_.def;
+        for (uint32_t i = 0; i < n_seen; i++)
+            if (seen[i] == d) return false;
+        if (n_seen >= 16) return true;
+        seen[n_seen++] = d;
+        for (uint32_t c = 0; c < d->n_ctors; c++)
+            for (uint32_t f = 0; d->ctors[c] && f < d->ctors[c]->n_fields; f++) {
+                const CtorField *cf = &d->ctors[c]->fields[f];
+                if (cf->kind == TY_RC || cf->kind == TY_REF || cf->kind == TY_WEAK) return true;
+                if (!cf->full_type) continue;
+                if (holds_counted_in(cf->full_type, depth + 1, seen, n_seen)) return true;
+            }
+    }
+    return false;
+}
+static bool holds_counted(const Type *t) {
+    const AdtDef *seen[16];
+    return holds_counted_in(t, 0, seen, 0);
+}
+/* (run 62) Only a struct that also holds a counted value.  The effect
+ * backend takes a function whose `rc/clone` it cannot see dropped before
+ * the next control operator out of what it lowers (letraw_ok), and a
+ * hidden local for `(mx (rc/clone a) 1)` moves that drop out of its sight:
+ * that, in `fnfield-of-temp-struct-released`, is all the limit was ever
+ * for.  It used to cover every struct of lambdas in such a function, and
+ * what it left to the base compiler was hole 34 (freed under two names)
+ * and a leak wherever the base compiler does not free. */
 static bool lambda_struct_in_effect_fn(Os *os, const Type *t) {
+    if (!holds_counted(t)) return false;
     if (!(os->performs || (os->cur && os->cur->performs))) return false;
     if (t->kind != TY_ADT || !t->as.adt_.def) return false;
     uint32_t owned = osig_struct_owned_fields(os->e, t);
@@ -963,13 +1001,14 @@ static bool fn_global_free_ok(const Binding *g) {
  * call made was freed by nobody.  A local this pass frees, or moves on, is
  * marked so the emitter leaves its lambdas alone (osig_frees_fns).
  *
- * Not in a function that performs: a free there takes it out of the forms
- * the effect backend lowers (lambda_struct_in_effect_fn).  Not in the
- * library.  Not a `^mut` local, whose replaced values the base compiler
+ * Not, in a function that performs, a type that also holds a counted
+ * value: a free there takes it out of the forms the effect backend lowers
+ * (lambda_struct_in_effect_fn).  Not in the library.  Not a `^mut` local, whose replaced values the base compiler
  * may have freed. */
 static bool local_fn_leaf(Os *os, const Type *t) {
-    return t && t->kind != TY_FN && !borrowy(t) && user_fn(os) && !os->performs &&
-           !(os->cur && os->cur->performs) && holds_closure(t, 0) &&
+    return t && t->kind != TY_FN && !borrowy(t) && user_fn(os) &&
+           (!holds_counted(t) || (!os->performs && !(os->cur && os->cur->performs))) &&
+           holds_closure(t, 0) &&
            osig_type_droppable_fn(os->e, t);
 }
 static bool local_frees_fns(Os *os, const Binding *b) {
