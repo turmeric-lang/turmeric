@@ -1,0 +1,8 @@
+;; expect: leak
+;; warns: TUR-W0726
+;; stored in a global on one branch, called after the branches join (review, run 59).
+(defn mk [k : int v : (Vec int)] : (fn [int] int) (fn [x : int] : int (+ x (+ k (vec-len v)))))
+(defn id1 [x : int] : int x)
+(def ^mut q (fn [x : int] : int x))
+(defn run [k : int] : int (let [h (mk k (vec-of 1)) r (if (> k 3) (do (set! q h) 1) 2)] (println (h 5)) r))
+(defn main [] : int (println (run 4)) (println (run 1)) (println (q 1)) 0)

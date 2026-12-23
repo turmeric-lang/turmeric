@@ -1,0 +1,7 @@
+;; expect: clean
+;; warns: none
+;; an Option of a lambda lent twice to a function that hands its payload back (review, run 59).
+(defn mk [k : int v : (Vec int)] : (fn [int] int) (fn [x : int] : int (+ x (+ k (vec-len v)))))
+(defn id1 [x : int] : int x)
+(defn first-or [o : (Option (fn [int] int)) d : (fn [int] int)] : (fn [int] int) (match o (Some f) f (None) d))
+(defn main [] : int (let [o (some (mk 1 (vec-of 1)))] (let [h (first-or o id1)] (println (h 1))) (let [h (first-or o id1)] (println (h 2)))) 0)

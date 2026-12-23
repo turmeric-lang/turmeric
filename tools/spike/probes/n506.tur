@@ -1,0 +1,9 @@
+;; expect: clean
+;; warns: none
+;; prints: 1 2 3
+;; two fresh arguments the callee borrows are bound in order (not hole 30) (review, run 59).
+(defstruct Box [items : (Vec int) n : int])
+(defn a [k : int] : (Vec int) (do (println k) (vec-of k)))
+(defn b [k : int] : Box (do (println k) (Box (vec-of k) k)))
+(defn f [p : (Vec int) q : Box] : int (+ (vec-len p) (. q n)))
+(defn main [] : int (println (f (a 1) (b 2))) 0)

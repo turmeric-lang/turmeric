@@ -6,6 +6,8 @@
 # (the compiler must reject it with TUR-E0724).  A probe that does anything
 # else is a hole in the rules, or a rule that got coarser.
 #
+# A probe may say what it must print, on a line `;; prints: 1 2 3` (checked
+# when it runs clean).
 # A probe may also say which warning its build must give, on a line of its
 # own: `;; warns: TUR-W0725` (or `TUR-W0721`, `TUR-W0726`, `TUR-W0727`, `TUR-W0728`, `TUR-W0729`, `TUR-W0730`), or `;; warns:
 # none` for none of the five "this is kept, not freed" warnings.
@@ -25,17 +27,26 @@ for f in "$here"/probes/${PROBES:-*}.tur; do
     want=$(sed -n '1s/^;; expect: //p' "$f")
     got=clean
     if ! TUR_NO_GLOBAL_SPICES=1 TUR_RUNTIME=source \
-         TUR_CC_FLAGS="-O1 -g -std=c99 -fno-strict-aliasing -fsanitize=address -L$(dirname "$TUR")/src" \
+         TUR_CC_FLAGS="-O1 -g -std=c99 -Wall -Wfloat-conversion -fno-strict-aliasing -fsanitize=address -L$(dirname "$TUR")/src" \
          "$TUR" "${flags[@]}" build "$f" -o "$tmp/$name.bin" >"$tmp/$name.build" 2>&1; then
         if grep -q 'TUR-E0724' "$tmp/$name.build"; then got=refused; else got=build-error; fi
     elif ! ASAN_OPTIONS=detect_leaks=1:exitcode=23 LSAN_OPTIONS=use_stacks=0:use_registers=0 \
            "$tmp/$name.bin" >"$tmp/$name.out" 2>&1; then
         if grep -q 'LeakSanitizer' "$tmp/$name.out"; then got=leak; else got=UNSOUND; fi
     fi
-    # (tests/run.sh fails a fixture on these: the emitted C confuses a pointer
-    # with an integer, or frees a word that is not heap)
-    if grep -qE '\[-W(int-conversion|incompatible-pointer-types|free-nonheap-object)' "$tmp/$name.build"; then
+    # (tests/run.sh fails a fixture on these, its ccwarn_pat: the emitted C
+    # confuses a pointer with an integer or a float, or frees a word that is
+    # not heap)
+    if grep -qE '\[-W(int-conversion|incompatible-pointer-types|free-nonheap-object|float-conversion)\]' "$tmp/$name.build"; then
         got="$got+cc-warning"
+    fi
+    # `;; prints: 1 2 3`: what a program that built and ran must print, its
+    # lines joined by one space.  (Without it only the sanitizers judge a
+    # probe: hole 30, a wrong answer with no sanitizer error, needs this.)
+    prints=$(sed -n 's/^;; prints: //p' "$f" | head -1)
+    if [ -n "$prints" ] && [ "$got" = clean ] && \
+       [ "$(tr '\n' ' ' < "$tmp/$name.out" | sed 's/ *$//')" != "$prints" ]; then
+        got="$got+wrong-output"
     fi
     warns=$(sed -n 's/^;; warns: //p' "$f" | head -1)
     if [ "$warns" = none ]; then

@@ -1,0 +1,8 @@
+;; expect: clean
+;; warns: none
+;; a lambda borrowed out of a field, the struct then moved to another name (review, run 59).
+(defn mk [k : int v : (Vec int)] : (fn [int] int) (fn [x : int] : int (+ x (+ k (vec-len v)))))
+(defn id1 [x : int] : int x)
+(defstruct W [b : (Option (fn [int] int)) n : int])
+(defn run [k : int] : int (let [w (W (some (mk k (vec-of 1))) k) h (match (.b w) (Some f) f (None) id1) w2 w] (+ (h 1) (match (.b w2) (Some f) (f 1) (None) 0))))
+(defn main [] : int (println (run 4)) 0)

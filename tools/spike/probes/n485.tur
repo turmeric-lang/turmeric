@@ -1,0 +1,7 @@
+;; expect: leak
+;; warns: TUR-W0726
+;; a function hands back its parameter on one path and a fresh lambda on the other (review, run 59).
+(defn mk [k : int v : (Vec int)] : (fn [int] int) (fn [x : int] : int (+ x (+ k (vec-len v)))))
+(defn id1 [x : int] : int x)
+(defn pickf [f : (fn [int] int) k : int] : (fn [int] int) (if (> k 3) f (mk k (vec-of 1))))
+(defn main [] : int (let [g (mk 2 (vec-of 1 2))] (let [h (pickf g 5)] (println (h 1))) (println (g 1)) (let [h2 (pickf g 1)] (println (h2 1))) (println (g 2))) 0)

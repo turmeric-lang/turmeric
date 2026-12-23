@@ -1,0 +1,9 @@
+;; expect: refused
+;; a container taken out of a field, then the struct lent whole (review, run 59).
+(defn mk [k : int v : (Vec int)] : (fn [int] int) (fn [x : int] : int (+ x (+ k (vec-len v)))))
+(defn id1 [x : int] : int x)
+(defstruct W [b : (Option (fn [int] int)) n : int])
+(defstruct W2 [o : (Option (Vec int)) n : int])
+(defn len [^borrow w : W2] : int (match (.o w) (Some v) (vec-len v) (None) 0))
+(defn run [k : int] : int (let [w (W2 (some (vec-of 1 2)) k)] (let [v (match (.o w) (Some v) v (None) (vec-new))] (println (vec-len v))) (len w)))
+(defn main [] : int (println (run 4)) 0)

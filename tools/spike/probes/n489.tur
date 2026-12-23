@@ -1,0 +1,8 @@
+;; expect: clean
+;; warns: none
+;; a sum of a struct of a lambda a call made (the base frees one written in place) (review, run 59).
+(defn mk [k : int v : (Vec int)] : (fn [int] int) (fn [x : int] : int (+ x (+ k (vec-len v)))))
+(defn id1 [x : int] : int x)
+(defstruct H [f : (fn [int] int) n : int])
+(defn run [k : int] : int (let [s (Some (H (mk k (vec-of 1 2)) 1))] (match s (Some h) ((.f h) 1) (None) 0)))
+(defn main [] : int (println (run 4)) (println (run 5)) 0)

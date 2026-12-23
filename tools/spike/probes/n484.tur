@@ -1,0 +1,6 @@
+;; expect: clean
+;; warns: none
+;; a lambda read out of a vector is a view: its scope does not free it (review, run 59).
+(defn mk [k : int v : (Vec int)] : (fn [int] int) (fn [x : int] : int (+ x (+ k (vec-len v)))))
+(defn id1 [x : int] : int x)
+(defn main [] : int (let [v : (Vec (fn [int] int)) (vec-new)] (vec-push! v (mk 1 (vec-of 1))) (let [h (vec-get v 0)] (println (h 1))) (println ((vec-get v 0) 2))) 0)

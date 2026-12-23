@@ -1,0 +1,10 @@
+;; expect: clean+wrong-output
+;; warns: none
+;; prints: 1 2 2 3 4 4
+;; hole 30 (open): a field of a fresh struct as the later argument. (The
+;; second line, an operator over a nested call, keeps its order.) (review, run 59).
+(defstruct Box [items : (Vec int) n : int])
+(defn g [k : int] : int (do (println k) k))
+(defn b [k : int] : Box (do (println k) (Box (vec-of k) k)))
+(defn h [k : int v : (Vec int)] : int (+ k (vec-len v)))
+(defn main [] : int (println (h (g 1) (.items (b 2)))) (println (+ (g 3) (vec-len (.items (b 4))))) 0)

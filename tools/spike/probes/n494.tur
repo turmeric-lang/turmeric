@@ -1,0 +1,8 @@
+;; expect: clean
+;; warns: none
+;; a field taken out by a match, the struct then captured by a lambda (review, run 59).
+(defn mk [k : int v : (Vec int)] : (fn [int] int) (fn [x : int] : int (+ x (+ k (vec-len v)))))
+(defn id1 [x : int] : int x)
+(defstruct W [o : (Option (Vec int)) n : int])
+(defn run [k : int] : int (let [w (W (some (vec-of 1 2)) k)] (let [v (match (.o w) (Some v) v (None) (vec-new)) t (fn [] : int (.n w))] (+ (vec-len v) (t)))))
+(defn main [] : int (println (run 4)) 0)

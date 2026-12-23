@@ -1,0 +1,9 @@
+;; expect: clean+wrong-output
+;; warns: none
+;; prints: 11
+;; hole 30 (open): the same with a global both arguments change: 1, not 11 (review, run 59).
+(def ^mut c 0)
+(defn nx [] : int (do (set! c (+ c 1)) c))
+(defn mkc [] : (Vec int) (do (set! c (* c 10)) (vec-of c)))
+(defn f [k : int v : (Vec int)] : int (+ k (vec-get v 0)))
+(defn main [] : int (println (f (nx) (mkc))) 0)

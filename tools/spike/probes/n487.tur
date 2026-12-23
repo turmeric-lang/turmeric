@@ -1,0 +1,7 @@
+;; expect: clean
+;; warns: none
+;; a lambda through a generic identity, then the original called (review, run 59).
+(defn mk [k : int v : (Vec int)] : (fn [int] int) (fn [x : int] : int (+ x (+ k (vec-len v)))))
+(defn id1 [x : int] : int x)
+(defn ident [A] [x : A] : A x)
+(defn main [] : int (let [g (mk 2 (vec-of 1 2))] (let [h (ident g)] (println (h 1))) (println (g 2))) 0)

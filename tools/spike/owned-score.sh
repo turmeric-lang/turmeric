@@ -13,6 +13,9 @@
 #   UNSOUND   a use-after-free / double free / crash / wrong stdout
 #   CCFAIL    `tur` accepted it and the C compiler rejected the emitted C
 #
+# A program that built may also get a CCWARN line: its emitted C draws a
+# warning tests/run.sh fails a fixture on.  That count should be 0.
+#
 # Usage:
 #   bash tools/spike/owned-score.sh                              # no flag: today's behaviour
 #   bash tools/spike/owned-score.sh --enable=owned-containers    # the shape-recogniser
@@ -41,7 +44,7 @@ export WORK
 export TUR_NO_GLOBAL_SPICES=1
 export TUR_RUNTIME="${TUR_RUNTIME:-source}"
 _build_dir="$(dirname "$TUR")"
-export SCORE_CC_FLAGS="-O1 -g -std=c99 -Wall -fno-strict-aliasing -fsanitize=address -L${_build_dir}/src"
+export SCORE_CC_FLAGS="-O1 -g -std=c99 -Wall -Wfloat-conversion -fno-strict-aliasing -fsanitize=address -L${_build_dir}/src"
 
 score_one() {
     local dir="$1" name input exe flags rc summary
@@ -60,6 +63,13 @@ score_one() {
             echo "CCFAIL $name"
         fi
         return
+    fi
+    # tests/run.sh fails a fixture whose emitted C draws one of these (its
+    # ccwarn_pat).  An extra line, not a verdict: run 57 scored 207 CLEAN with
+    # three such programs, and only the whole suite showed it.
+    if grep -qE '\[-W(int-conversion|incompatible-pointer-types|free-nonheap-object|float-conversion)\]' \
+            "$WORK/$name.build"; then
+        echo "CCWARN $name"
     fi
     ASAN_OPTIONS="detect_leaks=1:exitcode=23" LSAN_OPTIONS="use_stacks=0:use_registers=0" \
         timeout 60 "$exe" > "$WORK/$name.out" 2> "$WORK/$name.err"
@@ -98,6 +108,6 @@ xargs -P "$JOBS" -I{} bash -c 'score_one "$@"' _ {} < "$WORK/list" | LC_ALL=C so
 cat "$WORK/results"
 echo
 echo "owned-score: flags='${SCORE_FLAGS}' fixtures=$total"
-for c in CLEAN LEAK REFUSED UNSOUND CCFAIL; do
+for c in CLEAN LEAK REFUSED UNSOUND CCFAIL CCWARN; do
     printf '  %-8s %s\n' "$c" "$(grep -c "^$c " "$WORK/results")"
 done
