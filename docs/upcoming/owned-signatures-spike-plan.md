@@ -2823,9 +2823,13 @@ first run's 3,166), which the new branch-valued shapes produce.
 **After the fixes.** The six flagged programs of the first run, re-run on
 the build with holes 32 and 33 closed: seeds 1, 5 and 18 no longer read
 freed memory; seeds 3, 12 and 15 are the base compiler's, as above. Seed
-34 program 188 runs clean on the build with hole 34 closed. Seeds 21 to 40
-were **not** run again after hole 34's fix; the score, the probes and the
-suite were.
+34 program 188 runs with no error on the build with hole 34 closed (it
+leaks 24 B, with warnings). Seeds 34 to 38 were run again on that build,
+1,500 programs: the same counts as before in every class but that one
+program, the seed 37 leak still there, and the seed 38 crash now reported
+as a sanitizer error the flag-off build has too (the generator had read an
+ASan `SEGV` as a wrong answer). Seeds 21 to 33, 39 and 40 were **not** run
+again after hole 34's fix; the score, the probes and the suite were.
 
 **What this says about the bar.** 12,000 programs found three holes of the
 pass (32, 34, and 33 by way of a base bug), one unwarned leak that is a
