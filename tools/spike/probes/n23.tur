@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 13 4 6
 ;; a let-bound lambda only lent: to a recursive function, through a local
 ;; alias, and called; its scope frees it once
 (defn rep [f : (fn [int] int) n : int x : int] : int

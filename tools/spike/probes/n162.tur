@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 1 1 0 3
 ;; Branches that build a sum from locals on one path and drop them on the other.
 (defstruct Pos [x : int y : int])
 (defstruct Id [v : int])

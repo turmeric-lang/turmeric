@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 3 3 5 2 1
 ;; Structs with a structural-sum field: local, global, field store.
 (defstruct Pos [x : int y : int])
 (defstruct Id [v : int])

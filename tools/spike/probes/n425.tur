@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 3
 ;; an element of what it captured, only read.
 (defn main [] : int
   (let [vv (:: (vec-new) (Vec (Vec int)))]

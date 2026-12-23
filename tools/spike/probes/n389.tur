@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 3
 ;; the check docs/reported/owned-sig-carrier-readback-makes-caller-opaque.md
 ;; asked for: a by-value struct that holds a vector, read back from a
 ;; constrained generic's carrier.  The readback hands back the one copy

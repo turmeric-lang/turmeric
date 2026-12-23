@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 2
 ;; P6 loop result is a view of an element of a container param (a named let capturing a parameter: leaked silently before run 35)
 (defn first-big [rows : (Vec (Vec int))] : int
   (let [r (let loop [i 0]

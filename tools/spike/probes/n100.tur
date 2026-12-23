@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 1 3 14 2 1 3 6
 ;; One instance of a method keeps its parameter, another only reads it:
 ;; both own it (the one that only reads frees it), direct calls and calls
 ;; through a dictionary hand it over, and a method no instance keeps the

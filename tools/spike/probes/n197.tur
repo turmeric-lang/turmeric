@@ -1,5 +1,6 @@
 ;; expect: leak
 ;; warns: TUR-W0726
+;; prints: 8 0 1
 (defstruct H [f : (fn [int] int) n : int])
 (defn run-h [h : H] : int ((.f h) (.n h)))
 (defn inc [x : int] : int (+ x 1))

@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 4 1
 ;; P6 mutual recursion between two letrec lambdas over an owned vec
 (defn main [] : int
   (letrec [ev (fn [i : int acc : (Vec int)] : (Vec int)

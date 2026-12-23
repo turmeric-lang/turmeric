@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 2
 ;; the scope's value as an argument.
 (defdata P (PV (Vec int) (Vec int)) (PN))
 (defn main [] : int

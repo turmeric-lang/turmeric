@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 1 1 1 1 0 3
 ;; The same for vectors, and for fresh values compared where they are made:
 ;; each is freed after the comparison.
 (defn mk [n : int] : (Vec int) (vec-of n 2 3))

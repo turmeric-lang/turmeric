@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 3
 ;; P5 Option's pure called by the type it must give owns its argument, so its value can leave the scope the argument was made in
 (defn mk [] : (Option (Vec int))
   (let [v : (Vec int) (vec-of 1 2 3)]

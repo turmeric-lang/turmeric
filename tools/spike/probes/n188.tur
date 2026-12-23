@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 6 0
 ;; a named lambda handed to a function that spawns it, `(async f)`: the spawn
 ;; may keep `f` (it is elaborated as a lambda that captures it), so the callee
 ;; "may keep" its parameter rather than taking it over, and the base

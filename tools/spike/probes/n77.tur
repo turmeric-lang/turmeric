@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 10 6 5 6
 ;; A field store into a global struct frees what the field held, when the
 ;; field is one of the global itself and its value has one owner.
 (defdata Mode (Drag (Vec int) int) (Idle))

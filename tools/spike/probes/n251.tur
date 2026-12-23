@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 6
 ;; A closure taken out of a container: popped closure pushed into a second vector, then called from there
 (defn main [] : int
   (let [a : (Vec (fn [int] int)) (vec-new)

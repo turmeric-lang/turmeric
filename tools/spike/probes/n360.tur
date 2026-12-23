@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 4
 ;; bare-function global: a set! in a loop, each lambda capturing a vector
 (def ^mut h : (fn [int] int) (fn [x : int] : int x))
 (defn mk [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))

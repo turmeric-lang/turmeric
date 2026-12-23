@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 14
 ;; Leak B: the report's repro (owned-place-drop-orphans-captured-mut-cell).  Under
 ;; owned-containers it is clean now; so is this pass since the bare-function slice.
 (def ^mut g : (fn [int] int) (fn [x : int] : int x))

@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 12100
 ;; the same, 200 times: no box is left behind.
 (defn p-clo [c : bool f : (fn [int] int) k : int] : int
   ((if c f (fn [x : int] : int (+ x k))) 10))

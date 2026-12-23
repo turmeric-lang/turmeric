@@ -1,4 +1,5 @@
 ;; expect: leak
+;; prints: x 2
 ;; A = cstr and A = a struct are NOT plain: a container frees its string
 ;; elements, so copying one between two vectors would give it two owners.
 ;; The copier stays unchecked (and the vectors leak) rather than free twice.

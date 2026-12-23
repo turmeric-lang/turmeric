@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 2
 ;; P6 a named let that captures a parameter lends it
 (defn first-len [rows : (Vec (Vec int))] : int
   (let loop [i 0]

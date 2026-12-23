@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 17 13
 ;; a call's head joins a borrowed function parameter (boxed for the call,
 ;; EX_POLY_TO_FAT) with a lambda: the box only frees itself, and the head is
 ;; called once and dropped, so the value is owned on both paths (run 53).

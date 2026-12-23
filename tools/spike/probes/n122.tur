@@ -1,4 +1,5 @@
 ;; expect: leak
+;; prints: 3
 ;; An element handed on as a plain word (a cast to `int`), then overwritten.
 (defn stash! [v : (Vec int)] : int
   ```c

@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 3 3
 ;; an instance method hands back a part of its argument; the caller must not
 ;; free that part as if it were fresh
 (defstruct B [v : (Vec int)])

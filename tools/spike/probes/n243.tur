@@ -1,4 +1,5 @@
 ;; expect: leak
+;; prints: 10.35 13.6 b
 ;; Leak B (a counted ^mut cell): float and string cells: the cells are freed, the strings are not.
 (defn main [] : int
   (let [fs : (Vec (fn [] float)) (vec-new)

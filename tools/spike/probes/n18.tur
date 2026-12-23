@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 5
 ;; a function that keeps its function parameter, handed a named function
 (defn inc [x : int] : int (+ x 1))
 (defn keep [fs : (Vec (fn [int] int)) f : (fn [int] int)] : int

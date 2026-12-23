@@ -1,4 +1,5 @@
 ;; expect: leak
+;; prints: 2
 ;; A local that views one vector is reassigned to view another, which is then
 ;; overwritten.
 (defn main [] : int

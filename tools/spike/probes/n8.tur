@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 5
 ;; a function that returns a fresh lambda; its value stored in a vector
 (defn adder [n : int] : (fn [int] int)
   (fn [x : int] : int (+ x n)))

@@ -1,4 +1,5 @@
 ;; expect: leak
+;; prints: 3
 ;; The same, then deleted from the map.
 (defn stash! [v : (Vec int)] : int
   ```c

@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 6 7 -1
 ;; a named function stored in the global, then replaced by a lambda, then by nothing
 (defdata Act (Run (fn [int] int)) (Stop))
 (def ^mut act : Act (Stop))

@@ -1,4 +1,5 @@
 ;; expect: leak
+;; prints: 6
 ;; The payload taken out of a reassigned local by `match`: the box of the
 ;; value taken apart is not freed (a known limit: boxed sum nodes).
 (defstruct Pos [x : int y : int])

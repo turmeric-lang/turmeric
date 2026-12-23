@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 1001 2 3
 ;; Leak B (a counted ^mut cell): one lambda freed by its let, another kept in a global, over one cell.
 (def ^mut keep : (fn [] int) (fn [] : int 0))
 (defn t [] : int

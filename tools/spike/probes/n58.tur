@@ -1,4 +1,5 @@
 ;; expect: leak
+;; prints: 4 3
 ;; a defer reads the container at scope exit, after the lambda that
 ;; captures it was made (and freed): the lambda does not take the container
 (defn main [] : int

@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 1 2 -1
 ;; A global sum that boxes a struct of containers: the `set!` frees the
 ;; containers of the old value and the box around the struct.
 (defstruct Pos [x : int y : int])

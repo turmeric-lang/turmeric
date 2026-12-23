@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 9 5
 ;; a lambda read out of a struct's field, freed by the caller.
 (defstruct W [a : (fn [int] int) n : int])
 (defn mk [k : int v : (Vec int)] : (fn [int] int) (fn [x : int] : int (+ x (+ k (vec-len v)))))

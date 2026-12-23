@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 9 6
 ;; handed out by an early return, and at the end.
 (defstruct W [a : (Option (fn [int] int)) b : (Option (fn [int] int)) n : int])
 (defn mk [k : int v : (Vec int)] : (fn [int] int) (fn [x : int] : int (+ x (+ k (vec-len v)))))

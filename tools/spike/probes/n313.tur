@@ -1,5 +1,6 @@
 ;; expect: leak
 ;; warns: TUR-W0725
+;; prints: 4
 ;; hole 24: a view of a container global captured by a lambda stored in another global, then the first global reassigned (a use-after-free before)
 (def ^mut g : (Vec int) (vec-new))
 (def ^mut wrap : (Option (fn [int] int)) (None))

@@ -1,5 +1,6 @@
 ;; expect: leak
 ;; warns: TUR-W0727
+;; prints: 32
 ;; A closure taken out of a container: pop under a multi-shot handler
 (defeffect Pick [] : int)
 (defn body [] : int

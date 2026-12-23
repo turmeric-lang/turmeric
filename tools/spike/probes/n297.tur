@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 2
 ;; P5 a user instance method that hands its type-parameter argument on in every arm
 (defclass Keep [f]
   (keep [x : a c : bool] : (f a)))

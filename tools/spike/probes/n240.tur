@@ -1,4 +1,5 @@
 ;; expect: leak
+;; prints: 101 102 103
 ;; Leak B (a counted ^mut cell): a lambda that builds lambdas over the cell, returned from a let in tail position (no release there).
 (defn mk [] : (fn [] (fn [] int))
   (let [^mut n 0

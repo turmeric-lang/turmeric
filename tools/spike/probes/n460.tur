@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 10
 ;; a struct of a lambda a call made, and a container, dropped whole.
 (defstruct W [a : (Option (fn [int] int)) v : (Vec int)])
 (defn mk [k : int v : (Vec int)] : (fn [int] int) (fn [x : int] : int (+ x (+ k (vec-len v)))))

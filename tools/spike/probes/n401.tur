@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 7.1
 ;; the same into a defn that only calls it, through an untyped `^fat`
 ;; parameter (a word, which a summary reads as may-keep): the box minted for
 ;; it was given up, and leaked 24 B, until run 57 read such a parameter as a

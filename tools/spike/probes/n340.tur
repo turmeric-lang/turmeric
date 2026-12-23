@@ -1,5 +1,6 @@
 ;; expect: leak
 ;; warns: TUR-W0721
+;; prints: 5 5
 ;; a thread-local lambda captured by a lambda stored in a shared global
 (load "stdlib/thread.tur")
 (defn slots-new [] : ptr<void>

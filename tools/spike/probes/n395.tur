@@ -1,5 +1,6 @@
 ;; expect: leak
 ;; warns: TUR-W0726
+;; prints: 15.2
 ;; the same through a ^fat parameter of a defn (a box, which the keeper's
 ;; mark reaches).  Leaks what flag off leaks (80 B).
 (defn scale2 [x : float] : float (* x 2.0))

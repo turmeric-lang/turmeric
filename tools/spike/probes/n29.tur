@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 4 9 5 3
 ;; a let-bound lambda that captures a local vector and is only called,
 ;; lent and given a second name: the lambda is freed, then the vector
 (defn rep [f : (fn [int] int) n : int x : int] : int

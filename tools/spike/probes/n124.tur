@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: TUR-W0725
+;; prints: 3
 ;; A field of a global struct handed to inline C, then the field reassigned:
 ;; the field store must keep the old vector.
 (defn stash! [v : (Vec int)] : int

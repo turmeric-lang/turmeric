@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 8
 ;; the new value is built from the field's own old lambda
 (defstruct Panel [on : (Option (fn [int] int)) n : int])
 (def ^mut panel : Panel (Panel (None) 0))

@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 0 2
 ;; hole 25: a lambda that captures a local vector stores, in a global, a second
 ;; lambda that captures it too; the vector's scope ends; the stored lambda runs
 (def ^mut keep : (Option (fn [] int)) (None))

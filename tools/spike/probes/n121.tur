@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: TUR-W0725
+;; prints: 3
 ;; The function that reassigns the global is defined above the one that
 ;; hands it on: whether the old value is freed is decided once every
 ;; function has been walked.

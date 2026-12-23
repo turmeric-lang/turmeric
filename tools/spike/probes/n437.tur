@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 7
 ;; the captured variable is a sum, and the loop's value is matched.
 (defn find [n : int] : int
   (let [o (some (vec-of n 7))]

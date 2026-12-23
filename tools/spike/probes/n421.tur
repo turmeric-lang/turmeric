@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 5 6
 ;; the value of such a loop bound to a name and read: a view of the variable,
 ;; which is still freed once, by its own scope.
 (defn main [] : int

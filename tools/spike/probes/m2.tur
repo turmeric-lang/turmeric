@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 1 3
 ;; a method written ^own keeps its argument: the caller hands it over
 (defstruct B [v : (Vec int)])
 (defclass G [a]

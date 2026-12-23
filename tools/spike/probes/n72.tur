@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 1 1 2 2
 ;; A local moved into a global of such a sum, then the global reassigned:
 ;; one free of each box.
 (defstruct Pos [x : int y : int])

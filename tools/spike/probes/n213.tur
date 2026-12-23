@@ -1,4 +1,5 @@
 ;; expect: leak
+;; prints: 3 7
 ;; A partial application that captures a fresh vector, let-bound and
 ;; returned.
 (defn at2 [v : (Vec int) i : int] : int (vec-get v i))

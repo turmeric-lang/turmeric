@@ -1,5 +1,6 @@
 ;; expect: leak
 ;; warns: TUR-W0726
+;; prints: 6
 ;; one local lambda stored in two globals: pinned, as before
 (def ^mut cb : (Option (fn [int] int)) (None))
 (def ^mut cb2 : (Option (fn [int] int)) (None))

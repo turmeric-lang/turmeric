@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 5 4 12 2
 ;; a struct built from a function-typed parameter owns it; a struct local
 ;; assigned a new struct frees the lambda of the old one
 (defstruct Act [f : (fn [int] int) n : int])

@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 5
 ;; a lambda handed to a parameter typed as a plain word, which the callee
 ;; captures in the lambda it returns: the caller's scope must not free it too
 (defn call-word [h : int x : int] : int ((:: h (fn [int] int)) x))

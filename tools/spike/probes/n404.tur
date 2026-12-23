@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 1 7
 ;; the take hands the lambda to a global; nothing reads the sum after.
 ;; Clean, as flag off is.
 (def ^mut keep : (fn [int] int) (fn [x : int] : int x))

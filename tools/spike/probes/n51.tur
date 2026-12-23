@@ -1,4 +1,5 @@
 ;; expect: leak
+;; prints: 3
 ;; a sibling operand views the container the lambda captures: the callee
 ;; could free the lambda before it reads the view
 (defn both [r : (Vec int) ^own h : (fn [int] int)] : int

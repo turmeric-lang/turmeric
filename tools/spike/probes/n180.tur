@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 21 31
 ;; hole 21 in a loop: the same plain function stored four times in a global vector
 (defstruct H [run : (fn [int] int) n : int])
 (defn wrap [f : (fn [int] int) n : int] : H (H f n))

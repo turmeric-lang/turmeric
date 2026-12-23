@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: TUR-W0725
+;; prints: 3
 ;; An element of a global vector handed to inline C that keeps it, then
 ;; overwritten: the overwrite must not free the element.
 (defn stash! [v : (Vec int)] : int

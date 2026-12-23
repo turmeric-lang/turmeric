@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 20
 ;; A partial application of a generic library function over (Vec int), used
 ;; inside the let: its value is an int, not a view.
 (defn main [] : int

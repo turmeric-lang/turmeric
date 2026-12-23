@@ -1,5 +1,6 @@
 ;; expect: leak
 ;; warns: TUR-W0726
+;; prints: 4
 ;; (refused until a lambda with two holders became "never freed, and warned")
 ;; one lambda pushed into two vectors: two owners
 (defn main [] : int

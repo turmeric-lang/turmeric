@@ -1,5 +1,6 @@
 ;; expect: leak
 ;; warns: TUR-W0725
+;; prints: 10 110
 ;; bare-function global: a lambda reached through a vector of lambdas reassigns the global
 (def ^mut h : (fn [int] int) (fn [x : int] : int x))
 (defn mk [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))

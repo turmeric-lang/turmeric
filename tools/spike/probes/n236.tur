@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 8
 ;; Leak A: a cell per loop step, written and read through its lambda.
 (defn t [] : int
   (let [^mut i 0 ^mut acc 0]

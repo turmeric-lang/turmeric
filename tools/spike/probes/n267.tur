@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 3 102 1
 ;; P6 loop that captures a scalar, returns a fresh vec built from a param
 (defn build [n : int src : (Vec int)] : (Vec int)
   (letrec [go (fn [i : int acc : (Vec int)] : (Vec int)

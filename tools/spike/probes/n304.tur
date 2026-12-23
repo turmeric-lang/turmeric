@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: -4
 ;; a global (Option fn) reassigned: the lambda it held is freed (no lambda may reassign it while running)
 (def ^mut cb : (Option (fn [int] int)) (None))
 (defn main [] : int

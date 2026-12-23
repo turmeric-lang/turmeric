@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 15 18
 ;; an inner scope as a binding's value: a `match` hands out one lambda of a
 ;; sum that ends with the scope (run 56).  The other lambda and the node are
 ;; freed there.

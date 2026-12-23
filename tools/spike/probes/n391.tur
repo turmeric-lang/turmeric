@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 3 2
 ;; a sum that holds an opaque handle beside a container: the Result an
 ;; inline-C function hands back is owned (its one argument, a cstr, is no
 ;; value it could view), the match takes the vector out of

@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 5 3
 ;; A field store of a plain value into a global struct replaces nothing that
 ;; owns memory: no warning.
 (defstruct S [items : (Vec int) n : int])

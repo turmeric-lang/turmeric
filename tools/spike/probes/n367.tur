@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 5 20
 ;; the aborting clause is for Tell, which nothing with an owner live across
 ;; it performs; Ask is always resumed, so outer and work are not warned
 (defeffect Ask [n : int] : int)

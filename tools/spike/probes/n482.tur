@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 7 7 9
 ;; stored in a global on one branch.
 (defn mk [k : int v : (Vec int)] : (fn [int] int) (fn [x : int] : int (+ x (+ k (vec-len v)))))
 (defn id1 [x : int] : int x)

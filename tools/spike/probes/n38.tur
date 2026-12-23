@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 15 6 6
 ;; a struct that holds a lambda: made, its lambda called, lent to a function
 ;; and freed with its scope -- from a constructor and from a function
 (defstruct Act [f : (fn [int] int) n : int])

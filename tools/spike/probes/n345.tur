@@ -1,5 +1,6 @@
 ;; expect: leak
 ;; warns: TUR-W0728
+;; prints: 4 4
 ;; a lambda in a shared global captures a view of a thread-local, and runs after the thread ends
 (load "stdlib/thread.tur")
 (defn slots-new [] : ptr<void>

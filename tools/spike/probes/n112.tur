@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: TUR-W0725
+;; prints: 3
 ;; A global handed to inline C that keeps the word, then reassigned: the
 ;; `set!` must keep the old vector (it freed it once: a use after free when
 ;; the kept word was read).  The old value leaks, and that is said.

@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: TUR-W0730
+;; prints: 5
 ;; a clause that resumes in one arm only may not resume: warned, though this
 ;; run takes the arm that resumes
 (defeffect Ask [n : int] : int)

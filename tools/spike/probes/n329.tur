@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: TUR-W0725
+;; prints: 4
 ;; the field's old lambda captured by a new lambda stored elsewhere, then the field replaced
 (defstruct Panel [on : (Option (fn [int] int)) n : int])
 (def ^mut panel : Panel (Panel (None) 0))

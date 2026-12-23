@@ -1,5 +1,6 @@
 ;; expect: leak
 ;; warns: TUR-W0725
+;; prints: 4 -1
 ;; a lambda in the global replaces the global while it runs
 (defstruct Handler [f : (fn [int] int) n : int])
 (def ^mut cur : (Option Handler) (None))

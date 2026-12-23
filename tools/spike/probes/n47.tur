@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 23 1
 ;; a lambda that leaves its scope takes the container it captures: freeing
 ;; the lambda frees the container
 (defn make-acc [] : (fn [int] int)

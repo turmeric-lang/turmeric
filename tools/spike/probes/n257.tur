@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: TUR-W0726
+;; prints: 3 12
 ;; A closure taken out of a container: popped closure passed to a function that keeps it in a global vector
 (def keep : (Vec (fn [int] int)) (vec-new))
 (defn stash [f : (fn [int] int)] : int (do (vec-push! keep f) 1))

@@ -1,5 +1,6 @@
 ;; expect: leak
 ;; warns: TUR-W0726
+;; prints: 4
 ;; (refused until a lambda with two holders became "never freed, and warned")
 ;; a lambda handed to a function that keeps it, then called here
 (defn keep [fs : (Vec (fn [int] int)) f : (fn [int] int)] : int

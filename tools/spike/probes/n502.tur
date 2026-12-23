@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 11 11 6 1 1 1
 ;; a branch hands a lambda to a local that a second branch hands out (review, run 59).
 (defn mk [k : int v : (Vec int)] : (fn [int] int) (fn [x : int] : int (+ x (+ k (vec-len v)))))
 (defn id1 [x : int] : int x)

@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 6
 ;; a global container has one owner: a set! frees the one it replaces, and
 ;; there is nothing to warn about
 (def ^mut shared : (Vec int) (vec-new))

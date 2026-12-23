@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 4 15
 ;; A closure taken out of a container: vec-replace! hands back the old closure; the new one stays in the vector
 (defn main [] : int
   (let [a : (Vec (fn [int] int)) (vec-new)

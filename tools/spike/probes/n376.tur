@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 5
 ;; two functions reach the parameter and both take the argument over: the
 ;; call hands it over to whichever runs
 (defstruct Box [v : (Vec int)])

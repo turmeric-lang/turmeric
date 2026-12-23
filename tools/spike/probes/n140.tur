@@ -1,4 +1,5 @@
 ;; expect: leak
+;; prints: 3
 ;; A fresh vector handed to a function that may keep a part of it is not
 ;; freed after the call.
 (defn stash! [v : (Vec int)] : int

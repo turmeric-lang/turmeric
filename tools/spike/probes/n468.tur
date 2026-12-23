@@ -1,5 +1,6 @@
 ;; expect: leak
 ;; warns: TUR-W0726
+;; prints: 15 15
 ;; a lambda that keeps two the caller still calls: freeing it must
 ;; not free those (they are marked, and leak).
 (defstruct W [a : (Option (fn [int] int)) n : int])

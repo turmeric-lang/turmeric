@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 8
 ;; a generic sum of a vector and a lambda: a set! frees the lambda too
 (defdata Bag [A] (Full (Vec A) (fn [A] A)) (Empty))
 (def ^mut gbag : (Bag int) (Empty))

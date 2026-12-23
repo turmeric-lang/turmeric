@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 1 2 3
 ;; A `^mut` local of a sum that boxes a struct of containers, reassigned:
 ;; each `set!` frees the containers and the box of the value it replaces,
 ;; and the end of the scope frees the last one.

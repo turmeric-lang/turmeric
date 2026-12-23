@@ -1,5 +1,6 @@
 ;; expect: leak
 ;; warns: TUR-W0725
+;; prints: 6
 ;; cb's lambda calls hook's lambda through a match binder; hook's lambda reassigns cb while cb's lambda runs
 (def ^mut cb : (Option (fn [int] int)) (None))
 (def ^mut hook : (Option (fn [int] int)) (None))

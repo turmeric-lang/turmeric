@@ -1,4 +1,5 @@
 ;; expect: leak
+;; prints: 2
 ;; A container whose ELEMENTS are a sum only the structural free covers
 ;; has no element free: the vector frees its own buffer and each element's
 ;; node is lost with what it holds. A known gap, not a rule (plan: "What is

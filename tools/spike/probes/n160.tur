@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 3 3 3
 ;; A structural sum moved into a struct, read through it, and moved out of it.
 (defstruct Pos [x : int y : int])
 (defstruct Id [v : int])

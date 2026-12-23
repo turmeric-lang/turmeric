@@ -1,5 +1,6 @@
 ;; expect: leak
 ;; warns: TUR-W0725
+;; prints: 4 -1
 ;; a lambda called through a function value replaces the field the caller runs from
 (defstruct Panel [on : (Option (fn [int] int)) n : int])
 (def ^mut panel : Panel (Panel (None) 0))

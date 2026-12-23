@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 7 8
 ;; a let-bound lambda lent twice to a function that only calls it
 (defn twice [f : (fn [int] int) x : int] : int (f (f x)))
 (defn main [] : int

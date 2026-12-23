@@ -1,5 +1,6 @@
 ;; expect: leak
 ;; warns: TUR-W0729
+;; prints: 0
 ;; P5 a user instance method that hands its type-parameter argument on in one arm owns it in both; the other arm cannot free it
 (defclass Keep [f]
   (keep [x : a c : bool] : (f a)))

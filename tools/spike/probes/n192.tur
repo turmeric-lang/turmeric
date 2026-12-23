@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 6 0
 ;; a named lambda over a Drop capture, spawned: the capture is released
 ;; async-capturing-body-env-never-freed (sixteenth narrowing): a spawn of a
 ;; lambda written at the spawn, when its body is one the CPS backend does not

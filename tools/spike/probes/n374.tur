@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 3
 ;; the callee calls the parameter with its own (unannotated) parameter: the
 ;; linked call takes it over, so apply-b comes to own v, and main hands it a
 ;; fresh vector

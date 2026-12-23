@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 4 9
 ;; a `match` on a field of a struct this function owns takes the payload out
 ;; (run 56); the other field is freed.
 (defstruct S [o : (Option (Vec int)) xs : (Vec int)])

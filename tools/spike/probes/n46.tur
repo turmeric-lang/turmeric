@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 3
 ;; a program that can start a thread: a local container still frees what it
 ;; discards, and a `^thread-local` global still frees what a set! replaces
 (load "stdlib/thread.tur")

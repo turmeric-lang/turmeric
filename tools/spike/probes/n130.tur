@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: TUR-W0725
+;; prints: 3
 ;; A global handed to inline C inside its own `set!`.
 (defn stash! [v : (Vec int)] : int
   ```c

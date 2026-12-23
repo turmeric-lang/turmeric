@@ -1,5 +1,6 @@
 ;; expect: leak
 ;; warns: TUR-W0725
+;; prints: 6
 ;; a thread-local global whose lambda reassigns it while it runs
 (def ^mut ^thread-local cb : (Option (fn [int] int)) (None))
 (defn main [] : int

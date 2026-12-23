@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 3 3
 ;; a let-bound lambda that captures a parameter and stays in the function:
 ;; the parameter is only borrowed, and the caller frees it
 (defn total [v : (Vec int)] : int

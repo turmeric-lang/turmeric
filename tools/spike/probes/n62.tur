@@ -1,5 +1,6 @@
 ;; expect: leak
 ;; warns: TUR-W0725
+;; prints: 8
 ;; a global sum that boxes a plain struct keeps the box a set! replaces:
 ;; plain copies of the value share it
 (defstruct Pos [x : int y : int])

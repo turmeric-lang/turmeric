@@ -1,5 +1,6 @@
 ;; expect: leak
 ;; warns: TUR-W0730
+;; prints: 103
 ;; an aborting clause reached through a call: u (in outer, live across the
 ;; call to work) and v (in work) both leak
 (defeffect Ask [n : int] : int)

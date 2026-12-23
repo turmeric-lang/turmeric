@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 3
 ;; A ^thread-local container global in a program that starts threads: the
 ;; thread exit frees its last value, so TUR-W0728 must not fire.
 (load "stdlib/thread.tur")

@@ -1,5 +1,6 @@
 ;; expect: leak
 ;; warns: TUR-W0725
+;; prints: 3 4
 ;; A field store into a global struct keeps the value the field held: a
 ;; field store frees nothing yet.  The compiler says so, once per global.
 (defstruct Pos [x : int y : int])

@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: TUR-W0728
+;; prints: 11
 ;; n362 with a ^thread-local struct: a view of its container field captured
 ;; by a lambda in a shared global outlives the thread
 (load "stdlib/thread.tur")

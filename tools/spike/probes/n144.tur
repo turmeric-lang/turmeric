@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 5 4 14 1 6 7 2 4
 ;; A free built from the type's structure: sums that box structs beside
 ;; containers (a node, a generic by-value sum, a Result with a struct error),
 ;; each as a local.

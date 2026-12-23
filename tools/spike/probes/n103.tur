@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 6 1
 ;; A call written above the callee's definition hands a node over as a plain
 ;; word; the callee's own parameter says what it is.  `later` only reads its
 ;; list, so `weigh` still owns the one it was handed and frees it (and the

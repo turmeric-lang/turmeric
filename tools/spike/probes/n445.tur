@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 1393
 ;; the same with containers, in a loop.
 (defdata P (PV (Vec int) (Vec int)) (PN))
 (defn pick [k : int] : int

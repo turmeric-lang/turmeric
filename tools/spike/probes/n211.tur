@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 12
 ;; A partial application per loop turn over a vector freed after the loop.
 (defn at2 [v : (Vec int) i : int] : int (vec-get v i))
 (defn main [] : int

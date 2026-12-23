@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 3 0
 ;; A `(Result Game cstr)` and an `(Option Game)` local, reassigned from calls
 ;; and from another local.
 (defstruct Pos [x : int y : int])

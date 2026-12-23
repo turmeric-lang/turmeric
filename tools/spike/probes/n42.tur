@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 5 3
 ;; a function that owns a struct holding a lambda frees it; one that hands
 ;; the struct back does not
 (defstruct Act [f : (fn [int] int) n : int])

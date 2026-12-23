@@ -1,5 +1,6 @@
 ;; expect: leak
 ;; warns: none
+;; prints: 7
 ;; a lambda over a local vector spawned twice: the vector leaks, unwarned,
 ;; exactly as with the flag off (the lambda is given up, so its captures are)
 ;; closure-stored-beyond-its-let-has-no-owner (a closure a callee keeps): a

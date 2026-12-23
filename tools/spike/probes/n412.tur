@@ -1,5 +1,6 @@
 ;; expect: leak
 ;; warns: none
+;; prints: 7 7.1
 ;; a lambda keeps its argument of its host's type variable, and every call of
 ;; the host binds it to a number: the host is checked with it plain, so the
 ;; lambda is too.  Leaks what flag off leaks (80 B).

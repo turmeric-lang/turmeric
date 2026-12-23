@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 3
 ;; a field store in a loop, each lambda capturing a fresh vector
 (defstruct Panel [on : (Option (fn [int] int)) n : int])
 (def ^mut panel : Panel (Panel (None) 0))

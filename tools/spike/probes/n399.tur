@@ -1,5 +1,6 @@
 ;; expect: leak
 ;; warns: TUR-W0726
+;; prints: 22.8
 ;; a let-bound lambda `k` hands its own function parameter to a lambda
 ;; that keeps it.  Accepted: flag on leaks what flag off leaks (80 B) and
 ;; ASan finds nothing.

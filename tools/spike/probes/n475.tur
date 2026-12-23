@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 9 5
 ;; an Option built by the library's `some`: not read yet in the first round,
 ;; so its payload is not known yet either (it was read as nobody's, for good).
 (defn mk [k : int v : (Vec int)] : (fn [int] int) (fn [x : int] : int (+ x (+ k (vec-len v)))))

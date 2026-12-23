@@ -1,4 +1,5 @@
 ;; expect: leak
+;; prints: 7 1 1
 ;; A = cstr: a generic function that owns its vector returns a heap string
 ;; element of it.  It must not free the string it hands back (the strings leak).
 (load "stdlib/str-build.tur")

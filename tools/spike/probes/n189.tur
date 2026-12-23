@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 14 0
 ;; a named lambda spawned through a parameter and then called: one holder,
 ;; no warning (was TUR-W0726 and a leak)
 ;; async-capturing-body-env-never-freed (sixteenth narrowing): a spawn of a

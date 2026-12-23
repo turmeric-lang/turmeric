@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 4 7 3
 ;; a local vector a lambda captured is assigned a new one while the lambda
 ;; is in scope: the lambda reads it through its cell, which owns it (leak A)
 ;; -- the set! frees the old vector, the cell's free the new one

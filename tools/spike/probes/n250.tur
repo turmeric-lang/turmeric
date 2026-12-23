@@ -1,4 +1,5 @@
 ;; expect: leak
+;; prints: 8 11 20
 ;; A closure taken out of a container: popped closure built by composing two lambdas the caller keeps using
 (defn comp2 [f : (fn [int] int) g : (fn [int] int)] : (fn [int] int)
   (fn [x : int] : int (g (f x))))

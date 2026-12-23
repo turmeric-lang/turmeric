@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 2 2
 ;; P6 captureless loop, owned arg handed twice (second after a move)
 (defn main [] : int
   (letrec [go (fn [i : int acc : (Vec int)] : (Vec int)

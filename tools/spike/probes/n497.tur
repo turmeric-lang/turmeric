@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 6 6
 ;; the same, with the borrowing scope ended before the move (review, run 59).
 (defn mk [k : int v : (Vec int)] : (fn [int] int) (fn [x : int] : int (+ x (+ k (vec-len v)))))
 (defn id1 [x : int] : int x)

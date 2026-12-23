@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 3 4
 ;; an Option of a lambda lent twice to a function that hands its payload back (review, run 59).
 (defn mk [k : int v : (Vec int)] : (fn [int] int) (fn [x : int] : int (+ x (+ k (vec-len v)))))
 (defn id1 [x : int] : int x)

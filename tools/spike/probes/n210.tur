@@ -1,4 +1,5 @@
 ;; expect: leak
+;; prints: 7
 ;; A partial application stored in a vector that is returned: the vector it
 ;; captured is given up.
 (defn at2 [v : (Vec int) i : int] : int (vec-get v i))

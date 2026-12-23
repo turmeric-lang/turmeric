@@ -1,4 +1,5 @@
 ;; expect: leak
+;; prints: 3
 ;; the lambda that would take the container makes another lambda that
 ;; captures it too, and that one outlives the first
 (defn mk [] : (fn [] (fn [] int))

@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: TUR-W0725
+;; prints: 3
 ;; The same function called on a global, which is then reassigned: the
 ;; global is kept.  (The first cut of the rule freed it: a use after free.)
 (defn stash! [v : (Vec int)] : int

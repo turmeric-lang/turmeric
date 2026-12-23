@@ -1,4 +1,5 @@
 ;; expect: leak
+;; prints: 3 3
 ;; "May be kept" travels through a second function; the caller's overwrite
 ;; frees nothing.
 (defn stash! [v : (Vec int)] : int

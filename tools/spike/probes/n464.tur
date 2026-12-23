@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 6 6
 ;; a lambda borrowed out of the struct and used beside it.
 (defstruct W [a : (Option (fn [int] int)) n : int])
 (defn mk [k : int v : (Vec int)] : (fn [int] int) (fn [x : int] : int (+ x (+ k (vec-len v)))))

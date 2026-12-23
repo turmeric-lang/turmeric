@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 108 208 -1
 ;; a field `set!` of a global struct replaces an (Option fn) that holds a lambda
 (defstruct Panel [on : (Option (fn [int] int)) n : int])
 (def ^mut panel : Panel (Panel (None) 0))

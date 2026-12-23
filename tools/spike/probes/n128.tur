@@ -1,4 +1,5 @@
 ;; expect: leak
+;; prints: 3
 ;; An element handed to inline C, then dropped off the end of the vector.
 (defn stash! [v : (Vec int)] : int
   ```c

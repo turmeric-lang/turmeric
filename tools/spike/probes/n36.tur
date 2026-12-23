@@ -1,4 +1,5 @@
 ;; expect: leak
+;; prints: 7
 ;; a lambda bound to a name captures a local vector and a parameter, and is
 ;; then the function's value: the vector is never freed, and the caller
 ;; hands the parameter over

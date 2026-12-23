@@ -1,5 +1,6 @@
 ;; expect: leak
 ;; warns: TUR-W0725
+;; prints: 2 3
 ;; A global struct that holds a struct with a counted handle beside its
 ;; container: no free is built for a value of that type, so a `set!` keeps
 ;; the old one -- and says so.

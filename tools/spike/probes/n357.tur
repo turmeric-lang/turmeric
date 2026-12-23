@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 20 11 20 9
 ;; bare-function global: named functions and lambdas alternate in the global
 (def ^mut h : (fn [int] int) (fn [x : int] : int x))
 (defn mk [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))

@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: TUR-W0726
+;; prints: 5 7 6
 ;; a lambda stored in a global on one turn of a loop and called on the next (review, run 59).
 (defn mk [k : int v : (Vec int)] : (fn [int] int) (fn [x : int] : int (+ x (+ k (vec-len v)))))
 (defn id1 [x : int] : int x)

@@ -1,4 +1,5 @@
 ;; expect: leak
+;; prints: 3
 ;; A view of one of two vectors (an `if` picks), then an overwrite of the
 ;; first: the overwrite must not free what the view may read.
 (defn pick [c : int] : int

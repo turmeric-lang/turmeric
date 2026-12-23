@@ -1,5 +1,6 @@
 ;; expect: leak
 ;; warns: TUR-W0726
+;; prints: 4
 ;; (refused until a lambda with two holders became "never freed, and warned")
 ;; a lambda stored in a vector and returned as well
 (defn both [a : (Vec (fn [int] int)) n : int] : (fn [int] int)

@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 3
 ;; ... and handed back from inside a lambda that does nothing else with it.
 (defn walk-n [f : (fn [(Vec int)] int) n : int] : int
   (if (= n 0)

@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 7 3
 ;; a struct of lambda sums and a container: the rest is freed.
 (defstruct W [a : (Option (fn [int] int)) b : (Option (fn [int] int)) v : (Vec int)])
 (defn id1 [x : int] : int x)

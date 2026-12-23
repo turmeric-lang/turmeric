@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 3 2 -2 2 2 -1
 ;; Globals of such sums, and a global struct with one as a field: a `set!`
 ;; frees the box with the containers.
 (defstruct Pos [x : int y : int])

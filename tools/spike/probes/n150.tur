@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 3 3 2 0 0 2
 ;; Structural sums returned, passed through and matched fresh.
 (defstruct Pos [x : int y : int])
 (defstruct Id [v : int])

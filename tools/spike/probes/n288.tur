@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 1 11
 ;; P6 loop captures a local vec and is entered twice, the second time after the vec grew
 (defn main [] : int
   (let [v : (Vec int) (vec-new)]

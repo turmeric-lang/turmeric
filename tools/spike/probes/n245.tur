@@ -1,4 +1,5 @@
 ;; expect: clean+cc-warning
+;; prints: 7
 ;; Leak B (a counted ^mut cell): a cell in a generic function: not counted, freed as before.
 ;; (The C warning is the base compiler's, with the flag off too:
 ;; docs/reported/generic-vec-of-closures-local-wrong-c-type.md.)

@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 2
 ;; P6 loop that drops elements: pops from a vec param until empty, entry with a fresh vec
 (defn main [] : int
   (let [v : (Vec (Vec int)) (vec-new)]

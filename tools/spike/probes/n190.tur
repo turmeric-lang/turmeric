@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 6
 ;; spawned through a function that hands its parameter on: "may keep"
 ;; passes on to the caller
 ;; async-capturing-body-env-never-freed (sixteenth narrowing): a spawn of a

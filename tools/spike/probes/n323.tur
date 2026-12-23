@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 4 10
 ;; a field `set!` of a bare lambda field that captures a vector
 (defstruct Handler [f : (fn [int] int) n : int])
 (def ^mut h : Handler (Handler (fn [x : int] : int x) 0))

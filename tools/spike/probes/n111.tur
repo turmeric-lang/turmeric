@@ -1,4 +1,5 @@
 ;; expect: leak
+;; prints: 25
 ;; A lambda a call hands back whose free releases more than the pass gave it:
 ;; the library's `comp` returns `(fn [x] (g (f x)))`, and freeing that lambda
 ;; releases `f` and `g` -- here the caller's own `addb`, twice.  The caller

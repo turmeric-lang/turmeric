@@ -1,5 +1,6 @@
 ;; expect: leak
 ;; warns: none
+;; prints: 4 5
 ;; one arm hands out a local of the outer scope, read again afterwards: the value
 ;; may view either of two owners, so neither is freed (safe, but silent:
 ;; docs/reported/owned-sig-view-of-either-owner-leaks-silently.md).

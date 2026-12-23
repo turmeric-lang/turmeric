@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 2 1 7.1
 ;; A generic caller of a generic copier, instantiated only with int: the
 ;; caller's own type variable is plain, so the callee's is too.
 (defn copy-first [A] [v : (Vec A) w : (Vec A)] : nil

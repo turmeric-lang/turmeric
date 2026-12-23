@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 12 8
 ;; A closure taken out of a container: mutmap-take! then the map is used again
 (defn main [] : int
   (let [m (:: (mutmap-new) (MutableMap int (fn [int] int)))

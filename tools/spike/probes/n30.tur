@@ -1,4 +1,5 @@
 ;; expect: leak
+;; prints: 4 4
 ;; a let-bound lambda that captures a local vector, called, then stored
 ;; where it outlives the vector: the vector is never freed
 (defn fill [out : (Vec (fn [int] int))] : int

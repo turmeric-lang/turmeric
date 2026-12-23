@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 4 14 25
 ;; a struct holding a lambda taken out of an (Option S): the taken struct is
 ;; an owner, so its lambda is freed (flag off leaks 48 B), once.
 (defstruct Handler [f : (fn [int] int) n : int])

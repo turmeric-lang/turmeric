@@ -1,5 +1,6 @@
 ;; expect: leak
 ;; warns: TUR-W0725
+;; prints: 4
 ;; the Handler taken out by a match is kept by a lambda stored elsewhere
 (defstruct Handler [f : (fn [int] int) n : int])
 (def ^mut cur : (Option Handler) (None))

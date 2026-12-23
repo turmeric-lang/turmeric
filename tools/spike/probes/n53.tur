@@ -1,4 +1,5 @@
 ;; expect: leak
+;; prints: 4
 ;; an earlier lambda bound to a name borrows the container: it may be called
 ;; after the lambda that would take the container is freed
 (defn main [] : int

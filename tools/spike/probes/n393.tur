@@ -1,5 +1,6 @@
 ;; expect: leak
 ;; warns: TUR-W0726
+;; prints: 15.2
 ;; a plain function parameter (a {code, data} pair) handed through a call
 ;; nobody here has read to a lambda that keeps it: the box minted over the
 ;; pair is marked never freed, its data is not, so the caller must give the

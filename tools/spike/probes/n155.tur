@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 0 1 1 0 3
 ;; A local moved into a global on one path and dropped on the other.
 (defstruct Pos [x : int y : int])
 (defstruct Id [v : int])

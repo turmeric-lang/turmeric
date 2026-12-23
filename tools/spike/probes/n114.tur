@@ -1,4 +1,5 @@
 ;; expect: leak
+;; prints: 3
 ;; An element of a local vector handed to inline C that keeps it, then
 ;; overwritten: the overwrite must not free the element (it did once).  The
 ;; vector is never freed here either -- it was handed on.

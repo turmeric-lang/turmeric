@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 10.1 6.25
 ;; hole 21 with float arguments (the carrier a float signature goes through), 7.1 and 3.25
 (defstruct H [run : (fn [int] int) n : int])
 (defn wrap [f : (fn [int] int) n : int] : H (H f n))

@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 1 2 5
 ;; Leak B (a counted ^mut cell): a multi-shot handler in the program turns counting off.
 (defeffect Pick [] : int)
 (defn choose [] : int (+ (perform (Pick)) 1))

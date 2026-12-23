@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 3 4 3 4 22 3 4 3 4 42
 ;; hole 21: a let-bound lambda that captures nothing is a plain function pointer; handed to a function that takes its parameter over, it has to travel in a box (the callee frees the data)
 (defstruct H [run : (fn [int] int) n : int])
 (defn wrap [f : (fn [int] int) n : int] : H (H f n))

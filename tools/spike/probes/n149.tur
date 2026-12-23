@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 5 4 1
 ;; Locals moved into globals of structural sums; each set! frees the old
 ;; value, boxes included.
 (defstruct Pos [x : int y : int])

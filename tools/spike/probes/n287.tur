@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 10 11
 ;; P6 loop over a captured local in tail position of the let that owns it
 (defn f [n : int] : int
   (let [v : (Vec int) (vec-new)]

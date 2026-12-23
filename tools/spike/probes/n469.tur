@@ -1,5 +1,6 @@
 ;; expect: leak
 ;; warns: TUR-W0726
+;; prints: 15 15
 ;; the same lambda kept by two others and by a struct.
 (defstruct W [a : (Option (fn [int] int)) n : int])
 (defstruct H [f : (fn [int] int) n : int])

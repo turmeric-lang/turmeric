@@ -1,4 +1,5 @@
 ;; expect: leak
+;; prints: 7 18 11 3
 ;; A `^copy` type that reaches itself through a list holds no closure, and
 ;; the language gives it no drop code: subtrees are shared freely, and the
 ;; nodes leak (the guide's answer is a region).  The list built here and

@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 11.6
 ;; Leak A (a captured ^mut cell owns its container): float elements (7.1, 3.25), written in a loop through the reader.
 (defn t [] : float
   (let [^mut v (vec-of 7.1 3.25) ^mut i 0 f (fn [] : float (vec-get v 0))]

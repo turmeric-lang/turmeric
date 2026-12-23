@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 3
 ;; a parameter handed back to its own function at its own position (direct
 ;; recursion) is still only called: the link holds, and take-len frees each
 ;; vector the call through f hands it.

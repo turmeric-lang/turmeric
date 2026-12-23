@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 9 10 22
 ;; Leak B (a counted ^mut cell): a let in tail position hands back its lambda: its count is given back when
 ;; the caller frees the lambda (it leaked until main's work of PR #1548 was merged, run 54).
 (defn mk [k : int] : (fn [] int)

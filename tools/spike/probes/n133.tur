@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 9 3
 ;; A function that hands its parameter to inline C does not need to own it:
 ;; its summary says the parameter may be kept, and the caller goes on using
 ;; the vector (it is never freed).

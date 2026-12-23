@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 3
 ;; the "may keep" mode through a link: stash-len hands its vector to inline C
 ;; that keeps it, so apply-k's call gives the vector up and nobody frees it,
 ;; as a direct call does.  (Clean only because the C static still points at

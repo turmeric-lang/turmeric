@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 3 11 3 21
 ;; hole 21, smallest form: one hand-over, the holder dropped, then the lambda called
 (defstruct H [run : (fn [int] int) n : int])
 (defn wrap [f : (fn [int] int) n : int] : H (H f n))

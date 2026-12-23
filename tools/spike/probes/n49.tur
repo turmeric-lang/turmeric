@@ -1,4 +1,5 @@
 ;; expect: leak
+;; prints: 4
 ;; a lambda made in a loop over a container declared outside it: two lambdas
 ;; would own one container, so none takes it
 (defn main [] : int

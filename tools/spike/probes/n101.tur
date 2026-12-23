@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 1 1 false true
 ;; A library predicate written in C and declared `#fx{}` reads the words it
 ;; is handed: two maps compared twice are still the caller's, and are freed.
 (defn main [] : int

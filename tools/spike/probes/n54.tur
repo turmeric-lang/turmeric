@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 3
 ;; uses before the lambda is made are fine; so is a struct that holds it
 (defstruct Holder [run : (fn [int] int) tag : int])
 (defn make-holder [] : Holder

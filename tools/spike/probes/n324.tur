@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 6 4 10 12
 ;; a field `set!` alternates named functions and lambdas in a bare fn field
 (defstruct Handler [f : (fn [int] int) n : int])
 (defn twice [x : int] : int (* x 2))

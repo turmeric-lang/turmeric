@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 47.4
 (load "stdlib/math.tur")
 ;; pop inside a loop, closures with float captures
 (defn main [] : int

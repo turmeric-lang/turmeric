@@ -1,5 +1,6 @@
 ;; expect: leak
 ;; warns: TUR-W0725
+;; prints: 54 11
 ;; bare-function global: the new value wraps the old one
 (def ^mut h : (fn [int] int) (fn [x : int] : int x))
 (defn mk [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))

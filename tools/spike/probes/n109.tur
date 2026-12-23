@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 8 5 1
 ;; A match takes a lambda out of a heap node it owns (a taken element, a fresh
 ;; value): the lambda is freed at the end of the arm, with the node.
 (defdata M (Both (Vec int) (fn [int] int)) (No))

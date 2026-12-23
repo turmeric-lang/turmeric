@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 4 5
 ;; a let-bound lambda called, then pushed once
 (defn main [] : int
   (let [n (vec-len (vec-of 1 2 3))

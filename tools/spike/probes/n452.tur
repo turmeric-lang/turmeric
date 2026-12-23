@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 1 1
 ;; the struct is a parameter: taking a part takes the parameter over, and the
 ;; function frees the rest of it.
 (defstruct S [o : (Option (Vec int)) xs : (Vec int)])

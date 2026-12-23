@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 6 101 2 5 8 6 6 12 3 8
 ;; Leak B (a counted ^mut cell): owned-vec-push-moves: lambdas per loop turn pushed into a vector.
 ;;
 ;;

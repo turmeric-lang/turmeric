@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 3 1
 ;; the other field read after the payload of the first was taken.
 (defstruct S [o : (Option (Vec int)) xs : (Vec int)])
 (defn main [] : int

@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 7
 ;; a match takes a lambda out of a sum this pass has no free for (its payload
 ;; is a lambda), the arm handing it back: nobody frees the sum, so the take
 ;; moves the payload and the node stays unfreed, as it was.  Leaks what flag

@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 15
 ;; Structural sums bound inside a loop body are freed every turn.
 (defstruct Pos [x : int y : int])
 (defstruct Id [v : int])

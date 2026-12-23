@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 2 1 9
 ;; a global that holds a lambda frees the one a set! replaces: none of its
 ;; lambdas assigns it (kept, with TUR-W0725, until the bare-function slice)
 (defn start [x : int] : int x)

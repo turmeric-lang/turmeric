@@ -1,5 +1,6 @@
 ;; expect: leak
 ;; warns: TUR-W0725
+;; prints: 1 2
 ;; A global holding a sum that boxes a struct with a lambda: the replaced values leak, and TUR-W0725 says so.
 (defstruct Handler [f : (fn [int] int) n : int])
 (defdata Slot (Full Handler) (Empty))

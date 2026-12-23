@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 3 6 9 22
 ;; a loop inside a loop, each handing back the same variable.
 (defn grid [n : int] : (Vec int)
   (let [out (:: (vec-new) (Vec int))]

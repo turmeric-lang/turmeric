@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 14
 ;; P5 a defopaque applied to an owning type is a plain word: passing it around frees nothing
 (defopaque H [a] :int)
 (defn mk-h [A] [x : int] : (H A) ```c return (int64_t)x; ```)

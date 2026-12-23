@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 4 4
 ;; P6 loop consumes its vec param; caller reuses the vec after the loop -> must refuse or stay correct
 (defn main [] : int
   (let [v0 : (Vec int) (vec-new)]

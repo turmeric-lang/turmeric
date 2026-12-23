@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 5 10
 ;; A closure taken out of a container: popped closure stored in a global and called later
 (def ^mut g : (fn [int] int) (fn [x : int] : int x))
 (defn fill [k : int] : nil

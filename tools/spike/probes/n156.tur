@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 103 3
 ;; An early return frees the locals it leaves, the Result's error box too
 ;; (the base compiler skipped that box when the return sat in a let's value).
 (defstruct Pos [x : int y : int])

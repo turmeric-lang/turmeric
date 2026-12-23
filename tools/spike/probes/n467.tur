@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 16 6 5
 ;; lambdas that capture a counted value, in structs and handed out.
 (load "stdlib/rc.tur")
 (defstruct B [n : int])

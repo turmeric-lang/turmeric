@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 4 10 -1
 ;; a `set!` of an (Option Handler) global, Handler a struct holding a lambda
 (defstruct Handler [f : (fn [int] int) n : int])
 (def ^mut cur : (Option Handler) (None))

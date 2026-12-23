@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 2 4
 ;; three branches, one of them a named function.
 (defn mk [k : int v : (Vec int)] : (fn [int] int) (fn [x : int] : int (+ x (+ k (vec-len v)))))
 (defn id1 [x : int] : int x)

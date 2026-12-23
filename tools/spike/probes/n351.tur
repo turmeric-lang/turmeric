@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 13
 ;; bare-function global: a global assigned its own value
 (def ^mut h : (fn [int] int) (fn [x : int] : int x))
 (defn mk [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))

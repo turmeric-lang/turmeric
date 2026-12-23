@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 2 3
 ;; A global struct with a counted handle beside its container, reassigned:
 ;; the container and the handle of the old value are both freed.
 (defstruct Counted [items : (Vec int) count : rc<int>])

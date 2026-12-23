@@ -1,4 +1,5 @@
 ;; expect: leak
+;; prints: 3
 ;; A value read out of a mutable map and handed to inline C, then replaced
 ;; under the same key.
 (defn stash! [v : (Vec int)] : int

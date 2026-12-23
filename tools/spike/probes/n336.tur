@@ -1,5 +1,6 @@
 ;; expect: leak
 ;; warns: TUR-W0725
+;; prints: 6 2 -1
 ;; (still kept at run 39: a struct of a lambda behind a constructor field; docs/reported/owned-sig-global-lambda-shapes-leak.md)
 ;; a sum whose constructor boxes a struct of a vector and a lambda
 (defstruct Pocket [items : (Vec int) f : (fn [int] int)])

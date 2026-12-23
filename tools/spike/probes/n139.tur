@@ -1,5 +1,6 @@
 ;; expect: leak
 ;; warns: TUR-W0725
+;; prints: 3
 ;; A global whose element a callee may have kept: overwritten, then
 ;; reassigned.  Both keep what they replace.
 (defn stash! [v : (Vec int)] : int

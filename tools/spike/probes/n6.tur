@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 2
 ;; a mutable map of capturing lambdas: one replaced, all freed with the map
 (defn main [] : int
   (let [n (vec-len (vec-of 1 2 3))

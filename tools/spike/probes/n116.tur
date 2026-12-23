@@ -1,4 +1,5 @@
 ;; expect: leak
+;; prints: 3
 ;; No inline C: a local stored into a reassigned parameter has two names.  An
 ;; overwrite through the parameter must not free an element the local's
 ;; views still read (it did once, under the old implementation too).

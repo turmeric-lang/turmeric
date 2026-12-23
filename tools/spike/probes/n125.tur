@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: TUR-W0725
+;; prints: 3
 ;; A lambda hands a global to inline C; the global is then reassigned.
 (defn stash! [v : (Vec int)] : int
   ```c

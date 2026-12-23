@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 3
 ;; P6 scalar-capturing loop hands its vec to a consuming callee; caller does not reuse it
 (defn eat [^own v : (Vec int)] : int (vec-len v))
 (defn main [] : int

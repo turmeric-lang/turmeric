@@ -1,4 +1,5 @@
 ;; expect: leak
+;; prints: 3
 ;; The function hands the parameter back as well: the caller's name for the
 ;; result is a view of the same vector.
 (defn stash! [v : (Vec int)] : int

@@ -1,4 +1,5 @@
 ;; expect: leak
+;; prints: 2 1
 ;; A generic caller of a generic copier, instantiated with a vector.
 (defn copy-first [A] [v : (Vec A) w : (Vec A)] : nil
   (vec-push! w (vec-get v 0)))

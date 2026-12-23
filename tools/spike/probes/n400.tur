@@ -1,5 +1,6 @@
 ;; expect: leak
 ;; warns: none
+;; prints: 121
 ;; an instance method hands its plain function parameter to a defn that
 ;; keeps it (schema/transform stores the box): the method is taken as
 ;; written `^own` there, so its caller hands the lambda over, and the let

@@ -1,4 +1,5 @@
 ;; expect: leak
+;; prints: 4 2 2 2
 ;; The same in a loop, where the overwrite is written ABOVE the hand-over: the
 ;; second turn's overwrite would free what the first turn handed on.
 (defn stash! [v : (Vec int)] : int

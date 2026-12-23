@@ -1,5 +1,6 @@
 ;; expect: leak
 ;; warns: none
+;; prints: 0
 ;; the shape of docs/reported/owned-sig-carrier-readback-makes-caller-opaque.md
 ;; run 45 does not cover: the constrained generic hands back its own
 ;; parameter, not a fresh value, so the cast's value is not known to be

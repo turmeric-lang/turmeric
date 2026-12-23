@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 4 9
 ;; what it captured is a parameter: the function's value is that parameter,
 ;; which the caller still owns.
 (defn fill [out : (Vec int) n : int] : (Vec int)

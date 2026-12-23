@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 4 9
 ;; a struct that holds a lambda, on a path that returns early and on one
 ;; that does not; a struct whose lambda is a named function
 (defstruct Act [f : (fn [int] int) n : int])

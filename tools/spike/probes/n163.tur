@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 7
 ;; An early return with an Option of a struct of containers live: its box is freed.
 (defstruct Pos [x : int y : int])
 (defstruct Game [items : (Vec int) at : Pos score : int])

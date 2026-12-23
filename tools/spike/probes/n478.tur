@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 8 11 2
 ;; the branch that keeps it calls it first.
 (defn mk [k : int v : (Vec int)] : (fn [int] int) (fn [x : int] : int (+ x (+ k (vec-len v)))))
 (defn id1 [x : int] : int x)

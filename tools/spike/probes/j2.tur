@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 3
 ;; user inline C declared to borrow: the caller still frees the argument
 (defn peek-len [^borrow v : (Vec int)] : int
   ```c

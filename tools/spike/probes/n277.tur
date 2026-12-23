@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 3 3
 ;; P6 loop with a float capture and float accumulation, owned vec result
 (defn main [] : int
   (let [step 1.25]

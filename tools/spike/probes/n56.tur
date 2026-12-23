@@ -1,4 +1,5 @@
 ;; expect: leak
+;; prints: 3
 ;; two lambdas on two paths capture one container: neither takes it
 (defn mk [c : int] : (fn [int] int)
   (let [v (vec-of 1 2 3)]

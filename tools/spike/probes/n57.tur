@@ -1,4 +1,5 @@
 ;; expect: leak
+;; prints: 1
 ;; a lambda stored in the container it captures: the container cannot be
 ;; owned by its own element
 (defn main [] : int

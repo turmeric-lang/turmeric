@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 5
 ;; the captured variable is a struct of a container, handed back whole.
 (defstruct Acc [xs : (Vec int) n : int])
 (defn run [n : int] : Acc

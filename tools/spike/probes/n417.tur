@@ -1,5 +1,6 @@
 ;; expect: leak
 ;; warns: none
+;; prints: 17 15 17 30
 ;; the same with a closure a call made, and through a match; leaks what flag
 ;; off leaks (56 B).
 (defn mk-add [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))

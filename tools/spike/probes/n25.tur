@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 2 4
 ;; a lambda moved into a vector on the path taken; the other path returns early
 (defn run [a : (Vec (fn [int] int)) n : int c : bool] : int
   (let [f (fn [x : int] : int (+ x n))]

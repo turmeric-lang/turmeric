@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: TUR-W0725
+;; prints: 3
 ;; The element of a global reaches inline C through a getter function: the
 ;; getter's summary names the global, which is kept.
 (defn stash! [v : (Vec int)] : int

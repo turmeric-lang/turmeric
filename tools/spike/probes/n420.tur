@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 4 9
 ;; a loop that hands back the one variable it captured: the call is a read of
 ;; that variable, so its owner moves out as the function's value (run 55).
 (defn build [n : int] : (Vec int)

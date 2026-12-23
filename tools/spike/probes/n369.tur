@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 3
 ;; one hop (OPLink): a named function that takes its argument over, handed
 ;; straight to a parameter its callee only calls; the call hands the vector
 ;; over, and wrap's Box owns it (the investigation's probe c3)

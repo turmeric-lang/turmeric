@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 9
 ;; named functions and lambdas that capture nothing in a vector
 (defn inc [x : int] : int (+ x 1))
 (defn main [] : int

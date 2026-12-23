@@ -1,4 +1,5 @@
 ;; expect: leak
+;; prints: 4
 ;; a lambda that captures a local vector, passed through a function that
 ;; hands its argument back, then stored where it outlives the vector: the
 ;; vector is never freed (it was freed under the stored lambda)

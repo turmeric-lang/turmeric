@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 12
 ;; a function that keeps its function parameter, handed a fresh lambda each time
 (defn keep [fs : (Vec (fn [int] int)) f : (fn [int] int)] : int
   (vec-push! fs f)

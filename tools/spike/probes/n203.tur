@@ -1,4 +1,5 @@
 ;; expect: leak
+;; prints: 2 11 12
 ;; A = a closure in one call makes the generic copier unchecked for all.
 (defn copy-first [A] [v : (Vec A) w : (Vec A)] : nil
   (vec-push! w (vec-get v 0)))

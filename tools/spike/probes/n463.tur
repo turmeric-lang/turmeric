@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 5
 ;; an Option of a lambda moved into a struct: freed once, by the struct.
 (defstruct W [a : (Option (fn [int] int)) n : int])
 (defn mk [k : int v : (Vec int)] : (fn [int] int) (fn [x : int] : int (+ x (+ k (vec-len v)))))

@@ -1,4 +1,5 @@
 ;; expect: leak
+;; prints: 3
 ;; a view of an element is still used after the lambda that captures the
 ;; container is made (and freed): the lambda does not take the container
 (defn main [] : int

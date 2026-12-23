@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 1 3 3
 ;; P6 loop returns either its param or a fresh vec (mixed); caller frees the result
 (defn main [] : int
   (let [a : (Vec int) (vec-new)]

@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 10
 ;; named functions reaching a vector through a local, a branch and a call
 (defn inc [x : int] : int (+ x 1))
 (defn dbl [x : int] : int (* x 2))

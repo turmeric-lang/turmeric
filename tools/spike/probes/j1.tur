@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 3
 ;; user inline C that keeps its argument: the caller must not free it
 ```c
 static void *j1_stash;

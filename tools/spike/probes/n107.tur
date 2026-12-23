@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 3 -1
 ;; A Result whose payload sits in a box, returned by a call that was handed a
 ;; fresh argument: the argument is bound and freed around the call, and the
 ;; box is still freed by whoever binds the call's value.

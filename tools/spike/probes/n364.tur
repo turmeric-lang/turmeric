@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 5
 ;; TUR-W0730 not given: the only clause that does not resume panics, so the
 ;; program ends there and nothing is left to leak
 (defeffect Ask [n : int] : int)

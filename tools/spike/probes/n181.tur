@@ -1,5 +1,6 @@
 ;; expect: leak
 ;; warns: TUR-W0726
+;; prints: 38 68
 ;; a ^fat PARAMETER used after it was handed on: marked where the function starts, warned
 ;; (refused before run 29; a plain parameter still is: n200)
 (defstruct H [run : (fn [int] int) n : int])

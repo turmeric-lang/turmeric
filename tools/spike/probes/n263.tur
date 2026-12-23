@@ -1,5 +1,6 @@
 ;; expect: leak
 ;; warns: TUR-W0728
+;; prints: 2
 ;; A ^thread-local global of a sum that boxes a lambda struct: each thread's last value leaks, and TUR-W0728 says so.
 (load "stdlib/thread.tur")
 (defstruct Handler [f : (fn [int] int) n : int])

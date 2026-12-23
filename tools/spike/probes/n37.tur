@@ -1,4 +1,5 @@
 ;; expect: leak
+;; prints: 2
 ;; a lambda bound to a name in an inner scope is that scope's value, bound
 ;; again outside and called after the inner scope ended: the vector it
 ;; captured is never freed

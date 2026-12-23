@@ -1,4 +1,5 @@
 ;; expect: leak
+;; prints: 3
 ;; as a19, the second lambda stored through a parameter
 (defn mk [] : (fn [(Vec (fn [] int))] int)
   (let [v (vec-of 1 2 3)]

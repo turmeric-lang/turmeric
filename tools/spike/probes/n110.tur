@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 17 9 9 7
 ;; A lambda that leaves its function captures a container the function owns:
 ;; a parameter it consumes (the caller hands a fresh one, or a local it does
 ;; not use again), or a local.  The lambda's captured data owns the container

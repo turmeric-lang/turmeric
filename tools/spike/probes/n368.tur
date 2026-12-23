@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 6 5
 ;; a clause whose resume is inside a let, and one that resumes in every match
 ;; arm, both resume on every path
 (defeffect Ask [n : int] : int)

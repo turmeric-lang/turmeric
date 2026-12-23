@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 4 13
 ;; inline C that stashes a lambda and calls it later: the lambda is not freed
 ;; under it (it stays reachable from the stash)
 (defn stash-call [f : (fn [int] int) keep : int x : int] : int

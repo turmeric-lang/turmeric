@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 2 6
 ;; A closure taken out of a container: the popped closure is a plain function (constant box)
 (defn inc [x : int] : int (+ x 1))
 (defn main [] : int

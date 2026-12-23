@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 4 5
 ;; the lambda field of a struct is moved into a vector, which frees it; the
 ;; struct's scope does not free it a second time
 (defstruct Act [f : (fn [int] int) n : int])

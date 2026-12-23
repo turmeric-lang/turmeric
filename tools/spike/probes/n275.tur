@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 3 5
 ;; P6 loop inside a lambda; the lambda is called twice
 (defn main [] : int
   (let [mk (fn [n : int] : int

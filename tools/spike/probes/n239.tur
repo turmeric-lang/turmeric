@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 11 21 13
 ;; Leak B (a counted ^mut cell): a cell per loop turn, each held by a lambda in an outer vector.
 (defn main [] : int
   (let [v : (Vec (fn [] int)) (vec-new) ^mut j 0]

@@ -1,4 +1,5 @@
 ;; expect: leak
+;; prints: 2
 ;; cata over a container carrier: the erased fmap result, cast back to
 ;; (ExprF B), is fresh (word-cast-of-fresh-call), and alg takes it over, so
 ;; the vectors in it are alg's to free.  No vector leaks; what does is the

@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 2
 ;; P5 Option's pure owns its argument: the option frees the vector it wraps
 (defn main [] : int
   (let [v : (Vec int) (vec-of 1 2)

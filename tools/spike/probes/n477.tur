@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 8 5
 ;; each branch hands out one of two and frees the other.
 (defn mk [k : int v : (Vec int)] : (fn [int] int) (fn [x : int] : int (+ x (+ k (vec-len v)))))
 (defn id1 [x : int] : int x)

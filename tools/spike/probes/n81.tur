@@ -1,5 +1,6 @@
 ;; expect: leak
 ;; warns: TUR-W0725
+;; prints: 5 2
 ;; A store into a field of a field of a global keeps the old value, and
 ;; says so; the direct field beside it is freed.
 (defdata Mode (Drag (Vec int) int) (Idle))

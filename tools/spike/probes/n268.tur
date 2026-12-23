@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 2
 ;; P6 loop captured by an inner lambda that is stored in a vec and called later
 (defn main [] : int
   (letrec [go (fn [i : int acc : (Vec int)] : (Vec int)

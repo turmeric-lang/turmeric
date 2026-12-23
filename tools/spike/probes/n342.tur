@@ -1,5 +1,6 @@
 ;; expect: leak
 ;; warns: TUR-W0728
+;; prints: 3
 ;; the vector in a thread-local is handed to inline C that keeps it in a C slot
 (load "stdlib/thread.tur")
 (defn slots-new [] : ptr<void>

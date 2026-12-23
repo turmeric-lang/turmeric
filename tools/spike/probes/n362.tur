@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: TUR-W0728
+;; prints: 11
 ;; a view of a ^thread-local container captured by a lambda stored in a shared
 ;; global: the thread exit must not free it (owned-fuzz seed 11 program 64)
 (load "stdlib/thread.tur")

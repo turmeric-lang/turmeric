@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 3 3
 ;; A mutable local of a structural sum reassigned in a loop.
 (defstruct Pos [x : int y : int])
 (defstruct Id [v : int])

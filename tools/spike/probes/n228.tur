@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 3
 ;; Leak A (a captured ^mut cell owns its container): the fixture's one-write, alone.
 (defeffect Choose [] : int)
 

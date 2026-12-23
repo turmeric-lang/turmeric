@@ -1,4 +1,5 @@
 ;; expect: leak
+;; prints: 1
 ;; a program that can start a thread: an element a shared global container
 ;; discards is kept too (another thread may be reading it)
 (load "stdlib/thread.tur")

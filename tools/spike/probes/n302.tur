@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 0 1 1
 ;; P5 a user method chosen by the type it must give, owning a vector it keeps on one path and frees on the other: the caller hands it over
 (def ^mut keep : (Vec (Vec int)) (vec-new))
 (defclass Wr [f]

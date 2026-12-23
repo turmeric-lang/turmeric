@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 2 3 4 4 2 -2 0 1
 ;; The value of a call may view either of two fresh arguments: both are bound
 ;; by whoever reads the value, and both are freed after it.
 (defn maybe-vec [n : int] : (Option (Vec int))

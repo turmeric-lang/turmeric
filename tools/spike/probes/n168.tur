@@ -1,5 +1,6 @@
 ;; expect: leak
 ;; warns: TUR-W0726
+;; prints: 12 12 0 22
 ;; ...handed on in one branch only, then called
 (defstruct H [run : (fn [int] int) n : int])
 (defn wrap [f : (fn [int] int) n : int] : H (H f n))

@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 3 3
 ;; a thread-local struct holding a lambda and a vector, set on each thread
 (load "stdlib/thread.tur")
 (defn slots-new [] : ptr<void>

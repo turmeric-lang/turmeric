@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 3 3 3 3
 ;; A getter of a global structural sum, and a generic identity over one.
 (defstruct Pos [x : int y : int])
 (defstruct Id [v : int])
