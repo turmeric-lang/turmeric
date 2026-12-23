@@ -33,6 +33,10 @@ false:
 | `(:: (None) (Option (Vec int)))` | `(Some (vec-of 1 2))` | `2` | `2` |
 | `(none-v)` | `(Some (vec-of 1 2))` | `2` | `2` |
 
+The branches the other way round fail too, with the condition true
+(`(if (> 4 2) (Some (vec-of 0 8 9 4)) (ident (:: (None) (Option (Vec int)))))`
+is `None`; the generator's seed 28 program 96).
+
 So it needs the generic call in one branch. `(optlen (ident (Some (vec-of 1
 2 3))))` with no `if` prints `3`. Bound with a `let` and a type annotation,
 or stored by `set!` into a global of the type, the `if` gives `None` too.
