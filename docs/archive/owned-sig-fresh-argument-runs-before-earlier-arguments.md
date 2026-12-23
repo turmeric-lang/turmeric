@@ -1,7 +1,10 @@
 # owned-sig: a fresh argument the callee borrows runs before the arguments written before it
 
-**Status: open.** Not started. Hole 30 of
-[owned-signatures-spike-plan](../upcoming/owned-signatures-spike-plan.md).
+**Status: resolved 2026-12-23** (run 59 of
+[owned-signatures-spike-plan](../upcoming/owned-signatures-spike-plan.md),
+hole 30). The repro prints `11` with the flag. Where the order cannot be
+kept the function is refused; those refusals are listed in the plan's "Known
+holes and limits", not here.
 
 **Severity:** high for the flag (a wrong answer, no diagnostic, no sanitizer
 error; `--enable=owned-sig` only). Found 2026-12-23 by
@@ -43,7 +46,21 @@ caller of `temp_close` wraps its whole reader this way (calls, operators,
 field reads, `match` scrutinees), so any operand written before the bound one
 moves after it.
 
-## Fix directions
+## Fix
+
+The first direction below, in `src/compiler/elab_ownsig.c` ("The order of
+evaluation"): when a temporary is bound, every operand that runs before it
+and is not order-free is bound first, in order, to a plain hidden local that
+nothing frees. The same at a `let` binding that adopts a temporary found
+inside its value. A temporary for a value that is discarded or moved out,
+found at the end of a block or branch, is bound inside it. A local handed
+over to the callee is read last, so one a later argument assigns is refused.
+
+Checked by probes `n503` to `n528`, by 412 probes that now compare their
+output with the flag-off build's, by the generator's seeds 13 to 17, and by
+the whole suite with the flag forced on.
+
+## Fix directions (as filed)
 
 - When a temporary is bound, also bind every operand that runs before it and
   is not order-free (a literal, an immutable local, a lambda) to a plain

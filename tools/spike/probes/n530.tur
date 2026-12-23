@@ -1,0 +1,13 @@
+;; expect: leak
+;; warns: none
+;; prints: 3 0
+;; open: a fresh value read inside the argument of a `perform` is not freed, and
+;; nothing says so (56 B, with the flag and without). Found by the generator,
+;; seed 14 program 127, run 59. When it is freed or warned, this probe fails.
+(defeffect Ask [n : int] : int)
+(defn case0 [] : int
+  (do (println (perform (Ask (vec-len (vec-of 1 2)))))
+      0))
+(defn main [] : int
+  (println (handle (case0) (Ask [n] r) (resume r (+ n 1))))
+  0)
