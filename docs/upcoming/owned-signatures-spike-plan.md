@@ -3022,7 +3022,7 @@ caused it (next section).
 | programs | 2,100 |
 | fail to build with the flag only | **4** (seed 43 programs 27 and 127, seed 44 program 103, seed 47 program 242) |
 | a use of freed memory or a wrong answer the flag causes | 0 |
-| a wrong answer the flag-off build has too | 3 (seed 44 program 165, seed 45 program 299, seed 46 program 9; not yet reduced) |
+| a wrong answer the flag-off build has too | 3 (seed 44 program 165, seed 45 program 299, seed 46 program 9): all [if-with-generic-call-branch-yields-none](../reported/if-with-generic-call-branch-yields-none.md), already filed -- the first reduced to it, the other two have the same `(set! go (if c (ident (:: (None) ...)) (Some ...)))` on the line that prints wrong |
 
 All four are `((match <a sum of lambdas> (Some m) (fn ...) (None) (fn
 ...)) n)` where the effect backend lowers the function. Run 62 made the
@@ -3041,7 +3041,11 @@ Fixed for tails that capture nothing. **Open: a tail that captures.**
 int] : int (+ x 2)))` with `k` a local still fails to build with the flag
 in a function that performs. The free cannot go in the arm (the base
 compiler rejects a `match` in an arm beside a lambda that captures, with
-the flag off too) and the value cannot be carried.
+the flag off too, and the free of a sum of lambdas is a `match`) and the
+value cannot be carried. Two attempts in this run did not build it and
+were discarded: the frees before a tail that captures, and leaving such a
+scrutinee to the base compiler again. What is left to try is having the
+`match` take the payload, so that the arm frees one lambda, not the sum.
 
 **Checks on run 63's build.** Score 208 / 17 / 108 / 0, every verdict as
 run 60's. Probes 576 of 576. The suite with the flag on under ASan: 4,830
@@ -3050,8 +3054,10 @@ build and run. The default (flag-off) suite was not run: the change is in
 the flag-gated pass.
 
 **The generator's fourth standing run** (seeds 41 to 60 again, 6,000
-programs, on run 63's build) was started after these checks and had not
-finished when this was written.
+programs, on run 63's build) was started after these checks, stopped by
+hand after two seeds with no failure to try the attempts above, and
+started again from seed 41 on the same build; it had not finished when
+this was written.
 
 ### Roadmap
 
