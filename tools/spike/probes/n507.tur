@@ -1,10 +1,11 @@
 ;; expect: leak
-;; warns: none
+;; warns: TUR-W0730
 ;; prints: 43
-;; open: an owner bound from a generic call's value, live across a perform
-;; under a clause that does not resume, leaks with no TUR-W0730 (found by the
-;; generator, seed 17 program 253; review, run 59). When the warning sees it,
-;; this probe fails: change `warns:` to TUR-W0730.
+;; a value bound from a generic call's value, live across a perform under a
+;; clause that does not resume: the two fresh arguments are hidden locals of
+;; the pass, freed after the perform, and a hidden local had no warning (found
+;; by the generator, seed 17 program 253).  Since run 60 TUR-W0730 names the
+;; line the value is made on.
 (defeffect Ask [n : int] : int)
 (defn pick [A] [c : int a : A b : A] : A (if (> c 0) a b))
 (defn optlen [o : (Option (Vec int))] : int (match o (Some v) (vec-len v) (None) -1))

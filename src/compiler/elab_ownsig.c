@@ -936,7 +936,12 @@ static void gset_collect(Os *os) {
 }
 static bool fn_global_free_ok(const Binding *g);
 static bool bare_fn_global_free_ok(const Binding *g);
+static bool holds_closure(const Type *t, int depth);
 static bool global_droppable(Os *os, Binding *g) {
+    /* (hole 31: a struct with a function field is droppable as it stands,
+     * and its free releases the lambda -- which may be the one running the
+     * `set!`.  As for a sum of one: only when none can be running) */
+    if (holds_closure(&g->type, 0) && !fn_global_free_ok(g)) return false;
     if (osig_type_droppable(os->e, &g->type)) return true;
     return fn_global_free_ok(g) && osig_type_droppable_fn(os->e, &g->type);
 }
@@ -3366,10 +3371,19 @@ static bool g_resume_once;
 /* TUR-W0727: said once per name, for a name in the program's own code. */
 static const Binding **g_pinned_warned;
 static uint32_t g_n_pinned_warned, g_cap_pinned_warned;
+/* A temporary this pass bound (temp_open): it has no name to say, so the
+ * warning gives the line of the value.  Any other hidden name is the
+ * elaborator's, and nothing the reader wrote. */
+static bool osig_temp_name(const Binding *b) {
+    return b && b->name && strncmp(b->name->name, "__osig_t", 8) == 0;
+}
+static bool warn_skips(Os *os, const Binding *b, Span sp) {
+    return !g_final || os->dry || !b || !user_fn(os) || diag_file_is_stdlib(sp.file_id) ||
+           diag_file_is_stdlib(b->span.file_id) || !b->name ||
+           (b->name->name[0] == '_' && !osig_temp_name(b));
+}
 static void warn_pinned(Os *os, const Binding *b, Span sp) {
-    if (!g_final || os->dry || !b || !user_fn(os) || diag_file_is_stdlib(sp.file_id) ||
-        diag_file_is_stdlib(b->span.file_id) || !b->name || b->name->name[0] == '_')
-        return;
+    if (warn_skips(os, b, sp)) return;
     for (uint32_t i = 0; i < g_n_pinned_warned; i++) if (g_pinned_warned[i] == b) return;
     if (g_n_pinned_warned == g_cap_pinned_warned) {
         g_cap_pinned_warned = g_cap_pinned_warned ? g_cap_pinned_warned * 2 : 16;
@@ -3377,6 +3391,19 @@ static void warn_pinned(Os *os, const Binding *b, Span sp) {
                                                     g_cap_pinned_warned * sizeof *g_pinned_warned);
     }
     g_pinned_warned[g_n_pinned_warned++] = b;
+    if (osig_temp_name(b)) {
+        for (uint32_t i = 0; i + 1 < g_n_pinned_warned; i++)
+            if (osig_temp_name(g_pinned_warned[i]) && g_pinned_warned[i]->span.line == b->span.line &&
+                g_pinned_warned[i]->span.file_id == b->span.file_id)
+                return;
+        diag_emit_with_code(DIAG_WARNING, sp, TUR_W0727_LIVE_ACROSS_MULTISHOT,
+                            "the value made at line %u is never freed: it is live across this "
+                            "`perform`, and a handler in this program may resume a continuation "
+                            "twice, which would run its free twice, so it leaks (said once per "
+                            "line; `tur explain TUR-W0727`)",
+                            (unsigned)b->span.line);
+        return;
+    }
     diag_emit_with_code(DIAG_WARNING, sp, TUR_W0727_LIVE_ACROSS_MULTISHOT,
                         "'%s' is never freed: it is live across this `perform`, and a handler "
                         "in this program may resume a continuation twice, which would run its "
@@ -3566,15 +3593,27 @@ static bool may_abort(const Symbol *eff, const Expr *call) {
     return g_abl[k].ab;
 }
 static void warn_abort(Os *os, const Binding *b, Span sp) {
-    if (!g_final || os->dry || !b || !user_fn(os) || diag_file_is_stdlib(sp.file_id) ||
-        diag_file_is_stdlib(b->span.file_id) || !b->name || b->name->name[0] == '_')
-        return;
+    if (warn_skips(os, b, sp)) return;
     for (uint32_t i = 0; i < g_n_abort_warned; i++) if (g_abort_warned[i] == b) return;
     if (g_n_abort_warned == g_cap_abort_warned) {
         g_cap_abort_warned = g_cap_abort_warned ? g_cap_abort_warned * 2 : 16;
         g_abort_warned = (const Binding **)realloc(g_abort_warned, g_cap_abort_warned * sizeof *g_abort_warned);
     }
     g_abort_warned[g_n_abort_warned++] = b;
+    if (osig_temp_name(b)) {
+        /* (two values made on one line: said once) */
+        for (uint32_t i = 0; i + 1 < g_n_abort_warned; i++)
+            if (osig_temp_name(g_abort_warned[i]) && g_abort_warned[i]->span.line == b->span.line &&
+                g_abort_warned[i]->span.file_id == b->span.file_id)
+                return;
+        diag_emit_with_code(DIAG_WARNING, sp, TUR_W0730_LIVE_ACROSS_ABORT,
+                            "the value made at line %u leaks if the continuation is not resumed: "
+                            "it is live across this `perform`, its free comes after it, and a "
+                            "handler in this program may return without resuming (said once per "
+                            "line; `tur explain TUR-W0730`)",
+                            (unsigned)b->span.line);
+        return;
+    }
     diag_emit_with_code(DIAG_WARNING, sp, TUR_W0730_LIVE_ACROSS_ABORT,
                         "'%s' leaks if the continuation is not resumed: it is live across this "
                         "`perform`, its free comes after it, and a handler in this program may "
@@ -5484,7 +5523,10 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
             } else if (!os->dry && !(st & ST_WHOLE)) {
                 Elab *e = os->e;
                 g_drop_replaced = 2;
-                Expr *d = mk_drop(os, t, x->span);
+                /* (hole 31: kept, and said above, when it holds a lambda
+                 * that may be running) */
+                Expr *d = holds_closure(&t->type, 0) && !fn_global_free_ok(t) && !fn_bind(t)
+                              ? NULL : mk_drop(os, t, x->span);
                 g_drop_replaced = 0;
                 if (d) {
                     Expr *val = x->as.set_.value;
@@ -5864,11 +5906,27 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
                                   ? x->as.perform_.perform->effect_name : NULL, NULL);
         SCtx saved = os->gen_ctx;
         bool sg = os->gen_give;
-        os->gen_ctx = SX_USE;
-        os->gen_give = true;
-        cps_visit_children(x, generic_visit, os);
-        os->gen_ctx = saved;
-        os->gen_give = sg;
+        /* A `perform` whose operands are all words: each is read before
+         * the effect is performed and nothing of it is kept, so it is
+         * walked through its slot like an operator's operand, and a fresh
+         * value read inside it is bound and freed there --
+         * `(perform (Ask (vec-len (vec-of 1 2))))` leaked the vector, and
+         * nothing said so (probe n530).  An operand of a tracked type is
+         * the handler's to keep: the walk below, which gives it up. */
+        PerformExpr *pf = x->kind == EX_PERFORM ? x->as.perform_.perform : NULL;
+        bool words = pf != NULL;
+        for (uint32_t i = 0; pf && i < pf->n_args; i++)
+            if (!pf->args[i] || tracked(os, &pf->args[i]->type) || pf->args[i]->type.kind == TY_FN)
+                words = false;
+        if (words) {
+            for (uint32_t i = 0; i < pf->n_args; i++) (void)walk(os, &pf->args[i], SX_USE);
+        } else {
+            os->gen_ctx = SX_USE;
+            os->gen_give = true;
+            cps_visit_children(x, generic_visit, os);
+            os->gen_ctx = saved;
+            os->gen_give = sg;
+        }
         if (!tracked(os, &x->type)) return OV_NONE;
         OVal v = { OM_VIEW, NULL, false, NULL, 0, false, false, NULL };
         return finish(os, slot, v, ctx);

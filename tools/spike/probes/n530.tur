@@ -1,9 +1,11 @@
-;; expect: leak
+;; expect: clean
 ;; warns: none
 ;; prints: 3 0
-;; open: a fresh value read inside the argument of a `perform` is not freed, and
-;; nothing says so (56 B, with the flag and without). Found by the generator,
-;; seed 14 program 127, run 59. When it is freed or warned, this probe fails.
+;; a fresh value read inside the argument of a `perform`: the operand was read
+;; without being rewritten, so the vector leaked and nothing said so (56 B,
+;; as with the flag off; found by the generator, seed 14 program 127).  Since
+;; run 60 a perform's operands, when all are words, are walked through their
+;; slots.
 (defeffect Ask [n : int] : int)
 (defn case0 [] : int
   (do (println (perform (Ask (vec-len (vec-of 1 2)))))

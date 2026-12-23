@@ -1,0 +1,18 @@
+;; expect: clean
+;; warns: none
+;; prints: 5 33 3 4 3
+;; fresh values inside the operands of performs: two operands, a perform
+;; inside a perform, and operands that change a local in order (run 60).
+(defeffect Ask [n : int] : int)
+(defeffect Two2 [a : int b : int] : int)
+(defn nx [v : (Vec int)] : int (do (vec-push! v 1) (vec-len v)))
+(defn case0 [g : int] : int
+  (let [acc (vec-of 7)]
+    (do (println (perform (Ask (+ (nx acc) (vec-len (vec-of 1 2))))))
+        (println (perform (Two2 (nx acc) (vec-len (vec-of 4 5 6)))))
+        (println (perform (Ask (perform (Ask (vec-len (vec-of 9)))))))
+        (println (+ (vec-len (vec-of 1 2)) (perform (Ask 1))))
+        (vec-len acc))))
+(defn main [] : int
+  (println (handle (handle (case0 1) (Ask [n] r) (resume r (+ n 1))) (Two2 [a b] r) (resume r (+ (* a 10) b))))
+  0)

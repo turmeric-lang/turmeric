@@ -887,6 +887,19 @@ Rules added after the first measurement:
   walks as well: a function value that is computed before the fresh one, an
   erasing cast over a computed value, a form on the way whose order is not
   followed (`n503` to `n528`).
+- **A `perform`'s operands are walked like an operator's** (run 60). A
+  `perform` was read without being rewritten, so a fresh value inside its
+  operand -- `(perform (Ask (vec-len (vec-of 1 2))))` -- was bound to
+  nothing and leaked with no warning, as it does with the flag off. When
+  every operand is a word, each is now walked through its slot, and the
+  value is bound and freed before the effect is performed (`n530`, `n531`).
+  An operand of a tracked type is still read only, and given up.
+- **A hidden local is warned of too** (run 60). TUR-W0730 and TUR-W0727
+  name the local that is live across the `perform`; a temporary the pass
+  bound itself has no name and was skipped, so its leak under a clause
+  that does not resume said nothing (finding 12 of the review). The
+  warning now gives the line the value is made on, once per line (`n507`,
+  `n532`).
 
 ## How to reproduce
 

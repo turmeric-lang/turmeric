@@ -1,0 +1,24 @@
+;; expect: clean
+;; warns: none
+;; prints: -1 5 4 4 3 7
+;; a global struct holding a lambda, and a global sum of one, reassigned where
+;; no lambda can be running out of them: the value replaced is freed (48 B
+;; leak with the flag off).  The other side of hole 31.
+(defstruct Hd [f : (fn [int] int) n : int])
+(def ^mut gh : Hd (Hd (fn [x : int] : int x) 0))
+(def ^mut gof : (Option (fn [int] int)) (:: (None) (Option (fn [int] int))))
+(defn mkh [k : int] : Hd (Hd (fn [x : int] : int (+ x k)) k))
+(defn somef [k : int] : (Option (fn [int] int)) (Some (fn [x : int] : int (+ x k))))
+(defn lenf [v : (Vec int)] : (fn [int] int) (fn [x : int] : int (+ x (vec-len v))))
+(defn main [] : int
+  (println (match gof (Some f) (f 1) (None) -1))
+  (set! gof (somef 4))
+  (println (match gof (Some f) (f 1) (None) -1))
+  (set! gof (Some (lenf (vec-of 1 2 3))))
+  (println (match gof (Some f) (f 1) (None) -1))
+  (set! gh (mkh 3))
+  (println ((. gh f) 1))
+  (set! gh (Hd (lenf (vec-of 1 2)) 7))
+  (println ((. gh f) 1))
+  (println (. gh n))
+  0)
