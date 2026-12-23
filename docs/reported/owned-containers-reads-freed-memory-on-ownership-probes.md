@@ -4,9 +4,11 @@
 `--enable=owned-containers` with the tools written for `--enable=owned-sig`
 (step 5 of
 [owned-signatures-spike-plan](../upcoming/owned-signatures-spike-plan.md)).
-`owned-containers` is paused and whether it is resumed is not decided; if it
-is, this is its list. If it is retired, this report is closed with it and
-says so.
+Decided the same day: `--enable=owned-sig` replaces `owned-containers`, so
+these will not be fixed in `elab_owned.c`. The flag and its code stay in
+the tree until `owned-sig` meets its opt-in bar, and **this report stays
+open until the flag is deleted**: the defect is there for as long as the
+flag is.
 
 **Severity:** high under the flag (a program that builds with no message
 reads freed memory or frees twice); none without it. The flag is an

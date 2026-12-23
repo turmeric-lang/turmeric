@@ -1,15 +1,19 @@
 # Spike: container ownership from per-function summaries
 
 > **Status:** In progress, last measured 2026-12-23 (run 64 and step 5),
-> reviewed the same day. **Step 5 measured `--enable=owned-containers` and
-> this flag with the same tools and read the 108 owned programs this flag
-> refuses; the decision between the two (item 9) is the project owner's
-> and is not made.** In short: `owned-containers` refuses nothing of the
+> reviewed the same day. **Decided 2026-12-23 (item 9): this flag replaces
+> `--enable=owned-containers`.** Nothing of `owned-containers` is deleted
+> until this flag meets R1, and this work may incubate for as long as that
+> takes. The decision followed step 5, which measured both flags with the
+> same tools and read the 108 owned programs this flag refuses. In short: `owned-containers` refuses nothing of the
 > 333 owned programs and 32 of 4,943 ordinary fixtures, and reads freed
 > memory on 15 small programs that are right without it (a new report);
 > this flag refuses 108 and 94, and has no known use of freed memory. Of
 > the 108, 74 are refusals this discipline means to make, 8 are the
 > library's and 26 are checker limits. See "Step 5" under "What is next".
+> One question is open with the project owner: 20 of the 74 are refused
+> only because a view of a global is held across its assignment, and the
+> ideal there is to track and free, not refuse (item 17).
 > Run 64 is step 4 of the order of work: a local owner the pass
 > gives up is warned of (TUR-W0731). No owned program leaks with nothing
 > said any more (2 did); in the matrices 228 of 673 leaking programs still
@@ -3525,8 +3529,10 @@ on the build before the `(None)` fix, with the same numbers.
 
 Step 5 of "Order of work": item 9's steps 1 and 2, and the reading its
 step 3 needs. Nothing in the compiler changed; `./build/tur` is run 64's.
-**The decision itself (item 9, step 3) is the project owner's and is not
-made.** What follows is what was measured, then a recommendation.
+**The decision (item 9, step 3) was made by the project owner on the
+same day, after reading this: see "Decision" at the end of this
+section.** What follows is what was measured, the recommendation as it was
+given, and the decision.
 
 Every number below is from one build, on one day, with one set of tools.
 The tools took a flag to do it: `owned-matrix.py` and `owned-fuzz.py` have
@@ -3682,6 +3688,21 @@ its soundness list, the 27 silent leaks need the warning `owned-sig` has
 (TUR-W0731 and its neighbours), and this spike is shelved with its plan
 marked so.
 
+#### Decision (2026-12-23)
+
+The project owner decided both questions.
+
+1. **`owned-sig` replaces `owned-containers`.** As recommended: no more
+   work on `owned-containers`; nothing of it is deleted until `owned-sig`
+   meets R1; `owned-sig` may incubate behind its flag for as long as that
+   needs. Item 9's step 3 is closed. Its step 4 (the 19 reports) and the
+   deletion are what is left of item 9.
+2. **Groups c and d: the ideal is to track and free, not to refuse and
+   not to leak.** With the reservation that these may be niche cases, and
+   the first of them (a view of a global held across its assignment) still
+   being thought through. So it is neither built nor dropped: item 17
+   says what it would take, so the thinking has something to stand on.
+
 ### Roadmap
 
 Four stages. Each has a bar, so that "releasable" means something that can
@@ -3706,8 +3727,8 @@ warning. Never a wrong answer and never a silent leak of the pass's own.
 | compile time is bounded | **not met**: finding 4 |
 | what is not checked is written for users | **not met**: it is in this plan only |
 
-**R2. One ownership flag: a decision, not a task (item 9). Measured and
-read in step 5; not decided.** 208 clean, 17 leak, 108 refused of 333,
+**R2. One ownership flag (item 9). Decided 2026-12-23: this flag
+replaces `owned-containers`, which stays in the tree until R1 is met.** 208 clean, 17 leak, 108 refused of 333,
 against `owned-containers`' 304 clean, 29 leak and no refusals on the same
 programs. Parity by adding rules is not the goal and cannot be: 74 of the
 108 are refusals by design, and the other 34 are the whole of what rules
@@ -3715,9 +3736,11 @@ can move (26 checker limits, 8 in the library). On the ordinary suite, 36
 of the 94 are rightly refused, 9 come from the library, 46 are checker
 limits, 2 are hole 27's and 1 is not understood. Against that,
 `owned-containers` reads freed memory on 15 small programs that run
-correctly without it, and this flag on none that is known. The
-recommendation in "Step 5" is that this flag replaces it, with nothing
-deleted until R1 is met.
+correctly without it, and this flag on none that is known. What is left
+of R2 is work: settle the 19 reports under this flag (item 9, step 4),
+port or retire the 74 (item 7), and, once R1 is met, move the 23 shared
+helpers out of `elab_owned.c` and delete the rest with its
+`EXPERIMENTS[]` row.
 
 **R3. On by default: far.** 94 of 4,943 ordinary fixtures (1.9%) are
 refused with the flag forced on. Default-on needs that near zero, or a
@@ -3761,8 +3784,8 @@ R1. Parity work (items 2 to 6) waits for the decision in step 5.
 5. **Measure both flags on the same footing and decide** (item 9, steps 1
    to 3): one score and one suite run of `owned-containers`, and the 108
    refusals read one by one into "rightly refused", "library" and "checker
-   limit". **Measured and read, 2026-12-23 ("Step 5"); the decision is
-   the project owner's and is open.** It says what items 2 to 6 are worth
+   limit". **Done 2026-12-23 ("Step 5"): measured, read, and decided
+   by the project owner: this flag replaces `owned-containers`.** It says what items 2 to 6 are worth
    on the owned programs: nested places (item 6) 10, the library (item 5)
    8, function types (item 4) 7, and three shapes with no item yet, a
    self tail call's argument (4), the drop flag (4) and a path that ends
@@ -3770,8 +3793,9 @@ R1. Parity work (items 2 to 6) waits for the decision in step 5.
 6. **Bound the speculative walks** (item 14).
 7. **One `tur explain` entry per refusal reason, and a user guide** (items
    15 and 16). Writing, no new rule.
-8. Then, only if step 5's decision is to replace: the self tail call's
-   argument and the path that ends in `panic` first (small, 5 programs),
+8. Then, since step 5's decision is to replace: the 19 reports settled
+   under this flag (item 9, step 4); the self tail call's argument and the
+   path that ends in `panic` (small, 5 programs),
    then the library's getters (item 5), nested places (item 6), the drop
    flag, function types (item 4), and the ports (item 7).
 
@@ -4106,8 +4130,8 @@ function that cannot free the argument it does not return) and
       beside the "What the existing work leaks on" table. **Done
       2026-12-23**, with the probes and the matrices as well: "Step 5", and
       the table named.
-   3. Decide one of (**open: the project owner's. "Step 5" recommends the
-      first, with the deletion held until R1**):
+   3. Decide one of (**decided 2026-12-23: the first, with the deletion
+      held until this flag meets R1**):
       - `owned-sig` replaces it. Move the 23 shared helpers out of
         `elab_owned.c` into a file of their own, then delete the rest and
         its `EXPERIMENTS[]` row. Port or retire its fixtures (the by-design
@@ -4176,4 +4200,63 @@ function that cannot free the argument it does not return) and
 16. **A user guide** in `docs/guides/`: what the flag checks, what it
     refuses and why, what it does not check (inline C, unchecked function
     values, the limits under "Known holes and limits").
+17. **Track and free a view of a global held across its assignment
+    (groups c and d of "The 108 refused owned programs").** Not started;
+    the project owner's ideal for these cases, still being thought
+    through (see "Decision" in "Step 5"). Today the pass refuses at three
+    kinds of site: a view of a global passed to a function that may
+    assign a global, a view of a global used after one may have been
+    assigned, and a function called out of a global container while the
+    call may change one. **20 of the 108 refused owned programs are
+    refused for these reasons and no other**; 6 more have one of them
+    beside another reason.
 
+    What it takes. The frees in question cannot be placed at compile
+    time when the assignment is in a callee: the callee cannot know
+    whether its caller holds a view. So it needs one piece of run-time
+    state per owning global: a count of the views in use, and a list of
+    values whose free was parked while the count was not zero.
+    - The run-time half exists. `tur-owned-place-op` in `stdlib/vec.tur`
+      is that table (enter, leave, "drop now or park", a `^thread-local`
+      variant), written for `owned-containers` and exercised by these
+      same fixtures. `elab_ownsig.c` does not call it today.
+    - The compile-time half is where the pass refuses: each of the three
+      refusal sites becomes an enter and a leave around the view's
+      extent, and every free of that global's value (a `set!`, an element
+      a `vec-set!` or a removal discards) goes through "drop now or
+      park".
+    - It stays refusal by default. A view is counted only where the pass
+      can see its whole extent: a `let`, a `match` arm, a call's
+      argument. A view that leaves its scope (captured by a lambda that
+      is stored, put in a container) cannot be counted by scope and stays
+      refused.
+
+    What can go wrong, each a known place:
+    - Enter and leave must balance on every way out of the extent: an
+      early `return`, a panic that unwinds, a `perform` whose clause does
+      not resume, and one that resumes twice. `owned-containers` keeps
+      (leaks) in a program that can resume twice; the effects path is
+      where runs 61 to 63 found this pass's last holes.
+    - Coverage by kind of place. `owned-containers` counts a call through
+      a `Vec` or `MutableMap` element and not every one through a struct
+      field: probes `n327` and `n328` (a lambda that replaces the field it
+      is called through) and `n330` (a field read held by a `let` across
+      the field's `set!`) are 3 of its 15 uses of freed memory. Four more
+      of the 15 (`n309`, `n315`, `n329`, `n335`) are a view that left its
+      scope in a lambda.
+    - A plain global in a program that can start a thread is not freed
+      at all (the thread rule), counted or not.
+    - Cost: a counter touched around each counted view, and a test at
+      each `set!` of such a global. A local pays nothing. The table has
+      255 rows a program.
+
+    A view of a `^mut` local held across its `set!`
+    (owned-mut-container-sum-local-kept, owned-mut-set-elem-borrow) needs
+    should need no run-time state: both are in one function, so the old
+    value can be handed to a hidden local that ends with the view. Not
+    tried.
+
+    Done when the 20 are CLEAN with the fixtures' output, the probes for
+    each way out of an extent above are refused or clean, and the
+    generator and the matrices have a global viewed across an assignment
+    in their vocabulary and find nothing.

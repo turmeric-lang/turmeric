@@ -1,13 +1,15 @@
 # Plan: containers that own their elements
 
-> **Status:** Paused since 2026-12-17, part way through. Whether it is
-> resumed, kept beside `--enable=owned-sig` or replaced by it is decided in
-> [owned-signatures-spike-plan](owned-signatures-spike-plan.md) (item 9 of
-> "What is next"); the two flags were measured with the same tools on
-> 2026-12-23 ("Step 5" there) and **the decision is not made yet**. Until it
-> is, nothing here is being worked on, and nothing is deleted. What follows
-> is the state when work stopped (written 2026-12-09, last touched by PR
-> #1548 on 2026-12-22). P1-P7 are built behind
+> **Status:** Stopped. **Decided 2026-12-23: `--enable=owned-sig` replaces
+> this work** ([owned-signatures-spike-plan](owned-signatures-spike-plan.md),
+> item 9 and "Step 5", where the two flags were measured with the same
+> tools). No more work is done here. The code, the flag and the `owned-*`
+> fixtures stay in the tree until `owned-sig` meets its opt-in bar (R1
+> there); they are deleted then, after the helpers `owned-sig` shares are
+> moved out of `elab_owned.c`. This plan moves to `docs/archive/` at that
+> point, not before: P8 below is not done and will not be. What follows is
+> the state when work stopped on 2026-12-17 (written 2026-12-09, last
+> touched by PR #1548 on 2026-12-22). P1-P7 are built behind
 > `--enable=owned-containers` (prototype). `Vec`, `MutableMap`, `Map` and
 > `Set` own their elements: closures, containers, `rc` handles, and structs
 > and sums (`Option`, `Result`, `defdata`, recursive ones included) of them.
