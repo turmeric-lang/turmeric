@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 2
 ;; a match binder used after the matched local was assigned: the match takes the
 ;; payload, so the binder owns it and the assignment frees nothing it reads
 (defn maybe [n : int] : (Option (Vec int)) (if (< n 0) (None) (Some (vec-of n n))))

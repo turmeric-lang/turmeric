@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 3
 ;; a closure that captured a container leaves its scope: it takes the
 ;; container, and the call that used it up frees both
 (defn mk [] : (fn [] int) (let [v (vec-of 1 2 3)] (fn [] : int (vec-len v))))

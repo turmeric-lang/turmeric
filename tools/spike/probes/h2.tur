@@ -1,4 +1,5 @@
 ;; expect: leak
+;; prints: 2
 ;; a value that views one of two arguments; the inner one's scope ends first
 (defn pick2 [c : bool ^borrow a : (Vec int) ^borrow b : (Vec int)] : (Vec int) (if c a b))
 (defn main [] : int

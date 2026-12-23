@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 2
 (defstruct Row [n : int items : (Vec int)])
 (defn rows [k : int] : int
   (let [v  (vec-new)]

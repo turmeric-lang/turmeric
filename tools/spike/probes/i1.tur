@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 1 3
 ;; an instance method keeps a part of its argument in a global: the pass
 ;; takes the parameter as written ^own (it was refused before), so the
 ;; caller hands its local over and does not free it

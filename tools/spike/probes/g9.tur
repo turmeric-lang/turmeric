@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 2
 ;; alias of field A stays usable after field B moved out; then struct ends
 (defstruct H [xs : (Vec int) tag : (Vec int)])
 (defn main [] : int

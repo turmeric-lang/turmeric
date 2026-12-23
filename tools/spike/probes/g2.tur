@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 2 3
 ;; getter result moved out, the other field still read, everything freed
 (defstruct H [xs : (Vec int) tag : (Vec int)])
 (defn tag-of [^borrow h : H] : (Vec int) (.tag h))
