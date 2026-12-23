@@ -5064,6 +5064,163 @@ static OVal scope_value(Os *os, uint32_t from, OVal bv, Span sp, const Type *ty)
     return bv;
 }
 
+/* ---- trial answers, remembered ------------------------------------------
+ *
+ * A `let` (let_needs_take) and a `match` on a named owner (match_needs_take)
+ * each walk their body dry to choose how to walk it for real.  Nested, the
+ * walks multiply: the trial of an outer form walks the inner form, which
+ * runs its own trial, and the outer form's real walk runs it again.
+ *
+ * A trial's answer is remembered for the rest of the function's walk, by
+ * the form and by the state it can read: the context, and the state of
+ * every local it mentions that is bound outside it (its owner's state too,
+ * for a view; what a lambda it mentions has borrowed; every live local, if
+ * it holds a `return`).  The same form in the same state gets the same
+ * answer without a walk.
+ *
+ * The answer only chooses between two walks that are each a whole check, so
+ * a wrong one can refuse a program or pick the other placement; it cannot
+ * make the pass accept what a walk refuses.  TUR_OSIG_TRIAL_CHECK=1 runs
+ * the trial anyway on every remembered answer and reports a difference;
+ * TUR_OSIG_TRIAL_MEMO=0 remembers nothing. */
+typedef struct { const Expr *x; uint64_t key; uint32_t ans; bool used; } OTrial;
+static OTrial  *g_trials;
+static uint32_t g_n_trials, g_cap_trials;
+static uint32_t g_tk_stamp;
+static int      g_trial_mode = -1;   /* 0 off, 1 on, 2 on and checked */
+static uint64_t g_trial_hit, g_trial_run, g_trial_bad;
+
+static int trial_mode(void) {
+    if (g_trial_mode < 0) {
+        const char *off = getenv("TUR_OSIG_TRIAL_MEMO");
+        const char *chk = getenv("TUR_OSIG_TRIAL_CHECK");
+        g_trial_mode = (off && off[0] == '0') ? 0 : (chk && chk[0] == '1') ? 2 : 1;
+    }
+    return g_trial_mode;
+}
+static void trials_reset(void) {
+    if (g_n_trials) memset(g_trials, 0, g_cap_trials * sizeof *g_trials);
+    g_n_trials = 0;
+}
+static inline uint64_t tk_mix(uint64_t h, uint64_t v) {
+    h = (h ^ v) * 0x9E3779B97F4A7C15ull;
+    return h ^ (h >> 29);
+}
+static OTrial *trial_slot(const Expr *x, uint64_t key) {
+    if (!g_cap_trials) {
+        g_cap_trials = 256;
+        g_trials = (OTrial *)calloc(g_cap_trials, sizeof *g_trials);
+    }
+    uint32_t i = (uint32_t)tk_mix((uint64_t)(uintptr_t)x, key) & (g_cap_trials - 1);
+    while (g_trials[i].used && !(g_trials[i].x == x && g_trials[i].key == key)) i = (i + 1) & (g_cap_trials - 1);
+    return &g_trials[i];
+}
+static void trial_put(const Expr *x, uint64_t key, uint32_t ans) {
+    if ((g_n_trials + 1) * 2 > g_cap_trials) {
+        OTrial *old = g_trials;
+        uint32_t oc = g_cap_trials;
+        g_cap_trials = oc ? oc * 2 : 256;
+        g_trials = (OTrial *)calloc(g_cap_trials, sizeof *g_trials);
+        for (uint32_t i = 0; i < oc; i++)
+            if (old[i].used) *trial_slot(old[i].x, old[i].key) = old[i];
+        free(old);
+    }
+    OTrial *t = trial_slot(x, key);
+    if (!t->used) g_n_trials++;
+    t->x = x; t->key = key; t->ans = ans; t->used = true;
+}
+
+typedef struct { Os *os; uint64_t h; uint32_t stamp; bool ret; } TKey;
+static uint64_t tk_state(const Binding *b) {
+    uint64_t v = st_get(b);
+    v = v * 31 + b->osig_role;
+    v = v * 31 + (b->osig_whole ? 1 : 0) + (b->osig_shell ? 2 : 0) + (b->osig_deep ? 4 : 0) +
+        (b->osig_volatile ? 8 : 0) + (b->osig_captured ? 16 : 0) + (b->osig_given ? 32 : 0) +
+        (b->osig_shared ? 64 : 0) + (b->osig_plain ? 128 : 0) + (b->osig_lent ? 256 : 0) +
+        (b->osig_gkept ? 512 : 0) + ((uint64_t)b->osig_fn_fate << 12) + (b->osig_fn_vouched ? 1024 : 0);
+    v = v * 31 + b->osig_vfield;
+    v = v * 31 + b->osig_param_idx;
+    return v;
+}
+static void tk_bind(TKey *k, const Binding *b) {
+    if (!b || b->osig_tk_mark == k->stamp) return;
+    k->h = tk_mix(k->h, (uint64_t)(uintptr_t)b);
+    k->h = tk_mix(k->h, tk_state(b));
+    k->h = tk_mix(k->h, (uint64_t)(uintptr_t)b->osig_gsrc);
+    const Binding *r = b->osig_root;
+    if (r) {
+        /* a view: its owner's state, and whether the view is stale */
+        k->h = tk_mix(k->h, (uint64_t)(uintptr_t)r);
+        k->h = tk_mix(k->h, tk_state(r));
+        k->h = tk_mix(k->h, (b->osig_vgen != r->osig_gen ? 1 : 0) + (b->osig_vpgen != r->osig_pgen ? 2 : 0) +
+                            ((uint64_t)(b->osig_vfm ^ r->osig_fmoved) << 2));
+    }
+    /* a lambda: what it has borrowed */
+    for (uint32_t i = 0; i < k->os->n_caps; i++)
+        if (k->os->caps[i].l == b && k->os->caps[i].b) {
+            k->h = tk_mix(k->h, (uint64_t)(uintptr_t)k->os->caps[i].b);
+            k->h = tk_mix(k->h, tk_state(k->os->caps[i].b));
+        }
+}
+static bool tk_mark_visit(const Expr *x, void *ud) {
+    TKey *k = (TKey *)ud;
+    if (!x) return false;
+    if (x->kind == EX_LET || x->kind == EX_LETREC) {
+        for (uint32_t i = 0; i < x->as.let_.n; i++)
+            if (x->as.let_.bindings[i].binding) x->as.let_.bindings[i].binding->osig_tk_mark = k->stamp;
+    } else if (x->kind == EX_MATCH) {
+        for (uint32_t i = 0; i < x->as.match_.n_arms; i++) {
+            const MatchArm *arm = &x->as.match_.arms[i];
+            for (uint32_t j = 0; j < arm->pattern.n_bindings; j++)
+                if (arm->pattern.bindings[j]) arm->pattern.bindings[j]->osig_tk_mark = k->stamp;
+            if (arm->pattern.var_binding) arm->pattern.var_binding->osig_tk_mark = k->stamp;
+        }
+    } else if (x->kind == EX_RETURN) k->ret = true;
+    else if (x->kind == EX_CLOSURE) return false;
+    cps_visit_children(x, tk_mark_visit, ud);
+    return false;
+}
+static bool tk_hash_visit(const Expr *x, void *ud) {
+    TKey *k = (TKey *)ud;
+    if (!x) return false;
+    if (x->kind == EX_VAR) { tk_bind(k, x->as.var.binding); return false; }
+    if (x->kind == EX_CLOSURE) {
+        if (x->as.closure_.closure)
+            for (uint32_t i = 0; i < x->as.closure_.closure->n_captures; i++)
+                tk_bind(k, x->as.closure_.closure->captures[i]);
+        return false;
+    }
+    if (x->kind == EX_SET) tk_bind(k, x->as.set_.target);
+    else if (x->kind == EX_CALL && !x->as.call_.ctor) tk_bind(k, x->as.call_.fn_binding);
+    cps_visit_children(x, tk_hash_visit, ud);
+    return false;
+}
+/* The key of a trial of `x` asked now: `salt` says which trial. */
+static uint64_t trial_key(Os *os, const Expr *x, uint64_t salt) {
+    TKey k;
+    k.os = os;
+    k.h = tk_mix(0x243F6A8885A308D3ull, salt);
+    k.stamp = ++g_tk_stamp;
+    k.ret = false;
+    (void)tk_mark_visit(x, &k);
+    (void)tk_hash_visit(x, &k);
+    k.h = tk_mix(k.h, (os->dead ? 1 : 0) + (os->in_generic ? 2 : 0) + (os->cur && os->cur->opaque ? 4 : 0) +
+                      (g_final ? 8 : 0) + ((uint64_t)os->ret << 8));
+    if (k.ret)
+        for (uint32_t i = 0; i < os->n_live; i++) {
+            k.h = tk_mix(k.h, (uint64_t)(uintptr_t)os->live[i]);
+            k.h = tk_mix(k.h, tk_state(os->live[i]));
+        }
+    return k.h;
+}
+static void trial_report(Os *os, const Expr *x, const char *what, uint32_t kept, uint32_t fresh) {
+    g_trial_bad++;
+    fprintf(stderr, "osig: trial-memo MISMATCH %s at %u:%u in %s: remembered %u, walked %u\n", what,
+            x->span.line, x->span.col_start,
+            os->cur && os->cur->fd->binding && os->cur->fd->binding->name ? os->cur->fd->binding->name->name : "?",
+            kept, fresh);
+}
+
 /* `(let [o (T2 f g)] (match o (T2 a b) b ...))` where its reader only
  * borrows it -- another `let`'s init, an argument: the value is a part of a
  * local that ends with this scope, which only an owner can take out.  When
@@ -5072,7 +5229,7 @@ static OVal scope_value(Os *os, uint32_t from, OVal bv, Span sp, const Type *ty)
  * not refused too.  (Only a `match` on a local of this very scope: each
  * walks its scope twice more.  Not in the library, as for walk_match's
  * noglue.) */
-static uint32_t scope_trial(Os *os, Expr *l, uint32_t from, SCtx ctx) {
+static uint32_t scope_trial_walk(Os *os, Expr *l, uint32_t from, SCtx ctx) {
     uint32_t n = os->n_live, nc0 = os->n_caps, ne0 = os->n_eops;
     uint32_t *st = snap(os);
     OCap *caps0 = (OCap *)malloc((nc0 + 1) * sizeof *caps0);
@@ -5095,6 +5252,25 @@ static uint32_t scope_trial(Os *os, Expr *l, uint32_t from, SCtx ctx) {
     restore(os, st, n);
     free(st);
     free(caps0);
+    return got;
+}
+static uint32_t scope_trial(Os *os, Expr *l, uint32_t from, SCtx ctx) {
+    int mode = trial_mode();
+    if (!mode) return scope_trial_walk(os, l, from, ctx);
+    uint64_t key = trial_key(os, l, 0x100 + (uint64_t)ctx);
+    OTrial *t = trial_slot(l, key);
+    if (t->used) {
+        uint32_t ans = t->ans;
+        g_trial_hit++;
+        if (mode == 2) {
+            uint32_t fresh = scope_trial_walk(os, l, from, ctx);
+            if ((fresh != 0) != (ans != 0)) { trial_report(os, l, "let", ans, fresh); ans = fresh; }
+        }
+        return ans;
+    }
+    g_trial_run++;
+    uint32_t got = scope_trial_walk(os, l, from, ctx);
+    trial_put(l, key, got);
     return got;
 }
 static bool let_needs_take(Os *os, Expr *l, uint32_t from, SCtx ctx) {
@@ -5424,7 +5600,7 @@ static OVal match_arms(Os *os, Expr *x, OVal sv, bool take, bool boxed, SCtx ctx
 }
 
 /* Would the arms be refused with the scrutinee only borrowed? */
-static bool match_needs_take(Os *os, Expr *x, OVal sv, SCtx ctx) {
+static bool match_needs_take_walk(Os *os, Expr *x, OVal sv, SCtx ctx) {
     uint32_t n = os->n_live, nc0 = os->n_caps;
     uint32_t *st = snap(os);
     bool dry0 = os->dry, dead0 = os->dead, op0 = os->cur ? os->cur->opaque : false, ch0 = g_changed;
@@ -5445,6 +5621,32 @@ static bool match_needs_take(Os *os, Expr *x, OVal sv, SCtx ctx) {
     os->n_caps = nc0;
     restore(os, st, n);
     free(st);
+    return need;
+}
+
+static bool match_needs_take(Os *os, Expr *x, OVal sv, SCtx ctx) {
+    int mode = trial_mode();
+    if (!mode) return match_needs_take_walk(os, x, sv, ctx);
+    uint64_t salt = 0x200 + (uint64_t)ctx;
+    salt = tk_mix(salt, (uint64_t)sv.k + (sv.whole ? 16 : 0) + (sv.deep ? 32 : 0) + (sv.nul ? 64 : 0) +
+                        (sv.temp ? 128 : 0) + ((uint64_t)sv.field << 8));
+    salt = tk_mix(salt, (uint64_t)(uintptr_t)sv.root);
+    salt = tk_mix(salt, (uint64_t)(uintptr_t)sv.g);
+    if (sv.root) salt = tk_mix(salt, tk_state(sv.root));
+    uint64_t key = trial_key(os, x, salt);
+    OTrial *t = trial_slot(x, key);
+    if (t->used) {
+        bool ans = t->ans != 0;
+        g_trial_hit++;
+        if (mode == 2) {
+            bool fresh = match_needs_take_walk(os, x, sv, ctx);
+            if (fresh != ans) { trial_report(os, x, "match", ans, fresh); ans = fresh; }
+        }
+        return ans;
+    }
+    g_trial_run++;
+    bool need = match_needs_take_walk(os, x, sv, ctx);
+    trial_put(x, key, need ? 1 : 0);
     return need;
 }
 
@@ -5785,23 +5987,35 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
         uint32_t ref0 = os->refusals;
         os->dry = true;
         (void)walk(os, &x->as.while_.cond, SX_USE);
-        (void)walk(os, &x->as.while_.body, SX_DISCARD);
+        OVal bd = walk(os, &x->as.while_.body, SX_DISCARD);
         os->dry = dry0;
+        uint32_t in_turn = os->refusals - ref0;
         os->refusals = ref0;
+        bool marked = false;
         for (uint32_t i = 0; i < n; i++)
             if (st_get(os->live[i]) != before[i]) {
                 /* (a lambda handed on in every turn has as many holders) */
                 if (!(before[i] & ST_WHOLE) && st_get(os->live[i]) == ST_WHOLE &&
-                    share_fn(os, os->live[i], x->span))
+                    share_fn(os, os->live[i], x->span)) {
+                    marked = true;
                     continue;
+                }
                 refuse(os, x->span, !(before[i] & ST_WHOLE) ? "a local is moved inside a loop"
                                                        : "a moved local is assigned inside a loop",
                        os->live[i], NULL);
             }
-        restore(os, before, n);
-        os->dead = dead0;
-        (void)walk(os, &x->as.while_.cond, SX_USE);
-        OVal bd = walk(os, &x->as.while_.body, SX_DISCARD);
+        /* Inside a dry walk the turn just walked is the walk below: the
+         * same state, the same mode.  It stands, unless it marked a lambda
+         * shared, which the second walk would have seen from its start.
+         * (Nested loops otherwise double the walks at every level.) */
+        if (dry0 && !marked && trial_mode()) {
+            os->refusals += in_turn;
+        } else {
+            restore(os, before, n);
+            os->dead = dead0;
+            (void)walk(os, &x->as.while_.cond, SX_USE);
+            bd = walk(os, &x->as.while_.body, SX_DISCARD);
+        }
         if (bd.k == OM_OWNED && tracked(os, &x->as.while_.body->type)) {
             OTemp t = temp_open(os, &x->as.while_.body);
             temp_close(os, &x->as.while_.body, t);
@@ -6693,6 +6907,7 @@ static void analyze_fn(Os *os, OsFn *f, bool apply) {
     /* (a dynamic dialect's values are the collector's) */
     if (!f->opaque && lang_span_is_dynamic(fd->body->span)) { f->opaque = true; g_changed = true; }
     if (apply && f->opaque) return;
+    trials_reset();
     os->cur = f;
     os->dry = !apply;
     os->dead = false;
@@ -6921,6 +7136,7 @@ static void analyze_fn(Os *os, OsFn *f, bool apply) {
 /* The program's top-level forms: code like any function body's, with no
  * parameters and no value.  A `def` keeps its initialiser. */
 static void analyze_top(Os *os, Expr ***slots, uint32_t n_items, bool apply) {
+    trials_reset();
     os->cur = NULL;
     os->dry = !apply;
     os->dead = false;
@@ -7295,6 +7511,13 @@ void elab_ownsig_program(Elab *e, Expr **items, uint32_t n_items) {
                         "unfreed: captured=%u no-glue=%u given=%u\n",
                 g_n_fns, rounds, n_opaque, os.n_drops, os.n_temps, os.n_refused,
                 os.n_leak_capture, os.n_leak_nodrop, os.n_leak_given);
+    if (g_trace || trial_mode() == 2 || getenv("TUR_OSIG_TRIAL_STATS"))
+        fprintf(stderr, "osig: trials walked=%llu remembered=%llu mismatched=%llu\n",
+                (unsigned long long)g_trial_run, (unsigned long long)g_trial_hit,
+                (unsigned long long)g_trial_bad);
+    free(g_trials);
+    g_trials = NULL;
+    g_n_trials = g_cap_trials = 0;
     for (uint32_t i = 0; i < g_n_fns; i++) free(g_fns[i]);
     g_n_fns = 0;
     free(os.live);

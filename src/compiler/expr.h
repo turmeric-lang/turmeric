@@ -1350,6 +1350,7 @@ struct Binding {
                                           * captured data, nothing else (ret_lambdas_settle) */
     uint32_t            osig_param_idx;  /* 1-based, for a parameter */
     struct Expr        *osig_first_move; /* where it was first moved */
+    uint32_t            osig_tk_mark;    /* scratch: bound inside the form a trial's key is taken of (trial_key) */
     /* owned-containers-plan R1: every value this function returns is a
      * closure nobody else holds -- a lambda written in its body, a named
      * function, or the result of a call to another such function -- so R1

@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# owned-same.sh -- do two builds of the compiler emit the same C, and say the
+# same things, for a set of programs?
+#
+# For a change to the owned-sig pass that must change no verdict (a speed-up,
+# a refactoring): every program is run through `emit-c` with the flag by an
+# old `tur` and a new one, and the C and the diagnostics are compared byte
+# for byte.  A refusal, a warning or a free placed elsewhere all show.
+#
+#   bash tools/spike/owned-same.sh OLD-TUR NEW-TUR FILE-OR-DIR... [--enable=owned-sig]
+#
+# A directory stands for every *.tur under it.  Prints one `DIFF path` line
+# per program that differs and a count; exits 1 if any does.  JOBS=<n> sets
+# the parallelism (default: the number of cores).  OUT=<dir> keeps the two
+# outputs of each differing program.
+#
+# Both binaries must sit in a build directory (they find the stdlib from
+# where they are): keep the old one as build/tur-old before rebuilding.
+set -u
+old=$1; new=$2; shift 2
+flag=--enable=owned-sig
+paths=()
+for a in "$@"; do
+    case $a in --enable=*) flag=$a ;; *) paths+=("$a") ;; esac
+done
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+for p in "${paths[@]}"; do
+    if [ -d "$p" ]; then find "$p" -name '*.tur' | sort; else echo "$p"; fi
+done > "$tmp/list"
+n=$(wc -l < "$tmp/list")
+one() {
+    f=$1
+    k=$(printf '%s' "$f" | cksum | cut -d' ' -f1)
+    TUR_NO_GLOBAL_SPICES=1 "$OLD" "$FLAG" emit-c "$f" > "$TMP/$k.oc" 2> "$TMP/$k.oe"; orc=$?
+    TUR_NO_GLOBAL_SPICES=1 "$NEW" "$FLAG" emit-c "$f" > "$TMP/$k.nc" 2> "$TMP/$k.ne"; nrc=$?
+    if [ $orc -ne $nrc ] || ! cmp -s "$TMP/$k.oc" "$TMP/$k.nc" || ! cmp -s "$TMP/$k.oe" "$TMP/$k.ne"; then
+        echo "DIFF $f"
+        if [ -n "${OUT:-}" ]; then mkdir -p "$OUT"; cp "$TMP/$k".?? "$OUT"/; fi
+    fi
+    if grep -q 'TUR-E0724' "$TMP/$k.ne"; then echo "REFUSED $f"; fi
+    rm -f "$TMP/$k.oc" "$TMP/$k.oe" "$TMP/$k.nc" "$TMP/$k.ne"
+}
+export -f one
+export OLD=$old NEW=$new FLAG=$flag TMP=$tmp
+xargs -P "${JOBS:-$(nproc)}" -I{} bash -c 'one "$1"' _ {} < "$tmp/list" > "$tmp/res"
+d=$(grep -c '^DIFF ' "$tmp/res")
+r=$(grep -c '^REFUSED ' "$tmp/res")
+grep '^DIFF ' "$tmp/res" | sort
+echo "owned-same: $n programs, $d differ ($r refused by the new build)"
+[ "$d" -eq 0 ]
