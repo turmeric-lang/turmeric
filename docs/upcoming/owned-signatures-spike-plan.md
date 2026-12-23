@@ -1692,10 +1692,195 @@ reading; nothing here was tried).
   - drop flag (1): owned-match-handoff-let-bound, a fresh value on one arm
     and a local on the other.
 
+### The 108 refused owned programs, one by one
+
+Step 5 of "Order of work" (2026-12-23, run 64's build). The 93 above are
+ordinary fixtures; these are the `owned-*` programs, written to pin what
+`--enable=owned-containers` does. Each was read at the first site of each
+of its refusal reasons (up to three reasons a program; all 498 error sites
+were listed with `tur --enable=owned-sig check`, and the source around the
+first site of each reason read). A program is put in the strongest class
+any of its sites has: "rightly refused" if lifting every checker limit and
+fixing the library would still leave it refused. Eight programs were
+tested by editing a copy; they are marked "tried". Everything else is a
+judgment from reading the code.
+
+The yardstick for "rightly refused": a checker that knew nested paths, drop
+flags and divergence, and had no run-time bookkeeping, would refuse it too.
+Rust's borrow checker refuses all of group R but two shapes (see g and the
+note under a).
+
+| Group | Programs | `owned-containers` on the same programs |
+| --- | --- | --- |
+| R. Rightly refused: the program needs a rewrite | 74 | 57 clean, 17 leak |
+| L. Library: a stdlib getter reads as a view | 8 | 8 clean |
+| C. Checker limit | 26 | 24 clean, 2 leak |
+
+So 74 are refusals this discipline means to make, and 34 are work: 8 in
+the library and 26 on the checker. **`owned-containers` runs 57 of the 74
+with every byte freed.** It does that with what this pass does not have: a
+count of the uses of a global in progress and a free parked until it drops,
+a walk at a `set!` that asks whether the new value still holds the old one,
+and a node freed alone where its container has another owner. That is the
+difference between the two flags, and it is a difference of design, not of
+how far each has got.
+
+A `*` marks a program `owned-containers` leaks on.
+
+**R. Rightly refused (74).**
+
+- a. *A value read after something took it over (32).* A local or a
+  parameter put in a constructor, handed to a function that wraps or
+  rebuilds from it, taken apart by a `match`, or given to a loop as its
+  seed, and then read by its own name: named-let-accumulator,
+  result-of-local-argument, self-tail-call-fresh-container,
+  self-tail-call-fresh-container-kinds, deep-sum-rebuild-arg-in-loop\*,
+  named-let-nested-same-name\*, struct-nested-fresh,
+  deep-sum-rebuild-arg-viewed\*, csum-node-handed-to-rebuild,
+  csum-node-over-borrowed-container, csum-node-over-param-container,
+  csum-node-pass-and-step, csum-over-let-local, ctor-arg-lent,
+  deep-sum-holds-local, deep-sum-mut-local-handed-out,
+  deep-sum-mut-local-viewed\*, deep-sum-rebuild-lent-viewed\*,
+  deep-sum-rebuild-local-pushed, dsum-nested-subnode-handoff,
+  dsum-spine-over-borrowed-containers, struct-built-over-arg,
+  struct-field-containers-kept\*, struct-local-in-two-fields,
+  struct-option-local, sum-binder-returned-early, take-param-read-after,
+  take-param-read-after-paths, unwrap-or-option-read-again,
+  unwrap-or-some-of-local, wrapped-local-tail-handed,
+  wrapped-local-view-dropped. The first four are also refused at their
+  self tail call (group C's shape); the caller reading its seed after the
+  loop took it is what keeps them here. `sum-binder-returned-early` moves
+  only on a path that returns: Rust refuses it as written, and a checker
+  that followed paths could accept it.
+- b. *A struct rebuilt from a borrow of itself, or a borrowed list handed
+  to a function that keeps it (9).* `(defn step [s : &T] : T (T (. @s
+  items) ...))` gives the new struct a container the old one still owns:
+  deep-sum-rebuild-borrowed-param\*, deep-sum-rebuild-param-lent\*,
+  global-nested-struct, global-struct-closures, global-struct-option,
+  global-struct-option-container, global-struct-rc, global-boxed-part,
+  global-struct-rebuilt.
+- c. *A view held across an assignment of what it views (17).* A read of a
+  global, or of an element of a `^mut` local, still in use when a `set!`,
+  a `vec-set!` or a called function replaces the owner:
+  deep-sum-place-rebuild-call-read\*, mut-container-sum-local-kept\*,
+  mut-set-elem-borrow\*, global-borrow-lent, global-container-dropped,
+  global-map-containers, global-nested-containers,
+  global-struct-byval-lend, global-struct-dropped,
+  deep-sum-place-part-call, elem-match-binder-across-set,
+  global-elem-field-read-held, global-option-container,
+  global-recursive-sums, global-result-container-place,
+  global-sum-container-place, global-read-across-nontaking-calls. These
+  fixtures exist to test the parked free.
+- d. *A handler called out of a global container that it changes (6).*
+  Each fixture was checked for a handler that does: `self-replacing` in
+  global-closures-discarded and mutmap-closures-discarded, a handler that
+  calls `install-defaults` in global-closures-dropped, one that re-routes
+  its own key in global-map-closures, `reboot` pushed as a hook in
+  global-nested-closures, one that deletes its own entry in
+  non-mut-global-places.
+- e. *One value with two owners (5).* A closure put in two nodes of one
+  list, a global's value stored in a second global, a global handed to a
+  loop that consumes its argument: global-closure-chain-leaks\*,
+  global-closure-sums-leak\*, global-sum-container-set-leaks\*,
+  global-unowned-elements-leak\*, self-tail-call-global-arg\*.
+  `owned-containers` leaks on all five, by design: the fixtures' names say
+  so.
+- f. *A value that is a view on one path and fresh on another (4).*
+  `(if (map-has? m k) (map-get m k) (vec-new))`, a function that returns a
+  global or a fresh container, `(if (> c 0) v (vec-new))` over a borrowed
+  `v`: get-or-default-arm-local, get-or-default-local, early-return-fresh,
+  recursive-container-builders. Freeing it needs a copy or a flag carried
+  with the value.
+- g. *An element of a local handed to the next turn of a loop (1).*
+  drop-keeps-self-tail-call\*: the local would have to be freed after the
+  self tail call, which turns the loop into recursion. Rust accepts the
+  recursion; a language that promises the loop cannot. A port is in
+  `tools/spike/ported/`.
+
+**L. Library (8).** `ok-val`, `err-val`, `unwrap` and `unwrap-or` are
+ordinary stdlib functions whose value reads as a view of their argument,
+so `(vec-push! out (ok-val r))` stores a part of `r` and
+`(unwrap-or (maybe n) (vec-new))` is nobody's: ok-val-of-result,
+payload-take-on-a-path, sum-payload-returned-from-a-loop,
+param-wrapped-in-sum, param-wrapped-in-sum-other-path,
+unwrap-or-fresh-default, ok-val-of-result-local, unwrap-or-any-default.
+**Tried** on two: with a `match` in place of the getter
+(`(match r (Ok v) (vec-push! out v) (Err e) nil)`),
+payload-take-on-a-path and sum-payload-returned-from-a-loop are accepted,
+CLEAN, and print what the fixture expects. The fix on the library's side
+is getters that consume (`^own`), which is item 5.
+
+**C. Checker limits (26).**
+
+| Shape | Programs | |
+| --- | --- | --- |
+| Nested field paths, and a part taken out of a dying value through a getter | 9 | global-nested-option, push-rebuild-leftovers, getter-two-deep, field-read-through-alias, fresh-struct-field-read, part-getter, part-leaf-read-value-effect-unit, struct-field-early-return, struct-field-per-arm |
+| Function types carry no ownership and no view | 4 | param-box-dropped, builder-callback-result-kept\*, param-part-taken-from-local, lambda-param-view |
+| A drop flag: a local moved on one path and kept on another | 4 | deep-sum-take-in-later-binding, local-bound-to-branch, match-handoff-let-bound, struct-handed-on-one-arm |
+| A sum of lambdas built in a local and handed out | 3 | closure-sum-field-from-call-taken, closure-sum-field-handed-out, closure-sum-local-lent-then-handed-out |
+| A self tail call whose new argument reads the parameter it replaces | 3 | self-tail-call-accumulate-return, self-tail-call-in-effect-program, self-tail-call-word-count |
+| The same in a function that also calls itself elsewhere | 1 | self-tail-call-env-evaluator |
+| A global rebuilt from a part of itself | 1 | struct-dsum-field-leaks\* |
+| A path that ends in `panic` is not known to end | 1 | struct-field-moved-out-then-leave |
+
+What was tried:
+
+- The self tail call (3): `(build (- n 1) (map-assoc m n n))` is refused
+  because `m` must be freed before the call and the argument reads it.
+  With the argument bound first, `(let [m2 (map-assoc m n n)] (build (- n
+  1) m2))`, all three are accepted, CLEAN, and print what the fixture
+  expects. The pass could do this itself: evaluate the arguments, free,
+  then call. It is the cheapest limit on this list. (This shape was
+  expected to be the library's, a persistent map's update. It is not: a
+  user function in the argument is refused the same way.)
+- self-tail-call-env-evaluator: neither `^borrow` on the environment
+  ("a borrowed parameter is kept") nor binding the argument first (the
+  message above, for the new local) is accepted. No port found.
+- param-part-taken-from-local: `^own` on the four taking parameters
+  leaves it refused at `(vec-push! fs f)`, a lambda taken out of a sum.
+  The container half of the fixture is accepted; the function half is
+  function types.
+- struct-field-moved-out-then-leave: a ten-line copy of the path that
+  moves and then panics is refused, for a field and for a whole local.
+
+The five ports that came out CLEAN are in `tools/spike/ported/`, and
+`bash tools/spike/owned-ported.sh` shows each edit and re-checks it.
+
+Against the estimate this replaces ("the reasons fall in two groups", by
+sample): the first group is 74 of 108, not "many"; and the reason a
+program gives does not say which group it is in. "Used after it was moved"
+is group R in 31 programs and a checker limit in two; "a value is owned on
+one path and borrowed on another" is a drop flag in four and group f in
+two. The 84 error sites at stdlib lines are all inside a macro the program
+called (`vec-free`, `vec-set!`), none in a library function's body.
+
 ### What the existing work leaks on
 
-`owned-containers` leaks on 30 of the 304. On those 30 the spike is
-2 CLEAN, 9 LEAK and 19 REFUSED. It refuses most of what the existing work leaks silently.
+Both flags on the 333 owned programs, one build (run 64's), 2026-12-23:
+
+| | `owned-sig` CLEAN | `owned-sig` LEAK | `owned-sig` REFUSED | Total |
+| --- | --- | --- | --- | --- |
+| `owned-containers` CLEAN | 204 | 11 | 89 | 304 |
+| `owned-containers` LEAK | 4 | 6 | 19 | 29 |
+| Total | 208 | 17 | 108 | 333 |
+
+Neither is UNSOUND on any of them. `owned-containers` refuses none. It
+leaks on 29, 27 of them with no warning; `owned-sig` leaks on 17, each
+with one. Where `owned-containers` leaks, the spike mostly refuses (19 of
+29); where the spike refuses, `owned-containers` mostly frees everything
+(89 of 108: see "The 108 refused owned programs, one by one" for what
+those are). The 11 the spike leaks on and `owned-containers` does not are
+all warned leaks of the spike's.
+
+Bytes leaked, summed over the leaking programs: 626,423,608 with no flag,
+336,019,488 under `owned-containers` (336,000,000 of it in one program,
+owned-drop-keeps-self-tail-call, which leaks a vector on each of two
+million turns by design; 19,488 in the other 28), 19,304 under
+`owned-sig`. The sums are not like for like: a refused program leaks
+nothing.
+
+(Before main's merge, on 304 programs: `owned-containers` leaked on 30,
+and on those the spike was 2 CLEAN, 9 LEAK and 19 REFUSED.)
 
 ### Why programs are refused
 
@@ -1756,9 +1941,10 @@ whole. The value of an opaque library function or a typeclass method reached
 through a dictionary is "nobody's" and cannot be stored. `handle` clause
 bodies are read but not rewritten.
 
-The split between the two groups was estimated by reading samples of each
-reason, not by classifying all the programs (step 5 of "Order of work"
-in "What is next" is that reading).
+The split between the two groups was estimated here by reading samples of
+each reason. Step 5 of "Order of work" then read all 108: 74 are the first
+group, 34 the second (26 on the checker, 8 in the library). See "The 108
+refused owned programs, one by one".
 
 ### Why programs leak
 

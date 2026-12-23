@@ -7,7 +7,8 @@
 # -- the ~4,700 fixtures that never mention it?  Each is put in one class:
 #
 #   REFUSED   the compiler rejected it with the flag's own error: TUR-E0724
-#             under owned-sig, TUR-E0719 or TUR-E0720 under owned-containers
+#             under owned-sig; TUR-E0719, TUR-E0720 or TUR-E0005 (a move the
+#             flag adds) under owned-containers
 #   WRONG     it built and ran, and printed something else (or crashed)
 #   BUILD     it failed to build for another reason
 #   SNAPSHOT  only its expected.c differs (the flag changed the emitted C)
@@ -90,7 +91,7 @@ cls, reasons, n_pass = {}, collections.defaultdict(set), 0
 # owned-containers' two (TUR-E0719 an `^own` argument that is no owner,
 # TUR-E0720 an element borrow kept across a drop), by their codes.
 REFUSAL = (r'owner not placed: ([^\n]*)' if 'owned-sig' in flag
-           else r'error \[(TUR-E07(?:19|20))\]')
+           else r'error \[(TUR-E07(?:19|20)|TUR-E0005)\]')
 for b in blocks:
     m = re.match(r'(PASS|FAIL) (\S+)(?: \S+ (.*))?', b)
     if not m:

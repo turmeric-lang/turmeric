@@ -1,6 +1,13 @@
 # Plan: containers that own their elements
 
-> **Status:** In progress, 2026-12-09. P1-P7 are built behind
+> **Status:** Paused since 2026-12-17, part way through. Whether it is
+> resumed, kept beside `--enable=owned-sig` or replaced by it is decided in
+> [owned-signatures-spike-plan](owned-signatures-spike-plan.md) (item 9 of
+> "What is next"); the two flags were measured with the same tools on
+> 2026-12-23 ("Step 5" there) and **the decision is not made yet**. Until it
+> is, nothing here is being worked on, and nothing is deleted. What follows
+> is the state when work stopped (written 2026-12-09, last touched by PR
+> #1548 on 2026-12-22). P1-P7 are built behind
 > `--enable=owned-containers` (prototype). `Vec`, `MutableMap`, `Map` and
 > `Set` own their elements: closures, containers, `rc` handles, and structs
 > and sums (`Option`, `Result`, `defdata`, recursive ones included) of them.
