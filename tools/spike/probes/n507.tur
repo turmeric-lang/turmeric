@@ -1,0 +1,11 @@
+;; expect: leak
+;; warns: none
+;; open: an owner bound from a generic call's value, live across a perform
+;; under a clause that does not resume, leaks with no TUR-W0730 (found by the
+;; generator, seed 17 program 253; review, run 59). When the warning sees it,
+;; this probe fails: change `warns:` to TUR-W0730.
+(defeffect Ask [n : int] : int)
+(defn pick [A] [c : int a : A b : A] : A (if (> c 0) a b))
+(defn optlen [o : (Option (Vec int))] : int (match o (Some v) (vec-len v) (None) -1))
+(defn c2 [] : int (let [o : (Option (Vec int)) (pick 9 (Some (vec-of 1 2)) (:: (None) (Option (Vec int))))] (do (println (perform (Ask 7))) 0)))
+(defn main [] : int (println (handle (c2) (Ask [n] r) (+ n 36))) 0)

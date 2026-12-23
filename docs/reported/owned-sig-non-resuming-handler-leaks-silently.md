@@ -140,3 +140,27 @@ and the warning stays for the rest.
 
 Writing the probes found a base-compiler bug, filed as
 [handler-value-clause-without-resume-unhandled-effect](handler-value-clause-without-resume-unhandled-effect.md).
+
+## A shape TUR-W0730 does not see (2026-12-23)
+
+Found by `tools/spike/owned-fuzz.py --seed 17` (program 253), reduced to
+`tools/spike/probes/n507.tur`:
+
+```turmeric
+(defeffect Ask [n : int] : int)
+(defn pick [A] [c : int a : A b : A] : A (if (> c 0) a b))
+(defn c2 [] : int
+  (let [o : (Option (Vec int))
+          (pick 9 (Some (vec-of 1 2)) (:: (None) (Option (Vec int))))]
+    (do (println (perform (Ask 7)))
+        0)))
+(defn main [] : int
+  (println (handle (c2) (Ask [n] r) (+ n 36)))
+  0)
+```
+
+Leaks 56 bytes with the flag and without, and gives no warning. With `o`
+bound straight from `(Some (vec-of 1 2))` the same program gets TUR-W0730.
+The difference is the generic call: its value is not an owner the pass
+follows, so the warning's "an owner is live across this perform" does not
+count it.

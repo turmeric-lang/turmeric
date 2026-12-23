@@ -1751,7 +1751,7 @@ Numbers as of run 58 (2026-12-23). The tables in "Results" have every run.
   answer, with no sanitizer error, that the score cannot show. Nearly all of them came from small
   programs written to attack the pass, or from the whole suite run with the
   flag on, not from the score (hole 26 came from generated programs).
-  `owned-probes.sh` keeps the 538 probe programs (538 of 538 as expected
+  `owned-probes.sh` keeps the 539 probe programs (539 of 539 as expected
   after the review of 2026-12-23, three of them expecting hole 30's wrong
   output; 515 of 515 at run 58; since run 44 its `warns: none` check covers TUR-W0730, which
   it missed in run 43). There are certainly more holes.
@@ -1802,7 +1802,11 @@ Numbers as of run 58 (2026-12-23). The tables in "Results" have every run.
   refused, 22 the base compiler rejects, 10 leak what the flag-off build
   leaks (each checked against the same program with every clause
   resuming, so an unwarned abort leak cannot hide there); no failure; 101
-  accepted programs have an aborting handler.
+  accepted programs have an aborting handler. Fifth run (2026-12-23, run
+  58's tree): seed 11 again and seeds 13 to 17, 1,800 programs. Seed 11
+  gave run 43's counts; the new seeds found hole 30, one unwarned leak
+  under a clause that does not resume, and one line where the flag-off
+  build and the model disagree (the table is in "What is next").
 - **The freeing half is partly addressed.** A free built from a type's
   structure exists for compositions that hold only containers (run 26).
   Everything else still reuses the existing drop glue: lambdas inside, `^heap`
@@ -2368,7 +2372,7 @@ Findings, the worst first.
    probes `n503` to `n505` expect the wrong output until it is fixed.
 2. **The probes could not have seen it.** `owned-probes.sh` judged a probe
    by the sanitizers alone and never compared what it printed. It now reads
-   a `;; prints:` line. Only the four new probes have one; the other 534 are
+   a `;; prints:` line. Only four new probes have one; the other 535 are
    still judged by the sanitizers alone.
 3. **Two leaking programs say nothing, not one.** The plan said every leak
    but the base compiler's warns. `owned-unwrap-or-callee-changes-value`
@@ -2442,6 +2446,29 @@ Findings, the worst first.
    function types moves few of them.
 11. **The beta items below were proposed at run 40 and are as they were**,
    apart from the generator: the slices since were all toward parity.
+12. **A leak under a clause that does not resume goes unwarned for one more
+   shape.** Seed 17, program 253: an owner bound from a generic call's
+   value, live across a `perform`, leaks 56 B with no TUR-W0730 (the base
+   compiler leaks the same bytes). Reduced to probe `n507` and added to
+   [owned-sig-non-resuming-handler-leaks-silently](../reported/owned-sig-non-resuming-handler-leaks-silently.md).
+13. **One generated program prints a different line than the generator's
+   model with the flag off too** (seed 16, program 106: line 5 is 4, the
+   model says 3). It is the base compiler's bug or the model's, not this
+   pass's. Not read to the end: `python3 tools/spike/owned-fuzz.py --print
+   16 106` prints it.
+
+The generator's six runs on this tree, 300 programs each:
+
+| Seed | Clean | Leak, warned | Refused | Base rejects | Leaks what the base leaks | Failures |
+| --- | --- | --- | --- | --- | --- | --- |
+| 11 | 35 | 102 | 131 | 22 | 10 | 0 |
+| 13 | 43 | 85 | 140 | 15 | 16 | 1 wrong answer (hole 30) |
+| 14 | 32 | 89 | 141 | 22 | 16 | 0 |
+| 15 | 34 | 96 | 136 | 19 | 15 | 0 |
+| 16 | 28 | 113 | 131 | 15 | 12 | 1 wrong with the flag off too (finding 13) |
+| 17 | 29 | 115 | 127 | 14 | 14 | 1 unwarned leak (finding 12) |
+
+No program used freed memory.
 
 ### Roadmap
 
@@ -2460,8 +2487,8 @@ warning. Never a wrong answer and never a silent leak of the pass's own.
 | Part of the bar | Where it stands |
 | --- | --- |
 | no wrong answer | **not met**: hole 30 is open |
-| no use of freed memory | 0 in 333 owned programs, 538 probes, the suite under ASan (the 3 reports there are not the pass's), 2,100 generated programs |
-| every leak of the pass's own warns | **not met**: the either-owner shape (finding 3); 15 of the 17 leaking programs warn |
+| no use of freed memory | 0 in 333 owned programs, 539 probes, the suite under ASan (the 3 reports there are not the pass's), 1,800 generated programs |
+| every leak of the pass's own warns | **not met**: the either-owner shape (finding 3) and one shape under a clause that does not resume (finding 12); 15 of the 17 leaking programs warn |
 | a refusal says what to change | **not met**: 33 messages, one `tur explain` entry for all |
 | compile time is bounded | **not met**: finding 4 |
 | what is not checked is written for users | **not met**: it is in this plan only |
@@ -2487,13 +2514,14 @@ R1. Parity work (items 2 to 6) waits for the decision in step 5.
 
 1. **Fix hole 30** (item 10). A wrong answer outranks everything else here.
 2. **Give every probe a `;; prints:` line** (item 11), from its flag-off
-   output, so the 534 older probes can catch a wrong answer too. Mechanical.
+   output, so the other 535 probes can catch a wrong answer too. Mechanical.
 3. **Run the generator by the hour, and teach it runs 44 to 58** (item 12).
    Three seeds were never enough: the fourth found a hole. The bar is a
    fixed number of seeds with no failure, after its vocabulary has the
    shapes of finding 7.
 4. **Warn where an owner is given up** (item 13): the either-owner shape,
-   and the `given` and `no-glue` locals of "Why programs leak". Then the
+   the `given` and `no-glue` locals of "Why programs leak", and the owner
+   bound from a generic call that TUR-W0730 misses (finding 12). Then the
    bar's "every leak warns" can be checked by the score.
 5. **Measure both flags on the same footing and decide** (item 9, steps 1
    to 3): one score and one suite run of `owned-containers`, and the 108
@@ -2844,7 +2872,9 @@ function that cannot free the argument it does not return) and
     one branch, a loop that hands back what it captured, and a `match` that
     takes a field out. Re-run sabotages A to C to show it can still fail.
     Then a standing run: 20 seeds of 300 with no failure, about 100
-    minutes.
+    minutes. Seeds 13, 16 and 17 fail today (findings 1, 13 and 12): each
+    needs its cause fixed, or, for seed 16, read and filed against the base
+    compiler or the generator's model.
 13. **Warn where a local owner is given up.** `give` on a local the pass
     would otherwise have freed (two branch values that view different
     locals, a call whose value is either argument, a `given` or `no-glue`
