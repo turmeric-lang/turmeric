@@ -1,7 +1,7 @@
-;; expect: clean+wrong-output
+;; expect: clean
 ;; warns: none
 ;; prints: 11
-;; hole 30 (open): the same with a global both arguments change: 1, not 11 (review, run 59).
+;; hole 30 (closed, run 59): the same with a global both arguments change: 1, not 11 (review, run 59).
 (def ^mut c 0)
 (defn nx [] : int (do (set! c (+ c 1)) c))
 (defn mkc [] : (Vec int) (do (set! c (* c 10)) (vec-of c)))

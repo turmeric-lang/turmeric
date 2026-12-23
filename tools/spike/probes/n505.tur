@@ -1,7 +1,7 @@
-;; expect: clean+wrong-output
+;; expect: clean
 ;; warns: none
 ;; prints: 1 2 2 3 4 4
-;; hole 30 (open): a field of a fresh struct as the later argument. (The
+;; hole 30 (closed, run 59): a field of a fresh struct as the later argument. (The
 ;; second line, an operator over a nested call, keeps its order.) (review, run 59).
 (defstruct Box [items : (Vec int) n : int])
 (defn g [k : int] : int (do (println k) k))

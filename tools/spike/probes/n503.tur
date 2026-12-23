@@ -1,7 +1,7 @@
-;; expect: clean+wrong-output
+;; expect: clean
 ;; warns: none
 ;; prints: 1 2 3
-;; hole 30 (open): an argument that prints, then a fresh struct the callee
+;; hole 30 (closed, run 59): an argument that prints, then a fresh struct the callee
 ;; only borrows. The fresh one is bound ahead of the call, so it runs first:
 ;; this prints 2 1 3 (review, run 59).
 (defstruct Box [items : (Vec int) n : int])

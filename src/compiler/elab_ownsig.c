@@ -1894,6 +1894,9 @@ static void caps_settle(Os *os, const Binding *only, uint32_t from) {
 typedef struct {
     Binding *b; Expr *init; uint32_t live_at;
     Binding *co_b[2]; Expr *co_init[2]; uint32_t n_co;
+    /* (hole 30) a plain hidden local for an operand that runs before a
+     * temporary: bound in its place in the order, never freed here */
+    bool spill;
 } OTemp;
 /* A call's value may view more than one of its arguments -- `(unwrap-or o d)`
  * is `o`'s payload or `d`.  When two of them are fresh, the reader of the
@@ -1914,6 +1917,7 @@ static void cot_add(Expr **primary, Expr **extra) {
 }
 static OTemp temp_open(Os *os, Expr **slot);
 static void temp_close(Os *os, Expr **reader, OTemp t);
+static void temp_close_ordered(Os *os, Expr **reader, OTemp t, Expr **ts, bool narrow);
 
 /* Apply the context to the value a leaf produced at `slot`. */
 /* `*slot` reads a field of a field of the fresh struct at `v.temp`,
@@ -2040,7 +2044,7 @@ static OVal finish(Os *os, Expr **slot, OVal v, SCtx ctx) {
         /* one field of a fresh struct: it moves out, the rest is freed */
         OTemp t = temp_open(os, v.temp);
         t.b->osig_fmoved |= 1u << (v.field - 1);
-        temp_close(os, slot, t);
+        temp_close_ordered(os, slot, t, v.temp, true);
         if (ctx == SX_RET) ret_note(os, R_OWNED, 0);
         return OV_OWNED;
     }
@@ -2111,8 +2115,207 @@ static bool cot_ok(Os *os, Expr **primary, Expr **extra) {
     for (uint32_t i = 0; i < g_n_cot; i++) if (g_cot[i].primary == primary) n++;
     return n < 2;
 }
+/* ---- The order of evaluation (hole 30) ----
+ * temp_close binds a fresh value ahead of its reader, `(f A B)` to `(let [t
+ * B] (f A t))`, so what the reader computed before it would run after it.
+ * Each such operand is bound first, in order, to a plain hidden local (a
+ * "spill"): `(let [s A] (let [t B] (f s t)))`.  An operand whose value cannot
+ * depend on when it is read stays where it is.  Where the order cannot be
+ * kept the function is refused -- on a dry walk too, which binds nothing
+ * and decides the same. */
+static bool osig_made(const Binding *b) {
+    return b && b->name && strncmp(b->name->name, "__osig_", 7) == 0;
+}
+static bool order_free(const Expr *x) {
+    for (int d = 0; x && d < 8; d++)
+        switch (x->kind) {
+        case EX_NIL_LIT: case EX_BOOL_LIT: case EX_INT_LIT: case EX_FLOAT_LIT: case EX_CSTR_LIT:
+        case EX_CLOSURE: case EX_FN:
+            return true;
+        case EX_VAR: return x->as.var.binding && !x->as.var.binding->is_mut;
+        case EX_ASCRIBE: x = x->as.ascribe_.inner; break;
+        case EX_POLY_WRAP: x = x->as.poly_wrap_.inner; break;
+        case EX_POLY_TO_FAT: x = x->as.poly_to_fat_.inner; break;
+        case EX_FN_TO_FAT: x = x->as.fn_to_fat_.inner; break;
+        case EX_GET_FIELD: {
+            /* a field of a by-value struct held in an immutable local */
+            const Type *st = &x->as.get_field_.struct_expr->type;
+            if (st->kind != TY_ADT || !st->as.adt_.def || st->as.adt_.def->is_heap) return false;
+            x = x->as.get_field_.struct_expr;
+            break;
+        }
+        default: return false;
+        }
+    return false;
+}
+/* Is `target` reached from `x` through reads that compute nothing else? */
+static bool pure_path(const Expr *x, const Expr *target) {
+    for (int d = 0; x && d < 16; d++) {
+        if (x == target) return true;
+        if (x->kind == EX_GET_FIELD) x = x->as.get_field_.struct_expr;
+        else if (x->kind == EX_ASCRIBE) x = x->as.ascribe_.inner;
+        else if (x->kind == EX_BYVAL_CLONE) x = x->as.byval_clone_.expr;
+        else return false;
+    }
+    return false;
+}
+#define OPRE_MAX 40
+typedef struct { Expr **ops[OPRE_MAX]; uint32_t n; bool bad; } OPre;
+typedef struct { const Expr *node; bool hit; } OPreHas;
+static bool pre_has_visit(const Expr *x, void *ud) {
+    OPreHas *h = (OPreHas *)ud;
+    if (!x || h->hit) return false;
+    if (x == h->node) { h->hit = true; return false; }
+    cps_visit_children(x, pre_has_visit, ud);
+    return false;
+}
+/* Find the node `target` under `*xs`; `pre` gets, in the order they run, the
+ * operands that run before it.  Only through forms that compute every
+ * operand, in order: anything else on the way sets `bad`. */
+static bool pre_find(Expr **xs, const Expr *target, OPre *pre) {
+    Expr *x = xs ? *xs : NULL;
+    if (!x) return false;
+    if (x == target) return true;
+    Expr **kids[OPRE_MAX];
+    uint32_t nk = 0;
+    bool more = false;   /* it has children this does not follow */
+    switch (x->kind) {
+    case EX_CALL:
+        more = x->as.call_.fn_expr != NULL || x->as.call_.n_args > OPRE_MAX;
+        for (uint32_t i = 0; i < x->as.call_.n_args && nk < OPRE_MAX; i++) kids[nk++] = &x->as.call_.args[i];
+        break;
+    case EX_BUILTIN:
+        more = x->as.builtin.n > OPRE_MAX;
+        for (uint32_t i = 0; i < x->as.builtin.n && nk < OPRE_MAX; i++) kids[nk++] = &x->as.builtin.args[i];
+        break;
+    case EX_MAKE_STRUCT:
+        more = x->as.make_struct_.n_fields > OPRE_MAX;
+        for (uint32_t i = 0; i < x->as.make_struct_.n_fields && nk < OPRE_MAX; i++)
+            kids[nk++] = &x->as.make_struct_.field_values[i];
+        break;
+    case EX_GET_FIELD: kids[nk++] = &x->as.get_field_.struct_expr; break;
+    case EX_ASCRIBE: kids[nk++] = &x->as.ascribe_.inner; break;
+    case EX_BYVAL_CLONE: kids[nk++] = &x->as.byval_clone_.expr; break;
+    case EX_MATCH: kids[nk++] = &x->as.match_.scrutinee; more = true; break;
+    case EX_LET:
+        if (x->as.let_.n == 1 && osig_made(x->as.let_.bindings[0].binding)) {
+            /* a local this pass bound around a call below: its value ran
+             * after the one looked for (walk_call keeps that so), or is the
+             * one looked for */
+            if (pre_find(&x->as.let_.bindings[0].init, target, pre)) return true;
+            return pre_find(&x->as.let_.body, target, pre);
+        }
+        if (x->as.let_.n) kids[nk++] = &x->as.let_.bindings[0].init;
+        more = true;
+        break;
+    default: more = true; break;
+    }
+    for (uint32_t k = 0; k < nk; k++) {
+        uint32_t mark = pre->n;
+        if (!pre_find(kids[k], target, pre)) continue;
+        /* the operands before it at this level run before what the levels
+         * below added */
+        uint32_t add = 0;
+        for (uint32_t j = 0; j < k; j++) if (*kids[j]) add++;
+        if (pre->n + add > OPRE_MAX) { pre->bad = true; return true; }
+        memmove(&pre->ops[mark + add], &pre->ops[mark], (pre->n - mark) * sizeof pre->ops[0]);
+        for (uint32_t j = 0, w = mark; j < k; j++) if (*kids[j]) pre->ops[w++] = kids[j];
+        pre->n += add;
+        return true;
+    }
+    if (more) {
+        OPreHas h = { target, false };
+        pre_has_visit(x, &h);
+        if (h.hit) {
+            if (g_trace) fprintf(stderr, "osig: order-shape|%d|%u\n", (int)x->kind, (unsigned)x->span.line);
+            pre->bad = true;
+            return true;
+        }
+    }
+    return false;
+}
+static OTemp spill_open(Os *os, Expr **slot) {
+    Elab *e = os->e;
+    OTemp t;
+    memset(&t, 0, sizeof t);
+    t.live_at = os->n_live;
+    t.b = mk_local(e, "s", (*slot)->type, (*slot)->span);
+    t.init = *slot;
+    t.spill = true;
+    /* (as a `let` the program wrote: the base compiler's marks for a value
+     * read where it stands come off it, and the emitter frees nothing this
+     * pass or the callee owns) */
+    unstamp(t.init);
+    unstack(t.init);
+    *slot = mk_var(e, t.b, t.init->span);
+    t.b->osig_role = ROLE_NONE;
+    t.b->osig_moved = MV_YES;
+    t.b->osig_fmoved = 0;
+    t.b->osig_shell = false;
+    t.b->osig_captured = false;
+    t.b->osig_param_idx = 0;
+    taken_add(t.b);
+    return t;
+}
+static void order_refuse(Os *os, Span sp, const Expr *why) {
+    refuse(os, sp, why ? "a function value is computed before a fresh value the same call reads: bind "
+                         "one of them with a let"
+                       : "a fresh value is read where the order of the operands before it cannot be "
+                         "kept: bind it with a let",
+           NULL, why ? &why->type : NULL);
+}
+/* Bind the operands of `pre` that are not order-free; they go to `out` in
+ * the order they run.  Refuses when one cannot be bound. */
+static void spill_list(Os *os, OPre *pre, Span sp, OTemp *out, uint32_t *n, uint32_t cap) {
+    if (pre->bad) { order_refuse(os, sp, NULL); return; }
+    uint32_t need = 0;
+    for (uint32_t i = 0; i < pre->n; i++) {
+        const Expr *x = *pre->ops[i];
+        if (!x || order_free(x)) continue;
+        /* (a function value is not bound: which of the base compiler's
+         * frees of a lambda read where it stands would follow it into a
+         * local is not something this pass knows) */
+        if (x->type.kind == TY_FN || holds_closure(&x->type, 0)) { order_refuse(os, sp, x); return; }
+        if (void_type(&x->type) || x->type.kind == TY_NEVER) { order_refuse(os, sp, NULL); return; }
+        need++;
+    }
+    if (*n + need > cap) { order_refuse(os, sp, NULL); return; }
+    if (os->dry) return;
+    for (uint32_t i = 0; i < pre->n; i++) {
+        Expr *x = *pre->ops[i];
+        if (!x || order_free(x)) continue;
+        if (g_trace)
+            fprintf(stderr, "osig: spill|%s|%s|%u\n", type_name(x->type),
+                    os->cur ? fn_name(os->cur->fd->binding) : "(top)", (unsigned)x->span.line);
+        out[(*n)++] = spill_open(os, pre->ops[i]);
+    }
+}
+/* A temporary is bound for operand `i` of `args` -- the operand itself, or
+ * the node at `*ts` inside it: bind what runs before it.  `pend`, when set,
+ * is an earlier operand's fresh value that whoever reads this call's value
+ * binds (so it runs first already), at operand `pend_i`. */
+static void order_before(Os *os, Expr **args, uint32_t i, uint32_t skip_m, Expr **ts, Expr **pend,
+                         uint32_t pend_i, OTemp *out, uint32_t *n, uint32_t cap) {
+    OPre pre;
+    pre.n = 0; pre.bad = false;
+    for (uint32_t j = 0; j < i; j++) {
+        /* (a local handed over is read last, as it is walked last) */
+        if (!args[j] || (j < 32 && (skip_m & (1u << j)))) continue;
+        if (pend && j == pend_i) {
+            /* (what else that operand computes would run after this one) */
+            if (!pure_path(args[j], *pend)) pre.bad = true;
+            continue;
+        }
+        if (pre.n >= OPRE_MAX) { pre.bad = true; break; }
+        pre.ops[pre.n++] = &args[j];
+    }
+    if (ts != &args[i] && !pre.bad && !pre_find(&args[i], *ts, &pre)) pre.bad = true;
+    spill_list(os, &pre, (*ts)->span, out, n, cap);
+}
 static OTemp temp_open(Os *os, Expr **slot) {
-    OTemp t = { NULL, NULL, os->n_live, { NULL, NULL }, { NULL, NULL }, 0 };
+    OTemp t;
+    memset(&t, 0, sizeof t);
+    t.live_at = os->n_live;
     /* (a function value is not hoisted: the base compiler frees a lambda
      * it can see never leaves its expression) */
     /* (nor a value of a type with no free -- `(ExprF B)`, `B` a type
@@ -2163,6 +2366,10 @@ static OTemp temp_open(Os *os, Expr **slot) {
 static void temp_close(Os *os, Expr **reader, OTemp t) {
     if (os->dry || !t.b || t.b == &g_dry_owner) return;
     Elab *e = os->e;
+    if (t.spill) {
+        *reader = mk_let1(e, t.b, t.init, *reader, t.init->span);
+        return;
+    }
     /* take it off the live list (it may not be the last) */
     for (uint32_t i = t.live_at; i < os->n_live; i++)
         if (os->live[i] == t.b) {
@@ -2188,6 +2395,45 @@ static void temp_close(Os *os, Expr **reader, OTemp t) {
         *reader = mk_let1(e, t.co_b[c], t.co_init[c], *reader, t.co_init[c]->span);
     *reader = mk_let1(e, t.b, t.init, *reader, t.init->span);
 }
+/* Close the temporary bound for the node at `*ts`, somewhere inside
+ * `*reader` (which is not a call's own operand list): what `*reader`
+ * computes before it is bound first. */
+static bool under(const Expr *x, const Expr *target) {
+    OPreHas h = { target, false };
+    pre_has_visit(x, &h);
+    return h.hit;
+}
+static void temp_close_ordered(Os *os, Expr **reader, OTemp t, Expr **ts, bool narrow) {
+    OTemp sp[16];
+    uint32_t n = 0;
+    OPre pre;
+    pre.n = 0; pre.bad = false;
+    /* A value that is discarded, or moved out of the temporary, does not
+     * need it past the statement that reads it: the temporary is bound
+     * there, inside the block or branch, and not around it (where it would
+     * run before the statements ahead of it, or when the branch is not
+     * taken). */
+    for (int d = 0; narrow && d < 32; d++) {
+        Expr *x = *reader;
+        Expr **next = NULL;
+        if (!x || x == *ts) break;
+        if (x->kind == EX_DO) {
+            for (uint32_t k = 0; k < x->as.do_.n && !next; k++)
+                if (x->as.do_.items[k] && under(x->as.do_.items[k], *ts)) next = &x->as.do_.items[k];
+        } else if (x->kind == EX_IF) {
+            if (x->as.if_.then_ && under(x->as.if_.then_, *ts)) next = &x->as.if_.then_;
+            else if (x->as.if_.else_or_null && under(x->as.if_.else_or_null, *ts)) next = &x->as.if_.else_or_null;
+        } else if (x->kind == EX_LET || x->kind == EX_LETREC) {
+            if (x->as.let_.body && under(x->as.let_.body, *ts)) next = &x->as.let_.body;
+        }
+        if (!next) break;
+        reader = next;
+    }
+    if (ts != reader && !pre_find(reader, *ts, &pre)) pre.bad = true;
+    spill_list(os, &pre, (*ts)->span, sp, &n, 16);
+    temp_close(os, reader, t);
+    for (uint32_t i = n; i-- > 0;) temp_close(os, reader, sp[i]);
+}
 
 /* The value `d` of `*slot` is discarded where it stands.  A fresh value
  * nobody keeps is bound and freed at once, and so is the fresh value a
@@ -2200,7 +2446,7 @@ static bool discard_here(Os *os, Expr **slot, OVal d) {
     }
     if (d.k == OM_VIEW && d.temp) {
         OTemp t = temp_open(os, d.temp);
-        temp_close(os, slot, t);
+        temp_close_ordered(os, slot, t, d.temp, true);
         return true;
     }
     return false;
@@ -3397,8 +3643,8 @@ static bool head_box(const Expr *x) {
 static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
     Expr *c = *slot;
     uint32_t n = c->as.call_.n_args;
-    OTemp temps[16];
-    uint32_t n_temps = 0;
+    OTemp temps[64];
+    uint32_t n_temps = 0, viewed_i = 0;
     OVal pass = OV_NONE, viewed = OV_NONE;
     bool have_viewed = false, multi_viewed = false;
     bool tr_res = tracked(os, &c->type);
@@ -3507,6 +3753,16 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
     uint32_t linked_m = 0;
     for (uint32_t i = 0; known && !opaque && i < n && i < 32; i++)
         if (c->as.call_.args[i] && plink_note(c, i + call_off(c))) linked_m |= 1u << i;
+    /* (which arguments are walked last is settled before any is walked: a
+     * walk may put a hidden local where an earlier operand stood -- hole 30) */
+    uint32_t late_m = 0, late_gen[32];
+    for (uint32_t i = 0; known && i < n && i < 32; i++) {
+        Expr *a = c->as.call_.args[i];
+        if (a && (consumed & (1u << i)) && tracked(os, &a->type) && place_root(a)) {
+            late_m |= 1u << i;
+            late_gen[i] = place_root(a)->osig_gen;
+        }
+    }
     for (int late = 0; late < 2; late++)
     for (uint32_t i = 0; i < n; i++) {
         Expr **as = &c->as.call_.args[i];
@@ -3517,8 +3773,12 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
          * value's data is only freeable when it is a box) */
         if (takes && !os->dry && late == 0) osig_mark_own_slot(*as);
         g_c_disc = c_disc;
-        Binding *pr = (takes && i < 32 && tracked(os, &(*as)->type)) ? place_root(*as) : NULL;
-        if ((pr != NULL) != (late == 1)) continue;
+        Binding *pr = (late_m & bit) ? place_root(*as) : NULL;
+        if (((late_m & bit) != 0) != (late == 1)) continue;
+        if (pr && pr->osig_gen != late_gen[i])
+            /* (it is read last, so it would hand over the new value where
+             * the program hands over the old one) */
+            refuse(os, (*as)->span, "an argument assigns a local an earlier argument hands over", pr, NULL);
         if (pr) {
             /* (walked last: no other argument's value may still view it) */
             for (uint32_t j = 0; j < 32; j++)
@@ -3648,7 +3908,13 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
              * one this walk cannot name, and is never freed here */
             Expr **xs = v.k == OM_OWNED ? as : (v.k == OM_VIEW ? v.temp : NULL);
             multi_viewed = true;
-            if (xs && viewed.temp && cot_ok(os, viewed.temp, xs)) {
+            /* (bound together ahead of the call: nothing between the two
+             * may depend on when it runs -- hole 30) */
+            bool between = xs && viewed.temp && pure_path(c->as.call_.args[viewed_i], *viewed.temp) &&
+                           pure_path(*as, *xs);
+            for (uint32_t j = viewed_i + 1; between && j < i; j++)
+                if (c->as.call_.args[j] && !order_free(c->as.call_.args[j])) between = false;
+            if (between && cot_ok(os, viewed.temp, xs)) {
                 if (!os->dry) cot_add(viewed.temp, xs);
                 continue;
             }
@@ -3660,7 +3926,11 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
         if (is_viewed && (v.k == OM_OWNED || (v.k == OM_VIEW && v.temp))) {
             /* the value views a fresh argument: whoever reads the value
              * binds the argument (it has to outlive the call) */
+            if (n_temps)
+                /* (...ahead of what this call bound for an earlier one) */
+                order_refuse(os, (*as)->span, NULL);
             have_viewed = true;
+            viewed_i = i;
             viewed_whole = v.k == OM_OWNED;
             viewed_ty = &(*as)->type;
             viewed.k = OM_VIEW; viewed.root = NULL; viewed.whole = false; viewed.deep = false;
@@ -3668,18 +3938,24 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
             viewed.temp = v.k == OM_OWNED ? as : v.temp;
             continue;
         }
-        if (v.k == OM_OWNED && n_temps < 16) {
+        if (v.k == OM_OWNED && n_temps < 24) {
             /* a fresh value the callee only reads: a hidden owner */
+            order_before(os, c->as.call_.args, i, late_m, as, have_viewed ? viewed.temp : NULL, viewed_i,
+                         temps, &n_temps, 63);
             OTemp t = temp_open(os, as);
             temps[n_temps++] = t;
             v.k = OM_VIEW; v.root = t.b; v.whole = true; v.temp = NULL;
-        } else if (v.k == OM_VIEW && v.temp && n_temps < 16) {
-            OTemp t = temp_open(os, v.temp);
+        } else if (v.k == OM_VIEW && v.temp && n_temps < 24) {
+            Expr **ts = v.temp;
+            order_before(os, c->as.call_.args, i, late_m, ts, have_viewed ? viewed.temp : NULL, viewed_i,
+                         temps, &n_temps, 63);
+            OTemp t = temp_open(os, ts);
             temps[n_temps++] = t;
             v.root = t.b; v.temp = NULL;
         }
         if (is_viewed) {
             have_viewed = true;
+            viewed_i = i;
             viewed = v;
             viewed_whole = v.k == OM_VIEW && v.whole && v.root && !v.temp;
             viewed_ty = &(*as)->type;
@@ -4650,11 +4926,14 @@ static OVal walk_match(Os *os, Expr **slot, SCtx ctx) {
     OVal sv = walk(os, &x->as.match_.scrutinee, SX_USE);
     const Type *sty = &x->as.match_.scrutinee->type;
     bool str = tracked(os, sty);
-    OTemp tmp = { NULL, NULL, 0, { NULL, NULL }, { NULL, NULL }, 0 };
+    OTemp tmp;
+    memset(&tmp, 0, sizeof tmp);
+    Expr **tmp_ts = &x->as.match_.scrutinee;
     bool have_tmp = false;
     /* A fresh scrutinee is owned by the match: a hidden owner. */
     if (str && (sv.k == OM_OWNED || (sv.k == OM_VIEW && sv.temp))) {
         Expr **ts = sv.k == OM_OWNED ? &x->as.match_.scrutinee : sv.temp;
+        tmp_ts = ts;
         bool whole = sv.k == OM_OWNED;
         tmp = temp_open(os, ts);
         have_tmp = true;
@@ -4700,7 +4979,7 @@ static OVal walk_match(Os *os, Expr **slot, SCtx ctx) {
             r.root = NULL;
         }
         if (r.k == OM_VIEW && r.root == &g_dry_owner) r.root = NULL;
-        temp_close(os, slot, tmp);
+        temp_close_ordered(os, slot, tmp, tmp_ts, false);
     }
     return r;
 }
@@ -4872,7 +5151,7 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
                       bs->shape == BS_PRINTLN_BOOL || bs->shape == BS_PRINTLN_CSTR ||
                       bs->shape == BS_PRINTLN_UINT);
         if (!plain) goto generic;
-        OTemp bt[8];
+        OTemp bt[48];
         uint32_t nb = 0;
         OFly fly[32];
         uint32_t n_fly = 0;
@@ -4889,8 +5168,13 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
             if (!tracked(os, &(*as)->type)) { (void)walk(os, as, SX_USE); continue; }
             OVal v = walk(os, as, SX_ARG);
             fly_note(fly, &n_fly, v, (*as)->span);
-            if (v.k == OM_OWNED && nb < 8) bt[nb++] = temp_open(os, as);
-            else if (v.k == OM_VIEW && v.temp && nb < 8) bt[nb++] = temp_open(os, v.temp);
+            if (v.k == OM_OWNED && nb < 24) {
+                order_before(os, x->as.builtin.args, i, 0, as, NULL, 0, bt, &nb, 47);
+                bt[nb++] = temp_open(os, as);
+            } else if (v.k == OM_VIEW && v.temp && nb < 24) {
+                order_before(os, x->as.builtin.args, i, 0, v.temp, NULL, 0, bt, &nb, 47);
+                bt[nb++] = temp_open(os, v.temp);
+            }
         }
         fly_check(os, fly, n_fly);
         for (uint32_t i = nb; i-- > 0;) temp_close(os, slot, bt[i]);
