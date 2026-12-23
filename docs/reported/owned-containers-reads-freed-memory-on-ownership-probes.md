@@ -1,4 +1,4 @@
-# `--enable=owned-containers` reads freed memory on 14 small programs the flag-off build runs correctly
+# `--enable=owned-containers` reads freed memory on 15 small programs the flag-off build runs correctly
 
 **Status: open.** Not started. Found 2026-12-23, measuring
 `--enable=owned-containers` with the tools written for `--enable=owned-sig`
@@ -93,6 +93,14 @@ one, less the four named above):
 ```sh
 bash tools/spike/owned-probes.sh --enable=owned-containers | grep UNSOUND
 ```
+
+A fifteenth is in the matrices of function values on the effects path
+(`tools/spike/owned-matrix.py`): `capture` program `Fs4l9d`, a lambda taken
+out of an `Option` by a `match`, captured by a second lambda that is put in
+a second `Option`. It prints `7 9 0` with no flag and is a
+heap-use-after-free with the flag (`python3 tools/spike/owned-matrix.py
+--print Fs4l9d` writes it). The other 47 memory errors of that run are the
+base compiler's: the same programs fail the same way with no flag.
 
 The probes' `;; expect:` lines are `owned-sig`'s, so the rest of that
 command's output (412 "not as expected") says nothing about

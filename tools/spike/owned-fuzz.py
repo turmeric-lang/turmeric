@@ -1518,7 +1518,7 @@ def main():
     ap.add_argument("--base", action="store_true", help="also check every flag-off arm")
     ap.add_argument("--save-dir")
     ap.add_argument("--tur", default=os.path.join(REPO, "build", "tur"))
-    ap.add_argument("--flag", default=FLAG, help="the flag of the \"on\" arm (default --enable=owned-sig)")
+    ap.add_argument("--flag", default=FLAG, help="the flag of the \"on\" arm, written --flag=--enable=NAME (default --enable=owned-sig)")
     ap.add_argument("--print", nargs=2, type=int, metavar=("SEED", "IDX"),
                     help="print one program and its expected output, then exit")
     a = ap.parse_args()

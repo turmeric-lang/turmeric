@@ -1,7 +1,16 @@
 # Spike: container ownership from per-function summaries
 
-> **Status:** In progress, last measured 2026-12-23 (run 64), reviewed the
-> same day. Run 64 is step 4 of the order of work: a local owner the pass
+> **Status:** In progress, last measured 2026-12-23 (run 64 and step 5),
+> reviewed the same day. **Step 5 measured `--enable=owned-containers` and
+> this flag with the same tools and read the 108 owned programs this flag
+> refuses; the decision between the two (item 9) is the project owner's
+> and is not made.** In short: `owned-containers` refuses nothing of the
+> 333 owned programs and 32 of 4,943 ordinary fixtures, and reads freed
+> memory on 15 small programs that are right without it (a new report);
+> this flag refuses 108 and 94, and has no known use of freed memory. Of
+> the 108, 74 are refusals this discipline means to make, 8 are the
+> library's and 26 are checker limits. See "Step 5" under "What is next".
+> Run 64 is step 4 of the order of work: a local owner the pass
 > gives up is warned of (TUR-W0731). No owned program leaks with nothing
 > said any more (2 did); in the matrices 228 of 673 leaking programs still
 > do (655 did), and five named classes of them are left. See "Run 64". Hole 30, a wrong answer the review found, was closed in run 59,
@@ -1033,6 +1042,10 @@ python3 tools/spike/owned-matrix.py                          # 2,052 programs: e
 python3 tools/spike/owned-fuzz.py --n 300 --seed 41 --jobs 4 # generated programs, one seed (about 6 minutes)
 bash tools/spike/owned-suite.sh --enable=owned-sig           # the whole suite, flag forced on
 bash tools/spike/owned-suite.sh --enable=owned-sig --asan    # the same, every fixture program built with ASan
+bash tools/spike/owned-suite.sh --enable=owned-containers --asan   # the other flag, same tool (step 5)
+python3 tools/spike/owned-matrix.py --flag=--enable=owned-containers --flag-on-only   # and the matrices
+bash tools/spike/owned-probes.sh --enable=owned-containers | grep UNSOUND   # and the probes: only UNSOUND means anything there
+bash tools/spike/owned-ported.sh                             # ten owned programs this flag refuses as written, each with its edit
 TUR_OSIG_TRACE=1 ./build/tur emit-c --enable=owned-sig FILE.tur >/dev/null   # summaries, unfreed reasons
 TUR_OSIG_TRACE=2 ...                                         # the same, library functions included
 ```
@@ -1053,6 +1066,11 @@ emitted C that does not compile.
 | `--enable=owned-containers` | 274 | 30 | 0 | 0 | 0 |
 | `--enable=owned-sig`, first measurement | 105 | 89 | 110 | 0 | 0 |
 | `--enable=owned-sig`, now (run 41; 305 programs) | 190 | 16 | 99 | 0 | 0 |
+
+On today's 333 programs, one build (run 64's, 2026-12-23): none 1 / 321 /
+0 / 7 / 4, `--enable=owned-containers` 304 / 29 / 0 / 0 / 0,
+`--enable=owned-sig` 208 / 17 / 108 / 0 / 0. "Step 5" under "What is next"
+has both flags on the suite, the probes and the matrices too.
 
 `elab_ownsig.c` is 5,361 lines (2,083 at the first measurement).
 The default suite (`bash tests/run.sh`, flag off) was last run on run 64's
@@ -3503,6 +3521,167 @@ so as run 60's). The default suite, flag off: 5,276 passed, 0 failed
 these are on the last build; the matrices, probes and score were also run
 on the build before the `(None)` fix, with the same numbers.
 
+### Step 5 (2026-12-23): both flags measured with the same tools
+
+Step 5 of "Order of work": item 9's steps 1 and 2, and the reading its
+step 3 needs. Nothing in the compiler changed; `./build/tur` is run 64's.
+**The decision itself (item 9, step 3) is the project owner's and is not
+made.** What follows is what was measured, then a recommendation.
+
+Every number below is from one build, on one day, with one set of tools.
+The tools took a flag to do it: `owned-matrix.py` and `owned-fuzz.py` have
+`--flag=--enable=NAME`, and `owned-suite.sh` counts a refusal by the
+flag's own error code (TUR-E0724 for `owned-sig`; TUR-E0719, TUR-E0720 and
+the TUR-E0005 "use-after-move" it adds for `owned-containers`).
+
+| Programs | | No flag | `owned-containers` | `owned-sig` |
+| --- | --- | --- | --- | --- |
+| 333 `owned-*` programs (written to pin `owned-containers`) | clean / leak / refused / unsound | 1 / 321 / 0 / 7 (and 4 whose C does not compile) | **304 / 29 / 0 / 0** | 208 / 17 / 108 / 0 |
+| | leaks with no warning | 321 | 27 | 0 |
+| 4,943 ordinary fixtures, flag forced on, under ASan | pass / refused / wrong / snapshot only | not run this way (the default suite, 5,276 of 5,276, has no ASan) | 4,743 / **32** / 6 / 162 | 4,830 / 94 / 7 / 12 |
+| 579 probes (written to attack `owned-sig`) | clean / leak / refused / unsound | not run | 176 / 257 / 128 / **18** | 285 / 146 / 148 / 0 |
+| | unsound that the flag causes | | **14** | 0 |
+| 2,052 matrix programs (function values on the effects path) | clean / leak / refused / memory error | 660 / 1,182 / 163 / 47 | 522 / 1,115 / 367 / 48 | 961 / 673 / 406 / 12 |
+| | memory errors the flag causes | | **1** | 0 |
+| | memory errors of the base compiler's it removes | | 0 of 47 | 35 of 47 |
+| | leaks with no warning | 1,182 | 1,115 | 228 |
+| Generator, seeds 68 and 69, 600 programs | | | every program refused | 0 failures |
+
+How to read each row:
+
+- **The owned programs** are `owned-containers`' own regression tests.
+  It passes all of them, as it must, and leaks on 29. `owned-sig` refuses
+  108; "The 108 refused owned programs, one by one" reads each: 74 are
+  refusals this discipline means to make, 8 are the library's, 26 are
+  checker limits. `owned-containers` runs 89 of the 108 with everything
+  freed, 57 of them among the 74. With no flag these programs leak, which
+  is what they were written to show; the 7 unsound and 4 that do not
+  compile with no flag are in "Results" since the first measurement (7
+  and 2 then).
+- **The ordinary suite.** `owned-containers` refuses 32 fixtures that
+  never asked for ownership (0.65%), `owned-sig` 94 (1.9%); 16 are refused
+  by both. Neither prints a wrong answer of its own. Six WRONG are the
+  same under both: five that ASan itself breaks and one that sees the
+  experiment's warning line (see the note under run 20 above).
+  `owned-sig` has a seventh, `inline-c-tur-ret-heap-result`, inline C that
+  hands back a map it still holds. `owned-containers` changes the emitted
+  C of 162 fixtures that pass, `owned-sig` of 12.
+- **The probes** are `owned-sig`'s regression tests, so it passes all of
+  them, as it must. Under `owned-containers`, 18 abort under
+  AddressSanitizer. Four also abort with no flag (one calls `ok-val` on an
+  `Err`; three are the base compiler's). **The other 14 print the right
+  answer with no flag and read freed memory, or free twice, with
+  `owned-containers`**: 10 to 30 lines each, no inline C, six shapes.
+  Filed:
+  [owned-containers-reads-freed-memory-on-ownership-probes](../reported/owned-containers-reads-freed-memory-on-ownership-probes.md).
+  Its 128 refusals are all its own codes (TUR-E0720 60, TUR-E0719 53,
+  TUR-E0005 15).
+- **The matrices.** One program is a use of freed memory that only
+  `owned-containers` causes (`capture` `Fs4l9d`, in the same report). The
+  other 47 memory errors under it are the base compiler's, unchanged.
+  `owned-sig` runs 35 of those 47 without error (its hole-33 and hole-34
+  rules) and leaves 12 (one base bug, open). `owned-containers` warns of
+  no leak; 1,038 of its 1,115 leaks are the flag-off build's, byte for
+  byte, 71 are smaller and 6 larger. It frees everything in fewer of
+  these programs (522) than the build with no flag does (660): of those
+  660 it refuses 178 and leaks on 6.
+- **The generator cannot measure `owned-containers`.** Every generated
+  program shares a prelude of helpers, and one of them stores a parameter
+  in a `^mut` global, which R1 refuses (TUR-E0719). All 600 programs stop
+  there. A generator for `owned-containers` would need a prelude written
+  for it; that was not done.
+
+Two things the table does not say. Each flag is measured mostly on tests
+written for it or against it: the owned programs favour
+`owned-containers`, the probes favour `owned-sig`, and only the ordinary
+suite and the matrices were written for neither. And the 14 are found by
+tools that found 34 holes in `owned-sig` first: `owned-containers` has
+never been attacked by anything but its own fixtures until this run, so
+14 is a first count, not a bound.
+
+What was and was not run for this step. No compiler source changed, so
+`owned-sig`'s column is run 64's: its score, probes, matrices, suite and
+generator were not run again, and neither was the default suite. Run for
+this step, all on run 64's build: the score with no flag and with
+`owned-containers`; the suite, the probes and the matrices with
+`owned-containers`; the generator's seeds 68 and 69 with it;
+`owned-ported.sh` (10 of 10 CLEAN). The first matrix and generator runs
+under `owned-containers` failed on a mistyped option and were run again;
+the suite's tally was redone from its log after the script was edited
+while it ran.
+
+#### What the two flags are
+
+The numbers come from a difference of design, not of progress.
+
+`owned-containers` accepts a program unless it can show a problem, frees
+what it can prove it owns, and otherwise either leaks without saying so
+or decides at run time: a count of the uses of a global in progress with
+the free parked until it drops, a walk at a `set!` that asks whether the
+new value still holds the old one, a node freed alone where its container
+has another owner. That is why it refuses nothing of the 333, why it
+frees everything in 57 programs that have two names for one value, and
+why its checker is 37,410 lines (`elab_owned.c`) with the flag read in
+thirteen other files. It is also why it is unsound where a second name is
+one it did not think of: a shape nobody listed is assumed to have one
+owner.
+
+`owned-sig` refuses a program unless it can place every free, and says
+so. A shape nobody listed is refused. That is why it refuses 108 of the
+333 and has no known use of freed memory on any of the four sets, in
+7,304 lines (which call 23 helpers of `elab_owned.c`).
+
+So the choice in item 9 is a choice of which failure is acceptable: a
+program refused that would have worked, or a program accepted that reads
+freed memory. The decision of 2026-12-17 ("Turmeric may reject a program
+and ask for `^own` or a rewrite") already answers that for refusals.
+
+#### Recommendation
+
+**`owned-sig` replaces `owned-containers`, and nothing is deleted yet.**
+
+1. Decide the direction now: no more work on `owned-containers`, and its
+   19 reports (18 and step 5's) are settled under `owned-sig` (item 9,
+   step 4) rather than fixed in `elab_owned.c`.
+2. Keep `owned-containers`' code, flag and fixtures in the tree until
+   `owned-sig` meets R1 (the bar below). Deleting first would leave no
+   ownership flag that accepts the 108.
+3. Order the checker work by what this reading found, cheapest first:
+   - a self tail call evaluates its arguments, frees, then calls (3
+     programs, CLEAN today with the argument bound by hand, and a fourth
+     of the same shape that was not ported);
+   - stdlib getters that consume: `ok-val`, `err-val`, `unwrap`,
+     `unwrap-or` (8 programs; item 5);
+   - a path that ends in `panic` ends (1);
+   - nested places (10 programs; item 6);
+   - the drop flag for a local moved on one path (4);
+   - function types (7 programs here, 16 of the ordinary suite's; item 4).
+   That is the whole of the 34. Nothing on this list moves the 74.
+4. Port or retire the 74 (item 7). Ten ports exist in
+   `tools/spike/ported/`. Groups c and d, 23 programs, are the one place
+   where `owned-containers` does something a user will miss: a view of a
+   global held across its assignment, and a handler that replaces itself.
+   Under `owned-sig` they are refused. They could instead leak with a
+   warning, as a reassigned global whose old value may be in use already
+   does (TUR-W0725, "The rules"); that would cost every `set!` of such a
+   global its free. That is a second question for the project owner, and
+   it does not change the first.
+
+The case against, so that it is on the page. `owned-sig` is not at R1:
+compile time is unbounded on one nesting (finding 4), one shape fails to
+build, 228 matrix programs leak with nothing said, and a refusal does not
+yet say what to change. It refuses three times as many ordinary programs.
+Twenty-two per cent of the owned fixtures need a rewrite. And the 14 are
+bugs with repros: `owned-containers` could fix them one by one, as
+`owned-sig` fixed its 34. What the history says against that is the
+count: each of its fixes was a new case in a checker that assumes one
+owner by default, and the reports did not stop.
+
+If the decision is to keep `owned-containers` instead: the new report is
+its soundness list, the 27 silent leaks need the warning `owned-sig` has
+(TUR-W0731 and its neighbours), and this spike is shelved with its plan
+marked so.
+
 ### Roadmap
 
 Four stages. Each has a bar, so that "releasable" means something that can
@@ -3527,14 +3706,18 @@ warning. Never a wrong answer and never a silent leak of the pass's own.
 | compile time is bounded | **not met**: finding 4 |
 | what is not checked is written for users | **not met**: it is in this plan only |
 
-**R2. One ownership flag: a decision, not a task (item 9).** At run 58:
-208 clean, 17 leak, 108 refused of 333, against `owned-containers`' 275
-clean of the 305 it was scored on and no refusals. Parity by adding rules is
-not near at one to three programs a slice. What decides it is whether the
-108 refusals are acceptable as refusals, which nobody has read one by one
-(the 93 ordinary ones were: 36 of today's 94 are rightly refused, 9 come
-from the library, 46 are checker limits, 2 are hole 27's, 1 is not
-understood).
+**R2. One ownership flag: a decision, not a task (item 9). Measured and
+read in step 5; not decided.** 208 clean, 17 leak, 108 refused of 333,
+against `owned-containers`' 304 clean, 29 leak and no refusals on the same
+programs. Parity by adding rules is not the goal and cannot be: 74 of the
+108 are refusals by design, and the other 34 are the whole of what rules
+can move (26 checker limits, 8 in the library). On the ordinary suite, 36
+of the 94 are rightly refused, 9 come from the library, 46 are checker
+limits, 2 are hole 27's and 1 is not understood. Against that,
+`owned-containers` reads freed memory on 15 small programs that run
+correctly without it, and this flag on none that is known. The
+recommendation in "Step 5" is that this flag replaces it, with nothing
+deleted until R1 is met.
 
 **R3. On by default: far.** 94 of 4,943 ordinary fixtures (1.9%) are
 refused with the flag forced on. Default-on needs that near zero, or a
@@ -3578,13 +3761,19 @@ R1. Parity work (items 2 to 6) waits for the decision in step 5.
 5. **Measure both flags on the same footing and decide** (item 9, steps 1
    to 3): one score and one suite run of `owned-containers`, and the 108
    refusals read one by one into "rightly refused", "library" and "checker
-   limit". Two runs and a day of reading. It says whether items 2 to 6 are
-   worth their slices.
+   limit". **Measured and read, 2026-12-23 ("Step 5"); the decision is
+   the project owner's and is open.** It says what items 2 to 6 are worth
+   on the owned programs: nested places (item 6) 10, the library (item 5)
+   8, function types (item 4) 7, and three shapes with no item yet, a
+   self tail call's argument (4), the drop flag (4) and a path that ends
+   in `panic` (1). The structural free (item 2) moves none of the 108.
 6. **Bound the speculative walks** (item 14).
 7. **One `tur explain` entry per refusal reason, and a user guide** (items
    15 and 16). Writing, no new rule.
-8. Then, only if step 5 says replace: function types (item 4), the
-   structural free (item 2), the library (item 5).
+8. Then, only if step 5's decision is to replace: the self tail call's
+   argument and the path that ends in `panic` first (small, 5 programs),
+   then the library's getters (item 5), nested places (item 6), the drop
+   flag, function types (item 4), and the ports (item 7).
 
 Not on the list: the base compiler's bug
 [mut-global-fn-passed-to-fn-param-read-at-call](../reported/mut-global-fn-passed-to-fn-param-read-at-call.md)
@@ -3891,6 +4080,9 @@ function that cannot free the argument it does not return) and
      struct-sum-field-handed-out-leaks, sum-local-of-closure-struct-leaks,
      sum-with-container-arm-node-never-freed,
      unannotated-vec-late-fixed-ctor-elements-leak.
+     A nineteenth was filed in step 5, the first that is a use of freed
+     memory and not a leak:
+     owned-containers-reads-freed-memory-on-ownership-probes.
    - This pass depends on its code. `elab_ownsig.c` calls 23 `osig_*`
      helpers defined in `elab_owned.c`: the drop builders
      (`osig_build_drop`, `osig_build_closure_drop`, ...), the type
@@ -3906,12 +4098,16 @@ function that cannot free the argument it does not return) and
 
    Steps:
    1. Update [owned-containers-plan](owned-containers-plan.md)'s status
-      line: paused since 2026-12-17, with the decision made here.
+      line: paused since 2026-12-17, with the decision made here. **Done
+      2026-12-23.**
    2. Measure both on the same footing. Score each flag on
       `tools/spike/owned-score.sh`'s fixtures and run the whole suite with
       each forced on, under ASan. Record UNSOUND, LEAK and REFUSED for each,
-      beside the "What the existing work leaks on" table.
-   3. Decide one of:
+      beside the "What the existing work leaks on" table. **Done
+      2026-12-23**, with the probes and the matrices as well: "Step 5", and
+      the table named.
+   3. Decide one of (**open: the project owner's. "Step 5" recommends the
+      first, with the deletion held until R1**):
       - `owned-sig` replaces it. Move the 23 shared helpers out of
         `elab_owned.c` into a file of their own, then delete the rest and
         its `EXPERIMENTS[]` row. Port or retire its fixtures (the by-design
@@ -3919,7 +4115,7 @@ function that cannot free the argument it does not return) and
       - Keep both, for a reason written here, with `owned-containers`' plan
         resumed and someone working on it.
       - Keep `owned-containers` and shelve this spike.
-   4. Whatever is decided, settle each of the 18 reports. Archive one only
+   4. Whatever is decided, settle each of the 19 reports. Archive one only
       when its repro, run under the flag that survives, no longer shows the
       defect. Otherwise re-point it at that flag. No report may be left
       naming a flag that no longer exists.
