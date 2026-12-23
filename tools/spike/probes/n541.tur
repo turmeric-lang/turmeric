@@ -1,0 +1,26 @@
+;; expect: clean
+;; warns: none
+;; prints: 12 13 1
+;; What is left of run 61's limit: a struct that holds a lambda AND a counted
+;; value, in a function that performs, is the base compiler's to free.  The
+;; effect backend lowers a function only when it can see each `rc/clone`
+;; dropped before the next control operator, and a hidden local for
+;; `(mx (rc/clone a) 1)` takes that drop out of its sight: with the limit
+;; lifted for this type the function does not build ("left the CPS
+;; backend's supported subset").  From the fixture
+;; fnfield-of-temp-struct-released.
+(defeffect Tick [] : int)
+(defstruct ^move Blob [tag : int])
+(defstruct Fx [f : (fn [int] int) n : int])
+(defstruct Mix [h : rc<Blob> f : (fn [int] int) n : int])
+(defn mk [k : int] : Fx (Fx (fn [y : int] : int (+ y k)) (+ k 1)))
+(defn mx [x : rc<Blob> k : int] : Mix (Mix x (fn [y : int] : int (+ y k)) k))
+(defn tk2 [a : rc<Blob>] : int
+  (+ (perform (Tick)) (rc/strong-count (.h (mx (rc/clone a) 1)))))
+(defn tk [k : int] : int (+ (perform (Tick)) (.n (mk k))))
+(defn main [] : int
+  (let [a (rc/of (make-struct Blob 7))]
+    (println (handle (tk2 a) (Tick [] k) (resume k 10)))
+    (println (handle (tk 2) (Tick [] k) (resume k 10)))
+    (println (rc/strong-count a)))
+  0)

@@ -2211,8 +2211,13 @@ static bool temp_binds(Os *os, const Expr *x) {
     /* (nor a value of a type with no free -- `(ExprF B)`, `B` a type
      * variable: the binding would free nothing, and it takes a call out of
      * tail position) */
+    /* (a sum or a struct of lambdas is bound: its free is the one a local
+     * of that type gets -- local_fn_leaf.  The base compiler binds a call's
+     * value that a `match` reads to a local of its own, so this is for the
+     * forms it does not: `(match (Some (mk)) ...)` in a unit that declares
+     * an effect, where the constructor's argument is hoisted instead) */
     return !(x->type.kind == TY_FN || lambda_struct_in_effect_fn(os, &x->type) ||
-             !osig_type_droppable(os->e, &x->type));
+             !(osig_type_droppable(os->e, &x->type) || local_fn_leaf(os, &x->type)));
 }
 #define OPRE_MAX 40
 typedef struct { Expr **ops[OPRE_MAX]; uint32_t n; bool bad; } OPre;

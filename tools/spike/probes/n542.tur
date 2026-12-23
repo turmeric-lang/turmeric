@@ -1,0 +1,20 @@
+;; expect: leak
+;; warns: none
+;; prints: 104
+;; OPEN, an unwarned leak: an Option whose payload is a struct holding a
+;; lambda, live across a `perform`.  The pass frees the lambda; the 16 B box
+;; the Option keeps the struct in is the base compiler's to free at the
+;; local's scope end, and on the effects path the base compiler does not
+;; (flag off: 40 B, the box and the lambda).  Without the `perform` it is
+;; clean.  Found while writing probe n540, run 62.
+(defeffect Ask [n : int] : int)
+(defstruct Hd [f : (fn [int] int) n : int])
+(defn mkh [k : int] : Hd (Hd (fn [x : int] : int (+ x k)) k))
+(defn case-a [] : int
+  (let [o (Some (mkh 4))]
+    (match o
+      (Some h) (+ ((. h f) 1) (perform (Ask 0)))
+      (None) 0)))
+(defn main [] : int
+  (println (handle (case-a) (Ask [n] r) (resume r (+ n 99))))
+  0)
