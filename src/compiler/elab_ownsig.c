@@ -2254,6 +2254,8 @@ static OTemp spill_open(Os *os, Expr **slot) {
     t.b->osig_shell = false;
     t.b->osig_captured = false;
     t.b->osig_param_idx = 0;
+    /* (a copy of a function value: its scope frees nothing) */
+    if (fn_bind(t.b)) t.b->osig_fn_fate = 2;
     taken_add(t.b);
     return t;
 }
@@ -2264,30 +2266,64 @@ static void order_refuse(Os *os, Span sp, const Expr *why) {
                          "kept: bind it with a let",
            NULL, why ? &why->type : NULL);
 }
+/* What binding the operand at `op` takes: 0 nothing (it is order-free), 1 a
+ * hidden local for the node at `*at`, -1 it cannot be bound (`*why`: the
+ * function value in the way, when it is one). */
+static int spill_plan(Expr **op, Expr ***at, const Expr **why) {
+    Expr **in = op;
+    *why = NULL;
+    if (!*op || order_free(*op)) return 0;
+    /* (a function value on its way into a parameter is wrapped for it: the
+     * wrapper stays, what it wraps is bound) */
+    for (int d = 0; d < 8; d++) {
+        Expr *x = *in;
+        if (x->kind == EX_POLY_WRAP && x->as.poly_wrap_.inner) in = &x->as.poly_wrap_.inner;
+        else if (x->kind == EX_POLY_TO_FAT && x->as.poly_to_fat_.inner) in = &x->as.poly_to_fat_.inner;
+        else if (x->kind == EX_FN_TO_FAT && x->as.fn_to_fat_.inner) in = &x->as.fn_to_fat_.inner;
+        else break;
+    }
+    const Expr *x = *in;
+    bool fnv = fnish(x) || x->type.kind == TY_FN;
+    if (x->kind == EX_VAR) {
+        /* a read of a mutable variable: a copy of the word, which nothing
+         * frees.  (Not a function value held as anything but its own type:
+         * the copy would be typed as what the wrapper makes of it.) */
+        const Binding *vb = x->as.var.binding;
+        if (fnv && (x->type.kind != TY_FN || x->type.as.fn.cfnptr || vb->is_poly_fn || vb->is_fat)) {
+            *why = x;
+            return -1;
+        }
+    } else if (fnv || in != op || holds_closure(&x->type, 0)) {
+        /* (a function value that is computed: which of the base compiler's
+         * frees of a lambda read where it stands would follow it into a
+         * local is not something this pass knows) */
+        *why = x;
+        return -1;
+    }
+    if (void_type(&x->type) || x->type.kind == TY_NEVER) return -1;
+    *at = in;
+    return 1;
+}
 /* Bind the operands of `pre` that are not order-free; they go to `out` in
  * the order they run.  Refuses when one cannot be bound. */
 static void spill_list(Os *os, OPre *pre, Span sp, OTemp *out, uint32_t *n, uint32_t cap) {
     if (pre->bad) { order_refuse(os, sp, NULL); return; }
     uint32_t need = 0;
+    Expr **at = NULL;
+    const Expr *why = NULL;
     for (uint32_t i = 0; i < pre->n; i++) {
-        const Expr *x = *pre->ops[i];
-        if (!x || order_free(x)) continue;
-        /* (a function value is not bound: which of the base compiler's
-         * frees of a lambda read where it stands would follow it into a
-         * local is not something this pass knows) */
-        if (x->type.kind == TY_FN || holds_closure(&x->type, 0)) { order_refuse(os, sp, x); return; }
-        if (void_type(&x->type) || x->type.kind == TY_NEVER) { order_refuse(os, sp, NULL); return; }
-        need++;
+        int k = spill_plan(pre->ops[i], &at, &why);
+        if (k < 0) { order_refuse(os, sp, why); return; }
+        need += (uint32_t)k;
     }
     if (*n + need > cap) { order_refuse(os, sp, NULL); return; }
     if (os->dry) return;
     for (uint32_t i = 0; i < pre->n; i++) {
-        Expr *x = *pre->ops[i];
-        if (!x || order_free(x)) continue;
+        if (spill_plan(pre->ops[i], &at, &why) != 1) continue;
         if (g_trace)
-            fprintf(stderr, "osig: spill|%s|%s|%u\n", type_name(x->type),
-                    os->cur ? fn_name(os->cur->fd->binding) : "(top)", (unsigned)x->span.line);
-        out[(*n)++] = spill_open(os, pre->ops[i]);
+            fprintf(stderr, "osig: spill|%s|%s|%u\n", type_name((*at)->type),
+                    os->cur ? fn_name(os->cur->fd->binding) : "(top)", (unsigned)(*at)->span.line);
+        out[(*n)++] = spill_open(os, at);
     }
 }
 /* A temporary is bound for operand `i` of `args` -- the operand itself, or
@@ -4656,7 +4692,24 @@ static OVal walk_let(Os *os, Expr **slot, SCtx ctx) {
             g_head_walk = false;
             g_let_target = NULL;
             if (v.k == OM_VIEW && v.temp) {
-                /* a view of a temporary: the temporary is bound first */
+                /* a view of a temporary: the temporary is bound first --
+                 * after what the value computes before it (hole 30) */
+                OTemp osp[16];
+                uint32_t n_osp = 0;
+                {
+                    OPre pre;
+                    pre.n = 0; pre.bad = false;
+                    if (v.temp != &lb->init && !pre_find(&lb->init, *v.temp, &pre)) pre.bad = true;
+                    spill_list(os, &pre, (*v.temp)->span, osp, &n_osp, 16);
+                }
+                for (uint32_t k = 0; k < n_osp; k++) {
+                    extra = (LetBinding *)realloc(extra, (n_extra + 1) * sizeof *extra);
+                    extra_at = (uint32_t *)realloc(extra_at, (n_extra + 1) * sizeof *extra_at);
+                    extra[n_extra].binding = osp[k].b;
+                    extra[n_extra].init = osp[k].init;
+                    extra_at[n_extra++] = i;
+                    osp[k].b->let_init = osp[k].init;
+                }
                 if (os->dry) { v.root = NULL; v.whole = false; }
                 else {
                     Binding *t = mk_local(e, "t", (*v.temp)->type, lb->init->span);
