@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 3
 ;; ...and the same with the match in tail position, under a let, and with
 ;; a take on one branch of the arm.
 (defdata Q (QA (Vec int)) (QB int))

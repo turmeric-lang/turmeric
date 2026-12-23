@@ -1,5 +1,6 @@
 ;; expect: leak
 ;; warns: TUR-W0721
+;; prints: 2
 ;; In a program that can start a thread a field store into a plain global
 ;; keeps what the field held, as a `set!` of the global does.
 (load "stdlib/thread.tur")

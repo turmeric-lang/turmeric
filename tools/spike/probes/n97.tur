@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 13 10 5
 ;; A field of a field of a fresh struct moves out and the rest is freed,
 ;; level by level: returned, bound by a let, pushed into a container, out
 ;; of a container's element, three levels deep, on one branch of an if.

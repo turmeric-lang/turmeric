@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 2 0
 ;; A ^thread-local optional container: the thread's exit frees its last
 ;; value, and nothing when the last value is None.
 (load "stdlib/thread.tur")

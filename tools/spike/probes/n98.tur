@@ -1,4 +1,5 @@
 ;; expect: leak
+;; prints: 2
 ;; ...but not through a part held behind a box (a struct that holds a
 ;; lambda): the fresh struct is left whole, and leaks.
 (defstruct Fn [f : (fn [int] int) xs : (Vec int)])

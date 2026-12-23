@@ -1,4 +1,5 @@
 ;; expect: leak
+;; prints: 15
 ;; A generator's body is not rewritten by the pass: a container local of
 ;; it is not freed, whether the generator runs to its end or is abandoned.
 (load "stdlib/gen.tur")

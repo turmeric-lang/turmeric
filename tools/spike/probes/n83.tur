@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 2
 ;; A `^thread-local` global's field store frees the old value.
 (defstruct Bag [items : (Vec int) n : int])
 (def ^mut ^thread-local tb : Bag (Bag (vec-new) 0))

@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 66
 ;; A caller's owners live across a call to a function that performs, with
 ;; an early return between two such calls.
 (defeffect Ask [n : int] : int)

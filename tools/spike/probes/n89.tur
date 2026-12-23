@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 3 7 10 9
 ;; A match that takes the payload out of a sum whose value is a heap node
 ;; frees the node: on every arm, when the take is on one branch only, with
 ;; two containers in one constructor, and in a loop.

@@ -1,5 +1,6 @@
 ;; expect: clean
 ;; warns: none
+;; prints: 6 0
 ;; A ^thread-local struct global: a set!, a field store, and the thread's
 ;; exit each free what the global lets go of.
 (load "stdlib/thread.tur")

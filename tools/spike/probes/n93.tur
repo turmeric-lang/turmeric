@@ -1,4 +1,5 @@
 ;; expect: leak
+;; prints: 26
 ;; A ^multishot handler resumes twice: a free after the perform would run
 ;; twice, so nothing live across it is freed by the function (pinned).
 (defeffect Pick [] : int)

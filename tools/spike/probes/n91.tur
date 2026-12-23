@@ -1,4 +1,5 @@
 ;; expect: clean
+;; prints: 34
 ;; No continuation of this program can be resumed twice, so owners live
 ;; across a perform are freed after it, once.
 (defeffect Ask [n : int] : int)
