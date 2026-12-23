@@ -1,0 +1,19 @@
+;; expect: clean
+;; warns: TUR-W0725
+;; prints: 12 7
+;; hole 33 through a global: a let-bound lambda captures the lambda a `match`
+;; took out of a global, and the global is read again afterwards.  The
+;; capturing lambda freed the handle the global still held (flag on and off;
+;; without the flag it still does).
+(def ^mut cb : (Option (fn [int] int)) (None))
+(defn main [] : int
+  (let [k 5]
+    (set! cb (Some (fn [x : int] : int (+ x k))))
+    (match cb
+      (Some f) (let [h (fn [y : int] : int (* 2 (f y)))]
+                 (println (h 1)))
+      (None) (println 0))
+    (match cb
+      (Some g) (println (g 2))
+      (None) (println 0)))
+  0)

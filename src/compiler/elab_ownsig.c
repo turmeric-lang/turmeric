@@ -5754,6 +5754,7 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
             if (cf0->gives_cap) { g_give_span = x->span; give(os, cv); }
             if (cf0->frees_cap && elems_tracked(os, &c0->type)) eop_add(os, NULL, cv, EOP_CODE, x->span);
         }
+        uint32_t env_took = 0, env_gave = 0;
         for (uint32_t i = 0; cl && ctx != SX_ARG && i < cl->n_captures; i++) {
             Binding *b = cl->captures[i];
             if (!b) continue;
@@ -5800,6 +5801,7 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
                  * lambda still owns it, and frees it -- join_arms) */
                 b->osig_moved = MV_YES;
                 os->n_env_takes++;
+                if (i < 32) env_took |= 1u << i;
                 continue;
             }
             /* (a lambda is code this pass reads: what it captured is not
@@ -5807,6 +5809,45 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
             OVal cv = { OM_VIEW, b, true, NULL, 0, false, false, NULL };
             g_give_span = x->span;
             give_x(os, cv, false);
+            if (i < 32) env_gave |= 1u << i;
+        }
+        /* (hole 33) A function value held in a local -- one a `match` took
+         * out of a sum, say -- that this lambda captures.  The base emitter
+         * has the lambda's captured data free every such handle when the
+         * lambda is freed, as if capturing it moved it in.  This pass moved
+         * it in only where env_takes said so; anywhere else the local, or
+         * the value it views, still has its owner, and both freed it:
+         *   (match (T2 (adder 1) (adder 2))
+         *     (T2 a b) (let [f (fn [x] (+ x (a 4)))] (f 1)) ...)
+         * So such a lambda is marked as borrowing those handles (the mark
+         * the base compiler puts on a catch boundary's thunk).  One case
+         * keeps the base's reading: a lambda that leaves, capturing a view
+         * of a value nothing can name again (a `match`'s own scrutinee) --
+         * that value was given up above, so the lambda is the handle's only
+         * holder.  The mark is the whole lambda's: one that owns one handle
+         * and borrows another cannot be written down, and is refused. */
+        if (cl) {
+            uint32_t lent = 0, took = 0;
+            for (uint32_t i = 0; i < cl->n_captures; i++) {
+                const Binding *c0 = cl->captures[i];
+                if (!c0 || c0->is_global || !c0->is_fat || c0->osig_param_idx) continue;
+                if (c0->closure_fn_binding && cl->fn && cl->fn->binding &&
+                    c0->closure_fn_binding == cl->fn->binding)
+                    continue;
+                if (c0->osig_role != ROLE_VIEW && c0->osig_role != ROLE_OWNER) continue;
+                const Binding *r0 = c0->osig_role == ROLE_VIEW ? c0->osig_root : NULL;
+                bool hidden_root = r0 && r0->name && strncmp(r0->name->name, "__", 2) == 0 &&
+                                   !osig_temp_name(r0);
+                if (i < 32 && ((env_took & (1u << i)) || ((env_gave & (1u << i)) && hidden_root)))
+                    took++;
+                else
+                    lent++;
+            }
+            if (lent && took)
+                refuse(os, x->span, "a lambda owns one function value it captured and borrows another: "
+                       "bind the lambda's result outside it, or capture one of them", NULL, NULL);
+            else if (lent && !os->dry && g_final)
+                cl->fat_captures_borrowed = true;
         }
         OsFn *cf = cf0;
         /* a lambda that discards parts of what it captured: views of those
