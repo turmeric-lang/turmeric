@@ -1234,6 +1234,89 @@ static bool tail_has_call(Os *os, const Expr *x) {
     }
 }
 static Expr *mk_drop(Os *os, Binding *b, Span sp);
+/* ---- a function value past a free, in a function that may perform -------
+ *
+ * `(let [f (match (somef 1) (Some g) inc (None) dbl)] ...)`: the scrutinee
+ * is freed once the match has its value, and that value is carried past the
+ * free in a local.  The effect backend does not lower a local bound to a
+ * function value that is no closure box (the base compiler refuses `(let [f
+ * (let [r inc] r)] ...)` in a function that performs too), so the function
+ * leaves that backend -- and fails to build if it performs, or if a caller
+ * that performs needs it there.  Where every tail of the value is a lambda
+ * that captures nothing or a function's name, the frees go BEFORE it
+ * instead: nothing is carried.  (A lambda that captures is left to the
+ * carry: the effect backend lowers one only where it lowers the whole
+ * `match`, which a free written in the arm prevents.) */
+static bool fn_tail_stuck(const Expr *x) {
+    return x && x->type.kind == TY_FN && !(x->type.as.fn.boxed && !x->type.as.fn.cfnptr);
+}
+static bool fn_leaf_const(const Expr *x) {
+    for (int d = 0; x && d < 8; d++) {
+        switch (x->kind) {
+        case EX_POLY_WRAP: x = x->as.poly_wrap_.inner; continue;
+        case EX_POLY_TO_FAT: x = x->as.poly_to_fat_.inner; continue;
+        case EX_FN_TO_FAT: x = x->as.fn_to_fat_.inner; continue;
+        case EX_FN: return true;
+        case EX_CLOSURE:
+            return x->as.closure_.closure && x->as.closure_.closure->n_captures == 0;
+        case EX_VAR: {
+            const Binding *b = x->as.var.binding;
+            return b && (b->source_fn_def || b->is_lifted_lambda) && !b->is_param;
+        }
+        default: return false;
+        }
+    }
+    return false;
+}
+static bool fn_tails_const(const Expr *x, int depth) {
+    if (!x || depth > 24) return false;
+    switch (x->kind) {
+    case EX_IF:
+        return x->as.if_.else_or_null && fn_tails_const(x->as.if_.then_, depth + 1) &&
+               fn_tails_const(x->as.if_.else_or_null, depth + 1);
+    case EX_ASCRIBE: return fn_tails_const(x->as.ascribe_.inner, depth + 1);
+    case EX_DO: {
+        uint32_t k = x->as.do_.n;
+        if (!k || !x->as.do_.items[k - 1] || x->as.do_.items[k - 1]->kind == EX_DEFER) return false;
+        return fn_tails_const(x->as.do_.items[k - 1], depth + 1);
+    }
+    case EX_MATCH:
+        if (!x->as.match_.n_arms) return false;
+        for (uint32_t i = 0; i < x->as.match_.n_arms; i++)
+            if (!fn_tails_const(x->as.match_.arms[i].body, depth + 1)) return false;
+        return true;
+    default: return fn_leaf_const(x);
+    }
+}
+static void unstack(Expr *x);
+static void fn_tails_place(Os *os, Expr **slot, Binding **bs, uint32_t n) {
+    Expr *x = *slot;
+    switch (x->kind) {
+    case EX_IF:
+        fn_tails_place(os, &x->as.if_.then_, bs, n);
+        fn_tails_place(os, &x->as.if_.else_or_null, bs, n);
+        return;
+    case EX_ASCRIBE: fn_tails_place(os, &x->as.ascribe_.inner, bs, n); return;
+    case EX_DO: fn_tails_place(os, &x->as.do_.items[x->as.do_.n - 1], bs, n); return;
+    case EX_MATCH:
+        for (uint32_t i = 0; i < x->as.match_.n_arms; i++)
+            fn_tails_place(os, &x->as.match_.arms[i].body, bs, n);
+        return;
+    default: break;
+    }
+    Expr **items = (Expr **)malloc((n + 1) * sizeof(Expr *));
+    uint32_t k = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        Expr *d = mk_drop(os, bs[i], x->span);
+        if (d) items[k++] = d;
+    }
+    if (k) {
+        unstack(x);
+        items[k++] = x;
+        *slot = mk_do(os->e, items, k, x->type, x->span);
+    }
+    free(items);
+}
 /* The owners `bs` end after `*slot`'s value is computed: free them there.
  * Where the value is a tail call to this function that reads none of them,
  * they are freed BEFORE it (its arguments first), so the call stays a tail
@@ -1243,6 +1326,10 @@ static void place_drops(Os *os, Expr **slot, Binding **bs, uint32_t n) {
     Expr *x = *slot;
     if (n == 0) return;
     if (x && x->type.kind == TY_NEVER) return;
+    if (fn_tail_stuck(x) && fn_tails_const(x, 0)) {
+        fn_tails_place(os, slot, bs, n);
+        return;
+    }
     if (x && tail_has_call(os, x)) {
         switch (x->kind) {
         case EX_IF:
