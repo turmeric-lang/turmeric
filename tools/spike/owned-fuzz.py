@@ -1329,7 +1329,7 @@ def resolve_performs(src_text):
 
 ABORT_RE = re.compile(r"\(Ask \[n\] r\) \(\+ n (\d+)\)\)")
 LEAK_RE = re.compile(r"SUMMARY: AddressSanitizer: (\d+) byte\(s\) leaked")
-SAN_RE = re.compile(r"ERROR: AddressSanitizer: [a-z-]+|runtime error: [^\n]*")
+SAN_RE = re.compile(r"ERROR: AddressSanitizer: [A-Za-z-]+|runtime error: [^\n]*")
 
 
 def run_arm(tur, build, src, d, flags, tag):

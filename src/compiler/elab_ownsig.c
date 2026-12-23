@@ -780,6 +780,7 @@ static void refuse(Os *os, Span sp, const char *why, const Binding *b, const Typ
 
 static void why_unfreed(Os *os, const char *why, const Binding *b, Span sp);
 static void taken_add(Binding *b);
+static void vtaken_add(Binding *b, Binding *root);
 static bool user_fn(const Os *os);
 /* ---- IR builders ------------------------------------------------------ */
 
@@ -4169,8 +4170,33 @@ static void taken_add(Binding *b) {
     }
     g_taken[g_n_taken++] = b;
 }
+/* (hole 34) A second name for the whole of a struct local, in a function
+ * that performs, where the base compiler frees such a struct's lambdas.  It
+ * gives the free to one of the two names, and for a `^mut` local to both.
+ * Once it has decided (this runs after it), the second name frees nothing
+ * if the first still does, or if this pass took the first over. */
+static Binding **g_vtaken;   /* pairs: the second name, the first */
+static uint32_t g_n_vtaken, g_cap_vtaken;
+static void vtaken_add(Binding *b, Binding *root) {
+    if (g_n_vtaken + 2 > g_cap_vtaken) {
+        g_cap_vtaken = g_cap_vtaken ? g_cap_vtaken * 2 : 32;
+        g_vtaken = (Binding **)realloc(g_vtaken, g_cap_vtaken * sizeof *g_vtaken);
+    }
+    g_vtaken[g_n_vtaken++] = b;
+    g_vtaken[g_n_vtaken++] = root;
+}
 void elab_ownsig_finish(Elab *e) {
     (void)e;
+    for (uint32_t i = 0; i + 1 < g_n_vtaken; i += 2) {
+        Binding *b = g_vtaken[i], *r = g_vtaken[i + 1];
+        bool r_frees = r->drops_fn_fields || r->drops_fn_fields_reaped || r->drops_fn_field_part ||
+                       r->drops_fn_field_part_reaped;
+        for (uint32_t k = 0; !r_frees && k < g_n_taken; k++) r_frees = g_taken[k] == r;
+        if (r_frees) taken_add(b);
+    }
+    free(g_vtaken);
+    g_vtaken = NULL;
+    g_n_vtaken = g_cap_vtaken = 0;
     for (uint32_t i = 0; i < g_n_taken; i++) {
         Binding *b = g_taken[i];
         b->drops_fn_fields = false;
@@ -4542,9 +4568,15 @@ static void bind_role(Os *os, Binding *b, OVal v) {
     /* (a struct of a type this pass frees: its owner frees its lambda
      * fields, whichever name the base compiler would have picked -- for
      * `(let [g h] ...)` it picks `g`, this pass keeps `h`) */
-    if (!os->dry && b->type.kind != TY_FN && osig_type_droppable(os->e, &b->type) &&
-        !lambda_struct_in_effect_fn(os, &b->type))
-        taken_add(b);
+    /* (hole 34) ...and in a function that performs, where such a struct is
+     * otherwise left to the base compiler, a second name for the whole of a
+     * value that already has one is still no owner: the base compiler reads
+     * `(let [g (ident h)] ...)` as a fresh struct when `h` is `^mut`, and
+     * registered the one lambda for a free under both names. */
+    if (!os->dry && b->type.kind != TY_FN && osig_type_droppable(os->e, &b->type)) {
+        if (!lambda_struct_in_effect_fn(os, &b->type)) taken_add(b);
+        else if (v.k == OM_VIEW && v.whole && v.root) vtaken_add(b, v.root);
+    }
     if (v.k == OM_BOT) { b->osig_role = ROLE_BOT; b->osig_deep = v.nul; return; }
     if (v.k == OM_OWNED && !borrowy(&b->type)) {
         b->osig_role = ROLE_OWNER;
