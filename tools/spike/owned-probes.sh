@@ -46,6 +46,11 @@ for f in "$here"/probes/${PROBES:-*}.tur; do
     # lines joined by one space.  (Without it only the sanitizers judge a
     # probe: hole 30, a wrong answer with no sanitizer error, needs this.)
     prints=$(sed -n 's/^;; prints: //p' "$f" | head -1)
+    # (LeakSanitizer ends a leaking run before its standard output is
+    # flushed to a file: run it once more without the leak check)
+    if [ -n "$prints" ] && [ "$got" = leak ]; then
+        ASAN_OPTIONS=detect_leaks=0 "$tmp/$name.bin" >"$tmp/$name.out" 2>/dev/null
+    fi
     if [ -n "$prints" ] && { [ "$got" = clean ] || [ "$got" = leak ]; } && \
        [ "$(tr '\n' ' ' < "$tmp/$name.out" | sed 's/  */ /g; s/^ //; s/ $//')" != "$prints" ]; then
         got="$got+wrong-output"

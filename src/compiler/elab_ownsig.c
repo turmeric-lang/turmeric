@@ -2159,6 +2159,16 @@ static bool pure_path(const Expr *x, const Expr *target) {
     }
     return false;
 }
+/* Does temp_open bind a value of `x`'s type (on a walk that binds)? */
+static bool temp_binds(Os *os, const Expr *x) {
+    /* (a function value is not hoisted: the base compiler frees a lambda
+     * it can see never leaves its expression) */
+    /* (nor a value of a type with no free -- `(ExprF B)`, `B` a type
+     * variable: the binding would free nothing, and it takes a call out of
+     * tail position) */
+    return !(x->type.kind == TY_FN || lambda_struct_in_effect_fn(os, &x->type) ||
+             !osig_type_droppable(os->e, &x->type));
+}
 #define OPRE_MAX 40
 typedef struct { Expr **ops[OPRE_MAX]; uint32_t n; bool bad; } OPre;
 typedef struct { const Expr *node; bool hit; } OPreHas;
@@ -2282,6 +2292,15 @@ static int spill_plan(Expr **op, Expr ***at, const Expr **why) {
         else if (x->kind == EX_FN_TO_FAT && x->as.fn_to_fat_.inner) in = &x->as.fn_to_fat_.inner;
         else break;
     }
+    /* (a cast that keeps the type is read through; one that erases it is
+     * how the word travels into the callee, and a local of the erased type
+     * would hold the value in its other form) */
+    bool erased = false;
+    for (int d = 0; d < 8 && (*in)->kind == EX_ASCRIBE && (*in)->as.ascribe_.inner; d++) {
+        if (!type_eq((*in)->type, (*in)->as.ascribe_.inner->type)) { erased = true; break; }
+        in = &(*in)->as.ascribe_.inner;
+    }
+    if (erased) return -1;
     const Expr *x = *in;
     bool fnv = fnish(x) || x->type.kind == TY_FN;
     if (x->kind == EX_VAR) {
@@ -2334,6 +2353,8 @@ static void order_before(Os *os, Expr **args, uint32_t i, uint32_t skip_m, Expr 
                          uint32_t pend_i, OTemp *out, uint32_t *n, uint32_t cap) {
     OPre pre;
     pre.n = 0; pre.bad = false;
+    /* (nothing is bound for it: it stays where it runs) */
+    if (!temp_binds(os, *ts)) return;
     for (uint32_t j = 0; j < i; j++) {
         /* (a local handed over is read last, as it is walked last) */
         if (!args[j] || (j < 32 && (skip_m & (1u << j)))) continue;
@@ -2352,13 +2373,7 @@ static OTemp temp_open(Os *os, Expr **slot) {
     OTemp t;
     memset(&t, 0, sizeof t);
     t.live_at = os->n_live;
-    /* (a function value is not hoisted: the base compiler frees a lambda
-     * it can see never leaves its expression) */
-    /* (nor a value of a type with no free -- `(ExprF B)`, `B` a type
-     * variable: the binding would free nothing, and it takes a call out of
-     * tail position) */
-    if (os->dry || (*slot)->type.kind == TY_FN || lambda_struct_in_effect_fn(os, &(*slot)->type) ||
-        !osig_type_droppable(os->e, &(*slot)->type)) {
+    if (os->dry || !temp_binds(os, *slot)) {
         t.b = &g_dry_owner;
         g_dry_owner.osig_role = ROLE_OWNER;
         g_dry_owner.osig_moved = MV_NO;
@@ -2444,6 +2459,8 @@ static void temp_close_ordered(Os *os, Expr **reader, OTemp t, Expr **ts, bool n
     uint32_t n = 0;
     OPre pre;
     pre.n = 0; pre.bad = false;
+    /* (nothing was bound: the value stays where it runs) */
+    if (os->dry ? !temp_binds(os, *ts) : (!t.b || t.b == &g_dry_owner)) return;
     /* A value that is discarded, or moved out of the temporary, does not
      * need it past the statement that reads it: the temporary is bound
      * there, inside the block or branch, and not around it (where it would
