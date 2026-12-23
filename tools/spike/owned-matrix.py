@@ -39,7 +39,7 @@ is a flag-only error, an output difference, or a program not in
 --more-ok that leaks more.
 
 usage:  python3 tools/spike/owned-matrix.py [--only handoff|capture|alias]
-            [--jobs N] [--out DIR] [--flag-on-only]
+            [--jobs N] [--out DIR] [--flag-on-only] [--flag --enable=<flag>]
         python3 tools/spike/owned-matrix.py --print NAME     (one program)
 env:    TUR=<path to tur>  (default ./build/tur)
 """
@@ -285,13 +285,18 @@ def report(name, res, n):
     return fails
 
 def main():
+    global FLAG
     ap = argparse.ArgumentParser()
     ap.add_argument('--only', choices=sorted(MATRICES))
     ap.add_argument('--jobs', type=int, default=os.cpu_count() or 2)
     ap.add_argument('--out')
     ap.add_argument('--flag-on-only', action='store_true')
+    ap.add_argument('--flag', default=FLAG,
+                    help='the flag of the "on" arm (default --enable=owned-sig); the lists of known '
+                         'cases are owned-sig\'s')
     ap.add_argument('--print', dest='show')
     a = ap.parse_args()
+    FLAG = a.flag
     if a.show:
         for fn in MATRICES.values():
             p = fn()

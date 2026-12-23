@@ -1330,6 +1330,11 @@ def resolve_performs(src_text):
         i = p + 1
 
 
+# The flag of the "on" arm (--flag).  The verdicts were written for owned-sig:
+# under another flag a SILENT-LEAK is that flag's to judge, while WRONG, UNSOUND
+# and BUILD mean the same thing.
+FLAG = "--enable=owned-sig"
+
 ABORT_RE = re.compile(r"\(Ask \[n\] r\) \(\+ n (\d+)\)\)")
 LEAK_RE = re.compile(r"SUMMARY: AddressSanitizer: (\d+) byte\(s\) leaked")
 SAN_RE = re.compile(r"ERROR: AddressSanitizer: [A-Za-z-]+|runtime error: [^\n]*")
@@ -1411,7 +1416,7 @@ def check(tur, build, seed, idx, n_cases, base, save_dir):
         src = os.path.join(d, f"ofz_{seed}_{idx}.tur")
         with open(src, "w") as f:
             f.write(src_text)
-        on = run_arm(tur, build, src, d, ["--enable=owned-sig"], "on")
+        on = run_arm(tur, build, src, d, [FLAG], "on")
         verdict, detail = on["status"], on.get("detail", "")
         if verdict == "RAN":
             if on["stdout"] != want:
@@ -1449,7 +1454,7 @@ def check(tur, build, seed, idx, n_cases, base, save_dir):
                     rsrc = os.path.join(d, f"ofz_{seed}_{idx}_resumed.tur")
                     with open(rsrc, "w") as f:
                         f.write(ABORT_RE.sub(r"(Ask [n] r) (resume r (+ n \1)))", src_text))
-                    rs = run_arm(tur, build, rsrc, d, ["--enable=owned-sig"], "res")
+                    rs = run_arm(tur, build, rsrc, d, [FLAG], "res")
                     if rs["status"] == "RAN" and rs["leak"] < on["leak"]:
                         verdict = "SILENT-LEAK"
                         detail += f" [an aborting clause leaks {on['leak'] - rs['leak']} B unwarned]"
@@ -1466,7 +1471,7 @@ def check(tur, build, seed, idx, n_cases, base, save_dir):
                     psrc = os.path.join(d, f"ofz_{seed}_{idx}_noperf.tur")
                     with open(psrc, "w") as f:
                         f.write(psrc_text)
-                    pon = run_arm(tur, build, psrc, d, ["--enable=owned-sig"], "pon")
+                    pon = run_arm(tur, build, psrc, d, [FLAG], "pon")
                     poff = run_arm(tur, build, psrc, d, [], "poff")
                     if (pon["status"] == "RAN" and poff["status"] == "RAN" and
                             pon["stdout"] == want and pon["leak"] == on["leak"] and
@@ -1503,6 +1508,7 @@ def diff_line(want, got):
 
 
 def main():
+    global FLAG
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--n", type=int, default=50)
     ap.add_argument("--seed", type=int, default=1)
@@ -1512,9 +1518,11 @@ def main():
     ap.add_argument("--base", action="store_true", help="also check every flag-off arm")
     ap.add_argument("--save-dir")
     ap.add_argument("--tur", default=os.path.join(REPO, "build", "tur"))
+    ap.add_argument("--flag", default=FLAG, help="the flag of the \"on\" arm (default --enable=owned-sig)")
     ap.add_argument("--print", nargs=2, type=int, metavar=("SEED", "IDX"),
                     help="print one program and its expected output, then exit")
     a = ap.parse_args()
+    FLAG = a.flag
     if a.print:
         s, w = gen_program(a.print[0], a.print[1], a.cases)
         sys.stdout.write(s + "\n;; expected output:\n" + "".join(";; " + l + "\n" for l in w.splitlines()))

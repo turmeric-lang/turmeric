@@ -6,7 +6,8 @@
 # This asks the other question: what does the flag do to ordinary programs
 # -- the ~4,700 fixtures that never mention it?  Each is put in one class:
 #
-#   REFUSED   the compiler rejected it with the flag's own error (TUR-E0724)
+#   REFUSED   the compiler rejected it with the flag's own error: TUR-E0724
+#             under owned-sig, TUR-E0719 or TUR-E0720 under owned-containers
 #   WRONG     it built and ran, and printed something else (or crashed)
 #   BUILD     it failed to build for another reason
 #   SNAPSHOT  only its expected.c differs (the flag changed the emitted C)
@@ -85,6 +86,11 @@ def unglue(m):
 log = re.sub(r'(?<=[^\n])(PASS|FAIL) (\S+)', unglue, log)
 blocks = re.split(r'\n(?=FAIL |PASS |summary:)', log)
 cls, reasons, n_pass = {}, collections.defaultdict(set), 0
+# What counts as the flag's own refusal: owned-sig's TUR-E0724, or
+# owned-containers' two (TUR-E0719 an `^own` argument that is no owner,
+# TUR-E0720 an element borrow kept across a drop), by their codes.
+REFUSAL = (r'owner not placed: ([^\n]*)' if 'owned-sig' in flag
+           else r'error \[(TUR-E07(?:19|20))\]')
 for b in blocks:
     m = re.match(r'(PASS|FAIL) (\S+)(?: \S+ (.*))?', b)
     if not m:
@@ -95,7 +101,7 @@ for b in blocks:
     if kind == 'PASS':
         n_pass += 1
         continue
-    found = re.findall(r'owner not placed: ([^\n]*)', b)
+    found = re.findall(REFUSAL, b)
     if found:
         cls[name] = 'REFUSED'
         for r in found:
@@ -118,7 +124,7 @@ for b in blocks:
                 try:
                     r = subprocess.run([os.path.join(root, 'build/tur'), flag, 'check', src],
                                        capture_output=True, text=True, timeout=120)
-                    found = re.findall(r'owner not placed: ([^\n]*)', r.stderr)
+                    found = re.findall(REFUSAL, r.stderr)
                 except Exception:
                     pass
         if found:
