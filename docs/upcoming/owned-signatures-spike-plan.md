@@ -3052,8 +3052,10 @@ scrutinee to the base compiler again. What is left to try is having the
 **Checks on run 63's build.** Score 208 / 17 / 108 / 0, every verdict as
 run 60's. Probes 576 of 576. The suite with the flag on under ASan: 4,830
 / 94 / 7 / 0 / 12, every list as run 60's. The four generated programs
-build and run. The default (flag-off) suite was not run: the change is in
-the flag-gated pass.
+build and run. The three matrices, both arms: every count as on run 62's
+build (no error with the flag only, no output that differs, the same 28
+programs that leak more with the flag). The default (flag-off) suite was
+not run: the change is in the flag-gated pass.
 
 **The generator's fourth standing run, on run 63's build (commit
 `e4a53181`): no failure in 27 seeds, 8,100 programs.** It was started
