@@ -1986,6 +1986,14 @@ static void gu_flush(const void *fn) {
 }
 /* A fresh argument nothing binds: the call's value may be it or another
  * argument, so it cannot be freed with the value, and is not freed. */
+/* A constructor of no fields under any ascriptions -- `(:: (None) (Option
+ * (Vec int)))` -- holds nothing to free. */
+static bool holds_nothing(const Expr *x) {
+    for (int d = 0; x && d < 8 && x->kind == EX_ASCRIBE; d++) x = x->as.ascribe_.inner;
+    if (!x || x->kind != EX_CALL || x->as.call_.n_args || x->as.call_.fn_expr) return false;
+    const Binding *fb = x->as.call_.fn_binding;
+    return fb && fb->is_global && !fb->source_fn_def && !fb->closure_fn_binding;
+}
 static void warn_arg_given_up(Os *os, Span sp) {
     if (gu_skips(os, sp)) return;
     for (uint32_t i = 0; i < g_n_gu_args; i++)
@@ -1996,8 +2004,11 @@ static void warn_arg_given_up(Os *os, Span sp) {
         g_gu_args = (Span *)realloc(g_gu_args, g_cap_gu_args * sizeof *g_gu_args);
     }
     g_gu_args[g_n_gu_args++] = sp;
-    gu_say(sp, "the value of this argument is not freed, so it leaks: %s (said once per argument; "
-               "`tur explain TUR-W0731`)", gu_reason(GU_EITHER));
+    /* (said as "unless": when the call hands this one back and its value is
+     * then stored, the holder frees it) */
+    gu_say(sp, "the value of this argument is not freed here: the call may hand back it or another "
+               "argument, so it leaks unless the call's value is kept by something that frees it "
+               "(said once per argument; `tur explain TUR-W0731`)");
 }
 static void give_x(Os *os, OVal v, bool mark) {
     if (v.k != OM_VIEW || !v.root) return;
@@ -4382,7 +4393,7 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
             g_gu_why = GU_EITHER;
             give(os, v);
             g_gu_why = 0;
-            if (xs) warn_arg_given_up(os, (*as)->span);
+            if (xs && !holds_nothing(*as)) warn_arg_given_up(os, (*as)->span);
             continue;
         }
         bool is_viewed = views && !have_viewed;

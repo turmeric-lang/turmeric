@@ -1352,7 +1352,7 @@ def run_arm(tur, build, src, d, flags, tag):
         m = re.search(r"error[^\n]*", blog)
         return {"status": "BUILD", "build": blog, "detail": (m.group(0) if m else blog[-300:])[:200]}
     res = {"build": blog, "warned": bool(re.search(r"warning \[TUR-W07(2[1-9]|3[01])\]", blog)),
-           "gave_up": bool(re.search(r"warning \[TUR-W0731\](?![^\n]*assigned again)", blog))}
+           "gave_up": bool(re.search(r"warning \[TUR-W0731\](?![^\n]*(?:assigned again|kept by something that frees it))", blog))}
     # (twice: LeakSanitizer ends the process before a buffered stdout is
     # flushed, so the output is read with leak detection off, and the leak
     # count from a second run)

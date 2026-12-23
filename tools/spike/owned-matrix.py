@@ -225,8 +225,8 @@ def run_one(d, name, src, on):
     k = re.search(r'SUMMARY: AddressSanitizer: (\d+) byte', l.stderr)
     return dict(st='ran', rc=r.returncode, out=' '.join(r.stdout.split()), asan=a.group(0) if a else '',
                 leak=int(k.group(1)) if k else 0, warn=len(re.findall(r'TUR-W07\d\d', b.stderr)),
-                gave=len(re.findall(r'warning \[TUR-W0731\](?![^\n]*assigned again)', b.stderr)),
-                kept=len(re.findall(r'warning \[TUR-W0731\][^\n]*assigned again', b.stderr)))
+                gave=len(re.findall(r'warning \[TUR-W0731\](?![^\n]*(?:assigned again|kept by something that frees it))', b.stderr)),
+                kept=len(re.findall(r'warning \[TUR-W0731\][^\n]*(?:assigned again|kept by something that frees it)', b.stderr)))
 
 def run_matrix(name, progs, out, jobs, flag_on_only):
     d = os.path.join(out, name)
@@ -257,7 +257,7 @@ def report(name, res, n):
     wc = sorted(p for p in good if on[p]['leak'] == 0 and on[p].get('gave', 0))
     print(f'  flag on : clean, and the build said a local leaks (TUR-W0731): {len(wc)}  {" ".join(wc[:12])}')
     wk = [p for p in good if on[p]['leak'] == 0 and on[p].get('kept', 0) and not on[p].get('gave', 0)]
-    print(f'  flag on : clean, and the build said a local leaks when a global is assigned again: {len(wk)}')
+    print(f'  flag on : clean, and the build said a value leaks on another run or path (a global assigned again, a fresh argument): {len(wk)}')
     fails = 0
     if False in res:
         off = res[False]

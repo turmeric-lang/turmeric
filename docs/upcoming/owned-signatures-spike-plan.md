@@ -998,7 +998,9 @@ Rules added after the first measurement:
   - *the value may be it or another value*: two branches that view
     different locals, or a call that hands back either argument. Neither
     is freed. A fresh argument of such a call that nothing binds is said
-    by its place ("the value of this argument").
+    by its place ("the value of this argument"), as leaking unless the
+    call hands it back and its value is kept by something that frees it;
+    not said for a constructor of no fields, which holds nothing.
   - *no free for a value of its type*.
   - *a lambda stored in a global captured it*: "leaks when that global is
     assigned again". One run of the store leaks nothing a leak checker can
@@ -3216,9 +3218,10 @@ program that leaks more than before):
 | `alias` | 178 | 82 | 96 (160) |
 | **all** | **673** | **445** | **228 (655)** |
 
-No clean program gets a TUR-W0731 that says "it leaks". 57 clean programs
-of `capture` get the one that says "leaks when that global is assigned
-again", which is true of them and which one run does not show (below).
+No clean matrix program gets a TUR-W0731 that says "it leaks". 57 clean
+programs of `capture` get the one that says "leaks when that global is
+assigned again", which is true of them and which one run does not show
+(below).
 Of the 28 programs where the flag adds a leak the flag-off build does not
 have (run 62; `n543`), 23 warn now and 5 do not.
 
@@ -3259,19 +3262,46 @@ bytes as the flag-off build, 35 fewer, 5 more (the 5 above).
 So "every leak warns" is met for the owned programs and is not met for
 function values: 228 of 673 in the matrices, 5 of them the pass's own.
 
-**Three shapes that were wrong on the way, kept as probes.** A lambda
-handed to a spawn warned and is freed (`n188` to `n192`): a function-valued
-local that is handed on says nothing. A leaving lambda that takes a
-function value out of its `match`'s scrutinee warned and frees it (`n536`,
-hole 33). A refused program printed warnings about leaks beside its
-refusals (12 probes): the warnings now wait for the end of the pass and
-are dropped if anything was refused.
+**Four warnings that were wrong on the way.** A lambda handed to a spawn
+warned and is freed (`n188` to `n192`): a function-valued local that is
+handed on says nothing. A leaving lambda that takes a function value out
+of its `match`'s scrutinee warned and frees it (`n536`, hole 33). A
+refused program printed warnings about leaks beside its refusals (12
+probes): the warnings now wait for the end of the pass and are dropped if
+anything was refused. Those three the probes caught. The fourth only the
+generator did: `(pick 7 go (:: (None) (Option (Vec int))))` said its fresh
+second argument leaks, and a `(None)` holds nothing. 9 of 1,500 generated
+programs, none of the 2,052 matrix programs or the 579 probes. A
+constructor of no fields is skipped now, and the message for a fresh
+argument says what is true of it: it leaks unless the call hands it back
+and its value is kept by something that frees it.
+
+**The generator, five seeds nothing had run (68 to 72), 1,500 programs: no
+failure.**
+
+| | Clean | Leak, warned | Refused | Base rejects | Leak, no warning | Notes |
+| --- | --- | --- | --- | --- | --- | --- |
+| 68 to 72 | 165 (4 of them with a warning) | 371 | 786 | 168 | 9 | 1 base-compiler abort |
+
+- **9 programs leak with no warning** (0.6%; 149 of 8,100, 1.8%, on run
+  63's build), each less than its flag-off build: 504 B against 10,632 B.
+- **4 clean programs have a TUR-W0731 that says "it leaks"**, and in all
+  four the code it is about does not run: three are in a helper the
+  program never calls (seed 68 programs 117 and 264, seed 70 program
+  235), one in a `match` arm that is not taken (seed 71 program 133). The
+  warning is about the function, as every warning is; the generator's new
+  note, CLEAN-WARNED, is for reading, not a failure.
+- **1 program aborts with and without the flag**: "unhandled effect". A
+  bug of the base compiler, reduced to 10 lines and filed:
+  [let-bound-if-of-lambdas-calling-a-performer-aborts-unhandled-effect](../reported/let-bound-if-of-lambdas-calling-a-performer-aborts-unhandled-effect.md).
 
 **Tools.** `owned-score.sh` has two new classes: SILENT, a leaking program
 whose build has no TUR-W07xx warning, and WARNCLEAN, a clean program whose
 build says a local leaks. Both are 0. `owned-fuzz.py` has a new note,
 CLEAN-WARNED, for the same thing. `owned-matrix.py` counts both kinds of
-TUR-W0731 on clean programs. `TUR_OSIG_TRACE=1` prints `osig: gave <why>
+TUR-W0731 on clean programs. None of the three counts the two messages
+one run cannot check (a global assigned again, a fresh argument) as a
+wrong warning. `TUR_OSIG_TRACE=1` prints `osig: gave <why>
 '<name>' line N` for each hand-over. Three probes added (`n545` warns for
 each reason, `n546` is the global case, `n547` is what must not warn) and
 five changed to expect the warning (`n193`, `n290`, `n291`, `n447`,
@@ -3279,9 +3309,7 @@ five changed to expect the warning (`n193`, `n290`, `n291`, `n447`,
 
 **Checks on run 64's build.** Score 208 / 17 / 108 / 0, every verdict as
 run 60's, SILENT 0, WARNCLEAN 0. Probes 579 of 579. Matrices as above.
-The suite with the flag on under ASan and the generator had not finished
-on this build when this was written; their lines are added below when
-they have.
+@@SUITE@@
 
 ### Roadmap
 
@@ -3302,7 +3330,7 @@ warning. Never a wrong answer and never a silent leak of the pass's own.
 | no wrong answer | none of the pass's known since run 59: 420 probes compare their output with the flag-off build's, the suite has no new wrong answer, 20,100 generated programs have none of the pass's. Fifteen of those programs print a wrong answer or crash with the flag on because the base compiler does (four open reports). Not proved: what is order-free is decided by form |
 | no use of freed memory | **the generator's bar is met, once** (run 63): 0 in 8,100 generated programs on one build, 6,000 of them from 20 seeds nothing had run before; 0 in 333 owned programs, 576 probes and the suite under ASan (the 3 reports there are not the pass's); 0 that the flag causes in the 2,052 programs of run 62's matrices. It is not proved: each of the first two runs of 6,000 found one (holes 32 and 34, closed), hole 34 was only half closed until run 62, and every change to the pass since has needed the run again |
 | a program that builds without the flag builds with it, or is refused | **not met** (new in run 63): one shape fails to build with an error of the effect backend's, not a refusal ("Known holes and limits"). 4 of 2,100 generated programs did before run 63's fix; 0 of 8,100 after it |
-| every leak of the pass's own warns | **met for the owned programs, not met for function values** (run 64): 0 of the 17 leaking owned programs has no warning (2 before), and the score now counts it (SILENT). In run 62's matrices 228 of the 673 leaking programs have no warning (655 before); 223 of those leak no more than the flag-off build, 5 are the pass's own (a function-typed parameter a lambda that left had captured). Named and open: the five classes under "Run 64", `n529`, `n542`. A new warning can be wrong: none is on 961 clean matrix programs, 208 clean owned programs and the probes, and three were on the way there ("Run 64") |
+| every leak of the pass's own warns | **met for the owned programs, not met for function values** (run 64): 0 of the 17 leaking owned programs has no warning (2 before), and the score now counts it (SILENT). In run 62's matrices 228 of the 673 leaking programs have no warning (655 before); 223 of those leak no more than the flag-off build, 5 are the pass's own (a function-typed parameter a lambda that left had captured). Named and open: the five classes under "Run 64", `n529`, `n542`. A new warning can be wrong: none is on 961 clean matrix programs, 208 clean owned programs and the probes; four were on the way there, one of which only the generator caught ("Run 64") |
 | a refusal says what to change | **not met**: 33 messages, one `tur explain` entry for all |
 | compile time is bounded | **not met**: finding 4 |
 | what is not checked is written for users | **not met**: it is in this plan only |

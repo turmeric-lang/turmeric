@@ -106,9 +106,11 @@ score_one() {
     # A clean program the build said leaks a local (TUR-W0731): the warning
     # is wrong, or the leak is one LeakSanitizer does not see.  An extra
     # line, not a verdict.
-    # (not the message for a local a global's lambda holds: that one leaks
-    # when the global is assigned again, which one run may not do)
-    if grep -E 'warning \[TUR-W0731\]' "$WORK/$name.build" | grep -qv 'assigned again'; then
+    # (not the two messages one run cannot check: a local a global's lambda
+    # holds leaks when the global is assigned again, and a fresh argument of
+    # a call that hands back either leaks unless it is the one handed back
+    # and kept)
+    if grep -E 'warning \[TUR-W0731\]' "$WORK/$name.build" | grep -qvE "assigned again|kept by something that frees it"; then
         echo "WARNCLEAN $name"
     fi
     echo "CLEAN $name"
