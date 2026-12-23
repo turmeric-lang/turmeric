@@ -9,10 +9,12 @@
 > `tools/spike/owned-matrix.py`): hole 34 was only half closed, two leaks
 > were the pass's own, and the limit behind them was far wider than it
 > needed to be. All fixed; two unwarned leaks it found are open (`n542`,
-> `n543`). The generator's bar, 20 seeds with no failure, is **not met**:
-> the third run stopped at 7 seeds on 4 programs that build without the
-> flag and not with it, which run 62 caused (fixed in run 63 for the shape
-> found; one neighbouring shape is open). See "Run 61" to "Run 63" under
+> `n543`). The generator's third run stopped at 7 seeds on 4 programs that
+> build without the flag and not with it, which run 62 caused. Fixed in
+> run 63 for the shape found (one neighbouring shape, which the generator
+> does not write, is open), and **the generator's bar is met for the first
+> time: 20 seeds no build had run before, 6,000 programs, no failure**
+> (27 seeds and 8,100 programs in all). See "Run 61" to "Run 63" under
 > "What is next".
 > Behind `--enable=owned-sig` (prototype). Not yet a replacement for
 > `--enable=owned-containers`: see "What the numbers say" and "Known holes
@@ -3053,11 +3055,67 @@ run 60's. Probes 576 of 576. The suite with the flag on under ASan: 4,830
 build and run. The default (flag-off) suite was not run: the change is in
 the flag-gated pass.
 
-**The generator's fourth standing run** (seeds 41 to 60 again, 6,000
-programs, on run 63's build) was started after these checks, stopped by
-hand after two seeds with no failure to try the attempts above, and
-started again from seed 41 on the same build; it had not finished when
-this was written.
+**The generator's fourth standing run, on run 63's build (commit
+`e4a53181`): no failure in 27 seeds, 8,100 programs.** It was started
+after these checks, stopped by hand after two seeds to try the attempts
+above, and started again from seed 41 on the same build.
+
+Which 20 seeds count matters. Seeds 41 to 60 are 20 seeds with no failure,
+but the fix was written from four programs of seeds 43, 44 and 47, so that
+is not 20 seeds the build had not seen. Seeds 61 to 67 were added for that:
+**seeds 48 to 67 are 20 seeds, 6,000 programs, that no build had run
+before, with no failure.** The bar is met for the first time, with the
+shape under "Open" above known to be outside what the generator writes.
+
+| Seed | Clean | Leak, warned | Refused | Base compiler rejects | Leaks what the flag-off build leaks | Failures and notes |
+| --- | --- | --- | --- | --- | --- | --- |
+| 41 | 35 | 75 | 151 | 30 | 9 | none |
+| 42 | 33 | 59 | 163 | 40 | 5 | none |
+| 43 | 32 | 81 | 155 | 30 | 2 | none |
+| 44 | 28 | 69 | 164 | 33 | 5 | the filed `if` wrong answer (program 165) |
+| 45 | 20 | 68 | 170 | 34 | 7 | the filed `if` wrong answer (program 299) |
+| 46 | 28 | 66 | 167 | 34 | 4 | the filed `if` wrong answer (program 9) |
+| 47 | 33 | 69 | 157 | 37 | 4 | none |
+| 48 | 26 | 82 | 145 | 40 | 7 | none |
+| 49 | 37 | 76 | 151 | 28 | 8 | none |
+| 50 | 32 | 70 | 155 | 39 | 4 | none |
+| 51 | 36 | 61 | 166 | 29 | 8 | none |
+| 52 | 38 | 57 | 165 | 31 | 9 | none |
+| 53 | 33 | 76 | 148 | 34 | 8 | the filed `if` wrong answer (program 178) |
+| 54 | 22 | 64 | 157 | 51 | 6 | none |
+| 55 | 32 | 67 | 149 | 48 | 4 | none |
+| 56 | 34 | 66 | 157 | 38 | 5 | none |
+| 57 | 27 | 77 | 154 | 34 | 7 | the filed `if` wrong answer (program 212) |
+| 58 | 25 | 61 | 181 | 29 | 3 | the filed `if` wrong answer (program 250) |
+| 59 | 37 | 65 | 154 | 39 | 5 | none |
+| 60 | 25 | 70 | 163 | 37 | 4 | the filed `if` wrong answer (program 96) |
+| 61 | 36 | 80 | 147 | 32 | 5 | none |
+| 62 | 37 | 52 | 170 | 38 | 3 | none |
+| 63 | 31 | 73 | 159 | 33 | 3 | the filed `if` wrong answer (program 265) |
+| 64 | 22 | 74 | 161 | 33 | 9 | the filed `if` wrong answer (program 109) |
+| 65 | 27 | 78 | 156 | 31 | 8 | none |
+| 66 | 23 | 77 | 157 | 41 | 2 | none |
+| 67 | 25 | 71 | 160 | 39 | 5 | none |
+| **41 to 60** | **613** | **1,379** | **3,172** | **715** | **114** | 0 failures, 7 notes |
+| **48 to 67** | **605** | **1,397** | **3,155** | **724** | **113** | 0 failures, 6 notes |
+| **all 27** | **814** | **1,884** | **4,282** | **962** | **149** | 0 failures, 9 notes |
+
+- **No failure**: no program builds without the flag and fails with it,
+  uses freed memory, prints a different answer with the flag, or leaks
+  with no warning where the flag-off build does not.
+- **The 9 notes are one bug of the base compiler**, a wrong answer with
+  the flag on and off, already filed:
+  [if-with-generic-call-branch-yields-none](../reported/if-with-generic-call-branch-yields-none.md).
+  One was reduced to it; in the other eight the line that prints wrong
+  prints the global that a `(set! go (if c (ident (:: (None) ...)) (Some
+  ...)))` (or its mirror) set.
+- **149 programs leak with no warning, each less than its flag-off
+  build**: 9,944 B against 115,208 B in all. They are counted as notes,
+  not failures, by the rule the earlier runs used; they are still leaks
+  with no warning, which the bar "every leak warns" does not allow.
+- 4,282 of 8,100 programs are refused (53%), as in the earlier runs: the
+  generator writes views of globals across calls far more than programs
+  do. The owned programs refuse 108 of 333.
 
 ### Roadmap
 
@@ -3075,8 +3133,9 @@ warning. Never a wrong answer and never a silent leak of the pass's own.
 
 | Part of the bar | Where it stands |
 | --- | --- |
-| no wrong answer | none of the pass's known since run 59: 420 probes compare their output with the flag-off build's, the suite has no new wrong answer, 12,000 generated programs have none of the pass's. Six of those programs print a wrong answer or crash with the flag on because the base compiler does (four open reports). Not proved: what is order-free is decided by form |
-| no use of freed memory | **not shown**: 0 in 333 owned programs, 575 probes and the suite under ASan (the 3 reports there are not the pass's), and 0 that the flag causes in the 2,052 programs of run 62's matrices; but each of the two runs of 6,000 generated programs found one (holes 32 and 34, closed), and hole 34 was only half closed until run 62 |
+| no wrong answer | none of the pass's known since run 59: 420 probes compare their output with the flag-off build's, the suite has no new wrong answer, 20,100 generated programs have none of the pass's. Fifteen of those programs print a wrong answer or crash with the flag on because the base compiler does (four open reports). Not proved: what is order-free is decided by form |
+| no use of freed memory | **the generator's bar is met, once** (run 63): 0 in 8,100 generated programs on one build, 6,000 of them from 20 seeds nothing had run before; 0 in 333 owned programs, 576 probes and the suite under ASan (the 3 reports there are not the pass's); 0 that the flag causes in the 2,052 programs of run 62's matrices. It is not proved: each of the first two runs of 6,000 found one (holes 32 and 34, closed), hole 34 was only half closed until run 62, and every change to the pass since has needed the run again |
+| a program that builds without the flag builds with it, or is refused | **not met** (new in run 63): one shape fails to build with an error of the effect backend's, not a refusal ("Known holes and limits"). 4 of 2,100 generated programs did before run 63's fix; 0 of 8,100 after it |
 | every leak of the pass's own warns | **not met**, and for function values not near: 655 of the 673 leaking programs of run 62's matrices have no warning (the flag-off build leaks in 1,182 of the same 2,052). Named shapes: the either-owner shape (finding 3), a field handed over that a later argument assigns (`n529`), a lambda moved into a local struct (`n543`), an Option's box across a `perform` (`n542`). 15 of the 17 leaking owned programs warn. Settled: the two shapes of run 59 (`n507`, `n530`), and since run 62 a struct or sum of lambdas in a function that performs (seed 37 program 76) |
 | a refusal says what to change | **not met**: 33 messages, one `tur explain` entry for all |
 | compile time is bounded | **not met**: finding 4 |
@@ -3107,15 +3166,19 @@ R1. Parity work (items 2 to 6) waits for the decision in step 5.
 3. **Run the generator by the hour, and teach it runs 44 to 58** (item 12).
    Three seeds were never enough: the fourth found a hole. The bar is a
    fixed number of seeds with no failure, after its vocabulary has the
-   shapes of finding 7. **The vocabulary is done (run 60); the bar is not
-   met (run 61).** Two runs of 20 seeds, 12,000 programs: holes 32, 33 and
-   34 found and closed, one unwarned leak left standing, four base-compiler
-   bugs filed. Run 62 tested the seam all three holes came through with
-   the matrices instead of a list of sites, closed the rest of hole 34 and
-   the standing leak, and narrowed the limit behind them. What is left of
-   this step: the third run of 20 seeds (stopped at 7 seeds in run 62 on a build failure the flag caused; run again in run 63), and the
-   generator does not yet write the matrices' shapes itself (a lambda
-   captured by a lambda, a lambda moved into a local struct).
+   shapes of finding 7. **The vocabulary is done (run 60); the bar was
+   met on the fourth run (run 63).** The first two runs of 20 seeds,
+   12,000 programs, found holes 32, 33 and 34 and left one unwarned leak
+   standing. Run 62 tested the seam all three holes came through with the
+   matrices instead of a list of sites, closed the rest of hole 34 and the
+   standing leak, and narrowed the limit behind them; the third run then
+   stopped at 7 seeds on a build failure that change caused. Run 63 fixed
+   it, and 20 seeds no build had run before passed with no failure. What
+   is left of this step, none of it blocking the next: the generator does
+   not write the matrices' shapes (a lambda captured by a lambda, a lambda
+   moved into a local struct) or a function-valued `match` whose arm is a
+   lambda that captures, which is how the open build failure of run 63
+   stays outside it; and the matrices are run by hand, not by CI.
 4. **Warn where an owner is given up** (item 13): the either-owner shape,
    the `given` and `no-glue` locals of "Why programs leak", the owner
    bound from a generic call that TUR-W0730 misses (finding 12), and the
