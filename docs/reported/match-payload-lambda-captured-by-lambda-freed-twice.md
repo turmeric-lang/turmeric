@@ -7,7 +7,9 @@ no flag; eight lines). Base compiler. Found 2026-12-23 by the ownership
 generator (`tools/spike/owned-fuzz.py`, seed 1 program 147 of its fifth
 round; run 60 of
 [owned-signatures-spike-plan](../upcoming/owned-signatures-spike-plan.md)).
-`--enable=owned-sig` accepts the program and it fails the same way.
+With `--enable=owned-sig` it failed the same way until 2026-12-23; that
+pass now marks such a lambda as borrowing what it captured (its hole 33),
+so the flag-on build is clean. The flag-off build still fails.
 
 ## Repro
 
@@ -28,6 +30,24 @@ sanitizer it is a double `free`.
 
 The lambda `f10` need not be called, and the `let` may sit in one branch of
 an `if` inside the arm.
+
+Other forms, each a `heap-use-after-free` with no flag (all in
+`tools/spike/probes/n536.tur` and `n537.tur`, which pass with
+`--enable=owned-sig`):
+
+- the lambda written in place and called:
+  `(Some m) (println ((fn [x : int] : int (+ x (m 4))) 1))`;
+- the lambda handed to a function, and `m` used afterwards:
+  `(Some m) (do (println (app (fn [x : int] : int (+ x (m 4))) 1)) (println (m 2)))`;
+- a named scrutinee matched twice, `(let [o (somef 2)] (match o ...) (match o ...))`,
+  or a function that does the match called twice with the same `o`;
+- a global scrutinee, `(def ^mut cb : (Option (fn [int] int)) ...)`: the
+  first `match` binds a lambda that captures the payload, a second `match`
+  on `cb` then calls the freed lambda.
+
+A sum the base compiler never frees hides it: with
+`(defdata Two (T2 (fn [int] int) (fn [int] int)) (T0))` the same capture
+frees the payload once and leaks the other one.
 
 ## Root cause
 
@@ -58,6 +78,13 @@ Two owners for the payload lambda `m9`:
 
 `m9` is a payload binding, a borrow of the scrutinee, but the capture is
 treated as a move of it.
+
+What `--enable=owned-sig` does, as one possible shape for the fix
+(`src/compiler/elab_ownsig.c`, the `EX_CLOSURE` case, "hole 33"): a lambda
+whose captured function handles are not all moved into it is marked
+`fat_captures_borrowed`, so its drop glue leaves them to their owner. Where
+the lambda is the handle's only holder (it leaves the arm, and the
+scrutinee is a temporary) the capture stays a move.
 
 ## Fix directions
 

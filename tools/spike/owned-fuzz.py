@@ -126,6 +126,19 @@ and n530) and a base-compiler bug
 The fifth round's first 300 programs found hole 31 (seed 13, program 275):
 a global struct with a function field, assigned from inside the lambda it
 holds, freed that lambda while it ran.  Probes n533 and n534 keep it.
+Its first standing run, seeds 1 to 20 (6,000 programs, 2026-12-23), found:
+  - hole 32 (seed 18, program 11): a lambda handed to a function that takes
+    it over, freed again by a caller on the effects path.  Probe n535.
+  - a base-compiler double free (seeds 1 and 5: a lambda that captures a
+    function a `match` took out of a sum;
+    docs/reported/match-payload-lambda-captured-by-lambda-freed-twice.md).
+    Reducing it found hole 33, the pass's own form of it.  Probes n536, n537.
+  - two base-compiler wrong answers (seed 3: a container field read after a
+    later argument assigns it, already reported; seed 15:
+    docs/reported/if-with-generic-call-branch-yields-none.md).
+  - one unwarned leak that is the base compiler's (seed 12): the flag-off
+    arm could not build, so it was not compared.  Such a program is now
+    compared with its performs resolved.
 
 Proving it can fail
 -------------------

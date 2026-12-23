@@ -908,6 +908,25 @@ Rules added after the first measurement:
   calls, assign this global (`fn_global_free_ok`)? If so the old value is
   kept and TUR-W0725 says so; if not it is freed as before (`n533`,
   `n534`).
+- **A parameter the function owns is one no caller frees** (run 61, hole
+  32). The base compiler works out, from a function's body, which
+  parameters it "keeps nothing of", and reads that answer again when it
+  emits each caller: on the effects path a lambda handed to such a slot is
+  registered for a free at the handler's exit. The pass can give the
+  parameter an owner the base compiler did not see (`(match (Some p) ...)`:
+  the `Some` owns `p` and frees it). So when the pass makes a parameter
+  owned it clears the base compiler's bit for it, and every reader agrees
+  (`n535`).
+- **A lambda that captures a function value it does not own borrows it**
+  (run 61, hole 33). The base emitter has a lambda's captured data free
+  every function handle held in a local that it captured, as if capturing
+  moved the handle in. The pass moved it in only where the lambda is its
+  one holder. Anywhere else the lambda is now marked as borrowing its
+  handles (the mark the base compiler puts on a catch boundary's thunk),
+  and the owner frees them. A lambda that owns one handle and borrows
+  another is refused: the mark is the whole lambda's. (`n536`, `n537`;
+  `n315` now leaks 24 B with its warning, where it was clean because of the
+  bug.)
 
 ## How to reproduce
 
@@ -1788,14 +1807,14 @@ Numbers as of run 58 (2026-12-23). The tables in "Results" have every run.
   `sized-struct-field-share-accept`); none was added. (Run 34's own summary says 4,687:
   one `PASS` line ran into another.)
 - **`UNSOUND 0` here is not a soundness result.** The fixtures were written
-  for a different implementation and do not probe this one. 31 holes were
-  found and all 31 are closed (next section). Hole 30 was a wrong answer
+  for a different implementation and do not probe this one. 33 holes were
+  found and all 33 are closed (next section). Hole 30 was a wrong answer
   with no sanitizer error, which the score cannot show. Nearly all of them came from small
   programs written to attack the pass, or from the whole suite run with the
-  flag on, not from the score (holes 26, 30 and 31 came from generated
-  programs).
-  `owned-probes.sh` keeps the 566 probe programs (566 of 566 as expected
-  at run 60; 515 of 515 at run 58). Since run 59, all but two of the probes
+  flag on, not from the score (holes 26, 30, 31 and 32 came from generated
+  programs, and 33 from reducing one).
+  `owned-probes.sh` keeps the 569 probe programs (569 of 569 as expected
+  at run 61; 566 of 566 at run 60; 515 of 515 at run 58). Since run 59, all but two of the probes
   that are expected to build also say what they print, taken from the
   flag-off build, so a wrong answer fails a probe (before, 24 did; since run 44 its `warns: none` check covers TUR-W0730, which
   it missed in run 43). There are certainly more holes.
@@ -2194,6 +2213,33 @@ this pass, not by a test:
     rule hangs on, so it was never asked. In the pass since run 57, which
     made a struct's free release its lambdas. Now kept, with TUR-W0725.
     Probes `n533` and `n534`.
+32. **A lambda handed to a function that takes it over was freed twice,
+    when the caller is compiled through the effects backend** (found and
+    closed 2026-12-23, run 61; the generator's seed 18, program 11, in the
+    first standing run of 20 seeds).
+    `(defn u [p : (fn [int] int)] : int (match (Some p) (Some m) (m 1) (None) 3))`
+    owns `p` under the pass: the `Some` it is put in frees it. A caller
+    that performs, `(do (perform (Ask 1)) (u (lenf v)))`, still registered
+    the lambda for a free at the handler's exit, because the effects path
+    reads the base compiler's "this slot keeps nothing" bit, computed
+    before the pass ran. The direct emitter read the pass's answer, so only
+    the effects path failed. A heap-use-after-free; four ways to write the
+    argument all failed. In the pass since a sum of a lambda could own a
+    parameter. Probe `n535`.
+33. **A lambda that captured a function value taken out of a sum freed it,
+    and so did the sum** (found and closed 2026-12-23, run 61; found by
+    hand, while reducing the base compiler's double free the generator met
+    at seed 1 program 147).
+    `(match (T2 (adder 1) (adder 2)) (T2 a b) (let [f (fn [x] (+ x (a 4)))] (+ (f 1) (b 1))) ...)`:
+    the base emitter has `f`'s captured data free `a`; the pass frees the
+    `T2`, and `a` with it. A heap-use-after-free with the flag only (the
+    flag-off build never frees a `Two`). Through a global it failed without
+    the `match`'s value being freed at all: a lambda that captured the
+    lambda a `match` took out of a global freed it, and the global still
+    held it (`n537`; that one fails with the flag off too). In the pass
+    since run 57. One probe that was clean is now a 24 B leak with a
+    warning (`n315`): it was clean because the capturing lambda freed the
+    global's old value. Probes `n536`, `n537`.
 
 The rule that lets a lambda take the container it captures was attacked
 with probes before its first whole-suite run. Three use-after-frees, none
@@ -2680,7 +2726,7 @@ R1. Parity work (items 2 to 6) waits for the decision in step 5.
 
 1. **Fix hole 30** (item 10). **Done, run 59.**
 2. **Give every probe a `;; prints:` line** (item 11). **Done, run 59**: all
-   but two (416 of 418 at run 60).
+   but two (419 of 421 at run 61).
 3. **Run the generator by the hour, and teach it runs 44 to 58** (item 12).
    Three seeds were never enough: the fourth found a hole. The bar is a
    fixed number of seeds with no failure, after its vocabulary has the
@@ -2705,6 +2751,21 @@ Not on the list: the base compiler's bug
 [mut-global-fn-passed-to-fn-param-read-at-call](../reported/mut-global-fn-passed-to-fn-param-read-at-call.md)
 (a wrong answer with no flag) is open and was part of the beta list at run
 40. It is not this pass's, and it should be fixed whatever is decided here.
+
+So should the four the generator has found in the base compiler, all open,
+all with no flag. A program the pass accepts shows the first three with the
+flag on too:
+
+| Report | What | With the flag |
+| --- | --- | --- |
+| [if-with-generic-call-branch-yields-none](../reported/if-with-generic-call-branch-yields-none.md) | `(if c (ident (Some v)) (Some w))` is `None` | the same wrong answer |
+| [fresh-closure-argument-runs-before-earlier-arguments](../reported/fresh-closure-argument-runs-before-earlier-arguments.md) | a call that makes a lambda runs before the arguments written before it | the same wrong answer |
+| [field-argument-read-after-later-argument-assigns-it](../reported/field-argument-read-after-later-argument-assigns-it.md) | a container field handed over is read after a later argument assigns it | refused, or the same wrong answer where the global is kept |
+| [match-payload-lambda-captured-by-lambda-freed-twice](../reported/match-payload-lambda-captured-by-lambda-freed-twice.md) | a heap-use-after-free | **gone with the flag** since run 61 (hole 33's rule) |
+
+The first three are wrong answers a user of the flag still gets. They are
+the base compiler's to fix; R1's "no wrong answer" is about the pass, and
+says so.
 
 ### How the leaks came down (history)
 
