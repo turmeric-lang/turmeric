@@ -1,0 +1,39 @@
+;; expect: clean
+;; warns: none
+;; prints: 5 10 4 4
+;; A named lambda that captures another named lambda borrows it.  The pass
+;; marked the captured lambda as handed away instead, so what THAT lambda
+;; captured was given up and never freed: case-a and case-b leaked the
+;; struct's lambda (24 B) where the flag-off build is clean, and case-c
+;; leaked the vec as the flag-off build does (56 B).  case-d is a chain of
+;; three.  Found by the capture matrix of run 62 (lambda shape l6).
+(defstruct Hd [f : (fn [int] int) n : int])
+(defn lenf [v : (Vec int)] : (fn [int] int)
+  (fn [x : int] : int (+ x (vec-len v))))
+(defn mkh [k : int] : Hd (Hd (fn [x : int] : int (+ x k)) k))
+(defn case-a [] : int
+  (let [v (mkh 3)]
+    (let [f (fn [x : int] : int (+ x ((. v f) 1)))]
+      (let [g (fn [y : int] : int (f y))]
+        (g 1)))))
+(defn case-b [] : int
+  (let [v (mkh 3)]
+    (let [f (fn [x : int] : int (+ x ((. v f) 1)))]
+      (let [g (fn [y : int] : int (f y))]
+        (+ (g 1) ((. v f) 2))))))
+(defn case-c [] : int
+  (let [v (vec-of 1 2 3)]
+    (let [f (fn [x : int] : int (+ x (vec-len v)))]
+      (let [g (fn [y : int] : int (f y))]
+        (g 1)))))
+(defn case-d [] : int
+  (let [f (lenf (vec-of 1 2 3))]
+    (let [g (fn [y : int] : int (f y))]
+      (let [h (fn [z : int] : int (g z))]
+        (h 1)))))
+(defn main [] : int
+  (println (case-a))
+  (println (case-b))
+  (println (case-c))
+  (println (case-d))
+  0)

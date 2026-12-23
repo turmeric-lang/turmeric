@@ -5820,7 +5820,13 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
             /* (bound to a name: it borrows this until it is seen to leave) */
             /* (a function-typed parameter too: this function does not free
              * it, so the lambda borrowing it is all there is to know) */
-            if (lt && b != lt && (!fn_bind(b) || (b->osig_param_idx && cl->captures[i] == b)) &&
+            /* (and a lambda held in a local: the lambda that captured it
+             * borrows it too.  Marking it handed on instead made it "left
+             * its scope", so what IT captured was given up and never freed:
+             * `(let [v (mkh 3)] (let [f (fn .. (. v f) ..)] (let [g (fn ..
+             * (f y))] (g 1))))` leaked v's lambda, which the base compiler
+             * frees -- found by the capture matrix, run 62) */
+            if (lt && b != lt && (!fn_bind(b) || cl->captures[i] == b) &&
                 !b->osig_captured && b != &g_groot && b != &g_caproot) {
                 cap_add(os, lt, b, x->span);
                 continue;
