@@ -6,8 +6,10 @@
 # (the compiler must reject it with TUR-E0724).  A probe that does anything
 # else is a hole in the rules, or a rule that got coarser.
 #
-# A probe may say what it must print, on a line `;; prints: 1 2 3` (checked
-# when it runs clean).
+# A probe may say what it must print, on a line `;; prints: 1 2 3`: its
+# standard output, lines joined by one space (checked when it runs, clean or
+# leaking).  tools/spike/owned-probe-prints.py writes the line from what the
+# probe prints with the flag off.
 # A probe may also say which warning its build must give, on a line of its
 # own: `;; warns: TUR-W0725` (or `TUR-W0721`, `TUR-W0726`, `TUR-W0727`, `TUR-W0728`, `TUR-W0729`, `TUR-W0730`), or `;; warns:
 # none` for none of the five "this is kept, not freed" warnings.
@@ -31,8 +33,8 @@ for f in "$here"/probes/${PROBES:-*}.tur; do
          "$TUR" "${flags[@]}" build "$f" -o "$tmp/$name.bin" >"$tmp/$name.build" 2>&1; then
         if grep -q 'TUR-E0724' "$tmp/$name.build"; then got=refused; else got=build-error; fi
     elif ! ASAN_OPTIONS=detect_leaks=1:exitcode=23 LSAN_OPTIONS=use_stacks=0:use_registers=0 \
-           "$tmp/$name.bin" >"$tmp/$name.out" 2>&1; then
-        if grep -q 'LeakSanitizer' "$tmp/$name.out"; then got=leak; else got=UNSOUND; fi
+           "$tmp/$name.bin" >"$tmp/$name.out" 2>"$tmp/$name.err"; then
+        if grep -q 'LeakSanitizer' "$tmp/$name.err"; then got=leak; else got=UNSOUND; fi
     fi
     # (tests/run.sh fails a fixture on these, its ccwarn_pat: the emitted C
     # confuses a pointer with an integer or a float, or frees a word that is
@@ -44,8 +46,8 @@ for f in "$here"/probes/${PROBES:-*}.tur; do
     # lines joined by one space.  (Without it only the sanitizers judge a
     # probe: hole 30, a wrong answer with no sanitizer error, needs this.)
     prints=$(sed -n 's/^;; prints: //p' "$f" | head -1)
-    if [ -n "$prints" ] && [ "$got" = clean ] && \
-       [ "$(tr '\n' ' ' < "$tmp/$name.out" | sed 's/ *$//')" != "$prints" ]; then
+    if [ -n "$prints" ] && { [ "$got" = clean ] || [ "$got" = leak ]; } && \
+       [ "$(tr '\n' ' ' < "$tmp/$name.out" | sed 's/  */ /g; s/^ //; s/ $//')" != "$prints" ]; then
         got="$got+wrong-output"
     fi
     warns=$(sed -n 's/^;; warns: //p' "$f" | head -1)
