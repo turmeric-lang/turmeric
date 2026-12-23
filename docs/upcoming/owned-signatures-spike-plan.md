@@ -1,8 +1,9 @@
 # Spike: container ownership from per-function summaries
 
-> **Status:** In progress, last measured 2026-12-23 (run 59), reviewed the
-> same day. Hole 30, a wrong answer the review found, was closed in run 59;
-> no hole is known to be open (see "What is next").
+> **Status:** In progress, last measured 2026-12-23 (run 60), reviewed the
+> same day. Hole 30, a wrong answer the review found, was closed in run 59,
+> and hole 31, a use of freed memory the extended generator found, in run
+> 60; no hole is known to be open (see "What is next").
 > Behind `--enable=owned-sig` (prototype). Not yet a replacement for
 > `--enable=owned-containers`: see "What the numbers say" and "Known holes
 > and limits". Decided 2026-12-17: Turmeric may reject a program and ask for
@@ -900,6 +901,13 @@ Rules added after the first measurement:
   that does not resume said nothing (finding 12 of the review). The
   warning now gives the line the value is made on, once per line (`n507`,
   `n532`).
+- **A global struct with a function field is kept when its lambda may be
+  running** (run 60, hole 31). A `set!` of such a global freed the struct
+  it replaced, lambda and all, without asking what a global of a plain
+  function value or of a sum of one is asked: can a lambda, or what one
+  calls, assign this global (`fn_global_free_ok`)? If so the old value is
+  kept and TUR-W0725 says so; if not it is freed as before (`n533`,
+  `n534`).
 
 ## How to reproduce
 
@@ -932,8 +940,10 @@ emitted C that does not compile.
 | `--enable=owned-sig`, now (run 41; 305 programs) | 190 | 16 | 99 | 0 | 0 |
 
 `elab_ownsig.c` is 5,361 lines (2,083 at the first measurement).
-The default suite (`bash tests/run.sh`, flag off) was run on the tree of the
-last row below and passed, 5141 of 5141.
+The default suite (`bash tests/run.sh`, flag off) was last run on run 59's
+tree (2026-12-23) and passed, 5,276 of 5,276. Run 60 changed only
+`src/compiler/elab_ownsig.c`, which runs only with the flag; the default
+suite was not run again for it.
 
 Score as rules were added (all on the same 304 programs):
 
@@ -1009,6 +1019,7 @@ Score as rules were added (all on the same 304 programs):
 | a local frees the lambdas it owns; hole 29 (run 57; every verdict and every leak's bytes the same as run 56's) | 6,376 | 207 | 17 | 109 | 0 | 0 |
 | ...and one another branch handed on; a payload not read yet is unknown (run 58) -- `owned-wrapped-local-arm-handed` goes from REFUSED to CLEAN; every leak's bytes the same as run 56's | 6,396 | 208 | 17 | 108 | 0 | 0 |
 | operands keep their order around a bound temporary; hole 30 (run 59; every verdict and every leak's bytes the same as run 58's) | 6,750 | 208 | 17 | 108 | 0 | 0 |
+| a `perform`'s operands are walked; a hidden local is warned of; a global struct with a function field is kept when its lambda may be running, hole 31 (run 60; every verdict the same as run 59's) | 6,808 | 208 | 17 | 108 | 0 | 0 |
 
 The count does not only go up: closing a hole turns CLEAN or LEAK programs
 into refusals (rows 4, 5 and 9). The two UNSOUND left before row 9 were not
@@ -1081,6 +1092,7 @@ enable `owned-containers` themselves are left out, which leaves 4,834 at run 33 
 | 57 (a local frees the lambdas it owns; hole 29; ASan; of 4,943) -- `struct-closure-sum-lent-to-reader-freed` stops being refused; **19 fixtures newly WRONG**, all one cause: the new free read a pointer as an integer in C (`-Wint-conversion`, which `tests/run.sh` fails a fixture on; no wrong output, no ASan error). Fixed in run 58, and `owned-probes.sh` now fails on those warnings; three snapshots differ by the new frees alone | 4,810 | 94 | 27 | 0 | 12 |
 | 58 (the fix; a branch frees what another handed on; ASan; of 4,943) -- against run 56: `struct-closure-sum-lent-to-reader-freed` stops being refused; three more snapshots (`arrow-compose-float`, `load-inside-defmodule-injects-names`, `sf-compose-typed`), each only a new `TUR_CLOSURE_DROP`; one new timeout, `cps-tramp-resume-multicase-500k`, whose C is the same with the flag and without (65 s and 84 s built alone with ASan at `-O1`, against its 60 s limit); every other list the same | 4,828 | 94 | 9 | 0 | 12 |
 | 59 (hole 30: operands keep their order; ASan; of 4,943) -- against run 58: every list the same, but for two timeouts that did not recur (`cps-tramp-resume-deep-1m`, `cps-tramp-resume-multicase-500k`: load, as run 58 says); none of the new refusals fires in the suite. A first run of the fix had one new build failure (`typed/result-basic`): it bound an earlier operand where nothing is bound for the later one, which took the base compiler's own frees off the call; corrected before this row | 4,830 | 94 | 7 | 0 | 12 |
+| 60 (hole 31, a `perform`'s operands, hidden locals warned; ASan; of 4,943) -- against run 59: every list the same | 4,830 | 94 | 7 | 0 | 12 |
 
 Run 44's first pass, before its last fix, had 21 WRONG: run 41's free of a
 global typed as a bare function read the global -- a `void *` in C -- as the
@@ -1776,13 +1788,14 @@ Numbers as of run 58 (2026-12-23). The tables in "Results" have every run.
   `sized-struct-field-share-accept`); none was added. (Run 34's own summary says 4,687:
   one `PASS` line ran into another.)
 - **`UNSOUND 0` here is not a soundness result.** The fixtures were written
-  for a different implementation and do not probe this one. 30 holes were
-  found and all 30 are closed (next section). Hole 30 was a wrong answer
+  for a different implementation and do not probe this one. 31 holes were
+  found and all 31 are closed (next section). Hole 30 was a wrong answer
   with no sanitizer error, which the score cannot show. Nearly all of them came from small
   programs written to attack the pass, or from the whole suite run with the
-  flag on, not from the score (hole 26 came from generated programs).
-  `owned-probes.sh` keeps the 562 probe programs (562 of 562 as expected
-  at run 59; 515 of 515 at run 58). Since run 59, 412 of the 414 probes
+  flag on, not from the score (holes 26, 30 and 31 came from generated
+  programs).
+  `owned-probes.sh` keeps the 566 probe programs (566 of 566 as expected
+  at run 60; 515 of 515 at run 58). Since run 59, all but two of the probes
   that are expected to build also say what they print, taken from the
   flag-off build, so a wrong answer fails a probe (before, 24 did; since run 44 its `warns: none` check covers TUR-W0730, which
   it missed in run 43). There are certainly more holes.
@@ -2168,6 +2181,19 @@ this pass, not by a test:
     of the block's statements; now bound inside).
     [owned-sig-fresh-argument-runs-before-earlier-arguments](../archive/owned-sig-fresh-argument-runs-before-earlier-arguments.md);
     probes `n503` to `n528`.
+31. **A global struct with a function field, assigned from inside the
+    lambda it holds, freed that lambda while it ran** (found and closed
+    2026-12-23, run 60; the generator's seed 13, program 275, in the first
+    300 programs after it learned to write a struct holding a lambda).
+    `(set! gh (Hd (fn [x] (do (set! gh (Hd ...)) (+ x (vec-len v)))) 5))`,
+    then `((. gh f) 1)`: the inner `set!` freed the struct it replaced, and
+    the rest of the lambda's body read captured data that was gone. A
+    heap-use-after-free. A global of a plain function value and a global
+    sum of one were already kept in this case (run 40's rule); a struct
+    with a function field is droppable without the lambda-leaf switch that
+    rule hangs on, so it was never asked. In the pass since run 57, which
+    made a struct's free release its lambdas. Now kept, with TUR-W0725.
+    Probes `n533` and `n534`.
 
 The rule that lets a lambda take the container it captures was attacked
 with probes before its first whole-suite run. Three use-after-frees, none
@@ -2423,7 +2449,8 @@ Findings, the worst first.
 2. **The probes could not have seen it.** `owned-probes.sh` judged a probe
    by the sanitizers alone and never compared what it printed. It now reads
    a `;; prints:` line. At the review only four new probes had one. **Since
-   run 59, 412 of the 414 probes expected to build have one** (below).
+   run 59, all but two of the probes expected to build have one** (416
+   of 418 at run 60; below).
 3. **Two leaking programs say nothing, not one.** The plan said every leak
    but the base compiler's warns. `owned-unwrap-or-callee-changes-value`
    (one of the 28 programs main's merge added) leaks 10,584 B with no
@@ -2473,7 +2500,8 @@ Findings, the worst first.
    lambda, no lambda handed out of a branch, no loop that hands back what
    it captured, no field taken out by a `match`. It is evidence for the
    rules up to run 43 only. And it had run three seeds; the fourth found
-   hole 30.
+   hole 30. **It writes them since run 60**, and its first 300 programs
+   found hole 31 ("Run 60", below).
 8. **Two frees of the emitter are not gated on the new mark.** Four of its
    let-binding frees skip a local the pass frees (`osig_frees_fns`).
    `let_binding_vsp_glue` and the two `fnfld` frees do not. Probes `n489`,
@@ -2501,11 +2529,20 @@ Findings, the worst first.
    value, live across a `perform`, leaks 56 B with no TUR-W0730 (the base
    compiler leaks the same bytes). Reduced to probe `n507` and added to
    [owned-sig-non-resuming-handler-leaks-silently](../reported/owned-sig-non-resuming-handler-leaks-silently.md).
+   **Warned since run 60**: the leak was of two hidden locals of the pass,
+   which the warning skipped ("The rules").
 13. **One generated program prints a different line than the generator's
    model with the flag off too** (seed 16, program 106: line 5 is 4, the
    model says 3). It is the base compiler's bug or the model's, not this
-   pass's. Not read to the end: `python3 tools/spike/owned-fuzz.py --print
-   16 106` prints it.
+   pass's. **Read at run 60: the base compiler's.** `(use (a 1) (mkf 2) (a
+   3))`, `mkf` returning a closure, runs `(mkf 2)` first: the closure
+   argument is bound to a temporary around the call, hole 30's mistake in
+   the base compiler's own hoist. Filed as
+   [fresh-closure-argument-runs-before-earlier-arguments](../reported/fresh-closure-argument-runs-before-earlier-arguments.md).
+   With the flag the program prints the same wrong order: the hoist is made
+   before this pass runs. The generator now reports a program whose two
+   builds agree against the model as WRONG(base), a note to read and not a
+   failure of the run.
 
 The generator's six runs on this tree, 300 programs each:
 
@@ -2530,11 +2567,11 @@ Steps 1 and 2 of the order of work.
   by the suite with the flag forced on (4,830 pass, the same 94 refused, no
   new wrong answer, no build failure) and by the generator (below). The
   default suite, flag off, was run on this tree: the count is in "Results".
-- **412 probes say what they print.** `tools/spike/owned-probe-prints.py`
+- **411 probes say what they print** (416 at run 60). `tools/spike/owned-probe-prints.py`
   builds each probe that is expected to build with the flag off and writes
   what it prints as its `;; prints:` line. Two have none: `n337` does not
-  build with the flag off, `n392` prints nothing. All 562 probes are as
-  expected with the flag on, so none of the 412 prints another answer than
+  build with the flag off, `n392` prints nothing. All 561 probes were as
+  expected with the flag on, so none of the 411 prints another answer than
   the base compiler's. `owned-probes.sh` had not been reading a leaking
   run's output at all (LeakSanitizer ends the run before standard output is
   flushed to a file); it now runs such a probe once more without the leak
@@ -2566,6 +2603,39 @@ the table above):
 | 16 | 25 | 112 | 138 | 13 | 11 | 1 wrong with the flag off too (finding 13) |
 | 17 | 29 | 112 | 132 | 14 | 12 | 1 unwarned leak (finding 12) |
 
+### Run 60 (2026-12-23): the generator learns runs 44 to 58, and finds hole 31
+
+Step 3 of the order of work.
+
+- **The generator's vocabulary** (`tools/spike/owned-fuzz.py`, its fifth
+  round): a struct holding a lambda, with a global of one; a sum holding a
+  lambda, with a global of one, and a sum of two; a struct with a sum
+  field; `match` and `if` as values of any type, so a lambda, a payload or
+  a field is handed out of one branch; a `letrec` loop that fills the
+  vector it captured and hands it back. These are the shapes finding 7
+  listed. About four programs in ten are refused, as before. Of the
+  programs it accepts, about nine in ten use a struct or a sum holding a
+  lambda and a `match` as a value, six in ten an `if` as a value, four in
+  ten the loop, a third a field taken by a `match`.
+- **Hole 31, in its first 300 programs**: a global struct with a function
+  field, assigned from inside the lambda it holds, freed that lambda while
+  it ran ("Holes found", 31). Closed.
+- **The three failing seeds of run 59 are settled.**
+  - Seed 14 (`n530`): a fresh value inside a `perform`'s operand leaked
+    with no warning. It is now freed ("The rules").
+  - Seed 17 (finding 12, `n507`): a hidden local live across a `perform`
+    had no warning. It has one now.
+  - Seed 16 (finding 13): the base compiler's bug, filed.
+- **It can still fail.** The three sabotages of the generator's header,
+  against the new generator: with `refuse` off, 9 of 100 programs read
+  freed memory (17 with the last generator); with `gkeep` off, 21 of 200
+  (29); with the TUR-W0730 warning off, 2 of 150 leak unwarned (1 of 80).
+  **A fourth was not caught**: with run 59's order rule off, 300 programs
+  of seed 13 showed no wrong answer. A wrong order shows only when two
+  operands of one call touch the same state, and generated programs rarely
+  do that: the last generator met hole 30 once in 1,800 programs. For that
+  rule the evidence is the probes `n503` to `n528`, not the generator.
+
 ### Roadmap
 
 Four stages. Each has a bar, so that "releasable" means something that can
@@ -2573,7 +2643,7 @@ be checked.
 
 **R0. Shipped behind the flag: true now.** An experiment needs only that
 the default build is unaffected. With the flag off the suite is 5,276
-passed, 0 failed (run 58). The `EXPERIMENTS[]` row says prototype,
+passed, 0 failed (run 59's tree). The `EXPERIMENTS[]` row says prototype,
 introduced 0.74.0, `expires_at` 0.76.0 (advisory); VERSION is 0.73.1.
 
 **R1. Opt-in beta: not met.** The bar: a user who turns the flag on gets a
@@ -2609,8 +2679,8 @@ Soundness first, then what makes the checks trustworthy, then the rest of
 R1. Parity work (items 2 to 6) waits for the decision in step 5.
 
 1. **Fix hole 30** (item 10). **Done, run 59.**
-2. **Give every probe a `;; prints:` line** (item 11). **Done, run 59**: 412
-   of 414.
+2. **Give every probe a `;; prints:` line** (item 11). **Done, run 59**: all
+   but two (416 of 418 at run 60).
 3. **Run the generator by the hour, and teach it runs 44 to 58** (item 12).
    Three seeds were never enough: the fourth found a hole. The bar is a
    fixed number of seeds with no failure, after its vocabulary has the
@@ -2960,7 +3030,7 @@ function that cannot free the argument it does not return) and
     ways to fix it. Done when probes `n503` to `n505` print what the base
     compiler prints, the generator's seeds 13 to 17 have no WRONG, and the
     suite with the flag forced on has no new failure.
-11. **Done (run 59), for 412 of the 414 probes that build. Every probe
+11. **Done (run 59), for all but two of the probes that build. Every probe
     says what it prints.** Add a `;; prints:` line to each
     accepted probe, taken from its flag-off output and checked by reading a
     sample. A probe whose flag-off output is itself wrong (it reads freed

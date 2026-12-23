@@ -141,7 +141,7 @@ and the warning stays for the rest.
 Writing the probes found a base-compiler bug, filed as
 [handler-value-clause-without-resume-unhandled-effect](handler-value-clause-without-resume-unhandled-effect.md).
 
-## A shape TUR-W0730 does not see (2026-12-23)
+## A shape TUR-W0730 did not see (found 2026-12-23, warned since run 60)
 
 Found by `tools/spike/owned-fuzz.py --seed 17` (program 253), reduced to
 `tools/spike/probes/n507.tur`:
@@ -159,8 +159,16 @@ Found by `tools/spike/owned-fuzz.py --seed 17` (program 253), reduced to
   0)
 ```
 
-Leaks 56 bytes with the flag and without, and gives no warning. With `o`
-bound straight from `(Some (vec-of 1 2))` the same program gets TUR-W0730.
-The difference is the generic call: its value is not an owner the pass
-follows, so the warning's "an owner is live across this perform" does not
-count it.
+Leaks 56 bytes with the flag and without. It gave no warning; since run 60
+it gets TUR-W0730, "the value made at line 4 leaks if the continuation is
+not resumed".
+
+The cause was not the generic call as such (this section said so at first).
+The pass binds the call's two fresh arguments to hidden locals of its own
+and frees them where `o`'s scope ends, which is after the `perform`. The
+warning skipped every local whose name starts with an underscore, and those
+have one. It now names such a local by the line its value is made on, once
+per line; TUR-W0727 (a handler that may resume twice) does the same. A
+fresh argument that is live across a `perform` in a later argument of the
+same call, `(two (vec-of 1 2) (perform (Ask 1)))`, was the same case (probe
+`n532`).

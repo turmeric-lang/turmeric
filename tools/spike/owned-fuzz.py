@@ -89,8 +89,12 @@ captured by a lambda stored in `gf`, then the global reassigned (the case
 `gkeep` guards); a view read after its global was reassigned; and one
 handed to `reset-gv-len`, which reassigns `gv` (the last two must be
 refused, and one idiom in ten is one of them).  About half the programs
-are accepted (seed 11, 300 programs: 42 clean, 92 leak with a warning,
-131 refused, 22 the base compiler rejects, 13 leak what the base leaks).
+are accepted (seed 11, 300 programs of the fourth round: 42 clean, 92
+leak with a warning, 131 refused, 22 the base compiler rejects, 13 leak
+what the base leaks).  The fifth round's shapes are steered too: the
+branches of an `if` or `match` value mostly each hand on something they
+own (one owned and one borrowed is refused), and a global is read where an
+owner is wanted one time in fifty.
 The summary also counts, among accepted programs, those using each of the
 features above (FEATURES), so a feature the pass refuses wholesale shows.
 
@@ -111,7 +115,14 @@ still read it.  Probes n362 and n363 keep it.  Writing the fourth round's
 probes found a base-compiler bug: a handler value whose clause does not
 resume aborts the compiled program with "unhandled effect"
 (docs/reported/handler-value-clause-without-resume-unhandled-effect.md);
-the generator uses `handle` forms only.
+the generator uses `handle` forms only.  The fourth round's later seeds
+found hole 30 (seed 13: a fresh argument bound ahead of its call ran before
+the arguments written before it), two leaks nothing warned of (probes n507
+and n530) and a base-compiler bug
+(docs/reported/fresh-closure-argument-runs-before-earlier-arguments.md).
+The fifth round's first 300 programs found hole 31 (seed 13, program 275):
+a global struct with a function field, assigned from inside the lambda it
+holds, freed that lambda while it ran.  Probes n533 and n534 keep it.
 
 Proving it can fail
 -------------------
@@ -129,6 +140,15 @@ a base-compiler rejection or another refusal first).
   C. `warn_abort()` returns at entry: no TUR-W0730.  Seed 6, 80 programs:
      1 SILENT-LEAK ("an aborting clause leaks 56 B unwarned"); the rest of
      its aborting programs carry another leak warning, which counts.
+With the fifth round's (2026-12-23): A 9 of 100, B 21 of 200, C 2 of 150
+(seed 6).
+  D. `spill_list()` returns at entry: the operands before a bound temporary
+     are not bound in order (hole 30 back).  Seed 13, 300 programs: NOT
+     caught.  The fourth round's generator found hole 30 once in 1,800
+     programs; a wrong order shows only when two operands of one call touch
+     the same state, which generated programs rarely do.  The probes n503
+     to n528 hold that rule (n503 to n505 printed the wrong answer before
+     it); they were not re-run against this sabotage.
 To repeat one: add `if (getenv("OSIG_SABOTAGE_A")) return;` as the first
 line of `refuse()` (or `..._B` in `gkeep()`), rebuild, run with the
 variable set, then delete the line and rebuild.
