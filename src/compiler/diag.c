@@ -486,6 +486,7 @@ const char *diag_code_to_string(DiagCode code) {
         case TUR_W0728_THREAD_LOCAL_EXIT_KEPT:     return "TUR-W0728";
         case TUR_W0729_METHOD_TYPE_PARAM_DROPPED:  return "TUR-W0729";
         case TUR_W0730_LIVE_ACROSS_ABORT:          return "TUR-W0730";
+        case TUR_W0731_LOCAL_OWNER_GIVEN_UP:       return "TUR-W0731";
         case TUR_E0400_CONTRACT_VIOLATED:          return "TUR-E0400";
         case TUR_E0401_POSTCOND_VIOLATED:          return "TUR-E0401";
         /* No `default:` -- a member added to the enum without a case is a
@@ -715,6 +716,7 @@ DiagCode diag_code_from_string(const char *s) {
     if (strcmp(s, "TUR-W0728") == 0) return TUR_W0728_THREAD_LOCAL_EXIT_KEPT;
     if (strcmp(s, "TUR-W0729") == 0) return TUR_W0729_METHOD_TYPE_PARAM_DROPPED;
     if (strcmp(s, "TUR-W0730") == 0) return TUR_W0730_LIVE_ACROSS_ABORT;
+    if (strcmp(s, "TUR-W0731") == 0) return TUR_W0731_LOCAL_OWNER_GIVEN_UP;
     if (strcmp(s, "TUR-E0400") == 0) return TUR_E0400_CONTRACT_VIOLATED;
     if (strcmp(s, "TUR-E0401") == 0) return TUR_E0401_POSTCOND_VIOLATED;
     return DIAG_CODE_NONE;
@@ -4002,6 +4004,55 @@ static const DiagExplanation diag_explanations_[] = {
       "before it, to hand it to the code that performs, or to resume.  See\n"
       "docs/upcoming/owned-sig-free-on-abort-plan.md, which plans freeing\n"
       "it on that path too.\n",
+    },
+    { TUR_W0731_LOCAL_OWNER_GIVEN_UP,
+      "TUR-W0731: a local owner is given up, and leaks\n"
+      "\n"
+      "Under --enable=owned-sig a value with one owner -- a container, a\n"
+      "lambda that captures, a struct or sum of those -- is freed where its\n"
+      "owner's scope ends.  This local is one the pass would have freed\n"
+      "there and does not, and nothing else frees it.  The message says\n"
+      "which of four reasons applies:\n"
+      "\n"
+      "  - It is stored or handed where the pass frees nothing: into a\n"
+      "    struct or sum the pass has no free for, to inline C that may\n"
+      "    keep it, to a function the pass has not read.\n"
+      "\n"
+      "        (defstruct WH [x : Hd n : int])     ; Hd holds a lambda\n"
+      "        (defn u [p : Hd] : int\n"
+      "          (let [w (WH p 1)]                 ; TUR-W0731: p\n"
+      "            ((. (. w x) f) 1)))\n"
+      "\n"
+      "  - A lambda that may outlive it captured it.  Such a lambda does\n"
+      "    not free what it captured:\n"
+      "\n"
+      "        (let [v (vec-of 1 2 3)\n"
+      "              f (fn [x : int] : int (+ x (vec-len v)))]\n"
+      "          (Hd f 1))                         ; TUR-W0731: v\n"
+      "\n"
+      "  - A value may be it or another local -- two branches, or a call\n"
+      "    that hands back either argument.  Neither is freed:\n"
+      "\n"
+      "        (let [d (vec-of 1 2 3) o (maybe-vec k)]\n"
+      "          (vec-len (unwrap-or o d)))        ; TUR-W0731: d\n"
+      "\n"
+      "  - Its type has no free: the pass cannot write one for it.\n"
+      "\n"
+      "A fifth message is a leak one run may not show: a lambda stored in\n"
+      "a global captured the local.  The global's lambda holds it, and the\n"
+      "next `set!` of that global frees the lambda and not what it captured:\n"
+      "\n"
+      "        (let [f (adder k)]\n"
+      "          (set! on-event (fn [x : int] : int (f x))))   ; TUR-W0731: f\n"
+      "\n"
+      "A container captured that way is not warned of: the lambda owns it and\n"
+      "frees it.  Nor is a `^mut` local a lambda captures: its cell frees it.\n"
+      "\n"
+      "Said once per name.  It costs memory, never safety.  The ways out\n"
+      "depend on the reason: make the value where it is used (a fresh\n"
+      "argument is freed), hand over a copy, bind the lambda to a name and\n"
+      "call it in the same scope, or keep the value in a container or struct\n"
+      "the pass frees.  See docs/upcoming/owned-signatures-spike-plan.md.\n",
     },
     { TUR_W0727_LIVE_ACROSS_MULTISHOT,
       "TUR-W0727: an owner live across a perform is never freed (multi-shot)\n"

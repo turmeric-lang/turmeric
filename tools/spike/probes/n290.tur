@@ -1,5 +1,5 @@
 ;; expect: leak
-;; warns: none
+;; warns: TUR-W0731
 ;; prints: 1 0
 ;; P6 a ^mut cell captured by a letrec lambda leaks silently, as before run 35 (docs/reported/captured-mut-cell-uncounted-shapes-leak.md shape 5)
 (defn main [] : int

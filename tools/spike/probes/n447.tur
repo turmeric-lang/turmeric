@@ -1,5 +1,5 @@
 ;; expect: leak
-;; warns: none
+;; warns: TUR-W0731
 ;; prints: 4 5
 ;; one arm hands out a local of the outer scope, read again afterwards: the value
 ;; may view either of two owners, so neither is freed (safe, but silent:

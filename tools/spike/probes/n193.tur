@@ -1,5 +1,5 @@
 ;; expect: leak
-;; warns: none
+;; warns: TUR-W0731
 ;; prints: 7
 ;; a lambda over a local vector spawned twice: the vector leaks, unwarned,
 ;; exactly as with the flag off (the lambda is given up, so its captures are)

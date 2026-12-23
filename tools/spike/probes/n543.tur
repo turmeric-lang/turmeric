@@ -1,5 +1,5 @@
 ;; expect: leak
-;; warns: none
+;; warns: TUR-W0731
 ;; prints: 5 5
 ;; OPEN, an unwarned leak the flag-off build does not have: a named lambda
 ;; that is moved into a local struct (or handed through `ident`) has "left

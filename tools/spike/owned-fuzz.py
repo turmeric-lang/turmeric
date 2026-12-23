@@ -52,6 +52,9 @@ Verdicts (per program)
 ----------------------
   REFUSED      the pass refused it (TUR-E07xx)                       -- fine
   CLEAN        right output, no sanitizer error, nothing leaked       -- fine
+  CLEAN-WARNED the same, and the build said a local leaks (TUR-W0731):
+               a wrong warning, or a value a global still holds when
+               the program ends                         -- a NOTE: read it
   LEAK-WARNED  right output, leaks, and the build warned (TUR-W072x)  -- fine
   SILENT-LEAK  right output, leaks, no warning                        -- FAIL
   WRONG        stdout differs from the model                          -- FAIL
@@ -74,7 +77,7 @@ the same bytes is the base compiler's leak, not the pass's; it is shown as
 SILENT-LEAK(base) (a NOTE line) and does not fail the run -- unless the
 program has a clause that does not resume and the same program with every
 clause resuming leaks less: then the abort leak went unwarned, and it is a
-SILENT-LEAK.  "Warned" means any TUR-W0721 to W0730 in the build, so an
+SILENT-LEAK.  "Warned" means any TUR-W0721 to W0731 in the build, so an
 unwarned leak in a program with some other warning passes.
 
 Steering
@@ -1348,7 +1351,8 @@ def run_arm(tur, build, src, d, flags, tag):
                     "detail": re.search(r"error \[TUR-E07\d\d\][^\n]*", blog).group(0)[:160]}
         m = re.search(r"error[^\n]*", blog)
         return {"status": "BUILD", "build": blog, "detail": (m.group(0) if m else blog[-300:])[:200]}
-    res = {"build": blog, "warned": bool(re.search(r"warning \[TUR-W07(2[1-9]|30)\]", blog))}
+    res = {"build": blog, "warned": bool(re.search(r"warning \[TUR-W07(2[1-9]|3[01])\]", blog)),
+           "gave_up": bool(re.search(r"warning \[TUR-W0731\](?![^\n]*assigned again)", blog))}
     # (twice: LeakSanitizer ends the process before a buffered stdout is
     # flushed, so the output is read with leak detection off, and the leak
     # count from a second run)
@@ -1413,7 +1417,10 @@ def check(tur, build, seed, idx, n_cases, base, save_dir):
             if on["stdout"] != want:
                 verdict, detail = "WRONG", diff_line(want, on["stdout"])
             elif on["leak"] == 0:
-                verdict = "CLEAN"
+                # (a program the build said leaks a local, TUR-W0731, and
+                # that leaks nothing: the warning is wrong, or what it
+                # names is still held by a global when the program ends)
+                verdict = "CLEAN-WARNED" if on["gave_up"] else "CLEAN"
             elif on["warned"]:
                 verdict, detail = "LEAK-WARNED", f"{on['leak']} B"
             else:
@@ -1519,7 +1526,7 @@ def main():
                 for i in range(a.start, a.start + a.n)]
         for fu in concurrent.futures.as_completed(futs):
             idx, v, detail, fail, fs = fu.result()
-            if v in ("CLEAN", "LEAK-WARNED", "SILENT-LEAK(base)"):
+            if v in ("CLEAN", "CLEAN-WARNED", "LEAK-WARNED", "SILENT-LEAK(base)"):
                 for n in fs:
                     feat[n] = feat.get(n, 0) + 1
             key = v + (" +base-wrong" if "BASE-WRONG" in detail else "")
@@ -1527,7 +1534,8 @@ def main():
             if v == "REFUSED":
                 r = re.sub(r"\('[^']*'\)|'[^']*'", "", detail.split("owner not placed: ")[-1]).strip()
                 why[r] = why.get(r, 0) + 1
-            if fail or "BASE-WRONG" in detail or v in ("SILENT-LEAK(base)", "WRONG(base)", "UNSOUND(base)"):
+            if fail or "BASE-WRONG" in detail or v in ("SILENT-LEAK(base)", "WRONG(base)", "UNSOUND(base)",
+                                                           "CLEAN-WARNED"):
                 print(f"{'FAIL' if fail else 'NOTE'} seed={a.seed} idx={idx} {v} {detail}", flush=True)
             fails += fail
     for r, c in sorted(why.items(), key=lambda kv: -kv[1])[:8]:

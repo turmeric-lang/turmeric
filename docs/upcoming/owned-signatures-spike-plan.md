@@ -1,7 +1,10 @@
 # Spike: container ownership from per-function summaries
 
-> **Status:** In progress, last measured 2026-12-23 (run 63), reviewed the
-> same day. Hole 30, a wrong answer the review found, was closed in run 59,
+> **Status:** In progress, last measured 2026-12-23 (run 64), reviewed the
+> same day. Run 64 is step 4 of the order of work: a local owner the pass
+> gives up is warned of (TUR-W0731). No owned program leaks with nothing
+> said any more (2 did); in the matrices 228 of 673 leaking programs still
+> do (655 did), and five named classes of them are left. See "Run 64". Hole 30, a wrong answer the review found, was closed in run 59,
 > hole 31 in run 60, and holes 32 to 34, three uses of freed memory the
 > generator's standing runs led to, in run 61; no hole is known to be open.
 > Run 62 tested the place all three came from, a function value on the
@@ -980,6 +983,39 @@ Rules added after the first measurement:
   build with the flag. Where every tail of the scope's value is a lambda
   that captures nothing or a function's name, the frees are written before
   it and nothing is carried (`n544`).
+- **A local owner that is given up is said: TUR-W0731** (run 64). Where a
+  scope ends, each local it still owns is freed. Three kinds are not, and
+  nothing else frees them: one that was handed on (`give`), one whose type
+  has no free, and one a lambda that left its scope captured. Until run 64
+  those leaked with nothing said. Now the hand-over records why, and the
+  scope's end says it, once per name, at the place of the hand-over. The
+  messages:
+  - *stored or handed where the pass frees nothing* (into a struct or sum
+    it has no free for, to inline C, to a function it has not read): "leaks
+    unless the code it went to frees it", because that code is not read.
+  - *a lambda that may outlive it captured it*: the lambda borrows what it
+    captures that way and frees none of it.
+  - *the value may be it or another value*: two branches that view
+    different locals, or a call that hands back either argument. Neither
+    is freed. A fresh argument of such a call that nothing binds is said
+    by its place ("the value of this argument").
+  - *no free for a value of its type*.
+  - *a lambda stored in a global captured it*: "leaks when that global is
+    assigned again". One run of the store leaks nothing a leak checker can
+    see, since the global's lambda holds the value; the second run frees
+    the first lambda and not what it captured (`n546`, and "Run 64").
+
+  A value the program did not name (a `match`'s scrutinee, an argument the
+  elaborator bound ahead of its call) is said by its line. A program that
+  is refused gets no such warning: they wait for the end of the pass.
+  Not said, because nothing leaks: a `^mut` local a lambda captures (its
+  cell frees it), a container a global's lambda captured (the lambda owns
+  it), a function value a leaving lambda took out of its own `match`
+  scrutinee (hole 33: the lambda frees it), a function-typed parameter.
+  Not said, though it may leak: a function-valued local that moved (into a
+  struct, a spawn, another lambda), a `^mut` local of a type with no free,
+  and a fresh value stored straight into a struct the pass does not track;
+  see "Known holes and limits". Probes `n545` to `n547`.
 
 ## How to reproduce
 
@@ -990,7 +1026,7 @@ bash tools/spike/owned-score.sh --enable=owned-containers    # the existing work
 bash tools/spike/owned-score.sh --enable=owned-sig           # this work
 SCORE_OUT=/tmp/out bash tools/spike/owned-score.sh --enable=owned-sig   # keep per-fixture output
 SCORE_FILTER='/owned-match-take$' bash tools/spike/owned-score.sh --enable=owned-sig
-bash tools/spike/owned-probes.sh                             # 576 programs, each clean, leaking or refused as its first line says (and warning or not, where a `;; warns:` line says)
+bash tools/spike/owned-probes.sh                             # 579 programs, each clean, leaking or refused as its first line says (and warning or not, where a `;; warns:` line says)
 python3 tools/spike/owned-matrix.py                          # 2,052 programs: every combination of a few shapes, flag on and off under ASan (about 20 minutes)
 python3 tools/spike/owned-fuzz.py --n 300 --seed 41 --jobs 4 # generated programs, one seed (about 6 minutes)
 bash tools/spike/owned-suite.sh --enable=owned-sig           # the whole suite, flag forced on
@@ -1000,7 +1036,10 @@ TUR_OSIG_TRACE=2 ...                                         # the same, library
 ```
 
 Classes: **CLEAN** builds, prints the expected output, frees everything.
-**LEAK** is right but leaks. **REFUSED** is a `TUR-E` compile error.
+**LEAK** is right but leaks. **SILENT** (since run 64) is a LEAK whose
+build has no TUR-W07xx warning, counted a second time; **WARNCLEAN** is a
+CLEAN program whose build says a local leaks (TUR-W0731). **REFUSED** is a
+`TUR-E` compile error.
 **UNSOUND** is any other sanitizer error or a wrong answer. **CCFAIL** is
 emitted C that does not compile.
 
@@ -1097,6 +1136,7 @@ Score as rules were added (all on the same 304 programs):
 | a parameter the function owns is one no caller frees, hole 32; a lambda borrows a function value it captured and does not own, hole 33; a second name for a struct holding a lambda is no second owner where a `perform` is, hole 34 (run 61; every verdict the same as run 60's) | 6,895 | 208 | 17 | 108 | 0 | 0 |
 | a named lambda borrows a lambda local it captures; the effects-path limit covers only a struct that also holds a counted value; a temporary sum or struct of lambdas is bound (run 62; every verdict the same as run 60's) | 6,945 | 208 | 17 | 108 | 0 | 0 |
 | the frees go before a function-valued tail that captures nothing (run 63; every verdict the same as run 60's) | 7,032 | 208 | 17 | 108 | 0 | 0 |
+| a local owner that is given up is warned, TUR-W0731 (run 64; every verdict the same as run 60's; 0 of the 17 leak with no warning, 2 before; no clean program gets the new warning) | 7,293 | 208 | 17 | 108 | 0 | 0 |
 
 The count does not only go up: closing a hole turns CLEAN or LEAK programs
 into refusals (rows 4, 5 and 9). The two UNSOUND left before row 9 were not
@@ -1756,7 +1796,9 @@ hand-written `(defstruct ^heap Cell [A] (v A))` holding a vector leaks the
 same way. So this fixture waits for the free built from a type's structure
 (item 2 of "What is next", slices 2 and 3 of its investigation).
 
-**A local of a type with no free leaks with nothing said.** The warnings
+**A local of a type with no free leaks with nothing said** (as it stood
+until run 64; since then TUR-W0731 says it for a local that is not `^mut`,
+and for a local handed on or captured: "The rules", "Run 64"). The warnings
 (`TUR-W0725`, `TUR-W0721`) are about globals. A local whose type the pass
 has no free for (`TUR_OSIG_TRACE=1` says `no-glue`), or one handed to a
 constructor or call the pass cannot follow (`given`), is not freed and no
@@ -1875,8 +1917,8 @@ Numbers as of run 58 (2026-12-23). The tables in "Results" have every run.
   programs written to attack the pass, or from the whole suite run with the
   flag on, not from the score (holes 26, 30, 31, 32 and 34 came from
   generated programs, and 33 from reducing one).
-  `owned-probes.sh` keeps the 576 probe programs (576 of 576 as expected
-  at run 63; 570 of 570 at run 61; 566 of 566 at run 60; 515 of
+  `owned-probes.sh` keeps the 579 probe programs (579 of 579 as expected
+  at run 64; 576 of 576 at run 63; 570 of 570 at run 61; 566 of 566 at run 60; 515 of
   515 at run 58). Since run 59, all but two of the probes
   that are expected to build also say what they print, taken from the
   flag-off build, so a wrong answer fails a probe (before, 24 did; since run 44 its `warns: none` check covers TUR-W0730, which
@@ -2438,15 +2480,32 @@ Soundness (a program this accepts may still be wrong):
   other free the pass writes that takes a function out of what the effect
   backend lowers would fail the same way; the pass cannot ask that backend
   in advance, which runs after it.
-- **Unwarned leaks the flag-off build does not have** (open, run 62). A
+- **Leaks the flag-off build does not have** (open, run 62; warned since
+  run 64 in 23 of the 28 matrix programs). A
   named lambda moved into a local struct, or handed through `ident`, has
   left its scope as far as the pass can say, so what it captured is given
   up: 24 B where the base compiler frees it (`n543`; 24 of the capture
   matrix's 756 programs). The pass does not follow a lambda into its new
-  owner. And an Option whose payload is a struct holding a lambda, live
+  owner. TUR-W0731 names the captured local now; the 5 it does not are a
+  function-typed parameter given up the same way. And, still unwarned, an
+  Option whose payload is a struct holding a lambda, live
   across a `perform`: the pass frees the lambda, and the 16 B box is the
   base compiler's to free at the local's scope end, which on the effects
   path it does not (`n542`; the flag-off build leaks 40 B there).
+- **A local a global's lambda captured leaks when the global is assigned
+  again** (found in run 64, warned). `(set! g (fn [x] ... v ...))` with `v`
+  a function value or a struct holding one: the lambda borrows it, the
+  next `set!` frees the lambda and not `v` (80 B a call; 104 B with the
+  flag off). The fix is to have such a lambda own what it borrows, as it
+  owns a container; not built. `n546`.
+- **Leaks TUR-W0731 does not say** (run 64; 228 of the 673 leaking matrix
+  programs, the table under "Run 64"): an owner the pass has no record of
+  (nested `match` on a fresh sum, a function value handed to a call and
+  then dropped); a lambda left to the base compiler that the base compiler
+  does not free; a `^mut` local of a type with no free; a function-valued
+  local handed to a call; a function-typed parameter given up. And `n529`
+  (a field handed over that a later argument assigns) and `n542`, which
+  the pass has no record of either.
 - **Effects**: in a program that can resume a continuation twice (it has a
   `^multishot` or resumable-payload handler case, a cloneable or
   serializable capture, or `call/cc`), or one compiled as a shared library
@@ -3119,6 +3178,111 @@ shape under "Open" above known to be outside what the generator writes.
   generator writes views of globals across calls far more than programs
   do. The owned programs refuse 108 of 333.
 
+### Run 64 (2026-12-23): a local owner that is given up is said
+
+Step 4 of the order of work. The rule is in "The rules" (TUR-W0731); this
+is what was measured, and what is left.
+
+**Before.** On run 63's build the three matrices of run 62 ran 1,634
+programs with the flag on: 961 clean, 673 leaking, and 655 of the 673 with
+no warning. The score had 2 of its 17 leaking programs with no warning.
+`TUR_OSIG_TRACE=1` already named why a local was not freed (`given`,
+`no-glue`, `lambda-left-to-base`), so the first measurement was which of
+those reasons can be said without warning a clean program:
+
+| What the trace says of the program | Clean | Leak, no warning |
+| --- | --- | --- |
+| nothing | 625 | 187 |
+| `lambda-left-to-base` only | 264 | 82 |
+| `given` (alone or with others) | 46 | 236 |
+| `no-glue` (alone or with `lambda-left-to-base`) | 2 | 150 |
+
+(The other 42 already had a warning, TUR-W0725, all in `alias`: 24 clean
+and 18 leaking.) `given` on a clean program was 40 times a local a lambda stored in a
+global captured, and 6 times a hidden value in the same shape. `no-glue`
+on a clean program was a `^mut` local of a type with no free (2 clean, 60
+leaking: the base compiler frees it in some callees and not in others).
+`lambda-left-to-base` says only that the pass adds no free of its own: the
+base compiler frees most such lambdas, so it cannot be a warning.
+
+**After.** The same 1,634 programs, the same verdicts (961 clean, 673
+leaking, no memory error the flag causes, no output that differs, no
+program that leaks more than before):
+
+| Matrix | Leaking | With a warning | With none (before) |
+| --- | --- | --- | --- |
+| `handoff` | 102 | 48 | 54 (102) |
+| `capture` | 393 | 315 | 78 (393) |
+| `alias` | 178 | 82 | 96 (160) |
+| **all** | **673** | **445** | **228 (655)** |
+
+No clean program gets a TUR-W0731 that says "it leaks". 57 clean programs
+of `capture` get the one that says "leaks when that global is assigned
+again", which is true of them and which one run does not show (below).
+Of the 28 programs where the flag adds a leak the flag-off build does not
+have (run 62; `n543`), 23 warn now and 5 do not.
+
+**A leak the matrices could not see.** Writing the probe for "a local a
+global's lambda captured must not warn" called the function twice, and it
+leaked:
+
+```turmeric
+(def ^mut gL : (fn [int] int) (fn [x : int] : int x))
+(defn in-global [] : int
+  (let [v (lenf (vec-of 8 0 6))]
+    (set! gL (fn [x : int] : int (+ x (v 1))))
+    (gL 1)))
+```
+
+One call: 0 B, with and without the flag, because the global's lambda
+holds `v`. Two calls: 80 B with the flag, 104 B without. The second
+`set!` frees the first lambda, which borrowed `v` and frees none of it. The
+same for a struct holding a lambda that such a lambda captures (40 B
+against 72 B). A container captured that way is freed: the lambda owns it
+(0 B with the flag, 80 B without). The capture matrix calls each case
+once, so it scored all of these clean. They are warned of now, in those
+words; the matrix counts them apart, and so do the score and the
+generator, where a warning on a program that one run finds clean would
+otherwise read as a wrong warning. Probe `n546`.
+
+**What still leaks with nothing said: 228 of the 673.** 188 leak the same
+bytes as the flag-off build, 35 fewer, 5 more (the 5 above).
+
+| Why nothing is said | Programs | Shape |
+| --- | --- | --- |
+| the pass has no record of an owner | 91 | `(match (Some p) (Some q) (match q ...))` where the pass takes nothing (`handoff` k1, k4: 48); a function value handed to a call and then assigned or dropped (`alias` a6, a2: 28); a lambda in a hidden scrutinee (`capture` s3: 15) |
+| `lambda-left-to-base`, and the base compiler does not free it | 64 | 60 in `capture`: a lambda bound in a `match` arm of a hidden scrutinee. The pass cannot tell these from the 264 the base compiler does free |
+| a `^mut` local of a type with no free | 50 | excluded on purpose: 2 such programs are clean |
+| a function-valued local handed to a call | 16 | `(pick 1 h (lenf ...))` with `h` a local. Excluded on purpose: a lambda handed to a spawn is freed by the spawn (`n188` to `n192` are clean), and the pass cannot tell the two callees apart |
+| a function-typed parameter given up | 7 | not the function's to free, so not said there; the caller's fresh argument has no name to say it by. 5 of these are the flag's own leak |
+
+So "every leak warns" is met for the owned programs and is not met for
+function values: 228 of 673 in the matrices, 5 of them the pass's own.
+
+**Three shapes that were wrong on the way, kept as probes.** A lambda
+handed to a spawn warned and is freed (`n188` to `n192`): a function-valued
+local that is handed on says nothing. A leaving lambda that takes a
+function value out of its `match`'s scrutinee warned and frees it (`n536`,
+hole 33). A refused program printed warnings about leaks beside its
+refusals (12 probes): the warnings now wait for the end of the pass and
+are dropped if anything was refused.
+
+**Tools.** `owned-score.sh` has two new classes: SILENT, a leaking program
+whose build has no TUR-W07xx warning, and WARNCLEAN, a clean program whose
+build says a local leaks. Both are 0. `owned-fuzz.py` has a new note,
+CLEAN-WARNED, for the same thing. `owned-matrix.py` counts both kinds of
+TUR-W0731 on clean programs. `TUR_OSIG_TRACE=1` prints `osig: gave <why>
+'<name>' line N` for each hand-over. Three probes added (`n545` warns for
+each reason, `n546` is the global case, `n547` is what must not warn) and
+five changed to expect the warning (`n193`, `n290`, `n291`, `n447`,
+`n543`): 579.
+
+**Checks on run 64's build.** Score 208 / 17 / 108 / 0, every verdict as
+run 60's, SILENT 0, WARNCLEAN 0. Probes 579 of 579. Matrices as above.
+The suite with the flag on under ASan and the generator had not finished
+on this build when this was written; their lines are added below when
+they have.
+
 ### Roadmap
 
 Four stages. Each has a bar, so that "releasable" means something that can
@@ -3138,7 +3302,7 @@ warning. Never a wrong answer and never a silent leak of the pass's own.
 | no wrong answer | none of the pass's known since run 59: 420 probes compare their output with the flag-off build's, the suite has no new wrong answer, 20,100 generated programs have none of the pass's. Fifteen of those programs print a wrong answer or crash with the flag on because the base compiler does (four open reports). Not proved: what is order-free is decided by form |
 | no use of freed memory | **the generator's bar is met, once** (run 63): 0 in 8,100 generated programs on one build, 6,000 of them from 20 seeds nothing had run before; 0 in 333 owned programs, 576 probes and the suite under ASan (the 3 reports there are not the pass's); 0 that the flag causes in the 2,052 programs of run 62's matrices. It is not proved: each of the first two runs of 6,000 found one (holes 32 and 34, closed), hole 34 was only half closed until run 62, and every change to the pass since has needed the run again |
 | a program that builds without the flag builds with it, or is refused | **not met** (new in run 63): one shape fails to build with an error of the effect backend's, not a refusal ("Known holes and limits"). 4 of 2,100 generated programs did before run 63's fix; 0 of 8,100 after it |
-| every leak of the pass's own warns | **not met**, and for function values not near: 655 of the 673 leaking programs of run 62's matrices have no warning (the flag-off build leaks in 1,182 of the same 2,052). Named shapes: the either-owner shape (finding 3), a field handed over that a later argument assigns (`n529`), a lambda moved into a local struct (`n543`), an Option's box across a `perform` (`n542`). 15 of the 17 leaking owned programs warn. Settled: the two shapes of run 59 (`n507`, `n530`), and since run 62 a struct or sum of lambdas in a function that performs (seed 37 program 76) |
+| every leak of the pass's own warns | **met for the owned programs, not met for function values** (run 64): 0 of the 17 leaking owned programs has no warning (2 before), and the score now counts it (SILENT). In run 62's matrices 228 of the 673 leaking programs have no warning (655 before); 223 of those leak no more than the flag-off build, 5 are the pass's own (a function-typed parameter a lambda that left had captured). Named and open: the five classes under "Run 64", `n529`, `n542`. A new warning can be wrong: none is on 961 clean matrix programs, 208 clean owned programs and the probes, and three were on the way there ("Run 64") |
 | a refusal says what to change | **not met**: 33 messages, one `tur explain` entry for all |
 | compile time is bounded | **not met**: finding 4 |
 | what is not checked is written for users | **not met**: it is in this plan only |
@@ -3181,11 +3345,16 @@ R1. Parity work (items 2 to 6) waits for the decision in step 5.
    moved into a local struct) or a function-valued `match` whose arm is a
    lambda that captures, which is how the open build failure of run 63
    stays outside it; and the matrices are run by hand, not by CI.
-4. **Warn where an owner is given up** (item 13): the either-owner shape,
-   the `given` and `no-glue` locals of "Why programs leak", the owner
-   bound from a generic call that TUR-W0730 misses (finding 12), and the
-   two shapes of run 59 (`n529`, `n530`). Then the
-   bar's "every leak warns" can be checked by the score.
+4. **Warn where an owner is given up** (item 13). **Done for what the
+   pass can name, run 64** (TUR-W0731): the either-owner shape, both
+   forms; the `given` locals; the `no-glue` locals that are not `^mut`.
+   The score checks "every leak warns" now (SILENT 0 of 17). Finding 12
+   was warned in run 60 and `n530` fixed there. **Not done**: the five
+   classes of "Run 64" (228 of 673 leaking matrix programs), `n529` and
+   `n542`. Three of the five need the pass to know more than it does (who
+   frees a lambda the base compiler is left with; whether a callee frees a
+   function value it is handed), so they belong with function types
+   (item 4), not with another round of warnings.
 5. **Measure both flags on the same footing and decide** (item 9, steps 1
    to 3): one score and one suite run of `owned-containers`, and the 108
    refusals read one by one into "rightly refused", "library" and "checker
@@ -3576,7 +3745,10 @@ function that cannot free the argument it does not return) and
     "Why programs leak" (two clean fixtures would warn wrongly, because the
     base compiler freed a by-value sum's lambdas itself) is weaker since run
     57, when the pass took those frees over. Then add "leaks with no
-    warning" as a class of its own to `owned-score.sh`.
+    warning" as a class of its own to `owned-score.sh`. **Done in run 64
+    as a warning (TUR-W0731) and the SILENT class; "keeps both as owners"
+    is not built** and stays open in
+    [owned-sig-view-of-either-owner-leaks-silently](../reported/owned-sig-view-of-either-owner-leaks-silently.md).
 14. **Bound the speculative walks.** `let_needs_take`, `match_needs_take`
     and the dry walk of a `while` body each walk a body again, and nest.
     Either remember a trial's answer for the rest of the enclosing trial, or

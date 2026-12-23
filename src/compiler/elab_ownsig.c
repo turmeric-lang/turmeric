@@ -45,6 +45,7 @@
 #include "runtime/experiments.h"
 #include "lang_dialects.h"
 
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -779,6 +780,7 @@ static void refuse(Os *os, Span sp, const char *why, const Binding *b, const Typ
 }
 
 static void why_unfreed(Os *os, const char *why, const Binding *b, Span sp);
+static void warn_given_up(Os *os, const Binding *b, Span sp, bool noglue);
 static void taken_add(Binding *b);
 static void vtaken_add(Binding *b, Binding *root);
 static bool user_fn(const Os *os);
@@ -1054,7 +1056,11 @@ static Expr *mk_drop_x(Os *os, Binding *b, Span sp) {
         why_unfreed(os, "struct-left-to-base", b, sp);
         return NULL;
     }
-    if (b->osig_captured || cap_pinned(os, b)) { os->n_leak_capture++; return NULL; }
+    if (b->osig_captured || cap_pinned(os, b)) {
+        os->n_leak_capture++;
+        if (b->osig_captured) warn_given_up(os, b, sp, false);
+        return NULL;
+    }
     if (b->osig_shell) {
         Binding *tn = mk_local(e, "d", b->type, sp);
         scope_add(e->scope, tn);
@@ -1101,6 +1107,7 @@ static Expr *mk_drop_x(Os *os, Binding *b, Span sp) {
     if (!osig_type_droppable(e, &b->type)) {
         os->n_leak_nodrop++;
         why_unfreed(os, "no-glue", b, sp);
+        warn_given_up(os, b, sp, true);
         return NULL;
     }
     /* a struct: the fields it still holds (or the ones a join names) */
@@ -1782,6 +1789,216 @@ static void eops_settle(Os *os, bool apply) {
     os->frees_cap = frees_cap;
 }
 
+/* ---- TUR-W0731: a local owner that is given up -------------------------
+ *
+ * A local this pass would have freed where its scope ends, and does not:
+ * it was handed on (give), or its type has no free (mk_drop_x).  Nothing
+ * else frees it, so it leaks, and the warning says so, once per name, at
+ * the place it was handed on.
+ *
+ * What is recorded at the hand-over is why (the message says it), and two
+ * cases that are not leaks and get no warning:
+ *   GU_OWNED a lambda that leaves captured a function value out of a value
+ *            nothing can name again (a `match`'s own scrutinee): the lambda
+ *            is that handle's holder, and frees it (hole 33).
+ *   a cell   the hidden cell of a `^mut` local a lambda captures took it
+ *            over, and frees it (cell_own).
+ * A function-typed parameter is not this function's to free either.
+ *
+ * GU_KEPT is a leak that one run of the code does not show: a lambda
+ * written inside the value of a store into a global captured the local.
+ * The global's lambda holds it, so LeakSanitizer sees nothing while the
+ * global does -- and the second time that store runs, the first lambda is
+ * freed and what it captured is not (found writing probe n546: the capture
+ * matrix calls each case once).  It is said as what it is: "leaks when
+ * that global is assigned again". */
+enum { GU_HANDED = 1, GU_LAMBDA, GU_EITHER, GU_KEPT, GU_OWNED, GU_LEFT };
+typedef struct {
+    const Binding *b;
+    Span sp;            /* where it was handed on */
+    uint8_t why;
+    bool warned, noglue;
+    bool real;          /* given in a walk that is kept, not only a trial */
+    const void *wait;   /* the function whose end decides (gu_flush) */
+} OGu;
+static OGu *g_gu;
+static uint32_t g_n_gu, g_cap_gu;
+/* the function whose walk last recorded a GU_KEPT */
+static const void *g_gu_kept_fn;
+/* why the next give happens, where the site knows more than "handed on" */
+static int g_gu_why;
+/* walking the value of a store into a global */
+static int g_store_global;
+static const Binding **g_cell_owned;
+static uint32_t g_n_cell_owned, g_cap_cell_owned;
+/* (file, line, column) of the unnamed arguments already said */
+static Span *g_gu_args;
+static uint32_t g_n_gu_args, g_cap_gu_args;
+/* What is said waits for the end of the pass: a program that is refused
+ * gets its refusals and no word about leaks. */
+typedef struct { Span at; char *msg; } OGuMsg;
+static OGuMsg *g_gu_q;
+static uint32_t g_n_gu_q, g_cap_gu_q;
+static void gu_say(Span at, const char *fmt, ...) {
+    char buf[640];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    if (g_n_gu_q == g_cap_gu_q) {
+        g_cap_gu_q = g_cap_gu_q ? g_cap_gu_q * 2 : 16;
+        g_gu_q = (OGuMsg *)realloc(g_gu_q, g_cap_gu_q * sizeof *g_gu_q);
+    }
+    size_t n = strlen(buf) + 1;
+    char *m = (char *)malloc(n);
+    memcpy(m, buf, n);
+    OGuMsg q = { at, m };
+    g_gu_q[g_n_gu_q++] = q;
+}
+static void gu_say_flush(bool refused) {
+    for (uint32_t i = 0; i < g_n_gu_q; i++) {
+        if (!refused)
+            diag_emit_with_code(DIAG_WARNING, g_gu_q[i].at, TUR_W0731_LOCAL_OWNER_GIVEN_UP, "%s", g_gu_q[i].msg);
+        free(g_gu_q[i].msg);
+    }
+    g_n_gu_q = 0;
+}
+static void gu_reset(void) {
+    gu_say_flush(true);
+    g_n_gu = 0;
+    g_n_cell_owned = 0;
+    g_n_gu_args = 0;
+    g_gu_kept_fn = NULL;
+    g_gu_why = 0;
+    g_store_global = 0;
+}
+static OGu *gu_get(const Binding *b, bool make) {
+    for (uint32_t i = 0; i < g_n_gu; i++) if (g_gu[i].b == b) return &g_gu[i];
+    if (!make) return NULL;
+    if (g_n_gu == g_cap_gu) {
+        g_cap_gu = g_cap_gu ? g_cap_gu * 2 : 16;
+        g_gu = (OGu *)realloc(g_gu, g_cap_gu * sizeof *g_gu);
+    }
+    OGu z = { b, b->span, 0, false, false, false, NULL };
+    g_gu[g_n_gu] = z;
+    return &g_gu[g_n_gu++];
+}
+static void cell_owned_add(const Binding *b) {
+    for (uint32_t i = 0; i < g_n_cell_owned; i++) if (g_cell_owned[i] == b) return;
+    if (g_n_cell_owned == g_cap_cell_owned) {
+        g_cap_cell_owned = g_cap_cell_owned ? g_cap_cell_owned * 2 : 16;
+        g_cell_owned = (const Binding **)realloc(g_cell_owned, g_cap_cell_owned * sizeof *g_cell_owned);
+    }
+    g_cell_owned[g_n_cell_owned++] = b;
+}
+static const char *gu_reason(int why) {
+    return why == GU_LAMBDA || why == GU_LEFT
+               ? "a lambda that may outlive it captured it here, and a lambda does not free what it "
+                 "captured that way"
+           : why == GU_EITHER ? "the value here may be it or another value (two branches, or a call "
+                                "that hands back either argument), and neither is freed"
+           : "it is stored or handed here where the owned-sig pass frees nothing (a type it has no "
+             "free for, inline C, a function it has not read)";
+}
+static void gu_emit(OGu *u) {
+    const Binding *b = u->b;
+    /* (a hidden name is a value the reader wrote without naming it -- a
+     * `match`'s scrutinee, an argument the elaborator bound ahead of its
+     * call, a temporary this pass bound: it is said by its line, once per
+     * line.  The cell of a `^mut` local a lambda captures is said as that
+     * local.) */
+    bool temp = b->name->name[0] == '_';
+    u->wait = NULL;
+    if (u->warned) return;
+    u->warned = true;
+    if (temp)
+        for (uint32_t i = 0; i < g_n_gu; i++)
+            if (&g_gu[i] != u && g_gu[i].warned && g_gu[i].b->name && g_gu[i].b->name->name[0] == '_' &&
+                g_gu[i].b->span.line == b->span.line && g_gu[i].b->span.file_id == b->span.file_id)
+                return;
+    char who[96];
+    if (temp && b->is_mut_cell)
+        snprintf(who, sizeof who, "the `^mut` local declared at line %u (a lambda captures it)",
+                 (unsigned)b->span.line);
+    else if (temp) snprintf(who, sizeof who, "the value made at line %u", (unsigned)b->span.line);
+    else snprintf(who, sizeof who, "'%s'", b->name->name);
+    const char *tail = temp ? "(said once per line; `tur explain TUR-W0731`)"
+                            : "(said once per name; `tur explain TUR-W0731`)";
+    if (u->noglue) {
+        gu_say(b->span, "%s is not freed where its scope ends, so it leaks: the owned-sig pass has "
+                        "no free for a value of %s%s %s",
+               who, b->is_mut_cell ? "its type" : "type ", b->is_mut_cell ? "" : type_name(b->type), tail);
+        return;
+    }
+    if (u->why == GU_KEPT) {
+        gu_say(u->sp, "%s is never freed: a lambda stored in a global here captured it, or the struct "
+                      "it is in, and holds it, so it leaks when that global is assigned again %s", who, tail);
+        return;
+    }
+    /* (what code this pass has not read does with a value is not known:
+     * said as "unless") */
+    if (u->why == GU_HANDED) {
+        gu_say(u->sp, "%s is not freed where its scope ends: %s, so it leaks unless the code it went "
+                      "to frees it %s", who, gu_reason(u->why), tail);
+        return;
+    }
+    gu_say(u->sp, "%s is not freed where its scope ends, so it leaks: %s %s", who, gu_reason(u->why), tail);
+}
+static bool gu_skips(Os *os, Span sp) {
+    return !g_final || os->dry || !user_fn(os) || diag_file_is_stdlib(sp.file_id);
+}
+static void warn_given_up(Os *os, const Binding *b, Span sp, bool noglue) {
+    if (gu_skips(os, sp) || !b || !b->name || b->is_global || diag_file_is_stdlib(b->span.file_id)) return;
+    /* (a function value: a parameter is not this function's to free, and a
+     * local HANDED on has moved -- into a spawn, a struct, inline C -- to
+     * an owner that may well free it; whether it does is that owner's
+     * story (n188 to n192 are clean).  Every other reason is this pass's
+     * own decision: a lambda borrows a function value it captures unless
+     * env_takes moved it in, which is no give.  And only a give of the
+     * walk that is kept counts: a trial walk can give a lambda local that
+     * the real one moves into a spawn's operand, n188.) */
+    if (fn_bind(b)) {
+        const OGu *f0 = gu_get(b, false);
+        if (b->is_param || noglue || !f0 || f0->why == GU_HANDED || !f0->real) return;
+    }
+    /* (a `^mut` local of a type with no free: the base compiler frees some
+     * of those itself, and this pass cannot tell which) */
+    if (noglue && b->is_mut) return;
+    for (uint32_t i = 0; i < g_n_cell_owned; i++) if (g_cell_owned[i] == b) return;
+    OGu *u = gu_get(b, noglue);
+    if (!u || u->warned || u->why == GU_OWNED) return;
+    u->noglue = noglue;
+    /* (an unnamed value stored into a struct or sum: the walk does not
+     * follow a value through a constructor, so whether the struct it went
+     * into ends up held by a global's lambda is known only when the
+     * function's walk is over -- gu_flush) */
+    if (b->name->name[0] == '_' && !noglue && u->why == GU_HANDED) { u->wait = (const void *)os->cur; return; }
+    gu_emit(u);
+}
+/* The walk of `fn` is over: say what waited for it -- as held by a global's
+ * lambda, if one captured something there. */
+static void gu_flush(const void *fn) {
+    for (uint32_t i = 0; i < g_n_gu; i++) {
+        if (!g_gu[i].wait || g_gu[i].wait != fn) continue;
+        if (g_gu_kept_fn == fn) g_gu[i].why = GU_KEPT;
+        gu_emit(&g_gu[i]);
+    }
+}
+/* A fresh argument nothing binds: the call's value may be it or another
+ * argument, so it cannot be freed with the value, and is not freed. */
+static void warn_arg_given_up(Os *os, Span sp) {
+    if (gu_skips(os, sp)) return;
+    for (uint32_t i = 0; i < g_n_gu_args; i++)
+        if (g_gu_args[i].file_id == sp.file_id && g_gu_args[i].line == sp.line && g_gu_args[i].col_start == sp.col_start)
+            return;
+    if (g_n_gu_args == g_cap_gu_args) {
+        g_cap_gu_args = g_cap_gu_args ? g_cap_gu_args * 2 : 16;
+        g_gu_args = (Span *)realloc(g_gu_args, g_cap_gu_args * sizeof *g_gu_args);
+    }
+    g_gu_args[g_n_gu_args++] = sp;
+    gu_say(sp, "the value of this argument is not freed, so it leaks: %s (said once per argument; "
+               "`tur explain TUR-W0731`)", gu_reason(GU_EITHER));
+}
 static void give_x(Os *os, OVal v, bool mark) {
     if (v.k != OM_VIEW || !v.root) return;
     if (v.root == &g_groot) { if (mark) gkeep(os, v.g); return; }
@@ -1790,8 +2007,25 @@ static void give_x(Os *os, OVal v, bool mark) {
     /* (a global, inside its own assignment) */
     if (mark && v.root->is_global) gkeep(os, v.root);
     if (v.root->osig_role == ROLE_OWNER && mark) v.root->osig_given = true;
-    if (v.root->osig_role == ROLE_OWNER && !v.root->osig_captured)
+    if (v.root->osig_role == ROLE_OWNER && !v.root->osig_captured) {
         why_unfreed(os, "given", v.root, g_give_span);
+        /* (in a trial walk too: what one hands on stays handed on) */
+        if (g_final) {
+            OGu *u = gu_get(v.root, true);
+            if (!u->warned) {
+                u->sp = g_give_span;
+                u->why = (uint8_t)(g_gu_why == GU_LAMBDA && g_store_global ? GU_KEPT
+                                   : g_gu_why ? g_gu_why : GU_HANDED);
+                if (u->why == GU_KEPT) g_gu_kept_fn = (const void *)os->cur;
+                if (!os->dry) u->real = true;
+                if (g_trace && !os->dry) {
+                    static const char *const nm[] = { "", "handed", "lambda", "either", "kept", "owned", "left" };
+                    fprintf(stderr, "osig: gave %s '%s' line %u\n", nm[u->why],
+                            v.root->name ? v.root->name->name : "?", (unsigned)g_give_span.line);
+                }
+            }
+        }
+    }
     if (v.root->osig_role == ROLE_OWNER && !v.root->osig_captured) {
         v.root->osig_captured = true;
         if (!os->dry) os->n_leak_given++;
@@ -2016,7 +2250,9 @@ static void caps_settle(Os *os, const Binding *only, uint32_t from) {
         if (!only && fn_confined(c.l)) continue;
         OVal cv = { OM_VIEW, c.b, true, NULL, 0, false, false, NULL };
         g_give_span = c.sp;
+        g_gu_why = GU_LEFT;
         give(os, cv);
+        g_gu_why = 0;
     }
     os->n_caps = w;
 }
@@ -4143,7 +4379,10 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
                 continue;
             }
             g_give_span = (*as)->span;
+            g_gu_why = GU_EITHER;
             give(os, v);
+            g_gu_why = 0;
+            if (xs) warn_arg_given_up(os, (*as)->span);
             continue;
         }
         bool is_viewed = views && !have_viewed;
@@ -4223,7 +4462,9 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
                  * the global (it goes stale as one), and the argument it may
                  * be instead is never freed here */
                 g_give_span = c->span;
+                g_gu_why = GU_EITHER;
                 give(os, viewed);
+                g_gu_why = 0;
                 r.root = &g_groot;
                 r.g = c_gb;
                 r.temp = NULL;
@@ -4660,6 +4901,7 @@ static void cell_own(Os *os, Expr *l, uint32_t k) {
                 type_name(v->type), (unsigned)l->span.line);
     cb->owned_cell_dropw = dw;
     cb->owned_cell_desc = desc;
+    cell_owned_add(v);
 }
 static bool papc_bind(const Binding *b) {
     return b && b->name && strncmp(b->name->name, "__papc", 6) == 0;
@@ -5060,8 +5302,10 @@ static OVal join_val(Os *os, OVal a, OVal b, bool a_dead, bool b_dead, Span sp, 
         if (a.root != b.root) {
             /* a view of one of two: neither is freed here */
             g_give_span = sp;
+            g_gu_why = GU_EITHER;
             give(os, a);
             give(os, b);
+            g_gu_why = 0;
             a.root = NULL;
             a.whole = false;
         }
@@ -5643,7 +5887,9 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
             uint32_t at = os->n_live;
             live_push(os, t);
             uint32_t touch0 = os->g_touch;
+            g_store_global++;
             (void)walk(os, &x->as.set_.value, SX_STORE);
+            g_store_global--;
             uint32_t st = st_get(t);
             for (uint32_t i = at; i < os->n_live; i++)
                 if (os->live[i] == t) {
@@ -5904,6 +6150,10 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
          * which variable: each is taken to be), or that frees elements of
          * it: the variable's owner has to know */
         for (uint32_t i = 0; cl && i < cl->n_captures; i++) loop_val(cl->captures[i]);
+        /* (a lambda that captures, inside the value of a store into a
+         * global: whatever it captured -- a struct this pass does not
+         * track included -- the global holds from here on: gu_flush) */
+        if (cl && cl->n_captures && g_store_global && g_final) g_gu_kept_fn = (const void *)os->cur;
         OsFn *cf0 = (cl && cl->fn) ? fn_register(cl->fn, true) : NULL;
         for (uint32_t i = 0; cf0 && (cf0->gives_cap || cf0->frees_cap) && i < cl->n_captures; i++) {
             Binding *c0 = cl->captures[i];
@@ -5977,7 +6227,9 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
              * freed here, and that is all) */
             OVal cv = { OM_VIEW, b, true, NULL, 0, false, false, NULL };
             g_give_span = x->span;
+            g_gu_why = GU_LAMBDA;
             give_x(os, cv, false);
+            g_gu_why = 0;
             if (i < 32) env_gave |= 1u << i;
         }
         /* (hole 33) A function value held in a local -- one a `match` took
@@ -6007,9 +6259,15 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
                 const Binding *r0 = c0->osig_role == ROLE_VIEW ? c0->osig_root : NULL;
                 bool hidden_root = r0 && r0->name && strncmp(r0->name->name, "__", 2) == 0 &&
                                    !osig_temp_name(r0);
-                if (i < 32 && ((env_took & (1u << i)) || ((env_gave & (1u << i)) && hidden_root)))
+                if (i < 32 && ((env_took & (1u << i)) || ((env_gave & (1u << i)) && hidden_root))) {
                     took++;
-                else
+                    /* (the lambda is that handle's holder now, and frees it:
+                     * the value it came out of was not given up for nothing) */
+                    if (g_final && r0 && hidden_root && (env_gave & (1u << i))) {
+                        OGu *u = gu_get(r0, false);
+                        if (u && !u->warned) u->why = GU_OWNED;
+                    }
+                } else
                     lent++;
             }
             if (lent && took)
@@ -6534,6 +6792,7 @@ static void analyze_fn(Os *os, OsFn *f, bool apply) {
     /* consumed parameters are this function's to free */
     scope_end(os, 0, &fd->body, fd->body->span);
     eops_settle(os, apply);
+    if (g_final && !os->dry) gu_flush((const void *)os->cur);
     if (apply) {
         if (fb) fb->osig_ret_lambda_ok = os->n_refused == rl_ref0 && ret_lambdas_settle(&rl);
         /* a `^fat` parameter with two holders (share_fn) is marked where the
@@ -6847,6 +7106,7 @@ void elab_ownsig_program(Elab *e, Expr **items, uint32_t n_items) {
     experiment_warn_if_used("owned-sig");
     g_trace = getenv("TUR_OSIG_TRACE") != NULL;
     g_n_fns = 0;
+    gu_reset();
     g_unk_sets = g_unk_reads = false;
     g_final = false;
     g_unk_performs = false;
@@ -7004,6 +7264,7 @@ void elab_ownsig_program(Elab *e, Expr **items, uint32_t n_items) {
     gdefer_settle(&os);
     if (g_threads) tl_exit_build(&os, sl.v, sl.n);
     tl_exit_warn();
+    gu_say_flush(os.n_refused != 0);
     for (uint32_t k = 0; k < e->global.n; k++) {
         Binding *cb = e->global.bindings[k];
         FnDef *cf = cb ? cb->source_fn_def : NULL;

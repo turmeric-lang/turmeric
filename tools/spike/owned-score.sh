@@ -16,6 +16,11 @@
 # A program that built may also get a CCWARN line: its emitted C draws a
 # warning tests/run.sh fails a fixture on.  That count should be 0.
 #
+# Two more extra lines, neither a verdict.  SILENT: a LEAK whose build gave no
+# TUR-W07xx warning -- the bar "every leak warns" is this count at 0.
+# WARNCLEAN: a CLEAN program whose build said a local leaks (TUR-W0731) -- a
+# wrong warning, or a leak LeakSanitizer does not see.  Should be 0 too.
+#
 # Usage:
 #   bash tools/spike/owned-score.sh                              # no flag: today's behaviour
 #   bash tools/spike/owned-score.sh --enable=owned-containers    # the shape-recogniser
@@ -84,8 +89,11 @@ score_one() {
                    ! ASAN_OPTIONS="detect_leaks=0:exitcode=23" timeout 60 "$exe" 2>/dev/null \
                         | cmp -s - "$dir/expected.stdout"; then
                     echo "UNSOUND $name stdout mismatch (and it leaks)"
-                else
+                elif grep -qE 'warning \[TUR-W07[0-9][0-9]\]' "$WORK/$name.build"; then
                     echo "LEAK $name ${summary#SUMMARY: AddressSanitizer: }"
+                else
+                    echo "LEAK $name ${summary#SUMMARY: AddressSanitizer: } (no warning)"
+                    echo "SILENT $name"
                 fi ;;
             *)             echo "UNSOUND $name ${summary#SUMMARY: AddressSanitizer: }" ;;
         esac
@@ -94,6 +102,14 @@ score_one() {
     if [ -f "$dir/expected.stdout" ] && ! cmp -s "$WORK/$name.out" "$dir/expected.stdout"; then
         echo "UNSOUND $name stdout mismatch (rc=$rc)"
         return
+    fi
+    # A clean program the build said leaks a local (TUR-W0731): the warning
+    # is wrong, or the leak is one LeakSanitizer does not see.  An extra
+    # line, not a verdict.
+    # (not the message for a local a global's lambda holds: that one leaks
+    # when the global is assigned again, which one run may not do)
+    if grep -E 'warning \[TUR-W0731\]' "$WORK/$name.build" | grep -qv 'assigned again'; then
+        echo "WARNCLEAN $name"
     fi
     echo "CLEAN $name"
 }
@@ -108,6 +124,6 @@ xargs -P "$JOBS" -I{} bash -c 'score_one "$@"' _ {} < "$WORK/list" | LC_ALL=C so
 cat "$WORK/results"
 echo
 echo "owned-score: flags='${SCORE_FLAGS}' fixtures=$total"
-for c in CLEAN LEAK REFUSED UNSOUND CCFAIL CCWARN; do
+for c in CLEAN LEAK SILENT WARNCLEAN REFUSED UNSOUND CCFAIL CCWARN; do
     printf '  %-8s %s\n' "$c" "$(grep -c "^$c " "$WORK/results")"
 done

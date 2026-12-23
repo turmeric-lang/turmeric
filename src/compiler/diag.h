@@ -627,6 +627,10 @@ typedef enum DiagCode {
      * not resume the continuation, leaks when it does not (the free is on
      * the continuation's path).  Once per name. */
     TUR_W0730_LIVE_ACROSS_ABORT,
+    /* owned-signatures-spike-plan (--enable=owned-sig): a local owner the
+     * pass would have freed where its scope ends is handed on, or has a
+     * type with no free, and nothing else frees it.  Once per name. */
+    TUR_W0731_LOCAL_OWNER_GIVEN_UP,
 } DiagCode;
 
 typedef enum DiagLevel {

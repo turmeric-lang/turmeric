@@ -220,11 +220,13 @@ def run_one(d, name, src, on):
                            env=dict(os.environ, ASAN_OPTIONS='detect_leaks=1:exitcode=23',
                                     LSAN_OPTIONS='use_stacks=0:use_registers=0'))
     except subprocess.TimeoutExpired:
-        return dict(st='ran', rc=-9, out='', asan='timed out', leak=0, warn=0)
+        return dict(st='ran', rc=-9, out='', asan='timed out', leak=0, warn=0, gave=0, kept=0)
     a = re.search(r'ERROR: AddressSanitizer: [A-Za-z-]+', r.stderr)
     k = re.search(r'SUMMARY: AddressSanitizer: (\d+) byte', l.stderr)
     return dict(st='ran', rc=r.returncode, out=' '.join(r.stdout.split()), asan=a.group(0) if a else '',
-                leak=int(k.group(1)) if k else 0, warn=len(re.findall(r'TUR-W07\d\d', b.stderr)))
+                leak=int(k.group(1)) if k else 0, warn=len(re.findall(r'TUR-W07\d\d', b.stderr)),
+                gave=len(re.findall(r'warning \[TUR-W0731\](?![^\n]*assigned again)', b.stderr)),
+                kept=len(re.findall(r'warning \[TUR-W0731\][^\n]*assigned again', b.stderr)))
 
 def run_matrix(name, progs, out, jobs, flag_on_only):
     d = os.path.join(out, name)
@@ -252,6 +254,10 @@ def report(name, res, n):
     print(f'  flag on : ran {len(ran)}, refused {n - len(ran)}; memory error or crash {len(err)}; '
           f'clean {len(good) - len(leak)}; leak {len(leak)} '
           f'(no warning: {sum(1 for p in leak if on[p]["warn"] == 0)})')
+    wc = sorted(p for p in good if on[p]['leak'] == 0 and on[p].get('gave', 0))
+    print(f'  flag on : clean, and the build said a local leaks (TUR-W0731): {len(wc)}  {" ".join(wc[:12])}')
+    wk = [p for p in good if on[p]['leak'] == 0 and on[p].get('kept', 0) and not on[p].get('gave', 0)]
+    print(f'  flag on : clean, and the build said a local leaks when a global is assigned again: {len(wk)}')
     fails = 0
     if False in res:
         off = res[False]
