@@ -2355,6 +2355,17 @@ Soundness (a program this accepts may still be wrong):
   keeps what a global lets go of). An owner another thread reaches some
   other way -- a raw pointer handed to `thread-spawn-fn` -- is not seen.
 - **`rc<T>`, `ref<T>`** values are left to the existing rules.
+- **A struct or a sum whose owned parts are lambdas, in a function that
+  may perform, is left to the base compiler** unless the pass moves it (a
+  free written after it takes the function out of the forms the effects
+  backend lowers). Two consequences, both met by generated programs in run
+  61. It leaks where the base compiler leaks, with no warning:
+  `(let [t (pick 8 (T2 ...) (T2 ...))] 0)` after a `perform` leaks its four
+  lambdas, 96 B, and is clean without the `perform`. And the pass's
+  soundness there is the base compiler's: hole 34 was its double free, and
+  two of the open base-compiler reports under "Order of work" are in this
+  territory. Nobody has listed what else the effects path frees on the
+  base compiler's answer alone (item 12).
 - **Effects**: in a program that can resume a continuation twice (it has a
   `^multishot` or resumable-payload handler case, a cloneable or
   serializable capture, or `call/cc`), or one compiled as a shared library
