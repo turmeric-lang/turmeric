@@ -1,9 +1,12 @@
 # Spike: container ownership from per-function summaries
 
-> **Status:** In progress, last measured 2026-12-23 (run 60), reviewed the
+> **Status:** In progress, last measured 2026-12-23 (run 61), reviewed the
 > same day. Hole 30, a wrong answer the review found, was closed in run 59,
-> and hole 31, a use of freed memory the extended generator found, in run
-> 60; no hole is known to be open (see "What is next").
+> hole 31 in run 60, and holes 32 to 34, three uses of freed memory the
+> generator's standing runs led to, in run 61; no hole is known to be open.
+> The generator's bar, 20 seeds with no failure, is **not met**: the first
+> 20 seeds found hole 32, and the next 20 found hole 34 and one leak with
+> no warning (see "Run 61" under "What is next").
 > Behind `--enable=owned-sig` (prototype). Not yet a replacement for
 > `--enable=owned-containers`: see "What the numbers say" and "Known holes
 > and limits". Decided 2026-12-17: Turmeric may reject a program and ask for
@@ -927,6 +930,14 @@ Rules added after the first measurement:
   another is refused: the mark is the whole lambda's. (`n536`, `n537`;
   `n315` now leaks 24 B with its warning, where it was clean because of the
   bug.)
+- **A second name for a struct holding a lambda is no second owner, where
+  a `perform` is** (run 61, hole 34). In a function that performs, a struct
+  whose owned parts are lambdas is left to the base compiler ("Known holes
+  and limits"). For `(let [g (ident h)] ...)` the base compiler gives the
+  free of the lambda to one of the two names, and for a `^mut` `h` to both.
+  The pass knows `g` is the whole of `h`. After the base compiler has
+  decided, `g` frees nothing if `h` still does, or if the pass took `h`
+  over (`n538`).
 
 ## How to reproduce
 
@@ -937,7 +948,7 @@ bash tools/spike/owned-score.sh --enable=owned-containers    # the existing work
 bash tools/spike/owned-score.sh --enable=owned-sig           # this work
 SCORE_OUT=/tmp/out bash tools/spike/owned-score.sh --enable=owned-sig   # keep per-fixture output
 SCORE_FILTER='/owned-match-take$' bash tools/spike/owned-score.sh --enable=owned-sig
-bash tools/spike/owned-probes.sh                             # 569 programs, each clean, leaking or refused as its first line says (and warning or not, where a `;; warns:` line says)
+bash tools/spike/owned-probes.sh                             # 570 programs, each clean, leaking or refused as its first line says (and warning or not, where a `;; warns:` line says)
 bash tools/spike/owned-suite.sh --enable=owned-sig           # the whole suite, flag forced on
 bash tools/spike/owned-suite.sh --enable=owned-sig --asan    # the same, every fixture program built with ASan
 TUR_OSIG_TRACE=1 ./build/tur emit-c --enable=owned-sig FILE.tur >/dev/null   # summaries, unfreed reasons
@@ -1039,7 +1050,7 @@ Score as rules were added (all on the same 304 programs):
 | ...and one another branch handed on; a payload not read yet is unknown (run 58) -- `owned-wrapped-local-arm-handed` goes from REFUSED to CLEAN; every leak's bytes the same as run 56's | 6,396 | 208 | 17 | 108 | 0 | 0 |
 | operands keep their order around a bound temporary; hole 30 (run 59; every verdict and every leak's bytes the same as run 58's) | 6,750 | 208 | 17 | 108 | 0 | 0 |
 | a `perform`'s operands are walked; a hidden local is warned of; a global struct with a function field is kept when its lambda may be running, hole 31 (run 60; every verdict the same as run 59's) | 6,808 | 208 | 17 | 108 | 0 | 0 |
-| a parameter the function owns is one no caller frees, hole 32; a lambda borrows a function value it captured and does not own, hole 33 (run 61; every verdict the same as run 60's) | 6,863 | 208 | 17 | 108 | 0 | 0 |
+| a parameter the function owns is one no caller frees, hole 32; a lambda borrows a function value it captured and does not own, hole 33; a second name for a struct holding a lambda is no second owner where a `perform` is, hole 34 (run 61; every verdict the same as run 60's) | 6,895 | 208 | 17 | 108 | 0 | 0 |
 
 The count does not only go up: closing a hole turns CLEAN or LEAK programs
 into refusals (rows 4, 5 and 9). The two UNSOUND left before row 9 were not
@@ -1809,13 +1820,13 @@ Numbers as of run 58 (2026-12-23). The tables in "Results" have every run.
   `sized-struct-field-share-accept`); none was added. (Run 34's own summary says 4,687:
   one `PASS` line ran into another.)
 - **`UNSOUND 0` here is not a soundness result.** The fixtures were written
-  for a different implementation and do not probe this one. 33 holes were
-  found and all 33 are closed (next section). Hole 30 was a wrong answer
+  for a different implementation and do not probe this one. 34 holes were
+  found and all 34 are closed (next section). Hole 30 was a wrong answer
   with no sanitizer error, which the score cannot show. Nearly all of them came from small
   programs written to attack the pass, or from the whole suite run with the
-  flag on, not from the score (holes 26, 30, 31 and 32 came from generated
-  programs, and 33 from reducing one).
-  `owned-probes.sh` keeps the 569 probe programs (569 of 569 as expected
+  flag on, not from the score (holes 26, 30, 31, 32 and 34 came from
+  generated programs, and 33 from reducing one).
+  `owned-probes.sh` keeps the 570 probe programs (570 of 570 as expected
   at run 61; 566 of 566 at run 60; 515 of 515 at run 58). Since run 59, all but two of the probes
   that are expected to build also say what they print, taken from the
   flag-off build, so a wrong answer fails a probe (before, 24 did; since run 44 its `warns: none` check covers TUR-W0730, which
@@ -2242,6 +2253,17 @@ this pass, not by a test:
     since run 57. One probe that was clean is now a 24 B leak with a
     warning (`n315`): it was clean because the capturing lambda freed the
     global's old value. Probes `n536`, `n537`.
+34. **A `^mut` struct holding a lambda, named a second time through a
+    generic call, in a function that performs: the lambda was freed under
+    both names** (found and closed 2026-12-23, run 61; the generator's seed
+    34, program 188, in the second standing run).
+    `(let [^mut h (mkh 3)] (do (perform (Ask 1)) (let [g (ident h)] 0)))`.
+    The flag-off build fails the same way, and without the `perform` too
+    ([mut-struct-with-lambda-through-generic-call-freed-twice](../reported/mut-struct-with-lambda-through-generic-call-freed-twice.md)):
+    it is the base compiler's double free. It counts as a hole here because
+    the pass accepted the program, knew `g` was `h`, and left both frees in
+    place; without the `perform` the pass already had it right. Since the
+    pass first left these structs to the base compiler. Probe `n538`.
 
 The rule that lets a lambda take the container it captures was attacked
 with probes before its first whole-suite run. Three use-after-frees, none
@@ -2662,10 +2684,11 @@ Step 3 of the order of work.
   field; `match` and `if` as values of any type, so a lambda, a payload or
   a field is handed out of one branch; a `letrec` loop that fills the
   vector it captured and hands it back. These are the shapes finding 7
-  listed. About four programs in ten are refused, as before. Of the
-  programs it accepts, about nine in ten use a struct or a sum holding a
-  lambda and a `match` as a value, six in ten an `if` as a value, four in
-  ten the loop, a third a field taken by a `match`.
+  listed. Counted over the 12,000 programs of run 61's two standing runs
+  ("Run 61"): 53% are refused (about four in ten before the new shapes),
+  and of the programs it accepts about nine in ten use a struct or a sum
+  holding a lambda and a `match` as a value, six in ten an `if` as a
+  value, four in ten the loop, a third a field taken by a `match`.
 - **Hole 31, in its first 300 programs**: a global struct with a function
   field, assigned from inside the lambda it holds, freed that lambda while
   it ran ("Holes found", 31). Closed.
@@ -2685,6 +2708,125 @@ Step 3 of the order of work.
   do that: the last generator met hole 30 once in 1,800 programs. For that
   rule the evidence is the probes `n503` to `n528`, not the generator.
 
+### Run 61 (2026-12-23): two standing runs of 20 seeds, holes 32 to 34
+
+Step 3's bar: 20 seeds of 300 generated programs with no failure. It was
+run twice and **met neither time**.
+
+**First run, seeds 1 to 20, on run 60's build.** 6,000 programs: 2,133
+accepted, 3,166 refused, 701 the base compiler rejects.
+
+| Seed | Clean | Leak, warned | Refused | Base compiler rejects | Leaks what the flag-off build leaks | Failures and notes |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | 29 | 72 | 148 | 35 | 15 | **1**: program 147, the base compiler's double free |
+| 2 | 23 | 82 | 157 | 32 | 6 | none |
+| 3 | 27 | 82 | 142 | 38 | 10 | a wrong answer the flag-off build gives too (program 175) |
+| 4 | 25 | 78 | 147 | 45 | 5 | none |
+| 5 | 24 | 77 | 152 | 39 | 7 | **1**: program 132, the same double free |
+| 6 | 19 | 69 | 173 | 36 | 3 | none |
+| 7 | 32 | 77 | 161 | 20 | 10 | none |
+| 8 | 21 | 84 | 148 | 38 | 9 | none |
+| 9 | 22 | 73 | 159 | 33 | 13 | none |
+| 10 | 18 | 62 | 176 | 38 | 6 | none |
+| 11 | 20 | 81 | 151 | 38 | 10 | none |
+| 12 | 29 | 63 | 158 | 41 | 8 | **1**: program 115, an unwarned leak the flag-off build has too |
+| 13 | 26 | 70 | 161 | 36 | 7 | none |
+| 14 | 27 | 70 | 166 | 29 | 8 | none |
+| 15 | 27 | 73 | 159 | 31 | 9 | a wrong answer the flag-off build gives too (program 214) |
+| 16 | 23 | 78 | 156 | 36 | 7 | none |
+| 17 | 23 | 78 | 164 | 30 | 5 | none |
+| 18 | 24 | 81 | 154 | 33 | 7 | **1: program 11, hole 32** |
+| 19 | 21 | 66 | 167 | 41 | 5 | none |
+| 20 | 18 | 73 | 167 | 32 | 10 | none |
+| **all** | **478** | **1,489** | **3,166** | **701** | **160** | 4 failures, 2 notes |
+
+- **Seed 18 program 11 is hole 32** ("Holes found"): a use of freed memory
+  with the flag only. Closed.
+- **Seeds 1 and 5** read freed memory with the flag on and off: the base
+  compiler's double free of a lambda that a lambda captured out of a
+  `match`. Reducing it showed the pass had its own form of it, with the
+  flag only: **hole 33**. Closed, and with it the base compiler's form is
+  gone when the flag is on.
+- **Seed 12 program 115** leaks 160 B with no warning. The flag-off build
+  of it cannot be built (it has a `perform` only the pass's rewrite makes
+  lowerable), so the generator had nothing to compare. With each `perform`
+  replaced by the value its clause resumes with, the flag-off build leaks
+  648 B and the flag-on build the same 160 B: a leak the base compiler has
+  too. The generator now makes that comparison itself.
+- **Seeds 3 and 15** print what the flag-off build prints, and both are
+  wrong: two base-compiler bugs ("Order of work", the table of six).
+
+**Second run, seeds 21 to 40, on the build with holes 32 and 33 closed.**
+6,000 new programs: 2,119 accepted, 3,175 refused, 706 the base compiler
+rejects.
+
+| Seed | Clean | Leak, warned | Refused | Base compiler rejects | Leaks what the flag-off build leaks | Failures and notes |
+| --- | --- | --- | --- | --- | --- | --- |
+| 21 | 22 | 81 | 152 | 36 | 9 | none |
+| 22 | 28 | 68 | 160 | 36 | 8 | none |
+| 23 | 30 | 73 | 146 | 34 | 17 | none |
+| 24 | 21 | 73 | 157 | 39 | 10 | none |
+| 25 | 31 | 79 | 139 | 41 | 10 | none |
+| 26 | 20 | 84 | 145 | 44 | 7 | none |
+| 27 | 25 | 81 | 151 | 37 | 6 | none |
+| 28 | 16 | 85 | 156 | 37 | 5 | the filed `if` wrong answer (program 96) |
+| 29 | 21 | 80 | 158 | 31 | 10 | none |
+| 30 | 20 | 66 | 173 | 31 | 10 | none |
+| 31 | 28 | 74 | 161 | 32 | 5 | none |
+| 32 | 17 | 72 | 168 | 36 | 7 | none |
+| 33 | 19 | 79 | 165 | 33 | 4 | none |
+| 34 | 35 | 69 | 156 | 31 | 8 | program 188: a use of freed memory the flag-off build has too, **hole 34** |
+| 35 | 31 | 64 | 164 | 34 | 7 | none |
+| 36 | 22 | 66 | 171 | 35 | 4 | the filed `if` wrong answer, twice (programs 205, 283) |
+| 37 | 24 | 75 | 164 | 29 | 7 | **1**: program 76, an unwarned leak; by hand, the flag-off build's |
+| 38 | 27 | 57 | 168 | 39 | 8 | program 163: a crash the flag-off build has too (filed) |
+| 39 | 22 | 61 | 174 | 36 | 7 | none |
+| 40 | 25 | 85 | 147 | 35 | 8 | none |
+| **all** | **484** | **1,472** | **3,175** | **706** | **157** | 1 failure, 5 notes |
+
+- **Seed 34 program 188 is hole 34**: a use of freed memory, flag on and
+  off. The base compiler's double free, which the pass had the knowledge
+  to stop and did not. Closed.
+- **Seed 37 program 76 leaks 96 B with no warning, and stands as a
+  failure.** `(let [t (pick 8 (T2 ...) (T2 ...))] 0)` in a function that
+  performs: a sum of lambdas there is left to the base compiler, which
+  frees neither. The same shape by hand leaks the same 96 B with the flag
+  off, and nothing with the flag on once the `perform` is taken out. So it
+  is the limit "a struct or sum of lambdas in a function that performs is
+  left to the base compiler", with no warning. The generator could not
+  attribute it: the flag-off build of the whole program does not build,
+  and one of its clauses does not resume, so the `perform`s cannot be
+  resolved.
+- **Seeds 28 and 36** (three programs) are the `if` wrong answer already
+  filed from seed 15. **Seed 38 program 163** crashes with the flag on and
+  off: a fifth base-compiler bug, filed.
+
+**What the programs use.** Of the 4,252 accepted programs of the two runs:
+a sum holding a lambda in 91%, a `match` as a value in 88%, a struct
+holding a lambda in 85%, `perform` in 69%, an `if` as a value in 59%, a
+loop handing back what it captured in 42%, a field taken by a `match` in
+36%, threads in 21%. 53% of all programs are refused; the commonest reason
+is "a value is owned on one path and borrowed on another" (719 of the
+first run's 3,166), which the new branch-valued shapes produce.
+
+**After the fixes.** The six flagged programs of the first run, re-run on
+the build with holes 32 and 33 closed: seeds 1, 5 and 18 no longer read
+freed memory; seeds 3, 12 and 15 are the base compiler's, as above. Seed
+34 program 188 runs clean on the build with hole 34 closed. Seeds 21 to 40
+were **not** run again after hole 34's fix; the score, the probes and the
+suite were.
+
+**What this says about the bar.** 12,000 programs found three holes of the
+pass (32, 34, and 33 by way of a base bug), one unwarned leak that is a
+known limit, and five base-compiler bugs, four of them new reports. Each run of 20 seeds found a new
+hole, so there is no reason to think a third would not. The rate is about
+one hole in 4,000 programs, down from one in 300 when the new shapes were
+first added (hole 31). All three holes are where the pass and the base
+compiler both think they decide a free: the effects path's reap (32, 34)
+and a lambda's captured handles (33). Review finding 8 named that seam
+for two frees of the direct emitter; the effects path has its own readers
+of the base compiler's answers, and nobody has listed them.
+
 ### Roadmap
 
 Four stages. Each has a bar, so that "releasable" means something that can
@@ -2701,9 +2843,9 @@ warning. Never a wrong answer and never a silent leak of the pass's own.
 
 | Part of the bar | Where it stands |
 | --- | --- |
-| no wrong answer | none known since run 59: 412 probes compare their output with the flag-off build's, the suite has no new wrong answer, 1,500 generated programs have none of the pass's. Not proved: what is order-free is decided by form |
-| no use of freed memory | 0 in 333 owned programs, 562 probes, the suite under ASan (the 3 reports there are not the pass's), 1,500 generated programs on run 59's tree |
-| every leak of the pass's own warns | **not met**: the either-owner shape (finding 3), one shape under a clause that does not resume (finding 12), a field handed over that a later argument assigns (`n529`), a fresh value inside a `perform`'s argument (`n530`); 15 of the 17 leaking programs warn |
+| no wrong answer | none of the pass's known since run 59: 420 probes compare their output with the flag-off build's, the suite has no new wrong answer, 12,000 generated programs have none of the pass's. Six of those programs print a wrong answer or crash with the flag on because the base compiler does (four open reports). Not proved: what is order-free is decided by form |
+| no use of freed memory | **not shown**: 0 in 333 owned programs, 570 probes and the suite under ASan (the 3 reports there are not the pass's), but each of the two runs of 6,000 generated programs found one (holes 32 and 34, closed), and a third run has not been made |
+| every leak of the pass's own warns | **not met**: the either-owner shape (finding 3), a field handed over that a later argument assigns (`n529`), a struct or sum of lambdas in a function that performs (seed 37 program 76); 15 of the 17 leaking programs warn. The two shapes of run 59 (`n507`, `n530`) are settled |
 | a refusal says what to change | **not met**: 33 messages, one `tur explain` entry for all |
 | compile time is bounded | **not met**: finding 4 |
 | what is not checked is written for users | **not met**: it is in this plan only |
@@ -2729,11 +2871,17 @@ R1. Parity work (items 2 to 6) waits for the decision in step 5.
 
 1. **Fix hole 30** (item 10). **Done, run 59.**
 2. **Give every probe a `;; prints:` line** (item 11). **Done, run 59**: all
-   but two (419 of 421 at run 61).
+   but two (420 of 422 at run 61).
 3. **Run the generator by the hour, and teach it runs 44 to 58** (item 12).
    Three seeds were never enough: the fourth found a hole. The bar is a
    fixed number of seeds with no failure, after its vocabulary has the
-   shapes of finding 7.
+   shapes of finding 7. **The vocabulary is done (run 60); the bar is not
+   met (run 61).** Two runs of 20 seeds, 12,000 programs: holes 32, 33 and
+   34 found and closed, one unwarned leak left standing, four base-compiler
+   bugs filed. What is left of this step: list every place the effects
+   path reads the base compiler's "who frees this" answers and gate each on
+   the pass's (the seam all three holes came through), then run 20 new
+   seeds.
 4. **Warn where an owner is given up** (item 13): the either-owner shape,
    the `given` and `no-glue` locals of "Why programs leak", the owner
    bound from a generic call that TUR-W0730 misses (finding 12), and the
@@ -2755,8 +2903,8 @@ Not on the list: the base compiler's bug
 (a wrong answer with no flag) is open and was part of the beta list at run
 40. It is not this pass's, and it should be fixed whatever is decided here.
 
-So should the four the generator has found in the base compiler, all open,
-all with no flag. A program the pass accepts shows the first three with the
+So should the six the generator has found or met again in the base compiler, all open,
+all with no flag. A program the pass accepts shows four of them with the
 flag on too:
 
 | Report | What | With the flag |
@@ -2764,11 +2912,13 @@ flag on too:
 | [if-with-generic-call-branch-yields-none](../reported/if-with-generic-call-branch-yields-none.md) | `(if c (ident (Some v)) (Some w))` is `None` | the same wrong answer |
 | [fresh-closure-argument-runs-before-earlier-arguments](../reported/fresh-closure-argument-runs-before-earlier-arguments.md) | a call that makes a lambda runs before the arguments written before it | the same wrong answer |
 | [field-argument-read-after-later-argument-assigns-it](../reported/field-argument-read-after-later-argument-assigns-it.md) | a container field handed over is read after a later argument assigns it | refused, or the same wrong answer where the global is kept |
+| [mut-fn-local-assigned-beside-perform-called-through-its-cell](../reported/mut-fn-local-assigned-beside-perform-called-through-its-cell.md) | a segmentation fault: a `^mut` function-valued local assigned in a branch that performs | the same crash |
 | [match-payload-lambda-captured-by-lambda-freed-twice](../reported/match-payload-lambda-captured-by-lambda-freed-twice.md) | a heap-use-after-free | **gone with the flag** since run 61 (hole 33's rule) |
+| [mut-struct-with-lambda-through-generic-call-freed-twice](../reported/mut-struct-with-lambda-through-generic-call-freed-twice.md) | a heap-use-after-free | **gone with the flag** since run 61 (hole 34's rule; without a `perform` it already was) |
 
-The first three are wrong answers a user of the flag still gets. They are
-the base compiler's to fix; R1's "no wrong answer" is about the pass, and
-says so.
+The first four are a wrong answer or a crash that a user of the flag still
+gets. They are the base compiler's to fix; R1's "no wrong answer" is about
+the pass, and says so.
 
 ### How the leaks came down (history)
 
@@ -3107,6 +3257,17 @@ function that cannot free the argument it does not return) and
     minutes. Seeds 14, 16 and 17 fail today (`n530`, findings 13 and 12):
     each needs its cause fixed, or, for seed 16, read and filed against the
     base compiler or the generator's model.
+    **State at run 61.** Vocabulary: done. Sabotages A to C: caught; a
+    fourth, of run 59's order rule, was not ("Run 60"). Seeds 14, 16, 17:
+    settled. Standing run: made twice (seeds 1 to 20, then 21 to 40), about
+    two hours each, and each found a hole ("Run 61"). **Not done:** a run
+    of 20 seeds with no failure. Before the next one, audit the effects
+    path's readers of the base compiler's free decisions
+    (`reap_env`, `call_slot_nonretaining`, `emit_fnfield_reap` and the
+    `cps_*_freeable` family in `src/passes/cps_ir.c` and
+    `src/compiler/emit_cps_ir.c`): holes 32 and 34 are two of them, found
+    by chance. And give the generator a way to attribute a leak when the
+    flag-off build cannot be built and a clause does not resume (seed 37).
 13. **Warn where a local owner is given up.** `give` on a local the pass
     would otherwise have freed (two branch values that view different
     locals, a call whose value is either argument, a `given` or `no-glue`
