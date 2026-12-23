@@ -937,7 +937,7 @@ bash tools/spike/owned-score.sh --enable=owned-containers    # the existing work
 bash tools/spike/owned-score.sh --enable=owned-sig           # this work
 SCORE_OUT=/tmp/out bash tools/spike/owned-score.sh --enable=owned-sig   # keep per-fixture output
 SCORE_FILTER='/owned-match-take$' bash tools/spike/owned-score.sh --enable=owned-sig
-bash tools/spike/owned-probes.sh                             # 393 programs, each clean, leaking or refused as its first line says (and warning or not, where a `;; warns:` line says)
+bash tools/spike/owned-probes.sh                             # 569 programs, each clean, leaking or refused as its first line says (and warning or not, where a `;; warns:` line says)
 bash tools/spike/owned-suite.sh --enable=owned-sig           # the whole suite, flag forced on
 bash tools/spike/owned-suite.sh --enable=owned-sig --asan    # the same, every fixture program built with ASan
 TUR_OSIG_TRACE=1 ./build/tur emit-c --enable=owned-sig FILE.tur >/dev/null   # summaries, unfreed reasons
@@ -960,9 +960,9 @@ emitted C that does not compile.
 
 `elab_ownsig.c` is 5,361 lines (2,083 at the first measurement).
 The default suite (`bash tests/run.sh`, flag off) was last run on run 59's
-tree (2026-12-23) and passed, 5,276 of 5,276. Run 60 changed only
+tree (2026-12-23) and passed, 5,276 of 5,276. Runs 60 and 61 changed only
 `src/compiler/elab_ownsig.c`, which runs only with the flag; the default
-suite was not run again for it.
+suite was not run again for them.
 
 Score as rules were added (all on the same 304 programs):
 
@@ -1039,6 +1039,7 @@ Score as rules were added (all on the same 304 programs):
 | ...and one another branch handed on; a payload not read yet is unknown (run 58) -- `owned-wrapped-local-arm-handed` goes from REFUSED to CLEAN; every leak's bytes the same as run 56's | 6,396 | 208 | 17 | 108 | 0 | 0 |
 | operands keep their order around a bound temporary; hole 30 (run 59; every verdict and every leak's bytes the same as run 58's) | 6,750 | 208 | 17 | 108 | 0 | 0 |
 | a `perform`'s operands are walked; a hidden local is warned of; a global struct with a function field is kept when its lambda may be running, hole 31 (run 60; every verdict the same as run 59's) | 6,808 | 208 | 17 | 108 | 0 | 0 |
+| a parameter the function owns is one no caller frees, hole 32; a lambda borrows a function value it captured and does not own, hole 33 (run 61; every verdict the same as run 60's) | 6,863 | 208 | 17 | 108 | 0 | 0 |
 
 The count does not only go up: closing a hole turns CLEAN or LEAK programs
 into refusals (rows 4, 5 and 9). The two UNSOUND left before row 9 were not
@@ -1112,6 +1113,7 @@ enable `owned-containers` themselves are left out, which leaves 4,834 at run 33 
 | 58 (the fix; a branch frees what another handed on; ASan; of 4,943) -- against run 56: `struct-closure-sum-lent-to-reader-freed` stops being refused; three more snapshots (`arrow-compose-float`, `load-inside-defmodule-injects-names`, `sf-compose-typed`), each only a new `TUR_CLOSURE_DROP`; one new timeout, `cps-tramp-resume-multicase-500k`, whose C is the same with the flag and without (65 s and 84 s built alone with ASan at `-O1`, against its 60 s limit); every other list the same | 4,828 | 94 | 9 | 0 | 12 |
 | 59 (hole 30: operands keep their order; ASan; of 4,943) -- against run 58: every list the same, but for two timeouts that did not recur (`cps-tramp-resume-deep-1m`, `cps-tramp-resume-multicase-500k`: load, as run 58 says); none of the new refusals fires in the suite. A first run of the fix had one new build failure (`typed/result-basic`): it bound an earlier operand where nothing is bound for the later one, which took the base compiler's own frees off the call; corrected before this row | 4,830 | 94 | 7 | 0 | 12 |
 | 60 (hole 31, a `perform`'s operands, hidden locals warned; ASan; of 4,943) -- against run 59: every list the same | 4,830 | 94 | 7 | 0 | 12 |
+| 61 (holes 32 and 33; ASan; of 4,943) -- against run 60: every list the same | 4,830 | 94 | 7 | 0 | 12 |
 
 Run 44's first pass, before its last fix, had 21 WRONG: run 41's free of a
 global typed as a bare function read the global -- a `void *` in C -- as the
@@ -2547,7 +2549,8 @@ Findings, the worst first.
    it captured, no field taken out by a `match`. It is evidence for the
    rules up to run 43 only. And it had run three seeds; the fourth found
    hole 30. **It writes them since run 60**, and its first 300 programs
-   found hole 31 ("Run 60", below).
+   found hole 31 ("Run 60", below); its first standing run of 20 seeds
+   found hole 32 ("Run 61").
 8. **Two frees of the emitter are not gated on the new mark.** Four of its
    let-binding frees skip a local the pass frees (`osig_frees_fns`).
    `let_binding_vsp_glue` and the two `fnfld` frees do not. Probes `n489`,
