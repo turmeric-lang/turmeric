@@ -2298,6 +2298,11 @@ this pass, not by a test:
     the pass accepted the program, knew `g` was `h`, and left both frees in
     place; without the `perform` the pass already had it right. Since the
     pass first left these structs to the base compiler. Probe `n538`.
+    **Run 61 closed it for `(ident h)` only.** `(pick 1 h (mkh 3))`, one of
+    two owners, still used freed memory with the flag on, in four programs
+    of run 62's alias matrix. Closed in run 62 by having the pass free such
+    a struct itself in a function that performs, which is the cause run 61
+    left in place.
 
 The rule that lets a lambda take the container it captures was attacked
 with probes before its first whole-suite run. Three use-after-frees, none
