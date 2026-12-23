@@ -1055,10 +1055,10 @@ emitted C that does not compile.
 | `--enable=owned-sig`, now (run 41; 305 programs) | 190 | 16 | 99 | 0 | 0 |
 
 `elab_ownsig.c` is 5,361 lines (2,083 at the first measurement).
-The default suite (`bash tests/run.sh`, flag off) was last run on run 59's
-tree (2026-12-23) and passed, 5,276 of 5,276. Runs 60 and 61 changed only
+The default suite (`bash tests/run.sh`, flag off) was last run on run 64's
+tree (2026-12-23) and passed, 5,276 of 5,276. Runs 60 to 63 changed only
 `src/compiler/elab_ownsig.c`, which runs only with the flag; the default
-suite was not run again for them.
+suite was not run for them. Run 64 added a diagnostic code, so it was.
 
 Score as rules were added (all on the same 304 programs):
 
@@ -1215,6 +1215,7 @@ enable `owned-containers` themselves are left out, which leaves 4,834 at run 33 
 | 61 (holes 32, 33 and 34; ASan; of 4,943) -- against run 60: every list the same, on the build with holes 32 and 33 closed and again on the one with hole 34 closed | 4,830 | 94 | 7 | 0 | 12 |
 | 62 (the three rules of run 62; ASan; of 4,943) -- against run 60: every list the same | 4,830 | 94 | 7 | 0 | 12 |
 | 63 (frees before a function-valued tail; ASan; of 4,943) -- against run 60: every list the same | 4,830 | 94 | 7 | 0 | 12 |
+| 64 (TUR-W0731; ASan; of 4,943) -- against run 60: every list the same | 4,830 | 94 | 7 | 0 | 12 |
 
 Run 44's first pass, before its last fix, had 21 WRONG: run 41's free of a
 global typed as a bare function read the global -- a `void *` in C -- as the
@@ -3309,7 +3310,12 @@ five changed to expect the warning (`n193`, `n290`, `n291`, `n447`,
 
 **Checks on run 64's build.** Score 208 / 17 / 108 / 0, every verdict as
 run 60's, SILENT 0, WARNCLEAN 0. Probes 579 of 579. Matrices as above.
-@@SUITE@@
+The suite with the flag on under ASan: 4,830 passed, 94 refused, 7 wrong,
+0 build failures, 12 snapshot, and every list the same as run 63's (and
+so as run 60's). The default suite, flag off: 5,276 passed, 0 failed
+(this run adds a diagnostic code, which is not behind the flag). All of
+these are on the last build; the matrices, probes and score were also run
+on the build before the `(None)` fix, with the same numbers.
 
 ### Roadmap
 
