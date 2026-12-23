@@ -1,6 +1,6 @@
 # Spike: container ownership from per-function summaries
 
-> **Status:** In progress, last measured 2026-12-23 (run 62), reviewed the
+> **Status:** In progress, last measured 2026-12-23 (run 63), reviewed the
 > same day. Hole 30, a wrong answer the review found, was closed in run 59,
 > hole 31 in run 60, and holes 32 to 34, three uses of freed memory the
 > generator's standing runs led to, in run 61; no hole is known to be open.
@@ -9,8 +9,11 @@
 > `tools/spike/owned-matrix.py`): hole 34 was only half closed, two leaks
 > were the pass's own, and the limit behind them was far wider than it
 > needed to be. All fixed; two unwarned leaks it found are open (`n542`,
-> `n543`). The generator's bar, 20 seeds with no failure, was **not met**
-> by the first two runs (see "Run 61" and "Run 62" under "What is next").
+> `n543`). The generator's bar, 20 seeds with no failure, is **not met**:
+> the third run stopped at 7 seeds on 4 programs that build without the
+> flag and not with it, which run 62 caused (fixed in run 63 for the shape
+> found; one neighbouring shape is open). See "Run 61" to "Run 63" under
+> "What is next".
 > Behind `--enable=owned-sig` (prototype). Not yet a replacement for
 > `--enable=owned-containers`: see "What the numbers say" and "Known holes
 > and limits". Decided 2026-12-17: Turmeric may reject a program and ask for
@@ -965,6 +968,16 @@ Rules added after the first measurement:
   does not bind: in a unit that declares an effect, a constructor's
   argument is hoisted, and `(match (Some (mk)) ...)` reaches the pass with
   no local for its scrutinee (`n540` case-a).
+- **The frees go before a function-valued tail that captures nothing**
+  (run 63). `(let [f (match (somef 1) (Some g) inc (None) dbl)] ...)`: the
+  scrutinee is freed once the match has its value, so the value was
+  carried past the free in a local the pass made. The effect backend
+  lowers no local bound to a function value that is no closure box (the
+  base compiler rejects `(let [f (let [r inc] r)] ...)` in a function that
+  performs), so the function left that backend and the program failed to
+  build with the flag. Where every tail of the scope's value is a lambda
+  that captures nothing or a function's name, the frees are written before
+  it and nothing is carried (`n544`).
 
 ## How to reproduce
 
@@ -975,7 +988,7 @@ bash tools/spike/owned-score.sh --enable=owned-containers    # the existing work
 bash tools/spike/owned-score.sh --enable=owned-sig           # this work
 SCORE_OUT=/tmp/out bash tools/spike/owned-score.sh --enable=owned-sig   # keep per-fixture output
 SCORE_FILTER='/owned-match-take$' bash tools/spike/owned-score.sh --enable=owned-sig
-bash tools/spike/owned-probes.sh                             # 575 programs, each clean, leaking or refused as its first line says (and warning or not, where a `;; warns:` line says)
+bash tools/spike/owned-probes.sh                             # 576 programs, each clean, leaking or refused as its first line says (and warning or not, where a `;; warns:` line says)
 python3 tools/spike/owned-matrix.py                          # 2,052 programs: every combination of a few shapes, flag on and off under ASan (about 20 minutes)
 python3 tools/spike/owned-fuzz.py --n 300 --seed 41 --jobs 4 # generated programs, one seed (about 6 minutes)
 bash tools/spike/owned-suite.sh --enable=owned-sig           # the whole suite, flag forced on
@@ -1081,6 +1094,7 @@ Score as rules were added (all on the same 304 programs):
 | a `perform`'s operands are walked; a hidden local is warned of; a global struct with a function field is kept when its lambda may be running, hole 31 (run 60; every verdict the same as run 59's) | 6,808 | 208 | 17 | 108 | 0 | 0 |
 | a parameter the function owns is one no caller frees, hole 32; a lambda borrows a function value it captured and does not own, hole 33; a second name for a struct holding a lambda is no second owner where a `perform` is, hole 34 (run 61; every verdict the same as run 60's) | 6,895 | 208 | 17 | 108 | 0 | 0 |
 | a named lambda borrows a lambda local it captures; the effects-path limit covers only a struct that also holds a counted value; a temporary sum or struct of lambdas is bound (run 62; every verdict the same as run 60's) | 6,945 | 208 | 17 | 108 | 0 | 0 |
+| the frees go before a function-valued tail that captures nothing (run 63; every verdict the same as run 60's) | 7,032 | 208 | 17 | 108 | 0 | 0 |
 
 The count does not only go up: closing a hole turns CLEAN or LEAK programs
 into refusals (rows 4, 5 and 9). The two UNSOUND left before row 9 were not
@@ -1156,6 +1170,7 @@ enable `owned-containers` themselves are left out, which leaves 4,834 at run 33 
 | 60 (hole 31, a `perform`'s operands, hidden locals warned; ASan; of 4,943) -- against run 59: every list the same | 4,830 | 94 | 7 | 0 | 12 |
 | 61 (holes 32, 33 and 34; ASan; of 4,943) -- against run 60: every list the same, on the build with holes 32 and 33 closed and again on the one with hole 34 closed | 4,830 | 94 | 7 | 0 | 12 |
 | 62 (the three rules of run 62; ASan; of 4,943) -- against run 60: every list the same | 4,830 | 94 | 7 | 0 | 12 |
+| 63 (frees before a function-valued tail; ASan; of 4,943) -- against run 60: every list the same | 4,830 | 94 | 7 | 0 | 12 |
 
 Run 44's first pass, before its last fix, had 21 WRONG: run 41's free of a
 global typed as a bare function read the global -- a `void *` in C -- as the
@@ -1858,9 +1873,8 @@ Numbers as of run 58 (2026-12-23). The tables in "Results" have every run.
   programs written to attack the pass, or from the whole suite run with the
   flag on, not from the score (holes 26, 30, 31, 32 and 34 came from
   generated programs, and 33 from reducing one).
-  `owned-probes.sh` keeps the 575 probe programs (at run 62, 571 of 571
-  as expected on the final build and the four added after that run each
-  as expected on it; 570 of 570 at run 61; 566 of 566 at run 60; 515 of
+  `owned-probes.sh` keeps the 576 probe programs (576 of 576 as expected
+  at run 63; 570 of 570 at run 61; 566 of 566 at run 60; 515 of
   515 at run 58). Since run 59, all but two of the probes
   that are expected to build also say what they print, taken from the
   flag-off build, so a wrong answer fails a probe (before, 24 did; since run 44 its `warns: none` check covers TUR-W0730, which
@@ -2412,6 +2426,16 @@ Soundness (a program this accepts may still be wrong):
   pad's `reap_env`) rest on the base compiler's escape walk alone. The
   matrix of run 62 found no program where the two disagree into an error;
   nothing proves there is none.
+- **A program that builds without the flag and not with it** (open, run
+  63). A scope with something to free whose value is a function value, in
+  a function the effect backend lowers, where a tail of that value is a
+  lambda that captures: `(match (somef 1) (Some v) (fn [x : int] : int (+ x
+  k)) (None) ...)`. The error is the effect backend's ("this effect
+  operation has no lowering here"), not a refusal that names the cause.
+  Tails that capture nothing are handled (the rule of run 63, `n544`). Any
+  other free the pass writes that takes a function out of what the effect
+  backend lowers would fail the same way; the pass cannot ask that backend
+  in advance, which runs after it.
 - **Unwarned leaks the flag-off build does not have** (open, run 62). A
   named lambda moved into a local struct, or handed through `ident`, has
   left its scope as far as the pass can say, so what it captured is given
@@ -2986,8 +3010,47 @@ expected. The suite with the flag on under ASan: 4,830 / 94 / 7 / 0 / 12,
 every list as run 60's. The default (flag-off) suite was not run: the
 changes are in the flag-gated pass and in tools.
 
-**The generator's third standing run** (seeds 41 to 60, 6,000 programs,
-on run 62's build) was started after the checks above and had not
+**The generator's third standing run** (seeds 41 to 60, on run 62's
+build) was stopped after 7 seeds: it had failed. 4 of 2,100 programs build
+without the flag and fail to build with it, all one shape, and run 62
+caused it (next section).
+
+### Run 63 (2026-12-23): a function value carried past a free
+
+| Seeds 41 to 47, run 62's build | |
+| --- | --- |
+| programs | 2,100 |
+| fail to build with the flag only | **4** (seed 43 programs 27 and 127, seed 44 program 103, seed 47 program 242) |
+| a use of freed memory or a wrong answer the flag causes | 0 |
+| a wrong answer the flag-off build has too | 3 (seed 44 program 165, seed 45 program 299, seed 46 program 9; not yet reduced) |
+
+All four are `((match <a sum of lambdas> (Some m) (fn ...) (None) (fn
+...)) n)` where the effect backend lowers the function. Run 62 made the
+pass free such a scrutinee; the free goes after the match's value, which is
+then carried in a local; and the effect backend rejects that local (the
+rule "the frees go before a function-valued tail that captures nothing").
+The error is the base compiler's "this effect operation has no lowering
+here", not a refusal of the pass's. Run 62's checks did not show it: no
+fixture, owned program, probe or matrix program has a function-valued
+`match` over a sum of lambdas there. The same failure existed before run 62
+for a container owner (`((let [v (someo 1)] (match v (Some q) inc (None)
+dbl)) 8)`), which the generator does not write.
+
+Fixed for tails that capture nothing. **Open: a tail that captures.**
+`(match (somef 1) (Some v) (fn [x : int] : int (+ x k)) (None) (fn [x :
+int] : int (+ x 2)))` with `k` a local still fails to build with the flag
+in a function that performs. The free cannot go in the arm (the base
+compiler rejects a `match` in an arm beside a lambda that captures, with
+the flag off too) and the value cannot be carried.
+
+**Checks on run 63's build.** Score 208 / 17 / 108 / 0, every verdict as
+run 60's. Probes 576 of 576. The suite with the flag on under ASan: 4,830
+/ 94 / 7 / 0 / 12, every list as run 60's. The four generated programs
+build and run. The default (flag-off) suite was not run: the change is in
+the flag-gated pass.
+
+**The generator's fourth standing run** (seeds 41 to 60 again, 6,000
+programs, on run 63's build) was started after these checks and had not
 finished when this was written.
 
 ### Roadmap
@@ -3034,7 +3097,7 @@ R1. Parity work (items 2 to 6) waits for the decision in step 5.
 
 1. **Fix hole 30** (item 10). **Done, run 59.**
 2. **Give every probe a `;; prints:` line** (item 11). **Done, run 59**: all
-   but two (425 of 427 at run 62).
+   but two (426 of 428 at run 63).
 3. **Run the generator by the hour, and teach it runs 44 to 58** (item 12).
    Three seeds were never enough: the fourth found a hole. The bar is a
    fixed number of seeds with no failure, after its vocabulary has the
@@ -3044,7 +3107,7 @@ R1. Parity work (items 2 to 6) waits for the decision in step 5.
    bugs filed. Run 62 tested the seam all three holes came through with
    the matrices instead of a list of sites, closed the rest of hole 34 and
    the standing leak, and narrowed the limit behind them. What is left of
-   this step: the third run of 20 seeds (started in run 62), and the
+   this step: the third run of 20 seeds (stopped at 7 seeds in run 62 on a build failure the flag caused; run again in run 63), and the
    generator does not yet write the matrices' shapes itself (a lambda
    captured by a lambda, a lambda moved into a local struct).
 4. **Warn where an owner is given up** (item 13): the either-owner shape,
