@@ -25,6 +25,28 @@ The same call over the `int` field prints the right answer:
 `(f (.k p) (do (set! (.k p) 7) 5))` reads `1`. So does a `^mut` local in
 place of the field.
 
+A push shows it too, with a global and a named function (found by the
+ownership generator, seed 3 program 175 of its fifth round):
+
+```turmeric
+(defstruct Box [items : (Vec int) n : int])
+(def ^mut gb : Box (Box (:: (vec-new) (Vec int)) 0))
+(defn u0 [p : int] : int
+  (do (set! (.items gb) (vec-of 1 2 3))
+      p))
+(defn main [] : int
+  (vec-push! (. gb items) (u0 6))
+  (println (vec-len (. gb items)))
+  0)
+```
+
+Prints `4`: the push went into the vector `u0` stored. Read in order, the
+target is the old vector and the answer is `3`, which is what the same
+program prints with a plain global `(Vec int)` in place of the field.
+`--enable=owned-sig` refuses this program ("an operand views a value a later
+operand moves, assigns or changes"), except where it keeps the global's old
+values (a program that starts threads), and then it prints `4` too.
+
 ## Root cause
 
 Not traced. The emitted C computes the later argument into a temporary and
