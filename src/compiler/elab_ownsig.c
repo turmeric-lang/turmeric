@@ -6222,6 +6222,20 @@ static void analyze_fn(Os *os, OsFn *f, bool apply) {
     bool keeps = f->is_closure || f->is_method;   /* called through a type: borrows */
     /* (a method owns what its class's instances write `^own`, no more) */
     os->consumed = f->is_method ? class_own(f->tc, f->midx) : keeps ? 0 : f->consumed;
+    /* (hole 32) A parameter this function now owns is one its callers must
+     * not free.  The base compiler's own answer to "does this slot keep what
+     * it is handed" (nonretain_param_mask and its boxed twin) was computed
+     * from the body before this pass gave the parameter an owner, and is read
+     * again when each caller is emitted: the CPS path registers a lambda
+     * handed to a "keeps nothing" slot for a free at the handler's exit, which
+     * freed `(u (lenf v))` a second time where `u` does `(match (Some p) ...)`
+     * -- the `Some` owns `p` here and its drop frees it.  The direct emitter
+     * already read the pass's answer (osig_fn_fate); clearing the bits makes
+     * every reader agree. */
+    if (apply && g_final && fd->binding && os->consumed) {
+        fd->binding->nonretain_param_mask &= ~os->consumed;
+        fd->binding->nonretain_box_param_mask &= ~os->consumed;
+    }
     os->g_sets = os->g_reads = os->calls_param = os->ret_g = os->performs = false;
     os->pinned = 0;
     os->ret_gb = os->ret_cap = NULL;

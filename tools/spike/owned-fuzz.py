@@ -60,6 +60,9 @@ Verdicts (per program)
   TIMEOUT      the program ran past the limit                         -- FAIL
   BASE-REJECTS the base compiler rejects it with the flag off too (a
                linearity error on a self-assignment, ...)              -- fine
+  UNSOUND(base) a sanitizer error, and the flag-off build stops with the
+               same one: the base compiler's, which the pass does not
+               stop                                      -- a NOTE: read it
   WRONG(base)  stdout differs from the model, and the flag-off build
                prints the same lines: the base compiler's answer (or the
                model's), not the pass's                 -- a NOTE: read it
@@ -1289,6 +1292,28 @@ def gen_program(seed, idx, n_cases):
 # Running
 
 
+def resolve_performs(src_text):
+    """The program with each `(perform (Ask E))` replaced by the value a
+    resuming clause gives it, `(+ E k)`: the same output when every clause
+    resumes, and nothing for the effect backend to lower."""
+    m = re.search(r"\(resume r \(\+ n (\d+)\)\)", src_text)
+    if not m:
+        return None
+    k, out, i = m.group(1), [], 0
+    while True:
+        j = src_text.find("(perform (Ask ", i)
+        if j < 0:
+            out.append(src_text[i:])
+            return "".join(out)
+        a = p = j + len("(perform (Ask ")
+        depth = 1
+        while depth:
+            depth += {"(": 1, ")": -1}.get(src_text[p], 0)
+            p += 1
+        out.append(src_text[i:j] + f"(+ {src_text[a:p - 1]} {k})")
+        i = p + 1
+
+
 ABORT_RE = re.compile(r"\(Ask \[n\] r\) \(\+ n (\d+)\)\)")
 LEAK_RE = re.compile(r"SUMMARY: AddressSanitizer: (\d+) byte\(s\) leaked")
 SAN_RE = re.compile(r"ERROR: AddressSanitizer: [a-z-]+|runtime error: [^\n]*")
@@ -1408,6 +1433,30 @@ def check(tur, build, seed, idx, n_cases, base, save_dir):
                     if rs["status"] == "RAN" and rs["leak"] < on["leak"]:
                         verdict = "SILENT-LEAK"
                         detail += f" [an aborting clause leaks {on['leak'] - rs['leak']} B unwarned]"
+            # (the flag-off build cannot lower a perform the pass's rewrite
+            # made lowerable, so there is no flag-off leak to compare: when
+            # every clause resumes, compare the two builds of the program
+            # with each perform replaced by its resumed value.  The same
+            # leak there with the flag on, and no less with it off, is the
+            # base compiler's leak)
+            if (verdict == "SILENT-LEAK" and off["status"] == "BUILD" and
+                    not ABORT_RE.search(src_text)):
+                psrc_text = resolve_performs(src_text)
+                if psrc_text:
+                    psrc = os.path.join(d, f"ofz_{seed}_{idx}_noperf.tur")
+                    with open(psrc, "w") as f:
+                        f.write(psrc_text)
+                    pon = run_arm(tur, build, psrc, d, ["--enable=owned-sig"], "pon")
+                    poff = run_arm(tur, build, psrc, d, [], "poff")
+                    if (pon["status"] == "RAN" and poff["status"] == "RAN" and
+                            pon["stdout"] == want and pon["leak"] == on["leak"] and
+                            poff["leak"] >= on["leak"]):
+                        verdict = "SILENT-LEAK(base)"
+                        detail += f" (performs resolved: flag off leaks {poff['leak']} B)"
+            # (the flag-off build reads freed memory too: the base
+            # compiler's, which the pass does not stop.  A NOTE to read)
+            if verdict == "UNSOUND" and off["status"] == "UNSOUND" and off.get("detail") == on.get("detail"):
+                verdict = "UNSOUND(base)"
         fail = verdict in ("SILENT-LEAK", "WRONG", "UNSOUND", "BUILD", "TIMEOUT")
         if save_dir and (fail or "BASE-WRONG" in detail):
             os.makedirs(save_dir, exist_ok=True)
@@ -1465,7 +1514,7 @@ def main():
             if v == "REFUSED":
                 r = re.sub(r"\('[^']*'\)|'[^']*'", "", detail.split("owner not placed: ")[-1]).strip()
                 why[r] = why.get(r, 0) + 1
-            if fail or "BASE-WRONG" in detail or v in ("SILENT-LEAK(base)", "WRONG(base)"):
+            if fail or "BASE-WRONG" in detail or v in ("SILENT-LEAK(base)", "WRONG(base)", "UNSOUND(base)"):
                 print(f"{'FAIL' if fail else 'NOTE'} seed={a.seed} idx={idx} {v} {detail}", flush=True)
             fails += fail
     for r, c in sorted(why.items(), key=lambda kv: -kv[1])[:8]:
