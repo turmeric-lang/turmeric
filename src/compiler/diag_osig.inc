@@ -103,6 +103,8 @@ static const OsigReason osig_reasons_[] = {
       "form", "bind the value with a `let` outside the form" },
     { "ownership cannot be placed inside a form this spike does not rewrite",
       "form", "bind the value with a `let` outside the form; assign a `^mut` local with a plain `set!`, not through `&mut`" },
+    { "a function value is the value of a scope that has something to free, in a function that performs an effect",
+      "form", "bind what that scope frees with a `let` of its own, around the code that calls the function" },
 };
 static const OsigTopic osig_topics_[] = {
     { "moved", "a value is used after it moved",
@@ -1001,6 +1003,41 @@ static const OsigTopic osig_topics_[] = {
       "        (println (vec-len v))\n"
       "        0))\n"
       "\n"
+      "Refused: what `somef` returns is freed once the `match` has its value,\n"
+      "a lambda that captures `k`.  In a function that performs an effect,\n"
+      "that value cannot be carried past the free.\n"
+      "\n"
+      "    (defeffect Ask [n : int] : int)\n"
+      "    (defn somef [k : int] : (Option (fn [int] int))\n"
+      "      (Some (fn [x : int] : int (+ x k))))\n"
+      "    (defn case-a [k : int] : int\n"
+      "      (let [f (match (somef 1)\n"
+      "                (Some v) (fn [x : int] : int (+ x k))\n"
+      "                (None)   (fn [x : int] : int (+ x 2)))]\n"
+      "        (do (println (f 8))\n"
+      "            (perform (Ask 7)))))\n"
+      "    (defn main [] : int\n"
+      "      (println (handle (case-a 3)\n"
+      "                 (Ask [n] k) (resume k (+ n 1))))\n"
+      "      0)\n"
+      "\n"
+      "Accepted: `o` owns it until the function ends.\n"
+      "\n"
+      "    (defeffect Ask [n : int] : int)\n"
+      "    (defn somef [k : int] : (Option (fn [int] int))\n"
+      "      (Some (fn [x : int] : int (+ x k))))\n"
+      "    (defn case-a [k : int] : int\n"
+      "      (let [o (somef 1)\n"
+      "            f (match o\n"
+      "                (Some v) (fn [x : int] : int (+ x k))\n"
+      "                (None)   (fn [x : int] : int (+ x 2)))]\n"
+      "        (do (println (f 8))\n"
+      "            (perform (Ask 7)))))\n"
+      "    (defn main [] : int\n"
+      "      (println (handle (case-a 3)\n"
+      "                 (Ask [n] k) (resume k (+ n 1))))\n"
+      "      0)\n"
+      "\n"
       "Otherwise bind the value with a `let` outside the form.\n"
       "\n"
       "The messages of this topic, each with what to change:\n"
@@ -1010,5 +1047,9 @@ static const OsigTopic osig_topics_[] = {
       "  - ownership cannot be placed inside a form this spike does not rewrite\n"
       "      bind the value with a `let` outside the form; assign a `^mut` local\n"
       "      with a plain `set!`, not through `&mut`\n"
+      "  - a function value is the value of a scope that has something to free,\n"
+      "    in a function that performs an effect\n"
+      "      bind what that scope frees with a `let` of its own, around the code\n"
+      "      that calls the function\n"
     },
 };

@@ -1,0 +1,7 @@
+(defn twice [h : (fn [] int)] : int (+ (h) (h)))
+(defn main [] : int
+  (let [^mut v (vec-of 1 2)
+        f      (fn [] : int (do (set! v (vec-of 4 5 6 7)) (vec-len v)))]
+    (set! v (vec-of 1 2 3))
+    (println (twice f)))          ; 8, every Vec freed
+  0)

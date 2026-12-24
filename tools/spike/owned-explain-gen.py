@@ -140,6 +140,11 @@ TOPICS = [
 
 # topic -> more pairs: (file stem, refused note, accepted note)
 MORE = {
+ 'form': [('form-2',
+   "Refused: what `somef` returns is freed once the `match` has its value,\n"
+   "a lambda that captures `k`.  In a function that performs an effect,\n"
+   "that value cannot be carried past the free.",
+   "Accepted: `o` owns it until the function ends.")],
  'moved': [('moved-2',
    "Refused: the field `xs` moved into `rows`, and is read again.",
    "Accepted: read it before it moves."),
@@ -264,6 +269,7 @@ REASONS = [
  # form
  ("an owner is moved inside a form this spike does not rewrite", 'form', "bind the value with a `let` outside the form"),
  ("ownership cannot be placed inside a form this spike does not rewrite", 'form', "bind the value with a `let` outside the form; assign a `^mut` local with a plain `set!`, not through `&mut`"),
+ ("a function value is the value of a scope that has something to free, in a function that performs an effect", 'form', "bind what that scope frees with a `let` of its own, around the code that calls the function"),
 ]
 
 def cstr(s):

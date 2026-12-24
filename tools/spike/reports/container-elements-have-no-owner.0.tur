@@ -1,0 +1,15 @@
+(defdata Lst [] (Cons [hd : int tl : Lst]) (Nil))
+
+(defn stash [d : (fn [int] int) v : (Vec (fn [int] int))] : int
+  (vec-push! v d)
+  1)
+
+(defn plus1 [x : int] : int (+ x 1))
+
+(defn main [] : int
+  (let [v (vec-of (Cons 1 (Cons 2 (Nil))))]
+    (vec-free v))                ; the element's two boxes leak
+  (let [fs : (Vec (fn [int] int)) (vec-new)]
+    (stash plus1 fs)
+    (vec-free fs))               ; the 32 B box `stash` pushed leaks
+  0)

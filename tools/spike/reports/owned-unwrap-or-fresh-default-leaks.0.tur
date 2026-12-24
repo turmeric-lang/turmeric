@@ -1,0 +1,19 @@
+(defn maybe [n : int] : (Option (Vec int))
+  (if (< n 0) (None) (Some (vec-of n n))))
+(defn dflt [] : (Vec int) (vec-of 7))
+(defn f [n : int] : int
+  (let [o (maybe n)
+        v (unwrap-or o (vec-new))]
+    (vec-len v)))
+(defn g [n : int] : (Vec int)
+  (unwrap-or (maybe n) (vec-new)))
+(defn h [n : int] : int
+  (let [o (maybe n)] (vec-len (unwrap-or o (dflt)))))
+(defn main [] : int
+  (println (f 1))
+  (println (f -1))
+  (println (vec-len (g 1)))
+  (println (vec-len (g -1)))
+  (println (h 1))
+  (println (h -1))
+  0)

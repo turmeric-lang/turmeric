@@ -1,0 +1,9 @@
+(defn f [^mut p : (Vec (Vec int))] : int
+  (let [vv (vec-of (vec-of 1 2 3))]
+    (set! p vv)
+    (let [x (vec-get vv 0)]
+      (vec-set! p 0 (vec-of 9))
+      (vec-len x))))
+(defn main [] : int
+  (println (f (vec-of (vec-of 4))))
+  0)

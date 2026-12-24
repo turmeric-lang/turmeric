@@ -1,0 +1,9 @@
+(defn r3 [k : int] : int
+  (let [v (vec-new)]
+    (vec-push! v (ok k))
+    (vec-push! v (err 7))
+    (let [a (vec-pop! v)]
+      (match a (Ok i) i (Err e) e))))
+(defn main [] : int
+  (println (r3 4))
+  0)

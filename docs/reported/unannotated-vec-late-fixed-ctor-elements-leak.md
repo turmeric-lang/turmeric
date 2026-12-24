@@ -1,5 +1,10 @@
 # A constructor whose type an unannotated Vec fixes later is built erased, and its taken element leaks
 
+> **Under `--enable=owned-sig`** (measured 2026-12-24; `owned-sig` replaces
+> `owned-containers`, decided 2026-12-23): `tools/spike/reports/unannotated-vec-late-fixed-ctor-elements-leak.0.tur` leaks 88 B with no flag, leaks 32 B with `owned-containers` and leaks 32 B with `owned-sig`. Of the 1 fixture this report names, built with `owned-sig` and none of their own flags: 1 run clean. **Still open**: the change of flag does not close it. Run it again with
+> `bash tools/spike/owned-reports.sh unannotated-vec-late-fixed-ctor-elements-leak`; the table for every report is in
+> [owned-signatures-spike-plan](../upcoming/owned-signatures-spike-plan.md), "Step 8, third part".
+
 **Severity: low (a leak, 16 B per element; flag on or off).** Found
 2026-12-16 while fixing
 [take-of-nested-sum-element-box-leaks](../archive/take-of-nested-sum-element-box-leaks.md).

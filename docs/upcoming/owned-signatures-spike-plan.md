@@ -1,6 +1,12 @@
 # Spike: container ownership from per-function summaries
 
-> **Status:** In progress, last measured 2026-12-24 (step 8 begun: a self
+> **Status:** In progress, last measured 2026-12-24 (**new finding, step
+> 8, third part: the flag makes 29 of the leak gate's 526 leak-free
+> fixtures leak, 10 with no warning, and warns of a leak on 17 that have
+> none; one class fixed, the rest open and next**; the one program that
+> failed to build with the flag is refused; the 18 open
+> `owned-containers` reports are measured under this flag and none is
+> closed by it. Step 8 begun: a self
 > tail call's new argument is computed before the turn ends, and a path
 > that ends in `panic` is ended; 4 owned programs and 1 ordinary fixture
 > move from refused to clean; see "Step 8, first part" and "second
@@ -2713,8 +2719,9 @@ Soundness (a program this accepts may still be wrong):
   pad's `reap_env`) rest on the base compiler's escape walk alone. The
   matrix of run 62 found no program where the two disagree into an error;
   nothing proves there is none.
-- **A program that builds without the flag and not with it** (open, run
-  63). A scope with something to free whose value is a function value, in
+- **A program that builds without the flag and not with it** (the one
+  shape known is refused since step 8, third part; the limit behind it is
+  open). A scope with something to free whose value is a function value, in
   a function the effect backend lowers, where a tail of that value is a
   lambda that captures: `(match (somef 1) (Some v) (fn [x : int] : int (+ x
   k)) (None) ...)`. The error is the effect backend's ("this effect
@@ -2724,7 +2731,8 @@ Soundness (a program this accepts may still be wrong):
   backend lowers would fail the same way; the pass cannot ask that backend
   in advance, which runs after it.
 - **Leaks the flag-off build does not have** (open, run 62; warned since
-  run 64 in 23 of the 28 matrix programs). A
+  run 64 in 23 of the 28 matrix programs; measured on the leak gate's
+  fixtures in step 8, third part: 29 of 526, 10 with no warning). A
   named lambda moved into a local struct, or handed through `ident`, has
   left its scope as far as the pass can say, so what it captured is given
   up: 24 B where the base compiler frees it (`n543`; 24 of the capture
@@ -4149,6 +4157,129 @@ not hide a move on the other).
 
 Of step 5's 26 checker limits, 4 are gone and 22 are left.
 
+### Step 8, third part (2026-12-24): the leak gate's fixtures with the flag, the one build failure, and the 18 reports
+
+Three things, in the order they were found.
+
+**1. The open `owned-containers` reports, run under this flag** (item 9,
+step 4). `bash tools/spike/owned-reports.sh` builds a repro written from
+each report (`tools/spike/reports/<report>.<n>.tur`) and every fixture the
+report names (`tools/spike/reports/fixtures.txt`) under AddressSanitizer
+three ways: no flag, `--enable=owned-containers`, `--enable=owned-sig`.
+185 programs. No build that runs prints something else than the no-flag
+build.
+
+| Report | Its repro: no flag / owned-containers / owned-sig | The fixtures it names, under owned-sig |
+| --- | --- | --- |
+| [closure-stored-beyond-its-let-has-no-owner](../reported/closure-stored-beyond-its-let-has-no-owner.md) | clean / clean / clean (TUR-W0731); leak:80 / clean / clean | 50: 20 clean, 17 leak, 12 refused, 1 UNSOUND |
+| [closure-sum-field-handed-out-leaks](../reported/closure-sum-field-handed-out-leaks.md) | clean / clean / clean | 25: 14 clean, 2 leak, 9 refused |
+| [container-elements-have-no-owner](../reported/container-elements-have-no-owner.md) | leak:80 / leak:48 / leak:48 | 3: 1 clean, 1 leak, 1 refused |
+| [generic-sum-wide-struct-box-has-no-owner](../reported/generic-sum-wide-struct-box-has-no-owner.md) | clean / clean / clean | 16: 12 clean, 4 leak |
+| [handler-continuation-captured-by-lambda-resumed-after-free](../reported/handler-continuation-captured-by-lambda-resumed-after-free.md) | UNSOUND / UNSOUND / UNSOUND (TUR-W0725) | none named |
+| [mixed-container-closure-sum-local-partly-leaks](../reported/mixed-container-closure-sum-local-partly-leaks.md) | leak:192 / leak:24 / leak:24 | 3: 3 clean |
+| [mut-container-arg-read-after-later-argument-sets-it](../reported/mut-container-arg-read-after-later-argument-sets-it.md) | leak:112 / leak:56 / refused | 1: 1 refused |
+| [mut-glued-sum-local-set-leaks](../reported/mut-glued-sum-local-set-leaks.md) | leak:112 / leak:112 / leak:112 | 7: 5 clean, 2 leak |
+| [owned-container-in-mut-cell-never-dropped](../reported/owned-container-in-mut-cell-never-dropped.md) | leak:224 / clean / clean | 2: 2 clean |
+| [owned-containers-reads-freed-memory-on-ownership-probes](../reported/owned-containers-reads-freed-memory-on-ownership-probes.md) | leak:280 / UNSOUND / leak:168 (TUR-W0731); leak:80 / UNSOUND / refused | none named |
+| [owned-param-wrapped-in-sum-other-path-leaks](../reported/owned-param-wrapped-in-sum-other-path-leaks.md) | leak:336 / leak:224 / clean | 6: 3 clean, 3 refused |
+| [owned-unwrap-or-fresh-default-leaks](../reported/owned-unwrap-or-fresh-default-leaks.md) | leak:376 / clean / leak:264 (TUR-W0731); leak:168 / leak:56 / refused | 5: 1 leak, 4 refused |
+| [rebuild-with-part-from-elsewhere-leaks](../reported/rebuild-with-part-from-elsewhere-leaks.md) | leak:280 / leak:280 / refused | 1: 1 clean |
+| [recursive-field-binder-pushed-into-vec-emits-bad-c](../reported/recursive-field-binder-pushed-into-vec-emits-bad-c.md) | build-error / build-error / build-error (TUR-W0731) | 2: 2 clean |
+| [struct-sum-field-handed-out-leaks](../reported/struct-sum-field-handed-out-leaks.md) | leak:248 / leak:136 / leak:136 (TUR-W0731) | 6: 5 clean, 1 refused |
+| [sum-local-of-closure-struct-leaks](../reported/sum-local-of-closure-struct-leaks.md) | clean / clean / clean | 14: 9 clean, 2 leak, 3 refused |
+| [sum-with-container-arm-node-never-freed](../reported/sum-with-container-arm-node-never-freed.md) | clean / clean / clean | 26: 14 clean, 12 refused |
+| [unannotated-vec-late-fixed-ctor-elements-leak](../reported/unannotated-vec-late-fixed-ctor-elements-leak.md) | leak:88 / leak:32 / leak:32 | 1: 1 clean |
+
+Read with care: a fixture is built here with none of its own flags, so a
+`-kept` fixture (one that pins a leak) counts as a leak, and a fixture the
+flag refuses is a port, not a fix. What the table settles:
+
+- **No report is closed by the change of flag alone.** Every report whose
+  repro runs clean under this flag (6 of them) names at least one fixture
+  that still leaks or is refused, or its "still open" shapes are the base
+  compiler's. None is archived. Each carries a status line with its row.
+- **The two memory errors of `owned-containers` are gone**
+  (`owned-containers-reads-freed-memory-on-ownership-probes`: a leak with
+  a warning and a refusal here). The one that is on all three builds is
+  the base compiler's (`handler-continuation-captured-by-lambda-resumed-
+  after-free`).
+- **Four repros leak under this flag with no warning**, each less than or
+  as much as with no flag: `container-elements-have-no-owner` (48 B),
+  `mixed-container-closure-sum-local-partly-leaks` (24 B),
+  `mut-glued-sum-local-set-leaks` (112 B),
+  `unannotated-vec-late-fixed-ctor-elements-leak` (32 B). They are leaks
+  the base compiler has and the pass does not claim; TUR-W0731 does not
+  say them.
+- **Two reports' repros leak here and not under `owned-containers`**:
+  `owned-unwrap-or-fresh-default-leaks` (264 B with TUR-W0731; the
+  library's getters, item 5) and 8 fixtures that are clean with no flag
+  (the next finding).
+
+**2. The flag adds leaks to ordinary leak-clean programs, and warns of
+leaks that do not happen.** The table above showed fixtures clean with no
+flag and leaking with it. Nothing measured that: the forced-on suite runs
+with leak detection off and the score takes the `owned-*` fixtures only.
+`SCORE_SET=leak-check bash tools/spike/owned-score.sh [--enable=owned-sig]`
+now scores every fixture `tests/run-leak-check.sh` holds leak-free whose
+own flags name neither ownership experiment, 547 of them, each with its
+own flags plus the given ones.
+
+| | Clean | Leak | of which no warning | Clean with a warning | Refused | Memory error |
+| --- | --- | --- | --- | --- | --- | --- |
+| no flag | 526 | 21 (the gate's known leaks) | | | 0 | 0 |
+| `--enable=owned-sig`, as found | 464 | 48 | 24 | 17 | 35 | 0 |
+| `--enable=owned-sig`, after the fix below | 468 | 44 | 20 | 17 | 35 | 0 |
+
+Of the 526 clean with no flag, after the fix: 467 clean, 30 refused, **29
+leak** (10 with no warning, 19 with one). And 17 that run leak-free build
+with a TUR-W0731 that says "so it leaks". Both are written up, with the
+names, in
+[owned-sig-adds-leaks-and-wrong-warnings-on-leak-checked-fixtures](../reported/owned-sig-adds-leaks-and-wrong-warnings-on-leak-checked-fixtures.md),
+which stays open.
+
+One class is fixed. `(ok? (ok 1))` leaked the box, 16 B a call, with the
+flag only. The base compiler marks a fresh sum box handed to a reader
+"free after the reader"; the pass took that mark off every tracked
+argument of a known callee, then bound and freed the value itself only
+when its type has a free the pass knows (`temp_binds`), which an erased
+`(Result int E)` with `E` not fixed does not. The mark now stays unless
+the pass binds the value. 4 of the 14 silent added leaks; probe `n576`
+(a leak on the build before, clean now), fixture
+`owned-sig-lent-erased-sum-box-freed` (leak-checked).
+
+The 10 that are left all hand a function value to a call or store one,
+where the pass says nothing because it cannot tell a callee that frees
+the lambda (a spawn) from one that does not: item 4, the ownership of
+function types. That is the next thing to build, ahead of the refusals,
+by the order of work (leaks before refusals).
+
+**3. The one program that built without the flag and not with it is
+refused.** A scope with something to free whose value is a function
+value with a capturing lambda in tail position, in a function that itself
+performs, failed with the effect backend's error. It is a refusal now,
+with a help line and a tested pair (`tur explain TUR-E0724 form`, example
+`form-2`): "a function value is the value of a scope that has something
+to free, in a function that performs an effect"; the rewrite binds what
+the scope frees with a `let` of its own around the code that calls the
+function. Probes `n571` and `n573` (refused; a build error before),
+`n572` (the rewrite, clean), `n574` and `n575` (a helper that does not
+perform, and a lambda inside a performer, are not refused). Fixture
+`errors/owned-sig-fn-value-past-free-in-performer`. The refusal is for
+the one shape known. The pass still cannot ask the effect backend, which
+runs after it, so the row of R1 is met for what is known and not proven.
+
+| Check | Result |
+| --- | --- |
+| `owned-same.sh`, the second part's compiler against this one, 8,197 programs | 15 differ: `n571` and `n573` (the refusal) and 13 programs where the base compiler's free of a lent sum box is back; none newly refused but those two |
+| `owned-score.sh`, 333 owned programs | 212 clean, 17 leak (0 with no warning), 104 refused, 0 unsound: unchanged |
+| `SCORE_SET=leak-check owned-score.sh`, 547 fixtures | the table above |
+| `owned-probes.sh`, 607 probes (`n571` to `n575` new; `n576` added after, run alone) | 607 as expected |
+| `owned-suite.sh --enable=owned-sig --asan` | 4,950 fixtures: 4,839 pass, 93 refused, 11 snapshot (`option-construct-byvalue-return-spec` matches again), 7 wrong: the same six, and `cps-tramp-resume-deep-1m`, which timed out in the full run and passes alone |
+| `owned-ported.sh`, `owned-explain.sh` | 10 of 10 clean; 59 as written |
+| `tests/run.sh`, no flag | 5,283 passed, 0 failed |
+| `tests/run-flags.sh` | 232 passed, 0 failed |
+| `owned-fuzz.py --n 300 --seed 86` (a seed nothing had run) | 34 the base compiler rejects, 21 clean, 3 clean with a warning, 78 leak with a warning, 162 refused, 2 leak with nothing said that leak more with no flag; 0 use of freed memory, 0 wrong answer |
+
 ### Roadmap
 
 Four stages. Each has a bar, so that "releasable" means something that can
@@ -4167,8 +4298,8 @@ warning. Never a wrong answer and never a silent leak of the pass's own.
 | --- | --- |
 | no wrong answer | none of the pass's known since run 59: 420 probes compare their output with the flag-off build's, the suite has no new wrong answer, 20,100 generated programs have none of the pass's. Fifteen of those programs print a wrong answer or crash with the flag on because the base compiler does (four open reports). Not proved: what is order-free is decided by form |
 | no use of freed memory | **the generator's bar is met, once** (run 63): 0 in 8,100 generated programs on one build, 6,000 of them from 20 seeds nothing had run before; 0 in 333 owned programs and 576 probes; in the suite under ASan, of 3 reports at run 63, 2 are not the pass's and 1 was the flag's (`inline-c-tur-ret-heap-result`, inline C that returns a map it still holds: right with no flag; this row said "not the pass's" until step 7), **closed by hole 35**: the fixture passes with the flag forced on. The generator and the matrices write no inline C, so their counts say nothing about it; 0 that the flag causes in the 2,052 programs of run 62's matrices. It is not proved: each of the first two runs of 6,000 found one (holes 32 and 34, closed), hole 34 was only half closed until run 62, and every change to the pass since has needed the run again |
-| a program that builds without the flag builds with it, or is refused | **not met** (new in run 63): one shape fails to build with an error of the effect backend's, not a refusal ("Known holes and limits"). 4 of 2,100 generated programs did before run 63's fix; 0 of 8,100 after it |
-| every leak of the pass's own warns | **met for the owned programs, not met for function values** (run 64): 0 of the 17 leaking owned programs has no warning (2 before), and the score now counts it (SILENT). In run 62's matrices 228 of the 673 leaking programs have no warning (655 before); 223 of those leak no more than the flag-off build, 5 are the pass's own (a function-typed parameter a lambda that left had captured). Named and open: the five classes under "Run 64", `n529`, `n542`. A new warning can be wrong: none is on 961 clean matrix programs, 208 clean owned programs and the probes; four were on the way there, one of which only the generator caught ("Run 64") |
+| a program that builds without the flag builds with it, or is refused | **met for every shape known, not proven** (step 8, third part): the one shape that failed with the effect backend's error is a refusal with a rewrite. 0 build failures in the 4,950 ordinary fixtures, the 547 of the leak gate, the 333 owned programs and 8,400 generated programs. The pass cannot ask the effect backend in advance, so another free that takes a function out of what that backend lowers would fail the same way |
+| every leak of the pass's own warns | **not met on ordinary programs** (step 8, third part): of 526 fixtures the leak gate holds leak-free, 29 leak with the flag, 10 of them with no warning, all with a function value handed to a call or stored; and 17 that do not leak are warned that they do ([report](../reported/owned-sig-adds-leaks-and-wrong-warnings-on-leak-checked-fixtures.md)). Before that measurement this row read: **met for the owned programs, not met for function values** (run 64): 0 of the 17 leaking owned programs has no warning (2 before), and the score now counts it (SILENT). In run 62's matrices 228 of the 673 leaking programs have no warning (655 before); 223 of those leak no more than the flag-off build, 5 are the pass's own (a function-typed parameter a lambda that left had captured). Named and open: the five classes under "Run 64", `n529`, `n542`. A new warning can be wrong: none is on 961 clean matrix programs, 208 clean owned programs and the probes; four were on the way there, one of which only the generator caught ("Run 64") |
 | a refusal says what to change | **met for the common reasons, in part for the rest** (step 7): all 48 messages print a help line and name a `tur explain TUR-E0724 <topic>` entry; 26 messages, which are 764 of the 851 refusals in the known refused programs, have a refused program and a rewrite that is tested clean; 22 share their topic's entry with no pair of their own, 8 of them with no program known that triggers them. Hole 35 added two messages, each with a tested pair, and step 8's first part one, which took over the `tail` pair: 51 messages, 28 with a pair of their own |
 | compile time is bounded | **met for every shape found, not proven** (step 6): the three nestings of finding 4 take under 0.5 s at depth 16; one shape constructed to defeat the fix doubles per level (2.5 s at depth 12), and nothing in the fixtures, probes or matrices has it |
 | what is not checked is written for users | **met** (step 7): `docs/guides/owned-sig-guide.md`, "What it does not check" and "How far to trust it" |
@@ -4250,9 +4381,14 @@ R1. Parity work (items 2 to 6) waits for the decision in step 5.
    (**done 2026-12-24, "Step 8, first part"**: 3 of its 4 programs are
    clean, the fourth has a message that says what to change) and the
    path that ends in `panic` (**done 2026-12-24, "Step 8, second
-   part"**: its 1 program is clean),
+   part"**: its 1 program is clean). The reports are measured
+   (**"Step 8, third part"**: none is closed by the flag; each has a
+   status line), and that measurement found leaks the flag adds to
+   ordinary programs. So the order from here is: **function types (item
+   4) first**, for the 10 fixtures that leak with no warning and the 19
+   that leak with one, and the 17 wrong "so it leaks" warnings with it;
    then the library's getters (item 5), nested places (item 6), the drop
-   flag, function types (item 4), and the ports (item 7).
+   flag, and the ports (item 7).
 
 Not on the list: the base compiler's bug
 [mut-global-fn-passed-to-fn-param-read-at-call](../reported/mut-global-fn-passed-to-fn-param-read-at-call.md)

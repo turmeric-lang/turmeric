@@ -1,5 +1,10 @@
 # A recursive-field match binder pushed into a `Vec` emits bad C
 
+> **Under `--enable=owned-sig`** (measured 2026-12-24; `owned-sig` replaces
+> `owned-containers`, decided 2026-12-23): `tools/spike/reports/recursive-field-binder-pushed-into-vec-emits-bad-c.0.tur` does not build with no flag, does not build with `owned-containers` and does not build with `owned-sig` (which says TUR-W0731). Of the 2 fixtures this report names, built with `owned-sig` and none of their own flags: 2 run clean. **Still open**: the change of flag does not close it. Run it again with
+> `bash tools/spike/owned-reports.sh recursive-field-binder-pushed-into-vec-emits-bad-c`; the table for every report is in
+> [owned-signatures-spike-plan](../upcoming/owned-signatures-spike-plan.md), "Step 8, third part".
+
 > Severity: medium (valid program, cc error; flag-independent)
 > Found: 2026-12-16, writing `owned-dsum-take-moves-binder-out`
 

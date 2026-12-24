@@ -1,5 +1,10 @@
 # A sum with a container in an arm leaks every let-bound node
 
+> **Under `--enable=owned-sig`** (measured 2026-12-24; `owned-sig` replaces
+> `owned-containers`, decided 2026-12-23): `tools/spike/reports/sum-with-container-arm-node-never-freed.0.tur` runs clean with no flag, runs clean with `owned-containers` and runs clean with `owned-sig`. Of the 26 fixtures this report names, built with `owned-sig` and none of their own flags: 14 run clean, 12 are refused. **Still open**: the change of flag does not close it. Run it again with
+> `bash tools/spike/owned-reports.sh sum-with-container-arm-node-never-freed`; the table for every report is in
+> [owned-signatures-spike-plan](../upcoming/owned-signatures-spike-plan.md), "Step 8, third part".
+
 **Severity: low since 2026-12-09 (was medium): what is left is under
 `--enable=owned-containers` only -- see the last status.** Originally
 flag-independent, the compiled path. Found 2026-12-03 while scoping

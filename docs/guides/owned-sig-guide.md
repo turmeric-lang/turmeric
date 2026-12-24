@@ -344,6 +344,15 @@ the list to read before trusting an accepted program.
   could change what the program does, the call is refused (`order`); what
   counts as safe to reorder is decided by the form of each operand.
 
+**It can make a program leak that does not leak without it, and it can
+warn of a leak that does not happen.** Of 526 ordinary programs the
+suite holds leak-free, 29 leak with the flag on, 10 of them with no
+warning; each hands a function value to a call or stores one. Another 17
+run leak-free and still build with a TUR-W0731 that says "so it leaks":
+the pass warns of what it does not free itself and does not know what
+the compiler still frees
+([report](../reported/owned-sig-adds-leaks-and-wrong-warnings-on-leak-checked-fixtures.md)).
+
 It also still leaks, with no warning, in shapes that are listed in the plan
 under "Known holes and limits": among them an owner live on a path that
 ends in `panic`, a lambda moved into a local struct, and an element of a
@@ -361,8 +370,9 @@ LeakSanitizer:
 | Programs | Result |
 | --- | --- |
 | the suite's 333 `owned-*` programs | 212 run clean, 17 leak with a warning, 104 are refused, 0 read freed memory or free twice |
-| 602 programs written to attack the rules | all 602 do what their header says (clean, refused, or a named leak) |
-| the other 4,950 fixtures, with the flag forced on | 4,839 pass, 93 are refused, 12 differ only in the C snapshot, 6 fail (below) |
+| 608 programs written to attack the rules | all 608 do what their header says (clean, refused, or a named leak) |
+| the other 4,950 fixtures, with the flag forced on | 4,839 pass, 93 are refused, 11 differ only in the C snapshot, 6 fail (below); a seventh timed out in the full run and passes alone |
+| 547 of those that the suite holds leak-free, run for leaks | 468 clean (17 of them with a warning of a leak that does not happen), 44 leak (20 with no warning), 35 refused, 0 memory errors. With no flag: 526 clean, 21 leak |
 | 2,052 generated matrix programs | 961 clean, 673 leak, 406 refused, 12 memory errors, which are the base compiler's (the same with no flag) |
 
 Of the 6 that fail, five break under AddressSanitizer with or without the

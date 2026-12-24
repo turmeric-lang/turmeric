@@ -1,0 +1,14 @@
+(defdata Box (B (fn [int] int)) (E))
+(defstruct V [b : Box n : int])
+(defstruct F [f : (fn [int] int) n : int])
+(defn get-v [k : int] : V
+  (let [w (V (B (fn [x : int] : int (* x k))) 3)] w))
+(defn alias-field [k : int] : Box
+  (let [w (V (B (fn [x : int] : int (+ x k))) 3) x (.b w)] x))
+(defn get-f [k : int] : (fn [int] int)
+  (let [w (F (fn [x : int] : int (- x k)) 3)] (.f w)))
+(defn main [] : int
+  (println (match (.b (get-v 10)) (B h) (h 2) (E) 0))
+  (println (match (alias-field 10) (B h) (h 3) (E) 0))
+  (println ((get-f 10) 3))
+  0)

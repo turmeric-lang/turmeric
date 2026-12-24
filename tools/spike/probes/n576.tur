@@ -1,0 +1,24 @@
+;; expect: clean
+;; warns: none
+;; prints: 3 2 5
+;; A fresh erased sum box lent to a reader: (ok 1) is a (Result int E) with E
+;; not fixed, a type the pass has no free for, so it does not bind it. The
+;; base compiler's "free after the reader" mark has to stay on it. The pass
+;; took the mark off and the box leaked, 16 B a call, with the flag only.
+(defn oks [n : int acc : int] : int
+  (if (= n 0)
+    acc
+    (oks (- n 1) (if (ok? (ok n)) (+ acc 1) acc))))
+(defn errs [n : int acc : int] : int
+  (if (= n 0)
+    acc
+    (errs (- n 1) (if (err? (err n)) (+ acc 1) acc))))
+(defn somes [n : int acc : int] : int
+  (if (= n 0)
+    acc
+    (somes (- n 1) (if (some? (Some n)) (+ acc 1) acc))))
+(defn main [] : int
+  (println (oks 3 0))
+  (println (errs 2 0))
+  (println (somes 5 0))
+  0)

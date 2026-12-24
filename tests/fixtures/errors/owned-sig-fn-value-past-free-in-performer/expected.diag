@@ -1,0 +1,1 @@
+error [TUR-E0724]: owner not placed: a function value is the value of a scope that has something to free, in a function that performs an effect

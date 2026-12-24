@@ -1409,6 +1409,30 @@ static bool fn_tails_const(const Expr *x, int depth) {
     default: return fn_leaf_const(x);
     }
 }
+/* Is a tail of `x` a lambda that captures, written there? */
+static bool fn_tails_capture(const Expr *x, int depth) {
+    if (!x || depth > 24) return false;
+    switch (x->kind) {
+    case EX_IF:
+        return fn_tails_capture(x->as.if_.then_, depth + 1) ||
+               (x->as.if_.else_or_null && fn_tails_capture(x->as.if_.else_or_null, depth + 1));
+    case EX_ASCRIBE: return fn_tails_capture(x->as.ascribe_.inner, depth + 1);
+    case EX_POLY_WRAP: return fn_tails_capture(x->as.poly_wrap_.inner, depth + 1);
+    case EX_POLY_TO_FAT: return fn_tails_capture(x->as.poly_to_fat_.inner, depth + 1);
+    case EX_FN_TO_FAT: return fn_tails_capture(x->as.fn_to_fat_.inner, depth + 1);
+    case EX_LET: case EX_LETREC: return fn_tails_capture(x->as.let_.body, depth + 1);
+    case EX_DO: {
+        uint32_t k = x->as.do_.n;
+        return k && x->as.do_.items[k - 1] && fn_tails_capture(x->as.do_.items[k - 1], depth + 1);
+    }
+    case EX_MATCH:
+        for (uint32_t i = 0; i < x->as.match_.n_arms; i++)
+            if (fn_tails_capture(x->as.match_.arms[i].body, depth + 1)) return true;
+        return false;
+    case EX_CLOSURE: return x->as.closure_.closure && x->as.closure_.closure->n_captures > 0;
+    default: return false;
+    }
+}
 static void unstack(Expr *x);
 static void fn_tails_place(Os *os, Expr **slot, Binding **bs, uint32_t n) {
     Expr *x = *slot;
@@ -1570,6 +1594,17 @@ static void place_drops(Os *os, Expr **slot, Binding **bs, uint32_t n) {
         Expr *d = mk_drop(os, bs[i], x ? x->span : bs[i]->span);
         if (d) drops[k++] = d;
     }
+    /* The value is carried past the frees in a local.  Where a tail of it
+     * is a lambda that captures, in a function that performs, the effect
+     * backend does not lower that local (it lowers a join of capturing
+     * lambdas only where it lowers the whole `match`), the function leaves
+     * that backend and the program fails to build, with that backend's
+     * error and nothing that names the cause.  The frees cannot go before
+     * such a tail either (fn_tails_const).  Say it here instead. */
+    if (k && x && x->type.kind == TY_FN && fn_tails_capture(x, 0) && user_fn(os) && os->cur &&
+        os->cur->performs && !os->cur->is_closure)
+        refuse(os, x->span, "a function value is the value of a scope that has something to free, "
+                            "in a function that performs an effect", NULL, &x->type);
     run_after(os, slot, drops, k);
     free(drops);
 }
@@ -4557,7 +4592,12 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
         /* this pass decides who frees a tracked argument of a known callee:
          * the base compiler's own "free this fresh box once the reader has
          * returned" mark on it would make two owners */
-        if ((takes || (!opaque && !(c_given & bit))) && !os->dry) unstamp(*as);
+        /* (only where it will free it: a fresh value of a type this pass
+         * has no free for -- an erased `(Result int E)` box, `E` not yet
+         * fixed -- is never bound here (temp_binds), so taking the mark off
+         * left nobody to free it: `(ok? (ok 1))` leaked the box with the
+         * flag and not without) */
+        if ((takes || (!opaque && !(c_given & bit) && temp_binds(os, *as))) && !os->dry) unstamp(*as);
         if (takes) { (void)walk(os, as, SX_STORE); continue; }
         if (opaque || (c_given & bit)) {
             OVal ov = walk(os, as, SX_HAND);

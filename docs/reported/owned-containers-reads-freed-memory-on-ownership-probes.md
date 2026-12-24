@@ -1,5 +1,10 @@
 # `--enable=owned-containers` reads freed memory on 15 small programs the flag-off build runs correctly
 
+> **Under `--enable=owned-sig`** (measured 2026-12-24; `owned-sig` replaces
+> `owned-containers`, decided 2026-12-23): `tools/spike/reports/owned-containers-reads-freed-memory-on-ownership-probes.0.tur` leaks 280 B with no flag, has a memory error with `owned-containers` and leaks 168 B with `owned-sig` (which says TUR-W0731); `tools/spike/reports/owned-containers-reads-freed-memory-on-ownership-probes.1.tur` leaks 80 B with no flag, has a memory error with `owned-containers` and is refused (TUR-E0724) with `owned-sig`. **Still open**: the change of flag does not close it. Run it again with
+> `bash tools/spike/owned-reports.sh owned-containers-reads-freed-memory-on-ownership-probes`; the table for every report is in
+> [owned-signatures-spike-plan](../upcoming/owned-signatures-spike-plan.md), "Step 8, third part".
+
 **Status: open.** Not started. Found 2026-12-23, measuring
 `--enable=owned-containers` with the tools written for `--enable=owned-sig`
 (step 5 of

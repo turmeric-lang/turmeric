@@ -30,6 +30,13 @@
 # SCORE_FILTER (a grep -E pattern on the fixture name), SCORE_OUT (a directory
 # that keeps each fixture's class and logs; default a temp dir, removed).
 #
+# SCORE_SET=leak-check scores another set: every top-level fixture that
+# carries `requires.leak-check` and whose own flags name neither ownership
+# experiment -- the ordinary programs tests/run-leak-check.sh holds
+# leak-free.  With no flag they are CLEAN (that is the gate); a LEAK there
+# under a flag is a leak the flag adds, and SILENT one it adds with nothing
+# said.  Each is built with its own flags and the flags given here.
+#
 # Prints one line per fixture and a summary.  Exit status is always 0: this is
 # a measurement, not a gate.
 set -uo pipefail
@@ -57,9 +64,15 @@ score_one() {
     input="$dir/input.tur"; [ -f "$input" ] || input="$dir/$name.tur"
     exe="$WORK/$name.bin"
     # The fixture's own flags, with the owned-containers enable swapped out.
-    flags="$(tr '\n' ' ' < "$dir/flags" | sed 's/--enable=owned-containers//g')"
+    flags=""
+    [ -f "$dir/flags" ] && flags="$(tr '\n' ' ' < "$dir/flags" | sed 's/--enable=owned-containers//g')"
+    # (as tests/run-leak-check.sh: a `#lang saffron` program is built on plain
+    # malloc/free, or the collector hides what the compiler's frees leave)
+    local saffron_gc=1 first=""
+    IFS= read -r first < "$input" || true
+    [[ "$first" == "#lang saffron"* ]] && saffron_gc=0
     # shellcheck disable=SC2086
-    if ! TUR_CC_FLAGS="$SCORE_CC_FLAGS" "$TUR" $flags $SCORE_FLAGS build "$input" -o "$exe" \
+    if ! TUR_SAFFRON_GC="$saffron_gc" TUR_CC_FLAGS="$SCORE_CC_FLAGS" "$TUR" $flags $SCORE_FLAGS build "$input" -o "$exe" \
             > "$WORK/$name.build" 2>&1; then
         if grep -qE '^(error|.*: error) *\[?TUR-E[0-9]+' "$WORK/$name.build" \
            || grep -qE 'error \[TUR-E[0-9]+\]|error\[TUR-E[0-9]+\]|TUR-E[0-9]{4}' "$WORK/$name.build"; then
@@ -117,15 +130,22 @@ score_one() {
 }
 export -f score_one
 
-grep -lE -- '--enable=owned-containers' tests/fixtures/*/flags 2>/dev/null \
-    | xargs -n1 dirname | { if [ -n "${SCORE_FILTER:-}" ]; then grep -E "$SCORE_FILTER"; else cat; fi; } \
+if [ "${SCORE_SET:-}" = leak-check ]; then
+    for m in tests/fixtures/*/requires.leak-check; do
+        d=$(dirname "$m")
+        if [ -f "$d/flags" ] && grep -qE -- '--enable=owned-(containers|sig)' "$d/flags"; then continue; fi
+        echo "$d"
+    done
+else
+    grep -lE -- '--enable=owned-containers' tests/fixtures/*/flags 2>/dev/null | xargs -n1 dirname
+fi | { if [ -n "${SCORE_FILTER:-}" ]; then grep -E "$SCORE_FILTER"; else cat; fi; } \
     | LC_ALL=C sort > "$WORK/list"
 total=$(wc -l < "$WORK/list" | tr -d ' ')
 
 xargs -P "$JOBS" -I{} bash -c 'score_one "$@"' _ {} < "$WORK/list" | LC_ALL=C sort -k2 > "$WORK/results"
 cat "$WORK/results"
 echo
-echo "owned-score: flags='${SCORE_FLAGS}' fixtures=$total"
+echo "owned-score: flags='${SCORE_FLAGS}' set=${SCORE_SET:-owned} fixtures=$total"
 for c in CLEAN LEAK SILENT WARNCLEAN REFUSED UNSOUND CCFAIL CCWARN; do
     printf '  %-8s %s\n' "$c" "$(grep -c "^$c " "$WORK/results")"
 done

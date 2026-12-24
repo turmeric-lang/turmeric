@@ -1,0 +1,5 @@
+(defn pick [a : (Vec int) i : int] : int (vec-get a i))
+(defn main [] : int
+  (let [^mut v (vec-of 1 2)]
+    (println (pick v (do (set! v (vec-of 7 8 9)) 0))))   ; 1 on every engine
+  0)

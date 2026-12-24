@@ -1,0 +1,13 @@
+(def tbl (:: (vec-new) (Vec (fn [int] int))))
+(defn add-route [k : int] : int
+  (vec-push! tbl (fn [x : int] : int (+ x k)))
+  (vec-len tbl))
+(defn main [] : int
+  (add-route 1)
+  (add-route 2)
+  (println ((vec-get tbl 1) 4))
+  (let [fs (:: (vec-new) (Vec (fn [int] int)))
+        k  5]
+    (vec-push! fs (fn [x : int] : int (* x k)))
+    (println ((vec-get fs 0) 2)))
+  0)

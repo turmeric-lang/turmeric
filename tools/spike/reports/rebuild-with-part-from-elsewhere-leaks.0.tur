@@ -1,0 +1,12 @@
+(defstruct In [zs : (Vec int)])
+(defstruct Out [inn : In tag : (Vec int)])
+(def gin : In (In (vec-of 7 7 7)))
+(defn mk-out [] : Out (Out (In (vec-of 1 2 3 4)) (vec-of 5)))
+(defn put-g [o : Out] : Out (Out gin (.tag o)))
+(defn put-i [o : Out i : In] : Out (Out i (.tag o)))
+(defn a1 [] : int (let [o (put-g (mk-out))] (vec-len (.tag o))))
+(defn a3 [] : int (let [o (put-i (mk-out) (In (vec-of 1)))] (vec-len (.zs (.inn o)))))
+(defn main [] : int
+  (println (a1))
+  (println (a3))
+  0)

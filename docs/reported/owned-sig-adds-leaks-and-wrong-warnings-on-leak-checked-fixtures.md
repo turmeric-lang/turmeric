@@ -1,0 +1,128 @@
+# owned-sig-adds-leaks-and-wrong-warnings-on-leak-checked-fixtures
+
+Severity: low-medium (a leak, and a wrong warning; `--enable=owned-sig`
+only; never a memory error). Found 2026-12-24, settling the
+`owned-containers` reports under this flag
+([owned-signatures-spike-plan](../upcoming/owned-signatures-spike-plan.md),
+item 9 step 4). **Open.** One of its classes is fixed (below).
+
+`tests/run-leak-check.sh` holds 547 ordinary fixtures leak-free (those
+that carry `requires.leak-check` and whose own flags name neither
+ownership experiment). Nothing had run them with `--enable=owned-sig`
+and LeakSanitizer on: the forced-on suite runs with leak detection off,
+and the score takes the `owned-*` fixtures only.
+
+```sh
+SCORE_SET=leak-check bash tools/spike/owned-score.sh                    # no flag
+SCORE_SET=leak-check bash tools/spike/owned-score.sh --enable=owned-sig
+```
+
+| | Clean | Leak | of which no warning | Refused | Memory error |
+| --- | --- | --- | --- | --- | --- |
+| no flag | 526 | 21 (the gate's known leaks) | | 0 | 0 |
+| `--enable=owned-sig`, as found | 464 | 48 | 24 | 35 | 0 |
+| `--enable=owned-sig`, after the fix below | 468 | 44 | 20 | 35 | 0 |
+
+Of the 526 that are clean with no flag, after the fix: 467 are clean with
+the flag, 30 are refused, and **29 leak**. Two defects.
+
+## 1. A leak the flag adds, with nothing said: 10 fixtures
+
+`async-fn-param-spawn-awaited`, `closure-combinator-env-released`,
+`closure-moved-into-result-struct-cps`, `httpd-mw-etag`,
+`httpd-mw-request-id`, `httpd-mw-secure-headers`, `httpd-mw-timeout`,
+`httpd-mw-trust-proxy`, `struct-closure-field-handed-out-freed`,
+`sum-local-match-init-over-call-freed`.
+
+Every one has a function value in it. The smallest
+(`struct-closure-field-handed-out-freed`, 16 B):
+
+```turmeric
+(defstruct F [f : (fn [int] int) n : int])
+(defn get-p [h : (fn [int] int)] : (fn [int] int)
+  (let [w (F (fn [x : int] : int (h (+ x 1))) 3)] (.f w)))
+(defn main [] : int
+  (let [d (fn [x : int] : int (* x 7))]
+    (println ((get-p d) 2)))
+  0)
+```
+
+With no flag the base compiler frees `d`. With the flag the pass takes
+`d` as handed to a callee that keeps it, places no free, and says
+nothing: a function-valued local handed to a call is left out of
+TUR-W0731 on purpose, because a lambda handed to a spawn is freed by the
+spawn and the pass cannot tell the two callees apart (plan, "Run 64").
+
+The other 19 of the 29 leak with a warning (TUR-W0726 or TUR-W0727, three
+with TUR-W0731 too): `closure-arg-captured-by-factory-result-freed`,
+`closure-arg-owned-by-result-struct`, `closure-moved-and-called`,
+`closure-moved-and-called-cps`, `closure-moved-past-pure-call-cps`,
+`closure-moved-to-its-destination`, `closure-struct-partly-owned`,
+`cps-fnfield-struct-handed-back-after-perform`,
+`fn-param-boxed-into-local-holder-freed`, `fn-value-join-box-reclaimed`,
+`fnfield-struct-binder-borrowed-closure`,
+`fnfield-struct-captured-by-factory-result-freed`,
+`fnfield-struct-lent-to-performing-reader-freed`,
+`fnfield-struct-not-returned-by-generic-freed`,
+`fnfield-struct-through-generic-identity-freed`,
+`mut-cell-owned-by-its-one-lambda`,
+`mut-cell-shared-by-struct-lambdas-cps`,
+`struct-field-closure-sum-freed`,
+`sum-closure-payload-fresh-call-dropped`. A leak with a warning is inside
+the beta bar; each is still a program the flag makes leak.
+
+## 2. A warning that says "so it leaks" on a program that does not: 17 fixtures
+
+`async-shared-env-generic-capture`, `await-in-generic-capturing-lambda`,
+`byvalue-recursive-fresh-scrutinee-dropped`, `closure-env-owns-capture`,
+`closure-field-drop-glue-defdata`, `closure-in-escaping-struct-kept`,
+`closure-sum-captured-by-returned-lambda-freed`,
+`ctl-hoisted-sum-box-into-struct-field`,
+`effect-ctor-operand-hoist-box-freed`,
+`fnfield-struct-kept-by-performing-callee`,
+`generic-affine-local-dropped`, `if-arm-grounded-by-later-arm`,
+`numvec-class`, `struct-field-closure-sum-sibling-local-freed`,
+`sum-closure-recursive-local-dropped`,
+`sum-payload-captured-by-lambda-chain-freed`,
+`unascribed-result-local-node-freed`.
+
+Each builds with a TUR-W0731 and runs leak-free (the score's WARNCLEAN
+line; 0 on the 333 owned programs). Three wordings:
+
+- "the owned-sig pass has no free for a value of type tyvar" (or `Chain`,
+  `(Result Handler B)`): the base compiler frees it;
+- "a lambda that may outlive it captured it here, and a lambda does not
+  free what it captured": the base compiler's closure env does;
+- "it is stored or handed here where the owned-sig pass frees nothing":
+  the base compiler frees it there.
+
+The pass warns of what it does not free. It does not know what the base
+compiler still frees.
+
+## Fixed 2026-12-24: the base compiler's free mark taken off a value the pass does not free
+
+`(ok? (ok 1))` leaked the `Result` box with the flag and not without (16
+B a call; `result-typed-basic`, `erased-sum-box-scope-drop`,
+`return-dispatched-sum-mint-constrained-instance`,
+`sum-payload-drop-dictionary-dispatch`). The base compiler marks a fresh
+sum box handed to a reader "free after the reader". The pass took that
+mark off every tracked argument of a known callee, so that it and the
+base compiler would not both free it, and then bound and freed the value
+only when its type has a free the pass knows (`temp_binds`). An erased
+`(Result int E)` with `E` not yet fixed has none. The mark now stays
+unless the pass binds the value (`src/compiler/elab_ownsig.c`, the call
+walk). 4 of the 14 silent leaks first measured.
+
+## Fix directions
+
+- For defect 1: the pass needs to know whether a callee frees a function
+  value it is handed (a spawn does, `get-p` does not), which is the
+  ownership of function types (plan, item 4). Short of that, a warning on
+  a function-valued local handed to a call would be wrong for a spawn
+  (`n188` to `n192`).
+- For defect 2: ask the base compiler's own "does this local get a free"
+  (the marks it sets on the binding and its init) before saying "so it
+  leaks", or drop "so it leaks" from the three wordings where the pass
+  only knows that it frees nothing itself.
+- Keep `SCORE_SET=leak-check` in the standing checks: both defects were
+  invisible to the suite, the score, the probes and the generator.

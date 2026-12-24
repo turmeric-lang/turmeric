@@ -1,0 +1,17 @@
+(defstruct H [r : (Result (Vec int) cstr) n : int])
+(defn rl [r : (Result (Vec int) cstr)] : int
+  (match r (Ok v) (vec-len v) (Err e) -1))
+(defn mk [n : int] : (Result (Vec int) cstr)
+  (if (> n 0) (ok (vec-of n n)) (err "z")))
+(defn keep-h [h : H] : H h)
+(defn hm [] : (Vec int)
+  (let [h (H (mk 2) 7)] (match (.r h) (Ok v) v (Err e) (vec-new))))
+(defn opt-elem [] : int
+  (let [w : (Vec (Option (Result (Vec int) cstr))) (vec-new)]
+    (vec-push! w (some (mk 3)))
+    (match (vec-get w 0) (Some r) (rl r) (None) 0)))
+(defn main [] : int
+  (println (let [h (H (mk 2) 1)] (rl (.r (keep-h h)))))
+  (println (vec-len (hm)))
+  (println (opt-elem))
+  0)

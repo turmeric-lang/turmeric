@@ -1,0 +1,10 @@
+(defmodule m
+  (defeffect Ask [] : int)
+  (def ^mut saved : (fn [] int) (fn [] : int 0))
+  (defn own [] : int
+    (handle (+ (perform (Ask)) 10)
+      (Ask [] r) (do (set! saved (fn [] : int (resume r 5))) 0)))
+  (defn main [] : int
+    (println (own))
+    (println (saved))
+    0))
