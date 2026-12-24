@@ -21,10 +21,19 @@ SCORE_SET=leak-check bash tools/spike/owned-score.sh --enable=owned-sig
 | --- | --- | --- | --- | --- | --- |
 | no flag | 526 | 21 (the gate's known leaks) | | 0 | 0 |
 | `--enable=owned-sig`, as found | 464 | 48 | 24 | 35 | 0 |
-| `--enable=owned-sig`, after the fix below | 468 | 44 | 20 | 35 | 0 |
+| `--enable=owned-sig`, after the first fix below | 468 | 44 | 20 | 35 | 0 |
+| `--enable=owned-sig`, after all the fixes below (current) | 473 | 39 | 13 | 35 | 0 |
 
-Of the 526 that are clean with no flag, after the fix: 467 are clean with
-the flag, 30 are refused, and **29 leak**. Two defects.
+Of the 526 that are clean with no flag, now: 472 are clean with the
+flag, 30 are refused, and **24 leak, 3 of them with no warning** (29 and
+10 after the first fix; the lists below are as first written, and
+"Fixed" at the end says which names have left them). Two defects.
+
+**Still open, defect 1 with no warning (3):**
+`async-fn-param-spawn-awaited`, `closure-moved-into-result-struct-cps`,
+and the performing half of `sum-local-match-init-over-call-freed`.
+**Still open, defect 2 (19):** the 17 below and
+`fn-value-join-in-effectful-fn`, `fresh-closure-nonscalar-captures`.
 
 ## 1. A leak the flag adds, with nothing said: 10 fixtures
 
@@ -112,6 +121,24 @@ only when its type has a free the pass knows (`temp_binds`). An erased
 `(Result int E)` with `E` not yet fixed has none. The mark now stays
 unless the pass binds the value (`src/compiler/elab_ownsig.c`, the call
 walk). 4 of the 14 silent leaks first measured.
+
+## Fixed 2026-12-24 (second round): three causes among the 10 silent leaks
+
+- **The library's http middleware (5 fixtures, clean now).** A `^fat`
+  handle the function owns, read by one lambda: the lambda frees it, as
+  with no flag (`fat_sole_reader`, `src/compiler/elab_ownsig.c`). Probe
+  `n577`, fixture `owned-sig-fat-handle-owned-by-its-one-lambda`.
+- **A sum local whose value is a `match` over a call (the direct half of
+  `sum-local-match-init-over-call-freed`).** The emitter reads through
+  the hidden local the pass carries the value in
+  (`vsp_value_tails_fresh`, `src/compiler/emit_expr.c`). Probe `n579`,
+  fixture `owned-sig-sum-local-match-init-box-freed`. The same local in a
+  function that performs still leaks its box.
+- **A plain function parameter the function owns, captured by a lambda
+  (2 fixtures: `struct-closure-field-handed-out-freed`,
+  `closure-combinator-env-released`): still a leak, warned now.** Probe
+  `n578`. The same warning is wrong on 2 fixtures that do not leak (they
+  joined defect 2).
 
 ## Fix directions
 

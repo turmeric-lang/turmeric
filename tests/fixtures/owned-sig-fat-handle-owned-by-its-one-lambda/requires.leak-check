@@ -1,0 +1,1 @@
+the one lambda that reads a ^fat handle the function owns frees it, as with no flag

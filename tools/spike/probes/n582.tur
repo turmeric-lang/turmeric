@@ -1,0 +1,19 @@
+;; expect: leak
+;; warns: none
+;; prints: 36
+;; The lambda is made in a loop, once a turn: two lambdas over one handle,
+;; so neither may free it. 24 B, and nothing says so yet (a function value
+;; given up to a lambda that a `let` in a loop binds is not warned of).
+(defn looped [^fat next : (fn [int] int)] : int
+  (let [_n next
+        ^mut i 0
+        ^mut acc 0]
+    (while (< i 3)
+      (let [g (fn [c : int] : int (+ (_n c) i))]
+        (set! acc (+ acc (g 1))))
+      (set! i (+ i 1)))
+    acc))
+(defn main [] : int
+  (let [a 10]
+    (println (looped (fn [x : int] : int (+ x a)))))
+  0)

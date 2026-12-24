@@ -1,0 +1,14 @@
+;; expect: leak
+;; warns: TUR-W0731
+;; prints: 21
+;; A plain function parameter captured by a lambda the function hands out:
+;; the function owns it (the caller boxes a bare function for that), and a
+;; lambda frees nothing it captured unless the parameter is `^fat`. 16 B that
+;; the flag-off build does not leak; it was a leak with nothing said.
+(defstruct F [f : (fn [int] int) n : int])
+(defn get-p [h : (fn [int] int)] : (fn [int] int)
+  (let [w (F (fn [x : int] : int (h (+ x 1))) 3)] (.f w)))
+(defn main [] : int
+  (let [d (fn [x : int] : int (* x 7))]
+    (println ((get-p d) 2)))
+  0)

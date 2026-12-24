@@ -1,0 +1,14 @@
+;; expect: leak
+;; warns: TUR-W0731
+;; prints: 33
+;; Two lambdas capture the handle: neither is its only holder, so both
+;; borrow it and neither frees it.
+(defn two [^fat next : (fn [int] int)] : int
+  (let [_n next]
+    (let [g (fn [c : int] : int (+ (_n c) 1))
+          h (fn [c : int] : int (+ (_n c) 2))]
+      (+ (g 5) (h 5)))))
+(defn main [] : int
+  (let [a 10]
+    (println (two (fn [x : int] : int (+ x a)))))
+  0)

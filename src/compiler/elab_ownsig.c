@@ -2112,7 +2112,13 @@ static void warn_given_up(Os *os, const Binding *b, Span sp, bool noglue) {
      * the real one moves into a spawn's operand, n188.) */
     if (fn_bind(b)) {
         const OGu *f0 = gu_get(b, false);
-        if (b->is_param || noglue || !f0 || f0->why == GU_HANDED || !f0->real) return;
+        /* (a parameter this function owns is its own to free: the caller
+         * handed it over, in a box it made for that when the argument was
+         * a plain function, and a lambda that captured it here frees
+         * nothing -- 16 B a call that the flag-off build does not leak) */
+        if ((b->is_param && b->osig_role != ROLE_OWNER) || noglue || !f0 || f0->why == GU_HANDED ||
+            !f0->real)
+            return;
     }
     /* (a `^mut` local of a type with no free: the base compiler frees some
      * of those itself, and this pass cannot tell which) */
@@ -2349,6 +2355,92 @@ static bool etk_inner_visit(const Expr *x, void *ud) {
     cps_visit_children(x, etk_inner_visit, ud);
     return false;
 }
+/* ---- a `^fat` function value only one lambda can reach ----------------
+ *
+ *   (defn mw [^fat next : (fn [ptr<void>] nil)] : ptr<void>
+ *     (let [_n next] (fn [c : ptr<void>] : nil (httpd-call _n c) ...)))
+ *
+ * The base compiler has the lambda's captured data free a `^fat` handle it
+ * captured (the capture moved it in).  This pass marks a lambda that
+ * captures such a handle through a local as borrowing it (hole 33: the
+ * local may view a value that still has an owner), and then nobody freed
+ * `next`: the function owns it, gave it up to the lambda, and the lambda
+ * borrowed it -- a leak the flag-off build does not have, in every
+ * middleware of the library.  Where the handle is a parameter this
+ * function owns, or a local bound to one whole, and the one lambda is all
+ * that reads it -- no other mention in the function, no other lambda that
+ * captures it, the lambda made at most once a call -- the base compiler's
+ * reading is right again: the lambda is the handle's one holder. */
+typedef struct {
+    const Binding *c0, *root;
+    const Expr *lam;
+    uint32_t refs_root, refs_c0, caps;
+    int rep, quiet;
+    bool lam_rep, bad;
+} FSole;
+static bool fsole_visit(const Expr *x, void *ud) {
+    FSole *s = (FSole *)ud;
+    if (!x || s->bad) return false;
+    if (x->kind == EX_VAR) {
+        if (s->quiet) return false;
+        if (x->as.var.binding == s->root) s->refs_root++;
+        else if (x->as.var.binding == s->c0) s->refs_c0++;
+        return false;
+    }
+    if (x->kind == EX_CLOSURE || x->kind == EX_FN_DEF || x->kind == EX_FN) {
+        const struct Closure *c = x->kind == EX_CLOSURE ? x->as.closure_.closure
+                                : x->as.fn_.fn ? x->as.fn_.fn->closure : NULL;
+        for (uint32_t i = 0; c && i < c->n_captures; i++)
+            if (c->captures[i] == s->c0 || c->captures[i] == s->root) s->caps++;
+        if (x == s->lam && s->rep) s->lam_rep = true;
+        const FnDef *fd = x->kind == EX_CLOSURE ? (c ? c->fn : NULL) : x->as.fn_.fn;
+        if (fd && fd->body) {
+            /* (the one lambda's own reads are what it captured it for; a
+             * lambda made inside it that captures the handle is counted) */
+            if (x == s->lam) s->quiet++;
+            s->rep += x == s->lam ? 0 : 1;
+            (void)fsole_visit(fd->body, ud);
+            s->rep -= x == s->lam ? 0 : 1;
+            if (x == s->lam) s->quiet--;
+        }
+        return false;
+    }
+    if (x->kind == EX_WHILE || x->kind == EX_DEFER) {
+        s->rep++;
+        cps_visit_children(x, fsole_visit, ud);
+        s->rep--;
+        return false;
+    }
+    /* (a call through the handle names it in the call, not in an operand:
+     * `(_n 2)` after the lambda is gone -- probe n580, which the flag-off
+     * build gets wrong) */
+    if (x->kind == EX_CALL && !s->quiet && x->as.call_.fn_binding) {
+        if (x->as.call_.fn_binding == s->root) s->refs_root++;
+        else if (x->as.call_.fn_binding == s->c0) s->refs_c0++;
+    }
+    cps_visit_children(x, fsole_visit, ud);
+    return false;
+}
+static bool fat_sole_reader(Os *os, const Expr *lam, const Binding *c0) {
+    if (!os->cur || os->cur->opaque || os->cur->is_closure || os->cur->is_method || !os->cur->fd ||
+        !os->cur->fd->body || !c0 || !c0->is_fat || c0->is_global || c0->is_mut)
+        return false;
+    const Binding *root = c0->osig_role == ROLE_VIEW ? c0->osig_root : c0;
+    if (!root || root == &g_groot || root == &g_caproot || !cur_param(os, root) || !root->is_fat ||
+        root->is_borrow || root->is_mut || borrowy(&root->type))
+        return false;
+    if (root->osig_role != ROLE_OWNER && !root->osig_param_idx) return false;
+    FSole u;
+    memset(&u, 0, sizeof u);
+    u.c0 = c0;
+    u.root = root;
+    u.lam = lam;
+    (void)fsole_visit(os->cur->fd->body, &u);
+    /* (the parameter is read once, by the `let` that names the local --
+     * or not at all, when the lambda captured the parameter's own local) */
+    return !u.bad && !u.lam_rep && u.caps == 1 && u.refs_c0 == 0 && u.refs_root <= (c0 == root ? 0u : 1u);
+}
+
 static bool cap_any(const Os *os, const Binding *b);
 static bool env_takes(Os *os, const Expr *lam, Binding *b) {
     if (os->dry || !os->cur || os->cur->opaque || !os->cur->fd || !os->cur->fd->body) return false;
@@ -6746,7 +6838,8 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
          * holder.  The mark is the whole lambda's: one that owns one handle
          * and borrows another cannot be written down, and is refused. */
         if (cl) {
-            uint32_t lent = 0, took = 0;
+            uint32_t lent = 0, took = 0, n_sole = 0;
+            const Binding *soles[8];
             for (uint32_t i = 0; i < cl->n_captures; i++) {
                 const Binding *c0 = cl->captures[i];
                 if (!c0 || c0->is_global || !c0->is_fat || c0->osig_param_idx) continue;
@@ -6757,7 +6850,11 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
                 const Binding *r0 = c0->osig_role == ROLE_VIEW ? c0->osig_root : NULL;
                 bool hidden_root = r0 && r0->name && strncmp(r0->name->name, "__", 2) == 0 &&
                                    !osig_temp_name(r0);
-                if (i < 32 && ((env_took & (1u << i)) || ((env_gave & (1u << i)) && hidden_root))) {
+                /* (... or a parameter this function owns that only this
+                 * lambda reads: fat_sole_reader) */
+                bool sole = i < 32 && n_sole < 8 && (env_gave & (1u << i)) && !hidden_root &&
+                            fat_sole_reader(os, x, c0);
+                if (i < 32 && ((env_took & (1u << i)) || ((env_gave & (1u << i)) && (hidden_root || sole)))) {
                     took++;
                     /* (the lambda is that handle's holder now, and frees it:
                      * the value it came out of was not given up for nothing) */
@@ -6765,8 +6862,25 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
                         OGu *u = gu_get(r0, false);
                         if (u && !u->warned) u->why = GU_OWNED;
                     }
+                    if (sole) soles[n_sole++] = c0->osig_role == ROLE_VIEW ? c0->osig_root : c0;
                 } else
                     lent++;
+            }
+            /* (the mark is the whole lambda's: where another handle is
+             * still borrowed -- `(fn [k] (g1 (fn [] (g2 k))))`, whose inner
+             * lambda captures `g2` too -- the sole ones are borrowed with
+             * it, as before this rule, and not refused for it) */
+            if (n_sole && lent) {
+                took -= n_sole;
+                lent += n_sole;
+                n_sole = 0;
+            }
+            if (g_trace && n_sole && !os->dry && g_final)
+                fprintf(stderr, "osig: lambda-takes-fat %u handle(s) (line %u)\n", (unsigned)n_sole,
+                        (unsigned)x->span.line);
+            for (uint32_t k = 0; g_final && k < n_sole; k++) {
+                OGu *u = gu_get(soles[k], false);
+                if (u && !u->warned) u->why = GU_OWNED;
             }
             if (lent && took)
                 refuse(os, x->span, "a lambda owns one function value it captured and borrows another: "

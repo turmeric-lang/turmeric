@@ -7972,6 +7972,17 @@ bool emit_let_binding_vsp_mut_reapable(EmitCtx *ctx, const Expr *e, uint32_t i,
 static bool vsp_value_tails_fresh(EmitCtx *ctx, const Expr *v, int depth) {
     while (v && v->kind == EX_ASCRIBE) v = v->as.ascribe_.inner;
     if (!v || depth > 16) return false;
+    /* owned-sig: a value its pass carries past a free, `(let [__osig_rN V]
+     * (do DROPS __osig_rN))` -- the scrutinee of `(match (mk k) ..)` freed
+     * once the match has its value.  The value is V's, and the drops free
+     * other owners: fresh when V is.  Read as a local it was "not fresh",
+     * and the payload box of `(let [s (match (mk k) (Some p) (Some (Handler
+     * ..)) ..)] ..)` was freed by nobody with the flag on (the pass frees
+     * the lambdas of such a local and leaves the box to this free). */
+    {
+        const Expr *u = emit_unhoist_osig_temps(v);
+        if (u != v) return vsp_value_tails_fresh(ctx, u, depth + 1);
+    }
     switch (v->kind) {
         case EX_IF:
             return v->as.if_.else_or_null &&

@@ -1,0 +1,19 @@
+;; expect: clean
+;; warns: none
+;; prints: 12 23 34
+;; A `^fat` parameter the function owns, named by a local and captured by the
+;; one lambda that reads it: the lambda's captured data frees the handle, as
+;; with no flag. The pass marked the lambda as borrowing it and nobody freed
+;; it (every middleware of the library: 24 B to 160 B a server).
+(defn wrap [^fat next : (fn [int] int)] : (fn [int] int)
+  (let [_n next]
+    (fn [c : int] : int (+ (_n c) 1))))
+(defn wrap2 [^fat next : (fn [int] int) k : int] : (fn [int] int)
+  (fn [c : int] : int (+ (next c) k)))
+(defn main [] : int
+  (let [a 10]
+    (println ((wrap (fn [x : int] : int (+ x a))) 1))
+    (println ((wrap2 (fn [x : int] : int (+ x a)) 11) 2))
+    (let [w (wrap (wrap (fn [x : int] : int (+ x a))))]
+      (println (w 22))))
+  0)
