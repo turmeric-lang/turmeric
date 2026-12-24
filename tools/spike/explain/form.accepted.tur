@@ -1,0 +1,9 @@
+;; prints: 3 3
+(defn fresh [] : (Vec int)
+  (vec-of 9 9 9))
+(defn main [] : int
+  (let [^mut v (vec-of 1 2)]
+    (set! v (fresh))
+    (println (vec-len v))
+    (println (vec-len v))
+    0))

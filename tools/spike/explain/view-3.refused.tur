@@ -1,0 +1,7 @@
+;; refused: a view of a part is used after its container was changed
+(defn main [] : int
+  (let [rows (vec-of (vec-of 1 2) (vec-of 3))
+        r    (vec-get rows 0)]
+    (vec-set! rows 0 (vec-of 9))
+    (println (vec-len r))
+    0))

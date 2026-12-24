@@ -1,0 +1,9 @@
+;; refused: the function's value views a local that ends with it
+(defn parse [k : int] : (Result (Vec int) int)
+  (if (> k 0) (ok (vec-of k k)) (err k)))
+(defn rows [k : int] : (Vec int)
+  (let [r (parse k)]
+    (if (ok? r) (ok-val r) (vec-of 0))))
+(defn main [] : int
+  (println (vec-len (rows 2)))
+  0)

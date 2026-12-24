@@ -1,0 +1,368 @@
+---
+title: Owned Values (`--enable=owned-sig`)
+category: Compiler Internals
+description: The experimental ownership checker -- what it frees, what it refuses (TUR-E0724) and how to rewrite, what it warns about, and what it does not check.
+tags:
+  - memory
+  - compiler-flags
+  - experimental
+---
+
+# Owned Values (`--enable=owned-sig`)
+
+> **Status: an experiment, not yet a beta.** `owned-sig` is the ownership
+> checker that replaces `owned-containers` (decided 2026-12-23). It is off
+> by default. What it accepts has passed the checks listed under
+> [How far to trust it](#how-far-to-trust-it); what it does not check is
+> under [What it does not check](#what-it-does-not-check). Read both before
+> relying on it. The working notes, with every measurement, are
+> [owned-signatures-spike-plan](../upcoming/owned-signatures-spike-plan.md).
+
+Without the flag, a vector, a map or a lambda's captured data is freed in
+some places and leaked in others. With it, the compiler gives each such
+value **one owner** and frees the value where its owner's scope ends. Where
+it cannot say who the owner is, it stops with an error (`TUR-E0724`) or, in
+a few named cases, keeps the value and warns. It does not guess.
+
+A refused program is not necessarily wrong. It is one the checker cannot
+free safely, and almost always a small rewrite gets it accepted. This guide
+lists the rewrites.
+
+## Turning it on
+
+```sh
+tur --enable=owned-sig build app.tur
+tur --enable=owned-sig check app.tur     # the errors and warnings only
+```
+
+or, for a project, in `build.tur`:
+
+```turmeric
+(defpackage my-app
+  :name "my-app"
+  :version "0.1.0"
+  :experiments [:owned-sig])
+```
+
+The flag changes compiled programs only (`tur build`, `tur run`,
+`tur emit-c`). The interpreter (`tur --interpret`) ignores it. See
+[experimental-flags-guide](experimental-flags-guide.md) for how flags are
+set and for the lifecycle warning (`TUR-W0060`) every experiment prints.
+
+## The model
+
+Three words carry the whole model.
+
+- An **owner** is the one name that will free a value: the `let` that bound
+  a new value, a parameter the function takes, a container that holds an
+  element, a `^mut` global.
+- A **view** is another name for a value somebody else owns: a parameter
+  the function only borrows, a field or an element that was read, an alias.
+  A view frees nothing, and must not be used after its owner is gone.
+- A **move** hands a value to a new owner: storing it in a container or a
+  global, returning it, passing it to a parameter the callee takes. The old
+  name is finished.
+
+The values this applies to are the ones that own heap memory: containers
+(`Vec`, `Map`, `Set`, `MutMap` and the rest of the library's), lambdas that
+capture, and structs and sums that hold one of those. Numbers, booleans and
+C strings are plain values; nothing here applies to them.
+
+```turmeric
+(defn row [k : int] : (Vec int)
+  (vec-of k (* k 2)))
+
+(defn sum [v : (Vec int)] : int
+  (let [^mut i 0
+        ^mut s 0]
+    (while (< i (vec-len v))
+      (set! s (+ s (vec-get v i)))
+      (set! i (+ i 1)))
+    s))
+
+(defn main [] : int
+  (let [rows (:: (vec-new) (Vec (Vec int)))
+        r    (row 3)]
+    (println (sum r))         ; `r` is lent to `sum`
+    (vec-push! rows r)        ; `r` moves into `rows`
+    (vec-push! rows (row 4))  ; a new value moves straight in
+    (println (vec-len rows))
+    0))                       ; `rows` is freed here, and both rows with it
+```
+
+Built with the flag, this program frees everything it allocates. Built
+without it, it leaks 168 bytes.
+
+### Parameters and results
+
+The compiler works out, for every named function, what it does with each
+parameter and what its result is:
+
+- a parameter is **borrowed** (the caller still owns it afterwards) or
+  **taken** (the function stores it, returns it, or frees it);
+- the result is a **new value** (the caller owns it) or a **view** of a
+  parameter (as `vec-get` on a vector of vectors is).
+
+You do not have to write any of that. A named function with no annotation
+is checked both ways and takes a parameter only if its body needs to. Two
+annotations state it when you want it stated, or when the compiler asks:
+
+| Annotation | Meaning |
+| --- | --- |
+| `^own v : (Vec int)` | the function takes `v`; a caller gives it up |
+| `^borrow v : (Vec int)` | the function only reads `v`; storing or returning it is an error |
+
+A **function value** (a lambda, or a named function passed or stored as a
+value) is called through its type, and a function type says nothing about
+ownership. So every function value follows one convention: it borrows its
+arguments and returns a new value. A lambda that needs anything else is
+refused; a named function that needs anything else can still be called by
+name.
+
+## When the compiler refuses: `TUR-E0724`
+
+```text
+app.tur:6:23: error [TUR-E0724]: owner not placed: used after it was moved ('v')
+...
+app.tur:6:23: help: read what you need from it before the move, or move it last (`tur explain TUR-E0724 moved`)
+```
+
+The text after `owner not placed:` is the reason. The `help` line says what
+to change, and names the entry that shows a refused program beside the
+rewrite that is accepted:
+
+```sh
+tur explain TUR-E0724            # the topics, and the reasons in each
+tur explain TUR-E0724 moved      # one topic
+tur explain TUR-E0724 'used after it was moved'    # the reason, as printed
+```
+
+There are 48 reasons in 12 topics:
+
+| Topic | The compiler says | What to change |
+| --- | --- | --- |
+| `moved` | a value is used after it moved | read what you need before the move, or move it last |
+| `view` | a view is used after its owner was moved, assigned or changed | read through the view first and keep a plain value |
+| `part` | a field or an element is stored where an owner is needed | take the part out (`vec-pop!`, `mutmap-take!`, a `match` on the owner), or store a new value |
+| `kept` | a borrowed parameter is kept | write `^own` on it (or drop `^borrow`); in a lambda, store a value the lambda makes |
+| `outlives` | a function's or a scope's value views a local that ends with it | return the local itself, or take the part out with a `match` |
+| `paths` | a value is owned on one path and borrowed on another | give a new value on every path, or take the parameter |
+| `global` | a view of a global is held across a call or a `set!` that may change it | read a plain value from the global first |
+| `fn-value` | a function that takes a parameter, or returns a view, is used as a value | call it by name, or wrap it in a lambda |
+| `discard` | a container's elements are discarded while other code may hold them | do not hand an element to unread code first; an inline-C parameter that keeps nothing can say `^borrow` |
+| `order` | a new value cannot be bound without changing the order of operands | bind it, or the function value before it, with a `let` |
+| `tail` | a self tail call's new argument reads the parameter it replaces | bind the new argument with a `let` before the call |
+| `form` | a value would have to be freed inside a form the checker does not rewrite | bind it with a `let` outside the form |
+
+The three you will meet first, each with its rewrite.
+
+**A value is used after it moved.** `vec-push!` moves `v` into `rows`:
+
+```turmeric
+(defn main [] : int
+  (let [v    (vec-of 1 2 3)
+        rows (:: (vec-new) (Vec (Vec int)))]
+    (vec-push! rows v)
+    (println (vec-len v))
+    (println (vec-len rows))
+    0))
+```
+
+Read what is needed before the move:
+
+```turmeric
+(defn main [] : int
+  (let [v    (vec-of 1 2 3)
+        rows (:: (vec-new) (Vec (Vec int)))
+        n    (vec-len v)]
+    (vec-push! rows v)
+    (println n)
+    (println (vec-len rows))
+    0))
+```
+
+**A part is stored where an owner is needed.** `(vec-get rows 0)` is still
+an element of `rows`; pushing it into `keep` would give it two owners:
+
+```turmeric
+(defn main [] : int
+  (let [rows (vec-of (vec-of 1 2) (vec-of 3))
+        keep (:: (vec-new) (Vec (Vec int)))]
+    (vec-push! keep (vec-get rows 0))
+    (println (vec-len keep))
+    (println (vec-len rows))
+    0))
+```
+
+Take the element out, so that `rows` no longer holds it:
+
+```turmeric
+(defn main [] : int
+  (let [rows (vec-of (vec-of 1 2) (vec-of 3))
+        keep (:: (vec-new) (Vec (Vec int)))]
+    (vec-push! keep (vec-pop! rows))
+    (println (vec-len keep))
+    (println (vec-len rows))
+    0))
+```
+
+**A view outlives the local it views.** `ok-val` reads the payload of `r`,
+and `r` is freed when `rows` returns:
+
+```turmeric
+(defn parse [k : int] : (Result (Vec int) int)
+  (if (> k 0) (ok (vec-of k k)) (err k)))
+(defn rows [k : int] : (Vec int)
+  (let [r (parse k)]
+    (if (ok? r) (ok-val r) (vec-of 0))))
+(defn main [] : int
+  (println (vec-len (rows 2)))
+  0)
+```
+
+A `match` on `r` takes the payload out:
+
+```turmeric
+(defn parse [k : int] : (Result (Vec int) int)
+  (if (> k 0) (ok (vec-of k k)) (err k)))
+(defn rows [k : int] : (Vec int)
+  (let [r (parse k)]
+    (match r
+      (Ok v)  v
+      (Err e) (vec-of 0))))
+(defn main [] : int
+  (println (vec-len (rows 2)))
+  0)
+```
+
+Every example in this guide and in `tur explain TUR-E0724` is a file under
+`tools/spike/explain/`. `bash tools/spike/owned-explain.sh` checks that
+each refused one is refused with the message shown, and that each accepted
+one builds, prints what it should, and runs under AddressSanitizer with no
+error and no leak.
+
+### When no rewrite fits
+
+Some refusals are the checker's limits, not the program's. It refuses 108
+of the 333 programs in the test suite's `owned-*` set. Read one by one, 74
+are refusals the rules mean to make (20 of them only for a view of a global
+held across its assignment, which may yet be tracked instead of refused), 8
+come from a library function that does not fit the rules yet, and 26 are
+limits of the checker. Ten of the refused programs were rewritten by hand
+with the rewrites in this guide, and all ten then run clean
+(`bash tools/spike/owned-ported.sh`). If the `help` line does not lead to a
+program you want to write:
+
+- share the value with `rc<T>`, which is counted and left to the existing
+  rules;
+- or build that file without the flag.
+
+## When the compiler keeps a value and warns
+
+In a few cases the checker can see that freeing a value might free it
+under something still using it, and cannot prove otherwise. It then keeps
+the value (the program leaks it) and says so. Each warning is printed once
+per name.
+
+| Code | What is kept, and why |
+| --- | --- |
+| `TUR-W0725` | the value a `set!` of a `^mut` global replaces, when a copy of it or a call through it may still be in use |
+| `TUR-W0726` | a function value handed to something that keeps it and then used again: it has two holders and nothing counts them |
+| `TUR-W0727` | a value live across a `perform`, in a program where a handler may resume a continuation twice |
+| `TUR-W0730` | a value live across a `perform`, in a program where a handler may return without resuming |
+| `TUR-W0728` | the last value of a `^thread-local` global when its thread ends, for the types no free is built for |
+| `TUR-W0729` | a method's parameter whose type is a class type parameter, on a path that drops it |
+| `TUR-W0731` | a local the checker would have freed that is handed on, or whose type has no free |
+| `TUR-W0721` | a `^mut` global in a program that can start threads: another thread may be using the old value |
+
+`tur explain <code>` has the long form of each.
+
+## What it does not check
+
+A program the checker accepts can still be wrong in these places. This is
+the list to read before trusting an accepted program.
+
+- **Inline C.** The checker cannot read a C body, so it goes by the
+  signature, and nothing checks that the body agrees:
+  - A parameter with no annotation may be kept by the body. A value passed
+    for it is given up: it is not freed by the caller, and `TUR-W0731` says
+    so. Write `^borrow` on a parameter the body only reads; the caller then
+    keeps the value and frees it. A body that stores a `^borrow` argument
+    leaves a pointer to freed memory.
+  - A container the function is declared to return is taken to be new, and
+    the caller frees it. A body that returns a container it still holds,
+    or one of its arguments, is then freed under its other holder. The
+    suite has one such program: `inline-c-tur-ret-heap-result` runs right
+    without the flag and reads freed memory with it
+    ([report](../reported/owned-sig-inline-c-result-it-still-holds-is-freed.md)).
+  - The body is taken not to touch a Turmeric global it was not handed.
+
+  The library's own inline C is trusted from a table of names, with the
+  default "keeps nothing but its `^own` parameters".
+- **Function values are checked by convention, not by type.** A function
+  type cannot say "takes its argument" or "returns a view", so the checker
+  refuses function values that need to. A library function that keeps a
+  lambda and frees it later (the HTTP server's handler) is trusted; storing
+  the same lambda in a container as well would free it twice.
+- **Library functions the checker could not check.** About 20 functions in
+  a program that loads only the prelude do not pass the checker themselves,
+  and are treated as code it has not read. One case is known to slip
+  through: a lambda that discards a container's elements, handed to such a
+  function while it holds a view of an element, is not caught.
+- **Threads.** A program that can start a thread keeps what a global lets
+  go of (`TUR-W0721`). A value another thread reaches some other way, such
+  as a raw pointer handed to `thread-spawn-fn`, is not seen.
+- **Effects.** See `TUR-W0727` and `TUR-W0730` above: a value live across a
+  `perform` is kept in a program that can resume twice, and leaks when a
+  handler does not resume. The body of a `gen` is not rewritten, so a
+  container local of a generator is never freed.
+- **`rc<T>` and `ref<T>`** are left to the existing rules.
+- **Generic code.** A generic function that owns a value of a bare type
+  variable is checked only when every call fills its type variables with
+  plain machine words and it has no typeclass constraint. Otherwise it is
+  unread code, as above.
+- **The order of operands.** A new value read by a call is bound to a
+  hidden local, evaluated before the call's other arguments. Where that
+  could change what the program does, the call is refused (`order`); what
+  counts as safe to reorder is decided by the form of each operand.
+
+It also still leaks, with no warning, in shapes that are listed in the plan
+under "Known holes and limits": among them an owner live on a path that
+ends in `panic`, a lambda moved into a local struct, and an element of a
+container whose element type holds a lambda.
+
+Compile time: three nested shapes that used to multiply the checker's work
+are bounded; one constructed shape still doubles per level of nesting
+([report](../reported/owned-sig-compile-time-doubles-on-nested-failing-trials.md)).
+
+## How far to trust it
+
+Measured on 2026-12-24, on the Debug build with AddressSanitizer and
+LeakSanitizer:
+
+| Programs | Result |
+| --- | --- |
+| the suite's 333 `owned-*` programs | 208 run clean, 17 leak with a warning, 108 are refused, 0 read freed memory or free twice |
+| 579 programs written to attack the rules | all 579 do what their header says (clean, refused, or a named leak) |
+| the other 4,943 fixtures, with the flag forced on | 4,829 pass, 94 are refused, 12 differ only in the C snapshot, 8 fail (below) |
+| 2,052 generated matrix programs | 961 clean, 673 leak, 406 refused, 12 memory errors, which are the base compiler's (the same with no flag) |
+
+Of the 8 that fail, five break under AddressSanitizer with or without the
+flag, one compares the compiler's output and sees the experiment's warning
+line, one timed out under load and passes run alone, and one is the
+flag's: `inline-c-tur-ret-heap-result`, the inline-C limit above. It is the
+only program found that is right without the flag and reads freed memory
+with it. That is a statement about the programs that were tried, not a
+proof, and [What it does not check](#what-it-does-not-check) names shapes
+that would do the same. The plan says what each number rests on and how to
+run it again.
+
+## See also
+
+- [owned-signatures-spike-plan](../upcoming/owned-signatures-spike-plan.md)
+  -- the rules in full, every measurement, the open limits.
+- [gc-guide](gc-guide.md) -- how memory is managed without the flag.
+- [experimental-flags-guide](experimental-flags-guide.md) -- `--enable`,
+  `:experiments`, the lifecycle of an experiment.
+- [inline-c-results-guide](inline-c-results-guide.md) -- what an inline-C
+  body owes its caller.

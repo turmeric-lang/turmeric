@@ -1,0 +1,10 @@
+;; prints: 2 1
+(defstruct Box [xs : (Vec int) tag : (Vec int)])
+(defn main [] : int
+  (let [b    (Box (vec-of 1 2) (vec-of 3))
+        rows (:: (vec-new) (Vec (Vec int)))
+        n    (vec-len (.xs b))]
+    (vec-push! rows (.xs b))
+    (println n)
+    (println (vec-len rows))
+    0))

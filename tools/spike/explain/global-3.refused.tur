@@ -1,0 +1,8 @@
+;; refused: a view of a global is passed to a function that may assign a global
+(def ^mut log : (Vec int) (vec-of 1 2 3))
+(defn rotate [old : (Vec int)] : int
+  (do (set! log (vec-of 0))
+      (vec-len old)))
+(defn main [] : int
+  (println (rotate log))
+  0)

@@ -1,0 +1,9 @@
+;; refused: a value a closure or an untyped call may still hold is moved
+(defn main [] : int
+  (let [v    (vec-of 1 2 3)
+        rows (:: (vec-new) (Vec (Vec int)))
+        size (fn [] : int (vec-len v))]
+    (vec-push! rows v)
+    (println (size))
+    (println (vec-len rows))
+    0))

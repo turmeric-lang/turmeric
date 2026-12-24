@@ -4111,21 +4111,29 @@ static const DiagExplanation diag_explanations_[] = {
     { TUR_E0724_OWNER_NOT_PLACED,
       "TUR-E0724: the owner of a value could not be placed\n"
       "\n"
-      "Under --enable=owned-sig every container has one owner, found from\n"
-      "each function's summary: its value is owned by the caller, or is a\n"
-      "view of a parameter; a parameter is borrowed, or consumed.  One walk\n"
-      "applies those summaries form by form.  Where it cannot say who owns a\n"
-      "value it stops here, and never guesses:\n"
+      "Under --enable=owned-sig every container, every lambda that captures\n"
+      "and every struct or sum that holds one has one owner, and is freed\n"
+      "where its owner's scope ends.  The compiler finds the owner from each\n"
+      "function's summary: its value is new, or a view of a parameter; a\n"
+      "parameter is borrowed, or taken.  Where it cannot say who owns a value\n"
+      "it stops with this error.  It never guesses, and a refused program is\n"
+      "not necessarily wrong: it is one the checker cannot free safely.\n"
       "\n"
-      "  - a value used after it was moved (stored, pushed, returned);\n"
-      "  - a part moved out of its owner (a field or an element stored\n"
-      "    somewhere that outlives the read);\n"
-      "  - a view that outlives its owner;\n"
-      "  - a value owned on one path and borrowed on another.\n"
+      "The message after `owner not placed:` is the reason, and the `help`\n"
+      "line under it says what to change.  The reasons fall into the topics\n"
+      "below.  Each topic has an entry with a refused program and the rewrite\n"
+      "that is accepted:\n"
       "\n"
-      "The ways out are the same each time: move the whole value, take the\n"
-      "part out with a take (`vec-pop!`, `mutmap-take!`), or share it with\n"
-      "`rc<T>`.  See docs/upcoming/owned-signatures-spike-plan.md.\n",
+      "    tur explain TUR-E0724 <topic>\n"
+      "    tur explain TUR-E0724 '<the reason, as printed>'\n"
+      "\n"
+      "The ways out are few: read what you need before a value moves; take a\n"
+      "part out (`vec-pop!`, `mutmap-take!`, a `match` on the owner) instead\n"
+      "of reading it; write `^own` on a parameter the function keeps; bind a\n"
+      "value with a `let`; or share it with `rc<T>`.  The guide is\n"
+      "docs/guides/owned-sig-guide.md.\n"
+      "\n"
+      "Topics, and the reasons in each:\n",
     },
     { TUR_E0722_CONTAINER_GLOBAL_REASSIGNED,
       "TUR-E0722: a global that holds a container is reassigned (retired)\n"
@@ -4419,10 +4427,56 @@ static const DiagExplanation diag_explanations_[] = {
 
 /* Phase HKT-P5: Print the long-form explanation for `code` to `out`.
  * Returns true if an explanation was found and printed, false otherwise. */
+typedef struct { const char *why, *topic, *help; } OsigReason;
+typedef struct { const char *topic, *title, *text; } OsigTopic;
+#include "diag_osig.inc"
+#define N_OSIG_REASONS ((int)(sizeof osig_reasons_ / sizeof osig_reasons_[0]))
+#define N_OSIG_TOPICS  ((int)(sizeof osig_topics_ / sizeof osig_topics_[0]))
+
+const char *diag_osig_reason(const char *why, const char **topic) {
+    if (topic) *topic = NULL;
+    if (!why) return NULL;
+    for (int i = 0; i < N_OSIG_REASONS; i++)
+        if (strcmp(osig_reasons_[i].why, why) == 0) {
+            if (topic) *topic = osig_reasons_[i].topic;
+            return osig_reasons_[i].help;
+        }
+    return NULL;
+}
+
+bool diag_explain_topic(DiagCode code, const char *topic, FILE *out) {
+    if (code != TUR_E0724_OWNER_NOT_PLACED || !topic) return false;
+    /* (a reason's text, with or without the "owner not placed: " in front
+     * and the name in brackets behind) */
+    const char *t = topic;
+    if (strncmp(t, "owner not placed: ", 18) == 0) t += 18;
+    for (int i = 0; i < N_OSIG_REASONS; i++) {
+        size_t n = strlen(osig_reasons_[i].why);
+        if (strncmp(osig_reasons_[i].why, t, n) == 0 && (t[n] == '\0' || t[n] == ' ')) {
+            t = osig_reasons_[i].topic;
+            break;
+        }
+    }
+    for (int i = 0; i < N_OSIG_TOPICS; i++)
+        if (strcmp(osig_topics_[i].topic, t) == 0) {
+            fputs(osig_topics_[i].text, out);
+            return true;
+        }
+    return false;
+}
+
 bool diag_explain(DiagCode code, FILE *out) {
     for (int i = 0; i < N_DIAG_EXPLANATIONS; i++) {
         if (diag_explanations_[i].code == code) {
             fputs(diag_explanations_[i].text, out);
+            /* TUR-E0724: the topics, each with its reasons */
+            if (code == TUR_E0724_OWNER_NOT_PLACED)
+                for (int t = 0; t < N_OSIG_TOPICS; t++) {
+                    fprintf(out, "\n  %-9s %s\n", osig_topics_[t].topic, osig_topics_[t].title);
+                    for (int r = 0; r < N_OSIG_REASONS; r++)
+                        if (strcmp(osig_reasons_[r].topic, osig_topics_[t].topic) == 0)
+                            fprintf(out, "              - %s\n", osig_reasons_[r].why);
+                }
             return true;
         }
     }

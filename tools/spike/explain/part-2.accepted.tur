@@ -1,0 +1,7 @@
+;; prints: 1
+(def ^mut cache : (Vec (Vec int)) (vec-of (vec-of 1 2) (vec-of 3)))
+(defn main [] : int
+  (let [keep (:: (vec-new) (Vec (Vec int)))]
+    (vec-push! keep (vec-pop! cache))
+    (println (vec-len keep))
+    0))

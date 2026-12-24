@@ -1,0 +1,10 @@
+;; refused: a function value is computed before a fresh value the same call reads: bind one of them with a let
+(defn add10 [x : int] : int (+ x 10))
+(defn add1 [x : int] : int (+ x 1))
+(defn apply-to [f : (fn [int] int) v : (Vec int)] : int
+  (f (vec-len v)))
+(defn run [big : bool] : int
+  (apply-to (if big add10 add1) (vec-of 1 2)))
+(defn main [] : int
+  (println (run true))
+  0)

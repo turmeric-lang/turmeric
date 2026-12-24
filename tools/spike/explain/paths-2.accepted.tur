@@ -1,0 +1,6 @@
+;; prints: 2
+(defn main [] : int
+  (let [v (vec-of 1 2)
+        n (if (> (vec-len v) 1) (vec-len v) 1)]
+    (println n)
+    0))

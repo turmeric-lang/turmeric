@@ -1,0 +1,9 @@
+;; refused: an operand views a value a later operand moves, assigns or changes
+(defn first-len [a : (Vec int) n : int] : int
+  (+ (vec-len a) n))
+(defn drain [^own rows : (Vec (Vec int))] : int
+  (vec-len rows))
+(defn main [] : int
+  (let [rows (vec-of (vec-of 1 2) (vec-of 3))]
+    (println (first-len (vec-get rows 0) (drain rows)))
+    0))

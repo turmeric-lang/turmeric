@@ -1,0 +1,9 @@
+;; refused: a view is used after its owner was moved
+(defstruct Box [xs : (Vec int) tag : (Vec int)])
+(defn eat [^own b : Box] : int (vec-len (.xs b)))
+(defn main [] : int
+  (let [b (Box (vec-of 1 2) (vec-of 3))
+        t (.tag b)]
+    (println (eat b))
+    (println (vec-len t))
+    0))

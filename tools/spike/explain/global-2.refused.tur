@@ -1,0 +1,14 @@
+;; refused: a function is called out of a global container while the call may change one (it could free the function while it runs)
+(def ^mut handlers : (Vec (fn [int] int)) (vec-new))
+(defn plain [k : int] : (fn [int] int)
+  (fn [x : int] : int (+ x k)))
+(defn resetting [k : int] : (fn [int] int)
+  (fn [x : int] : int
+    (do (vec-set! handlers 0 (plain 1000))
+        (+ x k))))
+(defn main [] : int
+  (vec-push! handlers (plain 1))
+  (vec-push! handlers (resetting 5))
+  (println ((vec-get handlers 1) 1))
+  (println (vec-len handlers))
+  0)

@@ -1,0 +1,9 @@
+;; prints: 2 1
+(defstruct Box [xs : (Vec int) tag : (Vec int)])
+(defn eat [^own b : Box] : int (vec-len (.xs b)))
+(defn main [] : int
+  (let [b (Box (vec-of 1 2) (vec-of 3))
+        n (vec-len (.tag b))]
+    (println (eat b))
+    (println n)
+    0))

@@ -1,0 +1,8 @@
+;; prints: 2
+(defn parse [k : int] : (Result (Vec int) int)
+  (if (> k 0) (ok (vec-of k k)) (err k)))
+(defn main [] : int
+  (let [r  (parse 2)
+        xs (ok-val r)]
+    (println (vec-len xs))
+    0))

@@ -1,0 +1,16 @@
+;; prints: 6 2
+(def ^mut handlers : (Vec (fn [int] int)) (vec-new))
+(defn plain [k : int] : (fn [int] int)
+  (fn [x : int] : int (+ x k)))
+(defn resetting [k : int] : (fn [int] int)
+  (fn [x : int] : int
+    (do (vec-set! handlers 0 (plain 1000))
+        (+ x k))))
+(defn main [] : int
+  (vec-push! handlers (plain 1))
+  (vec-push! handlers (resetting 5))
+  (let [h (vec-pop! handlers)]
+    (println (h 1))
+    (vec-push! handlers h))
+  (println (vec-len handlers))
+  0)

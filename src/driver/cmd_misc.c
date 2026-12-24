@@ -1076,5 +1076,15 @@ int cmd_explain_main(int argc, char **argv) {
     if (argc == 3 && (strcmp(argv[2], "--help") == 0 || strcmp(argv[2], "-h") == 0))
         return usage_explain();
     if (argc < 3) return drv_usage_error(usage_explain);
+    /* `tur explain <code> <topic>`: one entry of a code that has several
+     * (TUR-E0724).  The topic may also be the reason as the error printed it. */
+    if (argc == 4 && diag_looks_like_code(argv[2])) {
+        DiagCode dc = diag_code_from_string(argv[2]);
+        if (dc == DIAG_CODE_NONE || !diag_explain_topic(dc, argv[3], stdout)) {
+            fprintf(stderr, "tur: no entry '%s' for '%s' (try `tur explain %s`)\n", argv[3], argv[2], argv[2]);
+            return 1;
+        }
+        return 0;
+    }
     return cmd_explain(argv[2]);
 }

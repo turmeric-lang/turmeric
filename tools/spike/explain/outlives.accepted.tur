@@ -1,0 +1,11 @@
+;; prints: 2
+(defn parse [k : int] : (Result (Vec int) int)
+  (if (> k 0) (ok (vec-of k k)) (err k)))
+(defn rows [k : int] : (Vec int)
+  (let [r (parse k)]
+    (match r
+      (Ok v)  v
+      (Err e) (vec-of 0))))
+(defn main [] : int
+  (println (vec-len (rows 2)))
+  0)

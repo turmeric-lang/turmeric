@@ -1,0 +1,8 @@
+;; refused: a part of a local is stored where an owner is needed
+(defn main [] : int
+  (let [rows (vec-of (vec-of 1 2) (vec-of 3))
+        keep (:: (vec-new) (Vec (Vec int)))]
+    (vec-push! keep (vec-get rows 0))
+    (println (vec-len keep))
+    (println (vec-len rows))
+    0))

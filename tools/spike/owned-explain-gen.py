@@ -1,0 +1,320 @@
+#!/usr/bin/env python3
+"""owned-explain-gen.py -- write src/compiler/diag_osig.inc, the table behind
+TUR-E0724's help lines and `tur explain TUR-E0724 <topic>`.
+
+REASONS has one row per message `refuse()` prints in
+src/compiler/elab_ownsig.c: the message, its topic, and the one line that
+says what to change.  TOPICS has the prose of each topic.  The refused
+program and the accepted rewrite of a topic are read from
+tools/spike/explain/<topic>.{refused,accepted}.tur, which
+tools/spike/owned-explain.sh compiles and runs, so the entry cannot show a
+rewrite that is not accepted.
+
+    python3 tools/spike/owned-explain-gen.py           # write the table
+    python3 tools/spike/owned-explain-gen.py --check   # fail if it is stale
+
+tests/check-osig-reasons.py (Docs lint) runs --check, and fails when a
+message in elab_ownsig.c has no row here or a row has no message there.
+"""
+import os, sys, textwrap
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+EX = ROOT + '/tools/spike/explain'
+
+def ex(name):
+    lines = open('%s/%s.tur' % (EX, name)).read().rstrip('\n').split('\n')
+    assert lines[0].startswith(';; ')
+    return lines[1:]
+
+# topic -> (title, intro paragraphs, refused note, accepted note, closing)
+TOPICS = [
+ ('moved', 'a value is used after it moved',
+  ["A container, a lambda that captures, or a struct or sum that holds one",
+   "has one owner.  Storing it in another container or a global, pushing",
+   "it, returning it, or passing it to a `^own` parameter moves it: the",
+   "new holder frees it, and the old name is finished."],
+  "Refused: `v` is read after `vec-push!` moved it into `rows`.",
+  "Accepted: read what is needed before the move.",
+  ["The same holds for a field moved out of a struct (the struct cannot be",
+   "used whole afterwards) and for a local moved inside a loop: the second",
+   "turn would use it after the first moved it, so make the value inside",
+   "the loop."]),
+ ('view', 'a view is used after its owner changed',
+  ["Reading a field, an element or a parameter gives a view: a second name",
+   "for memory another name owns.  A view is good until its owner is moved,",
+   "assigned, or has the part taken out or overwritten."],
+  "Refused: `t` views a field of `b`, and `eat` takes `b` and frees it.",
+  "Accepted: read through the view first, and keep a plain value.",
+  []),
+ ('part', 'a part is stored where an owner is needed',
+  ["A field, an element, or the value of a global or of a call the checker",
+   "cannot read, is not this function's to give away: its owner still",
+   "holds it and will free it.  Storing it in another container or",
+   "returning it would give one value two owners."],
+  "Refused: `(vec-get rows 0)` is still an element of `rows`.",
+  "Accepted: take the element out, so `rows` no longer holds it.",
+  ["The takes are `vec-pop!`, `mutmap-take!`, and a `match` on an owner",
+   "(its binders own the payload when an arm needs them to).  Otherwise",
+   "store a new value, or move the whole owner."]),
+ ('kept', 'a borrowed parameter is kept',
+  ["A parameter is borrowed unless the function is seen to keep it, and a",
+   "caller frees what it lends.  A function that stores a parameter it",
+   "only borrows would leave the store holding freed memory."],
+  "Refused: `save` stores `v`, and `^borrow` says the caller keeps it.",
+  "Accepted: `^own` (or no annotation) lets `save` take it; the caller\n"
+  "gives it up.",
+  ["Without an annotation a named function is checked both ways and takes",
+   "the parameter if it has to.  A lambda and a typeclass method are called",
+   "through a type, which says nothing about ownership, so their",
+   "parameters are always borrowed: store a value the lambda makes."]),
+ ('outlives', 'a view outlives the local it views',
+  ["A local is freed where its scope ends.  A function, a `let` or a",
+   "branch whose value is a part of such a local would hand out freed",
+   "memory."],
+  "Refused: `ok-val` reads the payload of `r`, and `r` ends with `rows`.",
+  "Accepted: a `match` on `r` takes the payload out; `r`'s shell is freed.",
+  ["Returning the local itself is always fine: it moves to the caller.  A",
+   "lambda's value must be a value it makes: it is called through a type,",
+   "so its caller cannot know that the result is a part of something."]),
+ ('paths', 'a value is owned on one path and borrowed on another',
+  ["The value of an `if` or a `match`, and of a function, has one answer",
+   "to `who frees this?`.  If one path gives a new value and another gives",
+   "a borrowed one, the reader can neither free it nor leave it."],
+  "Refused: one arm returns the caller's `v`, the other a new vector.",
+  "Accepted: without `^borrow`, `pick` takes `v`, and both arms are its.",
+  ["The other way out is a new value on every path."]),
+ ('global', 'a view of a global is held across a change to it',
+  ["A `set!` of a global frees what it held, and so does a call that may",
+   "do one.  A local that views the global's value, or a function read out",
+   "of a global container, is then freed memory."],
+  "Refused: `l` views `log`, and `clear-log` replaces `log`.",
+  "Accepted: read a plain value first.",
+  []),
+ ('fn-value', 'a function used as a value does more than its type says',
+  ["A function type says nothing about ownership, so a function called",
+   "through one must borrow every parameter and return a new value.  A",
+   "named function that keeps a parameter, or returns a view of one, can",
+   "be called by name but not stored or passed as a value."],
+  "Refused: `save` keeps its parameter, and `f` is `save` as a value.",
+  "Accepted: call it by name.",
+  ["Passing it straight to a parameter that the callee only calls is also",
+   "accepted.  Otherwise wrap it in a lambda that hands it a value the",
+   "lambda makes."]),
+ ('discard', 'elements are discarded of a container other code may hold',
+  ["Overwriting or removing an element frees it.  If the element was",
+   "handed to code the checker cannot read (inline C, an untyped call),",
+   "that code may still hold it."],
+  "Refused: `checksum` is inline C and was handed `rows`' first element.",
+  "Accepted: `^borrow` on the inline-C parameter is a promise that the\n"
+  "body keeps nothing.",
+  ["The checker takes the promise as written.  If the body does keep the",
+   "pointer, the program is wrong."]),
+ ('order', 'a temporary cannot be bound in operand order',
+  ["A new value read by a call is bound to a hidden local so that it can",
+   "be freed after the call.  The operands before it must then be bound",
+   "first, to keep their order, and a function value computed by an `if`",
+   "or a `match` cannot be."],
+  "Refused: the `if` runs before `(vec-of 1 2)`, and cannot be bound.",
+  "Accepted: bind it yourself.",
+  []),
+ ('tail', "a self tail call's new argument reads the parameter it replaces",
+  ["A function that calls itself in tail position runs as a loop, so",
+   "nothing can be freed after the call.  A new argument that is computed",
+   "from the parameter it replaces would need exactly that."],
+  "Refused: `(map-assoc m n n)` reads `m` and becomes the next `m`.",
+  "Accepted: bind the new argument first.",
+  []),
+ ('form', 'ownership inside a form the checker does not rewrite',
+  ["A few forms are read but not rewritten, so no free can be placed",
+   "inside them: among them a `set!` through `&mut`, and a `defer`.  A value",
+   "that would have to be moved or freed there is refused."],
+  "Refused: the `set!` through `&mut` would have to free the old vector.",
+  "Accepted: a `set!` of the `^mut` local itself.",
+  ["Otherwise bind the value with a `let` outside the form."]),
+]
+
+# topic -> more pairs: (file stem, refused note, accepted note)
+MORE = {
+ 'moved': [('moved-2',
+   "Refused: the field `xs` moved into `rows`, and is read again.",
+   "Accepted: read it before it moves."),
+  ('moved-3',
+   "Refused: the second turn of the loop would push a `v` the first turn\n"
+   "moved.",
+   "Accepted: each turn makes the value it moves.")],
+ 'view': [('view-2',
+   "Refused: the first argument views an element of `rows`, and the second\n"
+   "argument hands `rows` to `drain`, which takes it.",
+   "Accepted: read the plain value first."),
+  ('view-3',
+   "Refused: `r` views an element of `rows`, and `vec-set!` frees the\n"
+   "element it overwrites.",
+   "Accepted: read the plain value first."),
+  ('view-4',
+   "Refused: `w` is a second name for the vector `v` owns, and `set!`\n"
+   "frees that vector.",
+   "Accepted: read the plain value first.")],
+ 'part': [('part-2',
+   "Refused: the element still belongs to the global `cache`.",
+   "Accepted: take it out of the global."),
+  ('part-3',
+   "Refused: the vector `make-rows` returns is freed after the call, and\n"
+   "its element with it.",
+   "Accepted: bind it, and take the element out.")],
+ 'paths': [('paths-2',
+   "Refused: `w` is `v` on one path, which this scope already owns, and a\n"
+   "new vector on the other.",
+   "Accepted: a plain value on both paths.")],
+ 'fn-value': [('fn-value-2',
+   "Refused: `first-row` returns a view of its parameter, and `f` is\n"
+   "`first-row` as a value.",
+   "Accepted: call it by name.")],
+ 'kept': [('kept-2',
+   "Refused: the lambda `size` captured `v`, and may still read it after\n"
+   "`vec-push!` moved `v` away.",
+   "Accepted: read what is needed before the move, and capture nothing.")],
+ 'outlives': [('outlives-2',
+   "Refused: the lambda hands back `v`, which it captured, and its type\n"
+   "cannot say that the result is a view.",
+   "Accepted: the lambda returns a value of its own."),
+  ('outlives-3',
+   "Refused: the inner `let` ends, and frees `r`, before `xs` is read.",
+   "Accepted: bind `r` in the scope that reads its payload.")],
+ 'global': [('global-2',
+   "Refused: the handler overwrites a slot of `handlers` while it is being\n"
+   "called out of `handlers`; had it been its own slot, the overwrite would\n"
+   "free the running function.",
+   "Accepted: take the function out, call it, and put it back."),
+  ('global-3',
+   "Refused: `rotate` is handed a view of `log` and assigns `log`.",
+   "Accepted: `rotate` reads the global itself, before it assigns it.")],
+}
+
+REASONS = [
+ # moved
+ ("used after it was moved", 'moved', "read what you need from it before the move, or move it last"),
+ ("a field is used after it was moved out", 'moved', "read the field before it is moved out"),
+ ("used whole after a field was moved out of it", 'moved', "use the struct before a field is moved out of it"),
+ ("a loop reads what it captured after it was moved", 'moved', "move it after the loop, or make the value inside the loop"),
+ ("a local is moved inside a loop", 'moved', "make the value inside the loop, so that each turn moves its own"),
+ ("a moved local is assigned inside a loop", 'moved', "assign it before the loop, or make the value inside the loop"),
+ # view
+ ("a view is used after its owner was moved", 'view', "read what you need through the view before its owner moves"),
+ ("a view is used after its owner was assigned or a part of it was moved", 'view', "read what you need through the view before its owner changes"),
+ ("a view is used after a part of its owner was moved out", 'view', "read what you need through the view before the part is moved out"),
+ ("a view of a part is used after its container was changed", 'view', "read what you need from the element before the container is changed"),
+ ("an operand views a value a later operand moves, assigns or changes", 'view', "bind the earlier operand with a `let` before the call, as a plain value"),
+ ("an argument views a local another argument hands over", 'view', "bind what the first argument reads with a `let` before the call"),
+ ("an argument assigns a local an earlier argument hands over", 'view', "do the assignment before the call"),
+ ("one path moves a local another path's value still views", 'view', "read a plain value on the path that views it, or move it on both"),
+ ("an owned value is assigned to a local that views another", 'view', "bind the new value to a name of its own with a `let`"),
+ # part
+ ("a part of a local is stored where an owner is needed", 'part', "take the part out (`vec-pop!`, `mutmap-take!`, a `match` on the owner), or store a new value"),
+ ("a part of a temporary is kept", 'part', "bind the temporary with a `let` and take the part out with a `match`"),
+ ("a value nobody here owns is stored where an owner is needed", 'part', "store a value this function made or took with `^own`"),
+ ("a value a global (or an unknown call) holds is stored where an owner is needed", 'part', "store a new value: the global or the callee keeps its own"),
+ ("a store into one field of a global moves another part of the global out", 'part', "store a new value, or take the part out first"),
+ ("a global is taken apart while a call may read or assign a global", 'part', "make the call first and bind its result, then take the global apart"),
+ # kept
+ ("a borrowed parameter is kept", 'kept', "write `^own` on the parameter (or drop `^borrow`); in a lambda, store a value the lambda makes"),
+ ("a value a closure or an untyped call may still hold is moved", 'kept', "move it before the closure is made, or do not capture it"),
+ # outlives
+ ("the function's value views a local that ends with it", 'outlives', "return the local itself, or take the part out with a `match` on it"),
+ ("the value of a scope views a local that ends with it", 'outlives', "end the scope with the local itself, or take the part out with a `match` on it"),
+ ("a view of a temporary leaves a branch", 'outlives', "bind the temporary with a `let` outside the branch"),
+ ("the value of a `match` views its temporary scrutinee", 'outlives', "bind the scrutinee with a `let` first"),
+ ("a lambda's value must be owned (it hands back a view)", 'outlives', "have the lambda return a value it makes, not a part of an argument or of what it captured"),
+ # paths
+ ("a value is owned on one path and borrowed on another", 'paths', "give a new value on every path, or the borrowed one on every path"),
+ ("the function's value is owned on one path and a view on another", 'paths', "return a new value on every path, or take the parameter (`^own`, or no `^borrow`)"),
+ # global
+ ("a view of a global is used after a global may have been assigned", 'global', "read what you need from the global into a plain value first"),
+ ("a view of a global is passed to a function that may assign a global", 'global', "pass a plain value read from it, or let the function read the global itself"),
+ ("a view into a global container is passed to a function that may change one", 'global', "pass a plain value read from it, or let the function read the global itself"),
+ ("a function is called out of a global container while the call may change one (it could free the function while it runs)", 'global', "take the function out of the container, call it, and put it back"),
+ ("a function is called out of a local container a lambda may change", 'global', "take the function out of the container, call it, and put it back"),
+ ("a view of a part is kept of a local a lambda may change", 'global', "read what you need from the part into a plain value first"),
+ # fn-value
+ ("a function that consumes a parameter is used as a value", 'fn-value', "call it by name, or wrap it in a lambda that hands it a value the lambda makes"),
+ ("a function that may keep a parameter is used as a value", 'fn-value', "call it by name, or wrap it in a lambda that hands it a value the lambda makes"),
+ ("a function whose value is a view is used as a value", 'fn-value', "call it by name: through a function type its result must be a new value"),
+ ("a lambda owns one function value it captured and borrows another: bind the lambda's result outside it, or capture one of them", 'fn-value', "bind the lambda's result outside it, or capture one of the two"),
+ # discard
+ ("a callee or lambda discards elements of a container nobody here owns", 'discard', "discard elements only of a container this function owns or was given"),
+ ("a callee or lambda discards elements of a container that was handed to code which may still hold them", 'discard', "do not hand an element to unread code before the container discards it; an inline-C parameter that keeps nothing can say `^borrow`"),
+ ("a callee or lambda discards elements of a global that was handed to code which may still hold them", 'discard', "do not hand an element to unread code before the global discards it; an inline-C parameter that keeps nothing can say `^borrow`"),
+ # order
+ ("a fresh value is read where the order of the operands before it cannot be kept: bind it with a let", 'order', "bind the new value with a `let` before the call"),
+ ("a function value is computed before a fresh value the same call reads: bind one of them with a let", 'order', "bind the function value, or the new value, with a `let` before the call"),
+ # tail
+ ("a local a self tail call still views would have to be freed after the call (the loop would grow the stack): move it in", 'tail', "bind the new argument with a `let` before the tail call"),
+ # form
+ ("an owner is moved inside a form this spike does not rewrite", 'form', "bind the value with a `let` outside the form"),
+ ("ownership cannot be placed inside a form this spike does not rewrite", 'form', "bind the value with a `let` outside the form; assign a `^mut` local with a plain `set!`, not through `&mut`"),
+]
+
+def cstr(s):
+    return '"' + s.replace('\\', '\\\\').replace('"', '\\"') + '\\n"'
+
+def main():
+    names = [t[0] for t in TOPICS]
+    for why, topic, help_ in REASONS:
+        assert topic in names, topic
+    out = []
+    out.append("/* GENERATED by tools/spike/owned-explain-gen.py from tools/spike/explain/.")
+    out.append(" * Do not edit: change the generator or the examples and run it again. */")
+    out.append("static const OsigReason osig_reasons_[] = {")
+    for why, topic, help_ in REASONS:
+        out.append('    { "%s",\n      "%s", "%s" },' % (why.replace('"', '\\"'), topic, help_.replace('"', '\\"')))
+    out.append("};")
+    out.append("static const OsigTopic osig_topics_[] = {")
+    for name, title, intro, rnote, anote, closing in TOPICS:
+        body = []
+        body.append("TUR-E0724 %s: %s" % (name, title))
+        body.append("")
+        body += intro
+        body.append("")
+        body += rnote.split('\n')
+        body.append("")
+        body += ["    " + l for l in ex(name + '.refused')]
+        body.append("")
+        body += anote.split('\n')
+        body.append("")
+        body += ["    " + l for l in ex(name + '.accepted')]
+        for stem, rn, an in MORE.get(name, []):
+            body.append("")
+            body += rn.split('\n')
+            body.append("")
+            body += ["    " + l for l in ex(stem + '.refused')]
+            body.append("")
+            body += an.split('\n')
+            body.append("")
+            body += ["    " + l for l in ex(stem + '.accepted')]
+        if closing:
+            body.append("")
+            body += closing
+        body.append("")
+        body.append("The messages of this topic, each with what to change:")
+        body.append("")
+        for why, topic, help_ in REASONS:
+            if topic == name:
+                body += textwrap.wrap(why, 74, initial_indent="  - ", subsequent_indent="    ")
+                body += textwrap.wrap(help_, 74, initial_indent="      ", subsequent_indent="      ")
+        for l in body:
+            assert len(l) <= 84, l
+        out.append('    { "%s", "%s",' % (name, title))
+        for l in body:
+            out.append("      " + cstr(l))
+        out.append("    },")
+    out.append("};")
+    text = "\n".join(out) + "\n"
+    path = ROOT + '/src/compiler/diag_osig.inc'
+    if '--check' in sys.argv:
+        if not os.path.exists(path) or open(path).read() != text:
+            print("owned-explain-gen: src/compiler/diag_osig.inc is stale: run "
+                  "python3 tools/spike/owned-explain-gen.py")
+            sys.exit(1)
+        return
+    open(path, 'w').write(text)
+    print(len(REASONS), 'reasons', len(TOPICS), 'topics')
+
+main()

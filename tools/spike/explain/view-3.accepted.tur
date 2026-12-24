@@ -1,0 +1,7 @@
+;; prints: 2
+(defn main [] : int
+  (let [rows (vec-of (vec-of 1 2) (vec-of 3))
+        n    (vec-len (vec-get rows 0))]
+    (vec-set! rows 0 (vec-of 9))
+    (println n)
+    0))

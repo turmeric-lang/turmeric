@@ -1,0 +1,8 @@
+;; refused: a view is used after its owner was assigned or a part of it was moved
+(defn main [] : int
+  (let [^mut v (vec-of 1 2)
+        w      v]
+    (set! v (vec-of 3))
+    (println (vec-len w))
+    (println (vec-len v))
+    0))

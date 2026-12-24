@@ -1,0 +1,9 @@
+;; prints: 3
+(defn build [n : int m : (Map int int)] : (Map int int)
+  (if (= n 0)
+    m
+    (let [m2 (map-assoc m n n)]
+      (build (- n 1) m2))))
+(defn main [] : int
+  (println (map-count (build 3 (map-new))))
+  0)

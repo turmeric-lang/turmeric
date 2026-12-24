@@ -13,6 +13,8 @@
 # per program that differs and a count; exits 1 if any does.  JOBS=<n> sets
 # the parallelism (default: the number of cores).  OUT=<dir> keeps the two
 # outputs of each differing program.
+# IGNORE_HELP=1 leaves the help line under a TUR-E0724 error out of the
+# comparison (for a change that adds or rewords only that line).
 #
 # Both binaries must sit in a build directory (they find the stdlib from
 # where they are): keep the old one as build/tur-old before rebuilding.
@@ -34,6 +36,13 @@ one() {
     k=$(printf '%s' "$f" | cksum | cut -d' ' -f1)
     TUR_NO_GLOBAL_SPICES=1 "$OLD" "$FLAG" emit-c "$f" > "$TMP/$k.oc" 2> "$TMP/$k.oe"; orc=$?
     TUR_NO_GLOBAL_SPICES=1 "$NEW" "$FLAG" emit-c "$f" > "$TMP/$k.nc" 2> "$TMP/$k.ne"; nrc=$?
+    # (IGNORE_HELP=1: the TUR-E0724 help line, which one build may print and
+    # the other not, is left out of the comparison)
+    if [ -n "${IGNORE_HELP:-}" ]; then
+        for e in "$TMP/$k.oe" "$TMP/$k.ne"; do
+            grep -v ': help: .*(`tur explain TUR-E0724 [a-z-]*`)$' "$e" > "$e.t"; mv "$e.t" "$e"
+        done
+    fi
     if [ $orc -ne $nrc ] || ! cmp -s "$TMP/$k.oc" "$TMP/$k.nc" || ! cmp -s "$TMP/$k.oe" "$TMP/$k.ne"; then
         echo "DIFF $f"
         if [ -n "${OUT:-}" ]; then mkdir -p "$OUT"; cp "$TMP/$k".?? "$OUT"/; fi

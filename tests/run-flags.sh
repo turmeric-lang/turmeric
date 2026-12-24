@@ -101,6 +101,36 @@ else
     pass "tur-explain-kind-mismatch"
 fi
 
+# tur-explain-topic: `tur explain TUR-E0724 <topic>` prints one entry of the
+# code, with a refused program and its accepted rewrite; the reason as the
+# error printed it finds the same entry; every topic `tur explain TUR-E0724`
+# lists has one; an unknown topic is an error (owned-signatures-spike-plan
+# item 15).
+out=$("$TUR" explain TUR-E0724 moved 2>&1); rc=$?
+out2=$("$TUR" explain TUR-E0724 "owner not placed: used after it was moved ('v')" 2>&1)
+if [ $rc -ne 0 ]; then
+    fail "tur-explain-topic" "non-zero exit ($rc)"
+elif ! grep -q "^Refused:" <<< "$out" || ! grep -q "^Accepted:" <<< "$out"; then
+    fail "tur-explain-topic" "entry has no Refused:/Accepted: example"
+elif [ "$out" != "$out2" ]; then
+    fail "tur-explain-topic" "the reason as printed did not find the topic's entry"
+elif "$TUR" explain TUR-E0724 no-such-topic >/dev/null 2>&1; then
+    fail "tur-explain-topic" "an unknown topic exited 0"
+else
+    _topics=$("$TUR" explain TUR-E0724 2>/dev/null | sed -n 's/^  \([a-z][a-z-]*\)  .*/\1/p')
+    _missing=""
+    for _t in $_topics; do
+        "$TUR" explain TUR-E0724 "$_t" 2>/dev/null | grep -q "^Accepted:" || _missing="$_missing $_t"
+    done
+    if [ -z "$_topics" ]; then
+        fail "tur-explain-topic" "tur explain TUR-E0724 lists no topics"
+    elif [ -n "$_missing" ]; then
+        fail "tur-explain-topic" "no entry for:$_missing"
+    else
+        pass "tur-explain-topic"
+    fi
+fi
+
 # tur-explain-orphan-instance: --explain TUR-E0013 should mention "orphan"
 out=$("$TUR" --explain TUR-E0013 2>&1); rc=$?
 if [ $rc -ne 0 ]; then

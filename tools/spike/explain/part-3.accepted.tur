@@ -1,0 +1,9 @@
+;; prints: 1
+(defn make-rows [] : (Vec (Vec int))
+  (vec-of (vec-of 1 2) (vec-of 3)))
+(defn main [] : int
+  (let [rows (make-rows)
+        keep (:: (vec-new) (Vec (Vec int)))]
+    (vec-push! keep (vec-pop! rows))
+    (println (vec-len keep))
+    0))

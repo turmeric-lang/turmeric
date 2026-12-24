@@ -1,0 +1,7 @@
+;; prints: 2
+(defn pick [c : bool v : (Vec int)] : (Vec int)
+  (if c v (vec-of 9)))
+(defn main [] : int
+  (let [v (vec-of 1 2)]
+    (println (vec-len (pick true v)))
+    0))

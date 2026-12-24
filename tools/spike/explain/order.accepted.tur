@@ -1,0 +1,11 @@
+;; prints: 12
+(defn add10 [x : int] : int (+ x 10))
+(defn add1 [x : int] : int (+ x 1))
+(defn apply-to [f : (fn [int] int) v : (Vec int)] : int
+  (f (vec-len v)))
+(defn run [big : bool] : int
+  (let [f (if big add10 add1)]
+    (apply-to f (vec-of 1 2))))
+(defn main [] : int
+  (println (run true))
+  0)

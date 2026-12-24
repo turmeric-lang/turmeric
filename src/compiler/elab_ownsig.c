@@ -773,10 +773,24 @@ static void refuse(Os *os, Span sp, const char *why, const Binding *b, const Typ
     if (os->dry) return;
     if (os->cur && os->cur->opaque) return;
     os->n_refused++;
-    diag_emit_with_code(DIAG_ERROR, sp, TUR_E0724_OWNER_NOT_PLACED,
-                        "owner not placed: %s%s%s%s", why,
-                        b && b->name ? " ('" : "", b && b->name ? b->name->name : "",
-                        b && b->name ? "')" : "");
+    /* (the reason's row says what to change and which `tur explain` topic
+     * has the example: diag_osig_reason) */
+    const char *topic = NULL;
+    const char *help = diag_osig_reason(why, &topic);
+    if (!help) {
+        diag_emit_with_code(DIAG_ERROR, sp, TUR_E0724_OWNER_NOT_PLACED,
+                            "owner not placed: %s%s%s%s", why,
+                            b && b->name ? " ('" : "", b && b->name ? b->name->name : "",
+                            b && b->name ? "')" : "");
+        return;
+    }
+    char msg[512], hint[512];
+    snprintf(msg, sizeof msg, "owner not placed: %s%s%s%s", why,
+             b && b->name ? " ('" : "", b && b->name ? b->name->name : "",
+             b && b->name ? "')" : "");
+    snprintf(hint, sizeof hint, "%s (`tur explain TUR-E0724 %s`)", help, topic);
+    DiagSuggestion sg = { hint, NULL, NULL };
+    diag_emit_with_suggestion_code(DIAG_ERROR, sp, TUR_E0724_OWNER_NOT_PLACED, msg, &sg);
 }
 
 static void why_unfreed(Os *os, const char *why, const Binding *b, Span sp);

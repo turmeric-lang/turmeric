@@ -1,0 +1,8 @@
+;; prints: 1
+(def ^mut saved : (Vec (Vec int)) (vec-new))
+(defn save [v : (Vec int)] : int
+  (do (vec-push! saved v) (vec-len saved)))
+(defn main [] : int
+  (let [v (vec-of 1 2)]
+    (println (save v))
+    0))
