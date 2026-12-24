@@ -66,7 +66,7 @@ directory is worse for triage than no index.
 
 | Report | Severity | One line |
 | --- | --- | --- |
-| [generic-ctor-literal-match-binder-typed-int](generic-ctor-literal-match-binder-typed-int.md) | low-medium (false rejection) | In a generic function, `(match (Ok x) (Ok v) v (Err e) d)` with `x : A` types `v` as `int` and fails TUR-E0001; a constructor that leaves no parameter open, an ascribed scrutinee or a non-generic function is fine. Likely the open-slot demotion in `elab_match` firing on the known parameter's slot |
+| ~~[generic-ctor-literal-match-binder-typed-int](../archive/generic-ctor-literal-match-binder-typed-int.md)~~ | low-medium (false rejection) | **RESOLVED 2026-12-24** (archived): `(Ok x)` with `x : A` in a generic function is `(Result A E)` now, not the bare `Result`, so `(match (Ok x) (Ok v) v (Err e) d)` binds `v : A`. Pinned by `generic-ctor-literal-match-binder` |
 
 ## Found fixing closure-arg-to-self-handling-callee-kept (filed 2026-12-13)
 
