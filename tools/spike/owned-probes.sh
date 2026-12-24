@@ -11,8 +11,8 @@
 # leaking).  tools/spike/owned-probe-prints.py writes the line from what the
 # probe prints with the flag off.
 # A probe may also say which warning its build must give, on a line of its
-# own: `;; warns: TUR-W0725` (or `TUR-W0721`, `TUR-W0726`, `TUR-W0727`, `TUR-W0728`, `TUR-W0729`, `TUR-W0730`, `TUR-W0731`), or `;; warns:
-# none` for none of the five "this is kept, not freed" warnings.
+# own: `;; warns: TUR-W0725` (or `TUR-W0721`, `TUR-W0726`, `TUR-W0727`, `TUR-W0728`, `TUR-W0729`, `TUR-W0730`, `TUR-W0731`, `TUR-W0732`), or `;; warns:
+# none` for none of the "this is kept, not freed" warnings.
 #
 #   bash tools/spike/owned-probes.sh [--enable=owned-sig]
 set -u
@@ -57,7 +57,7 @@ for f in "$here"/probes/${PROBES:-*}.tur; do
     fi
     warns=$(sed -n 's/^;; warns: //p' "$f" | head -1)
     if [ "$warns" = none ]; then
-        if grep -qE 'TUR-W07(2[156789]|3[01])' "$tmp/$name.build"; then got="$got+unexpected-warning"; fi
+        if grep -qE 'TUR-W07(2[156789]|3[012])' "$tmp/$name.build"; then got="$got+unexpected-warning"; fi
     elif [ -n "$warns" ]; then
         if ! grep -q "warning \[$warns\]" "$tmp/$name.build"; then got="$got+no-$warns"; fi
     fi

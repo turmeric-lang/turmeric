@@ -1,0 +1,30 @@
+;; expect: clean
+;; warns: none
+;; prints: 7 7
+;; Hole 35: an instance method written in C that returns a vector it still
+;; holds. A method's result through a dictionary nobody summarised is
+;; nobody's: not freed.
+```c
+static void *stash;
+```
+
+(defn keep [^borrow v : (Vec int)] : nil
+  ```c
+  stash = (void *)(intptr_t)v;
+  ```)
+(defclass Source [S]
+  (rows [s : S] : (Vec int)))
+(defstruct Cache [id : int])
+(definstance Source [Cache]
+  (rows [s : Cache] : (Vec int)
+    ```c
+    return (__TUR_RET__)(intptr_t)stash;
+    ```))
+(defn main [] : int
+  (let [v : (Vec int) (vec-new)
+        c (Cache 1)]
+    (vec-push! v 7)
+    (keep v)
+    (println (vec-get (rows c) 0))
+    (println (vec-get (rows c) 0))
+    0))

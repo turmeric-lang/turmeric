@@ -167,7 +167,12 @@ MORE = {
  'fn-value': [('fn-value-2',
    "Refused: `first-row` returns a view of its parameter, and `f` is\n"
    "`first-row` as a value.",
-   "Accepted: call it by name.")],
+   "Accepted: call it by name."),
+  ('fn-value-3',
+   "Refused: `make-row` is written in C, which the compiler cannot read,\n"
+   "and does not say that each call makes a new vector.",
+   "Accepted: `^own` before the return type says so.  (A lambda written\n"
+   "in C has no place to say it: move the C into a named function.)")],
  'kept': [('kept-2',
    "Refused: the lambda `size` captured `v`, and may still read it after\n"
    "`vec-push!` moved `v` away.",
@@ -238,6 +243,8 @@ REASONS = [
  ("a function that may keep a parameter is used as a value", 'fn-value', "call it by name, or wrap it in a lambda that hands it a value the lambda makes"),
  ("a function whose value is a view is used as a value", 'fn-value', "call it by name: through a function type its result must be a new value"),
  ("a lambda owns one function value it captured and borrows another: bind the lambda's result outside it, or capture one of them", 'fn-value', "bind the lambda's result outside it, or capture one of the two"),
+ ("a function written in C that does not say its value is new is used as a value", 'fn-value', "write `^own` before its return type if each call makes a new value; if it hands back one it holds, call it by name"),
+ ("a lambda written in C returns a value that has an owner", 'fn-value', "move the C into a named function, and write `^own` or `^borrow` before its return type"),
  # discard
  ("a callee or lambda discards elements of a container nobody here owns", 'discard', "discard elements only of a container this function owns or was given"),
  ("a callee or lambda discards elements of a container that was handed to code which may still hold them", 'discard', "do not hand an element to unread code before the container discards it; an inline-C parameter that keeps nothing can say `^borrow`"),

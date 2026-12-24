@@ -1,0 +1,26 @@
+;; expect: leak
+;; warns: TUR-W0732
+;; prints: 3 2
+;; Hole 35: n391 with nothing said of the value.  The Result's box is freed
+;; as with the flag off; the vector in it is taken as one the C still holds,
+;; so it leaks, and the build says so.
+(load "stdlib/io-error.tur")
+(defn lines [p : cstr] : (Result (Vec int) IoError)
+  ```c
+  struct __tur_vec { int64_t *data; int64_t len; int64_t cap; };
+  int64_t n = (int64_t)strlen(p);
+  if (n == 0) return tur_err_int(2);
+  struct __tur_vec *h = (struct __tur_vec *)calloc(1, sizeof *h);
+  h->data = (int64_t *)calloc(4, sizeof(int64_t));
+  h->cap = 4;
+  for (int64_t i = 0; i < n && i < 4; i++) h->data[h->len++] = i;
+  return tur_ok_ptr(h);
+  ```)
+(defn main [] : int
+  (match (lines "abc")
+    (Ok v) (println (vec-len v))
+    (Err e) (println (io-error/code e)))
+  (match (lines "")
+    (Ok v) (println (vec-len v))
+    (Err e) (println (io-error/code e)))
+  0)

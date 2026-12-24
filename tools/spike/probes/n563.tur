@@ -1,0 +1,26 @@
+;; expect: clean
+;; warns: none
+;; prints: 1 7 2 7
+;; Hole 35: inline C as the last form of a Turmeric body, returning a vector
+;; it still holds. The function's value is one the pass never saw produced:
+;; nobody's, not freed.
+```c
+static void *stash;
+```
+
+(defn keep [^borrow v : (Vec int)] : nil
+  ```c
+  stash = (void *)(intptr_t)v;
+  ```)
+(defn kept [n : int] : (Vec int)
+  (do (println n)
+      ```c
+      return (__TUR_RET__)(intptr_t)stash;
+      ```))
+(defn main [] : int
+  (let [v : (Vec int) (vec-new)]
+    (vec-push! v 7)
+    (keep v)
+    (println (vec-get (kept 1) 0))
+    (println (vec-get (kept 2) 0))
+    0))

@@ -1,0 +1,22 @@
+;; expect: clean
+;; warns: none
+;; prints: 5 1 1
+;; Hole 35: a ^own result of inline C is an owner like any other: it moves
+;; into a container, which frees it.
+(defn make-row [n : int] ^own : (Vec int)
+  ```c
+  struct { int64_t *data; int64_t len; int64_t cap; } *h = calloc(1, sizeof *h);
+  h->data = calloc(4, sizeof(int64_t));
+  h->cap = 4;
+  h->data[h->len++] = n;
+  return (__TUR_RET__)(intptr_t)h;
+  ```)
+
+(defn main [] : int
+  (let [r    (make-row 5)
+        rows (:: (vec-new) (Vec (Vec int)))]
+    (println (vec-get r 0))
+    (println (vec-len (make-row 6)))
+    (vec-push! rows r)
+    (println (vec-len rows))
+    0))

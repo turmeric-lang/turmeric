@@ -111,6 +111,13 @@ annotations state it when you want it stated, or when the compiler asks:
 | --- | --- |
 | `^own v : (Vec int)` | the function takes `v`; a caller gives it up |
 | `^borrow v : (Vec int)` | the function only reads `v`; storing or returning it is an error |
+| `^own` before the return type | for a function written in inline C: each call makes a new value, and the caller frees it |
+| `^borrow` before the return type | for a function written in inline C: it hands back a value it still holds, and the caller only reads it |
+
+The last two are read only for a function whose body is inline C, which the
+compiler cannot read: `(defn make-row [n : int] ^own : (Vec int) ...)`. For
+a function written in Turmeric the compiler reads the body instead. See
+[Inline C](#what-it-does-not-check).
 
 A **function value** (a lambda, or a named function passed or stored as a
 value) is called through its type, and a function type says nothing about
@@ -273,6 +280,7 @@ per name.
 | `TUR-W0728` | the last value of a `^thread-local` global when its thread ends, for the types no free is built for |
 | `TUR-W0729` | a method's parameter whose type is a class type parameter, on a path that drops it |
 | `TUR-W0731` | a local the checker would have freed that is handed on, or whose type has no free |
+| `TUR-W0732` | what a function written in inline C returns, when it holds a container and the function does not say whose it is (`^own` or `^borrow` before the return type) |
 | `TUR-W0721` | a `^mut` global in a program that can start threads: another thread may be using the old value |
 
 `tur explain <code>` has the long form of each.
@@ -289,12 +297,22 @@ the list to read before trusting an accepted program.
     so. Write `^borrow` on a parameter the body only reads; the caller then
     keeps the value and frees it. A body that stores a `^borrow` argument
     leaves a pointer to freed memory.
-  - A container the function is declared to return is taken to be new, and
-    the caller frees it. A body that returns a container it still holds,
-    or one of its arguments, is then freed under its other holder. The
-    suite has one such program: `inline-c-tur-ret-heap-result` runs right
-    without the flag and reads freed memory with it
-    ([report](../reported/owned-sig-inline-c-result-it-still-holds-is-freed.md)).
+  - What the function returns is the caller's to free only if the
+    function says so. With `^own` before the return type
+    (`(defn make-row [n : int] ^own : (Vec int) ...)`) the value is new and
+    the caller frees it. With `^borrow`, or with nothing, it is taken to be
+    one the body still holds (a static, a cache, one of its arguments): the
+    caller reads it and never frees it, and it cannot be stored where an
+    owner is needed. With nothing written, a new container the body made
+    leaks, and `TUR-W0732` says so once per function. This covers a
+    container and a sum or struct that holds one; the box of an
+    `(Option T)` or `(Result T E)` is freed as it is without the flag.
+    A body marked `^own` that returns a container it still holds is freed
+    under its holder: the mark is trusted.
+  - A function written in C can be passed or stored as a value only when
+    its result is plain data or marked `^own`, and a lambda written in C
+    cannot return a container at all (it has no place for the mark). Both
+    are refused (`tur explain TUR-E0724 fn-value`).
   - The body is taken not to touch a Turmeric global it was not handed.
 
   The library's own inline C is trusted from a table of names, with the
@@ -343,7 +361,7 @@ LeakSanitizer:
 | Programs | Result |
 | --- | --- |
 | the suite's 333 `owned-*` programs | 208 run clean, 17 leak with a warning, 108 are refused, 0 read freed memory or free twice |
-| 579 programs written to attack the rules | all 579 do what their header says (clean, refused, or a named leak) |
+| 595 programs written to attack the rules | all 595 do what their header says (clean, refused, or a named leak) |
 | the other 4,943 fixtures, with the flag forced on | 4,829 pass, 94 are refused, 12 differ only in the C snapshot, 8 fail (below) |
 | 2,052 generated matrix programs | 961 clean, 673 leak, 406 refused, 12 memory errors, which are the base compiler's (the same with no flag) |
 

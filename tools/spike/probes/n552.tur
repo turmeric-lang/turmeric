@@ -1,0 +1,22 @@
+;; expect: leak
+;; warns: TUR-W0732
+;; prints: 5 1 0
+;; Hole 35: inline C that makes a new vector on each call and does not say so.
+;; Its value is taken as held, so both vectors leak, and the build says so.
+(defn make-row [n : int] : (Vec int)
+  ```c
+  struct { int64_t *data; int64_t len; int64_t cap; } *h = calloc(1, sizeof *h);
+  h->data = calloc(4, sizeof(int64_t));
+  h->cap = 4;
+  h->data[h->len++] = n;
+  return (__TUR_RET__)(intptr_t)h;
+  ```)
+
+(defn main [] : int
+  (let [r    (make-row 5)
+        rows (:: (vec-new) (Vec (Vec int)))]
+    (println (vec-get r 0))
+    (println (vec-len (make-row 6)))
+    
+    (println (vec-len rows))
+    0))

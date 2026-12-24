@@ -1,0 +1,25 @@
+;; expect: refused
+;; Hole 35: the same with ^borrow: the function says it holds the value, and a
+;; function type cannot say that.
+```c
+static void *stash;
+```
+
+(defn keep [^borrow v : (Vec int)] : nil
+  ```c
+  stash = (void *)(intptr_t)v;
+  ```)
+(defn kept [] ^borrow : (Vec int)
+  ```c
+  return (__TUR_RET__)(intptr_t)stash;
+  ```)
+
+(defn twice [f : (fn [] (Vec int))] : int
+  (+ (vec-get (f) 0) (vec-get (f) 0)))
+
+(defn main [] : int
+  (let [v : (Vec int) (vec-new)]
+    (vec-push! v 7)
+    (keep v)
+    (println (twice kept))
+    0))

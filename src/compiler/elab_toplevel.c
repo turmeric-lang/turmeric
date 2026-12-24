@@ -2732,8 +2732,10 @@ static bool fgo_return_unannotated(const Elab *e, const Form *f, uint32_t pi) {
         else
             break;
     }
-    if (b < n && f->as.list.items[b]->tag == F_SYM &&
-        f->as.list.items[b]->as.sym == e->sym_caret_fat)
+    while (b < n && f->as.list.items[b]->tag == F_SYM &&
+           (f->as.list.items[b]->as.sym == e->sym_caret_fat ||
+            f->as.list.items[b]->as.sym == e->sym_caret_own ||
+            f->as.list.items[b]->as.sym == e->sym_caret_borrow))
         b++;
     if (b >= n) return false;   /* no body: elab_defn reports it */
     const Form *r = f->as.list.items[b];

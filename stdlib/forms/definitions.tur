@@ -91,6 +91,10 @@
 ;;;   Rest parameter     `& rest : T` last, collecting the extra arguments.
 ;;;   Parameter marks    `^mut n : int` lets the body `set!` the parameter, `^borrow`,
 ;;;                      `^linear` and friends set its ownership.
+;;;   Result marks       `^own` or `^borrow` before the return type of a function
+;;;                      whose body is inline C says whose its value is
+;;;                      (`[n : int] ^own : (Vec int)`): new, or one the body
+;;;                      still holds. Read under `--enable=owned-sig` (TUR-W0732).
 ;;;   Function marks    `(defn ^deprecated "use dbl" old-dbl [x : float] ...)` warns
 ;;;                      at every call. `(^tailcall (f ...))` in the body requires a
 ;;;                      tail call.

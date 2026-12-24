@@ -1877,8 +1877,10 @@ static void gu_say_flush(bool refused) {
     }
     g_n_gu_q = 0;
 }
+static void leaf_say_flush(bool refused);
 static void gu_reset(void) {
     gu_say_flush(true);
+    leaf_say_flush(true);
     g_n_gu = 0;
     g_n_cell_owned = 0;
     g_n_gu_args = 0;
@@ -2992,11 +2994,35 @@ static void view_check(Os *os, const Binding *b, Span sp, const Type *ty) {
 static bool g_link_walk;   /* the variable walked next is a linked argument (OPLink) */
 static bool g_head_walk;   /* the variable being walked is a call's head, or a let gives it a second name */
 static Binding *g_let_target;   /* the name the lambda being walked is bound to */
+static bool leaf_result_held(Os *os, const Binding *fb, const Type *ft);
+/* (hole 35) A lambda whose body is C: through its type its result is a new
+ * value, nobody here can read the body, and a lambda has no place to say
+ * whose its value is.  (FnDef.return_type can be a bare kind: the
+ * expression's type is whole.) */
+static void c_lambda_check(Os *os, const Expr *x, const FnDef *fd) {
+    if (!fd || !fd->body || fd->body->kind != EX_INLINE_C) return;
+    if (diag_file_is_stdlib(fd->body->span.file_id)) return;
+    const Type *rt = x->type.kind == TY_FN ? x->type.as.fn.result_full_type : NULL;
+    if (!rt) rt = &fd->return_type;
+    if (rt->kind == TY_TYVAR || !tracked(os, rt)) return;
+    refuse(os, fd->body->span, "a lambda written in C returns a value that has an owner", NULL, rt);
+}
 static OVal walk_var(Os *os, Expr **slot, SCtx ctx) {
     Expr *x = *slot;
     loop_val(x->as.var.binding);
     Binding *b = loop_fn(x->as.var.binding);
     if (!b) return OV_NONE;
+    /* (hole 35) Through a function type a result is a new value.  C outside
+     * the library that does not say so may hand back a value it still
+     * holds.  (A lambda that captures nothing is a global function by
+     * here; it has no place to say whose its value is.) */
+    if (b->is_global && b->source_fn_def && x->type.kind == TY_FN && leaf_result_held(os, b, &x->type)) {
+        bool lam = b->name && strncmp(b->name->name, "__fn_", 5) == 0;
+        refuse(os, x->span,
+               lam ? "a lambda written in C returns a value that has an owner"
+                   : "a function written in C that does not say its value is new is used as a value",
+               lam ? NULL : b, NULL);
+    }
     if (b->is_global && b->source_fn_def && !b->body_is_inline_c && b->source_fn_def->body) {
         /* a named function used as a value */
         OsFn *f = fn_register(b->source_fn_def, false);
@@ -3543,6 +3569,60 @@ static bool tv_call_plain(Os *os, const Expr *c, const FnDef *fd) {
     }
     return tv_bind_plain(os, &fd->return_type, &c->type, 0);
 }
+/* A function written in C outside the library: nobody here has read it,
+ * and no table names it. */
+static bool user_leaf(const Binding *fb) {
+    const FnDef *lf = fb ? fb->source_fn_def : NULL;
+    if (!fb || fb->is_from_stdlib || !lf || !lf->body) return false;
+    if (!fb->body_is_inline_c && lf->body->kind != EX_INLINE_C) return false;
+    return !diag_file_is_stdlib(lf->body->span.file_id);
+}
+/* ... and its value is one nothing says is new (hole 35).  `ft` is the type
+ * of the expression that names it (FnDef.return_type can be a bare kind). */
+static bool leaf_result_held(Os *os, const Binding *fb, const Type *ft) {
+    if (!user_leaf(fb) || fb->result_decl == 1) return false;
+    const FnDef *lf = fb->source_fn_def;
+    const Type *rt = ft && ft->kind == TY_FN ? ft->as.fn.result_full_type : NULL;
+    if (rt) return rt->kind != TY_TYVAR && tracked(os, rt);
+    return tracked(os, &lf->return_type) || tracked(os, &lf->body->type);
+}
+/* TUR-W0732: what such a function returns holds a container, nothing here
+ * frees it, and the function does not say whose it is.  Once per function, at the first call
+ * the kept walk meets; a refused program gets its refusals and no word of
+ * leaks (as TUR-W0731: gu_say). */
+static const Binding **g_leaf_warned;
+static uint32_t g_n_leaf_warned, g_cap_leaf_warned;
+static void leaf_say_flush(bool refused);
+typedef struct { Span at; const Binding *fb; } OLeafMsg;
+static OLeafMsg *g_leaf_q;
+static uint32_t g_n_leaf_q, g_cap_leaf_q;
+static void warn_leaf_result(Os *os, const Binding *fb, const Expr *c) {
+    if (!g_final || os->dry) return;
+    for (uint32_t i = 0; i < g_n_leaf_warned; i++) if (g_leaf_warned[i] == fb) return;
+    if (g_n_leaf_warned == g_cap_leaf_warned) {
+        g_cap_leaf_warned = g_cap_leaf_warned ? g_cap_leaf_warned * 2 : 8;
+        g_leaf_warned = (const Binding **)realloc(g_leaf_warned, g_cap_leaf_warned * sizeof *g_leaf_warned);
+    }
+    g_leaf_warned[g_n_leaf_warned++] = fb;
+    if (g_n_leaf_q == g_cap_leaf_q) {
+        g_cap_leaf_q = g_cap_leaf_q ? g_cap_leaf_q * 2 : 8;
+        g_leaf_q = (OLeafMsg *)realloc(g_leaf_q, g_cap_leaf_q * sizeof *g_leaf_q);
+    }
+    OLeafMsg q = { c->span, fb };
+    g_leaf_q[g_n_leaf_q++] = q;
+}
+static void leaf_say_flush(bool refused) {
+    for (uint32_t i = 0; i < g_n_leaf_q && !refused; i++)
+        diag_emit_with_code(DIAG_WARNING, g_leaf_q[i].at, TUR_W0732_INLINE_C_RESULT_NOT_FREED,
+                            "what '%s' returns is not freed here: '%s' is written in C, which "
+                            "the owned-sig pass cannot read, and does not say whose its value "
+                            "is, so a new container in it leaks; write `^own` before its return "
+                            "type if each call makes a new one, `^borrow` if it hands back one "
+                            "it still holds (said once per function; `tur explain TUR-W0732`)",
+                            fn_name(g_leaf_q[i].fb), fn_name(g_leaf_q[i].fb));
+    g_n_leaf_q = 0;
+    g_n_leaf_warned = 0;
+}
 static bool callee_summary(Os *os, const Expr *c, uint32_t *consumed, uint8_t *ret,
                            uint32_t *ret_params, bool *opaque) {
     const Binding *fb = loop_fn(c->as.call_.fn_binding);
@@ -3647,6 +3727,22 @@ static bool callee_summary(Os *os, const Expr *c, uint32_t *consumed, uint8_t *r
      * one it made (the library's convention; `map-wrap` re-types a word);
      * so is any tracked value when no argument could be what it views;
      * anything else may view any argument. */
+    /* (hole 35) Not outside the library.  C nobody here has read may hand
+     * back a container it still holds -- a static, a registry, one of its
+     * arguments -- as itself or inside the sum or struct it returns, and
+     * freeing that under its holder is a use of freed memory in a program
+     * that is right without this pass (`inline-c-tur-ret-heap-result`; the
+     * same with `tur_some_ptr(held)`).  Unless the function says its value
+     * is new (`^own` before the return type), it is nobody's: it may view
+     * any argument, and nothing in it is freed here.  (The box of an
+     * `(Option T)` / `(Result T E)` is the base compiler's to free, as with
+     * the flag off.)  Said once per function that says nothing (TUR-W0732);
+     * `^borrow` says it holds the value, and is not warned. */
+    if (user_leaf(fb) && fb->result_decl != 1 && tracked(os, &c->type)) {
+        if (fb->result_decl == 0) warn_leaf_result(os, fb, c);
+        *ret_params = ~0u;
+        return true;
+    }
     if (owned_container_type(&c->type) && !(nm && strcmp(nm, "map-wrap") == 0)) {
         *ret = R_OWNED;
         return true;
@@ -6394,6 +6490,7 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
          * track included -- the global holds from here on: gu_flush) */
         if (cl && cl->n_captures && g_store_global && g_final) g_gu_kept_fn = (const void *)os->cur;
         OsFn *cf0 = (cl && cl->fn) ? fn_register(cl->fn, true) : NULL;
+        if (cl) c_lambda_check(os, x, cl->fn);
         for (uint32_t i = 0; cf0 && (cf0->gives_cap || cf0->frees_cap) && i < cl->n_captures; i++) {
             Binding *c0 = cl->captures[i];
             if (!c0 || c0->is_global || fn_bind(c0) || !tracked(os, &c0->type)) continue;
@@ -6541,6 +6638,7 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
     case EX_FN_DEF:
     case EX_FN: {
         if (x->as.fn_.fn) fn_register(x->as.fn_.fn, x->as.fn_.fn->closure != NULL);
+        if (x->kind == EX_FN) c_lambda_check(os, x, x->as.fn_.fn);
         if (x->kind != EX_FN || !tracked(os, &x->type)) return OV_NONE;
         OVal st = { OM_BOT, NULL, false, NULL, 0, false, true, NULL };
         if (ctx == SX_RET) os->ret_null = true;
@@ -7506,6 +7604,7 @@ void elab_ownsig_program(Elab *e, Expr **items, uint32_t n_items) {
     if (g_threads) tl_exit_build(&os, sl.v, sl.n);
     tl_exit_warn();
     gu_say_flush(os.n_refused != 0);
+    leaf_say_flush(os.n_refused != 0);
     for (uint32_t k = 0; k < e->global.n; k++) {
         Binding *cb = e->global.bindings[k];
         FnDef *cf = cb ? cb->source_fn_def : NULL;

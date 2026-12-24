@@ -13697,11 +13697,22 @@ Expr *elab_defn(Elab *e, const Form *call) {
      * self-calls see the stage-2 truth; read by the stage-2 block so it
      * still runs the tail normalization. */
     bool premarked_self_fat_result = false;
-    if (call->as.list.len >= (body_start + 1)) {
+    /* owned-signatures-spike-plan (hole 35): `^own` / `^borrow` in the same
+     * place say whose the function's value is (Binding.result_decl). */
+    uint8_t result_decl = 0;
+    while (call->as.list.len >= (body_start + 1)) {
         Form *fat_f = call->as.list.items[body_start];
         if (fat_f->tag == F_SYM && fat_f->as.sym == e->sym_caret_fat) {
             result_fat = true;
             body_start++;
+        } else if (fat_f->tag == F_SYM && fat_f->as.sym == e->sym_caret_own) {
+            result_decl = 1;
+            body_start++;
+        } else if (fat_f->tag == F_SYM && fat_f->as.sym == e->sym_caret_borrow) {
+            result_decl = 2;
+            body_start++;
+        } else {
+            break;
         }
     }
 
@@ -14169,6 +14180,7 @@ Expr *elab_defn(Elab *e, const Form *call) {
             FN_ARG_SET(existing->type.as.fn, _ei, FA_FAT, params[_ei]->is_fat);
         }
         existing->type.as.fn.result_fat = result_fat;
+        existing->result_decl = result_decl;
         /* LB1 (recursion): propagate the ^borrow param markers early too, so a
          * *recursive* call inside the body that passes one of this function's
          * own linear/affine parameters back into a ^borrow slot is recognised as
@@ -15948,6 +15960,7 @@ Expr *elab_defn(Elab *e, const Form *call) {
     b->own_param_mask = 0;
     for (uint32_t _oi = 0; _oi < n_params && _oi < 32; _oi++)
         if (params[_oi] && params[_oi]->is_own) b->own_param_mask |= 1u << _oi;
+    b->result_decl = result_decl;
     /* R4 slice 2/3: register the frame for the deferred verification pass.
      * Clones register too -- the pass stamps call-shape EXCEEDED evidence,
      * and the encoder's refusal must see it whichever binding a call

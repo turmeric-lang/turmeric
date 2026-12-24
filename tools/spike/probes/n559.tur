@@ -1,0 +1,23 @@
+;; expect: refused
+;; Hole 35: a lambda written in C that returns a vector it still holds (it
+;; read freed memory until hole 35 was closed: a lambda's result is the
+;; caller's). A lambda has no place to say whose its value is.
+```c
+static void *stash;
+```
+
+(defn keep [^borrow v : (Vec int)] : nil
+  ```c
+  stash = (void *)(intptr_t)v;
+  ```)
+(defn main [] : int
+  (let [v : (Vec int) (vec-new)
+        g (fn [] : (Vec int)
+            ```c
+            return (__TUR_RET__)(intptr_t)stash;
+            ```)]
+    (vec-push! v 7)
+    (keep v)
+    (println (vec-get (g) 0))
+    (println (vec-get (g) 0))
+    0))

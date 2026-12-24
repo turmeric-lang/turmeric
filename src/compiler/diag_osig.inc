@@ -81,6 +81,10 @@ static const OsigReason osig_reasons_[] = {
       "fn-value", "call it by name: through a function type its result must be a new value" },
     { "a lambda owns one function value it captured and borrows another: bind the lambda's result outside it, or capture one of them",
       "fn-value", "bind the lambda's result outside it, or capture one of the two" },
+    { "a function written in C that does not say its value is new is used as a value",
+      "fn-value", "write `^own` before its return type if each call makes a new value; if it hands back one it holds, call it by name" },
+    { "a lambda written in C returns a value that has an owner",
+      "fn-value", "move the C into a named function, and write `^own` or `^borrow` before its return type" },
     { "a callee or lambda discards elements of a container nobody here owns",
       "discard", "discard elements only of a container this function owns or was given" },
     { "a callee or lambda discards elements of a container that was handed to code which may still hold them",
@@ -755,6 +759,44 @@ static const OsigTopic osig_topics_[] = {
       "        (println (vec-len (first-row rows)))\n"
       "        0))\n"
       "\n"
+      "Refused: `make-row` is written in C, which the compiler cannot read,\n"
+      "and does not say that each call makes a new vector.\n"
+      "\n"
+      "    (defn make-row [] : (Vec int)\n"
+      "      ```c\n"
+      "      int64_t *h = calloc(3, sizeof *h);   /* a vector: data, len, cap */\n"
+      "      int64_t *d = calloc(4, sizeof *d);\n"
+      "      d[0] = 7;\n"
+      "      h[0] = (int64_t)(intptr_t)d;\n"
+      "      h[1] = 1;\n"
+      "      h[2] = 4;\n"
+      "      return (__TUR_RET__)(intptr_t)h;\n"
+      "      ```)\n"
+      "    (defn twice [f : (fn [] (Vec int))] : int\n"
+      "      (+ (vec-get (f) 0) (vec-get (f) 0)))\n"
+      "    (defn main [] : int\n"
+      "      (println (twice make-row))\n"
+      "      0)\n"
+      "\n"
+      "Accepted: `^own` before the return type says so.  (A lambda written\n"
+      "in C has no place to say it: move the C into a named function.)\n"
+      "\n"
+      "    (defn make-row [] ^own : (Vec int)\n"
+      "      ```c\n"
+      "      int64_t *h = calloc(3, sizeof *h);   /* a vector: data, len, cap */\n"
+      "      int64_t *d = calloc(4, sizeof *d);\n"
+      "      d[0] = 7;\n"
+      "      h[0] = (int64_t)(intptr_t)d;\n"
+      "      h[1] = 1;\n"
+      "      h[2] = 4;\n"
+      "      return (__TUR_RET__)(intptr_t)h;\n"
+      "      ```)\n"
+      "    (defn twice [f : (fn [] (Vec int))] : int\n"
+      "      (+ (vec-get (f) 0) (vec-get (f) 0)))\n"
+      "    (defn main [] : int\n"
+      "      (println (twice make-row))\n"
+      "      0)\n"
+      "\n"
       "Passing it straight to a parameter that the callee only calls is also\n"
       "accepted.  Otherwise wrap it in a lambda that hands it a value the\n"
       "lambda makes.\n"
@@ -773,6 +815,13 @@ static const OsigTopic osig_topics_[] = {
       "  - a lambda owns one function value it captured and borrows another: bind\n"
       "    the lambda's result outside it, or capture one of them\n"
       "      bind the lambda's result outside it, or capture one of the two\n"
+      "  - a function written in C that does not say its value is new is used as\n"
+      "    a value\n"
+      "      write `^own` before its return type if each call makes a new value;\n"
+      "      if it hands back one it holds, call it by name\n"
+      "  - a lambda written in C returns a value that has an owner\n"
+      "      move the C into a named function, and write `^own` or `^borrow`\n"
+      "      before its return type\n"
     },
     { "discard", "elements are discarded of a container other code may hold",
       "TUR-E0724 discard: elements are discarded of a container other code may hold\n"

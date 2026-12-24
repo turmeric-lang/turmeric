@@ -1,0 +1,27 @@
+;; expect: clean
+;; warns: TUR-W0732
+;; prints: 7 7
+;; Hole 35: inline C outside the library returns, as a (Vec int), a vector it
+;; still holds, and says nothing of its value. The caller must not free it (it
+;; did until hole 35 was closed: a use of freed memory in a program that is
+;; right with no flag), and the build says the value is not freed.
+```c
+static void *stash;
+```
+
+(defn keep [^borrow v : (Vec int)] : nil
+  ```c
+  stash = (void *)(intptr_t)v;
+  ```)
+(defn kept [] : (Vec int)
+  ```c
+  return (__TUR_RET__)(intptr_t)stash;
+  ```)
+
+(defn main [] : int
+  (let [v : (Vec int) (vec-new)]
+    (vec-push! v 7)
+    (keep v)
+    (println (vec-get (kept) 0))
+    (println (vec-get (kept) 0))
+    0))

@@ -487,6 +487,7 @@ const char *diag_code_to_string(DiagCode code) {
         case TUR_W0729_METHOD_TYPE_PARAM_DROPPED:  return "TUR-W0729";
         case TUR_W0730_LIVE_ACROSS_ABORT:          return "TUR-W0730";
         case TUR_W0731_LOCAL_OWNER_GIVEN_UP:       return "TUR-W0731";
+        case TUR_W0732_INLINE_C_RESULT_NOT_FREED:  return "TUR-W0732";
         case TUR_E0400_CONTRACT_VIOLATED:          return "TUR-E0400";
         case TUR_E0401_POSTCOND_VIOLATED:          return "TUR-E0401";
         /* No `default:` -- a member added to the enum without a case is a
@@ -717,6 +718,7 @@ DiagCode diag_code_from_string(const char *s) {
     if (strcmp(s, "TUR-W0729") == 0) return TUR_W0729_METHOD_TYPE_PARAM_DROPPED;
     if (strcmp(s, "TUR-W0730") == 0) return TUR_W0730_LIVE_ACROSS_ABORT;
     if (strcmp(s, "TUR-W0731") == 0) return TUR_W0731_LOCAL_OWNER_GIVEN_UP;
+    if (strcmp(s, "TUR-W0732") == 0) return TUR_W0732_INLINE_C_RESULT_NOT_FREED;
     if (strcmp(s, "TUR-E0400") == 0) return TUR_E0400_CONTRACT_VIOLATED;
     if (strcmp(s, "TUR-E0401") == 0) return TUR_E0401_POSTCOND_VIOLATED;
     return DIAG_CODE_NONE;
@@ -4053,6 +4055,37 @@ static const DiagExplanation diag_explanations_[] = {
       "argument is freed), hand over a copy, bind the lambda to a name and\n"
       "call it in the same scope, or keep the value in a container or struct\n"
       "the pass frees.  See docs/upcoming/owned-signatures-spike-plan.md.\n",
+    },
+    { TUR_W0732_INLINE_C_RESULT_NOT_FREED,
+      "TUR-W0732: a container an inline-C function returns is not freed\n"
+      "\n"
+      "Under --enable=owned-sig a container has one owner, which frees it.\n"
+      "The compiler finds the owner by reading each function.  It cannot\n"
+      "read a body written in C, so for a function in your own code whose\n"
+      "body is inline C and whose value is a container, or a sum or struct\n"
+      "that holds one, it has to be told whose the container is.  The body\n"
+      "may make a new one on each call, or hand back one it still holds (a\n"
+      "static, a cache, one of its arguments).  Freeing the second kind\n"
+      "would free it under its holder, so with nothing said the value is\n"
+      "taken as held: the caller never frees it, it cannot be stored where\n"
+      "an owner is needed, and a new container the body made leaks.\n"
+      "\n"
+      "Say which, before the return type:\n"
+      "\n"
+      "    (defn make-row [n : int] ^own : (Vec int)      ; a new one: the\n"
+      "      ```c ... ```)                                ; caller frees it\n"
+      "\n"
+      "    (defn cached-row [] ^borrow : (Vec int)        ; one it holds: the\n"
+      "      ```c ... ```)                                ; caller only reads\n"
+      "\n"
+      "Nothing checks the body against what is written.  `^own` on a body\n"
+      "that returns a container it still holds is a use of freed memory.\n"
+      "\n"
+      "The box of an `(Option T)` or `(Result T E)` an inline-C body returns\n"
+      "is the caller's whatever is written, and is freed as it is without\n"
+      "the flag (docs/guides/inline-c-results-guide.md); this is about the\n"
+      "container inside it.  The library's own inline C is not asked.  Said\n"
+      "once per function.  See docs/guides/owned-sig-guide.md.\n",
     },
     { TUR_W0727_LIVE_ACROSS_MULTISHOT,
       "TUR-W0727: an owner live across a perform is never freed (multi-shot)\n"

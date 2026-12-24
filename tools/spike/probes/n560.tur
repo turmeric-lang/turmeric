@@ -1,0 +1,20 @@
+;; expect: clean
+;; warns: none
+;; prints: 14
+;; Hole 35: a function written in C that says ^own can be passed as a value:
+;; each result is freed by the caller.
+(defn make-row [] ^own : (Vec int)
+  ```c
+  struct { int64_t *data; int64_t len; int64_t cap; } *h = calloc(1, sizeof *h);
+  h->data = calloc(4, sizeof(int64_t));
+  h->cap = 4;
+  h->data[h->len++] = 7;
+  return (__TUR_RET__)(intptr_t)h;
+  ```)
+
+(defn twice [f : (fn [] (Vec int))] : int
+  (+ (vec-get (f) 0) (vec-get (f) 0)))
+
+(defn main [] : int
+  (println (twice make-row))
+  0)

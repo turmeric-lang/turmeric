@@ -77,7 +77,7 @@ the same bytes is the base compiler's leak, not the pass's; it is shown as
 SILENT-LEAK(base) (a NOTE line) and does not fail the run -- unless the
 program has a clause that does not resume and the same program with every
 clause resuming leaks less: then the abort leak went unwarned, and it is a
-SILENT-LEAK.  "Warned" means any TUR-W0721 to W0731 in the build, so an
+SILENT-LEAK.  "Warned" means any TUR-W0721 to W0732 in the build, so an
 unwarned leak in a program with some other warning passes.
 
 Steering
@@ -1356,7 +1356,7 @@ def run_arm(tur, build, src, d, flags, tag):
                     "detail": re.search(r"error \[TUR-E07\d\d\][^\n]*", blog).group(0)[:160]}
         m = re.search(r"error[^\n]*", blog)
         return {"status": "BUILD", "build": blog, "detail": (m.group(0) if m else blog[-300:])[:200]}
-    res = {"build": blog, "warned": bool(re.search(r"warning \[TUR-W07(2[1-9]|3[01])\]", blog)),
+    res = {"build": blog, "warned": bool(re.search(r"warning \[TUR-W07(2[1-9]|3[012])\]", blog)),
            "gave_up": bool(re.search(r"warning \[TUR-W0731\](?![^\n]*(?:assigned again|kept by something that frees it))", blog))}
     # (twice: LeakSanitizer ends the process before a buffered stdout is
     # flushed, so the output is read with leak detection off, and the leak

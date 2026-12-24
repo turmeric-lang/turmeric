@@ -1,17 +1,19 @@
 # Spike: container ownership from per-function summaries
 
-> **Status:** In progress, last measured 2026-12-24 (step 7: every refusal
-> says what to change, `tur explain TUR-E0724 <topic>`, and a user guide;
-> no verdict changed; see "Step 7"), reviewed 2026-12-23. **Decided 2026-12-23 (item 9): this flag replaces
+> **Status:** In progress, last measured 2026-12-24 (hole 35 closed: what
+> inline C outside the library returns is no longer the caller's to free
+> unless it says `^own`; see "Hole 35". Before it, step 7: every refusal
+> says what to change, `tur explain TUR-E0724 <topic>`, and a user guide),
+> reviewed 2026-12-23. **Decided 2026-12-23 (item 9): this flag replaces
 > `--enable=owned-containers`.** Nothing of `owned-containers` is deleted
 > until this flag meets R1, and this work may incubate for as long as that
 > takes. The decision followed step 5, which measured both flags with the
 > same tools and read the 108 owned programs this flag refuses. In short: `owned-containers` refuses nothing of the
 > 333 owned programs and 32 of 4,943 ordinary fixtures, and reads freed
 > memory on 15 small programs that are right without it (a new report);
-> this flag refuses 108 and 94, and has one known use of freed memory, in
-> inline C that returns a container it still holds (one fixture; "Step
-> 7"). Of
+> this flag refuses 108 and 94, and has no known use of freed memory of
+> its own (the one found in step 7, in inline C that returns a container
+> it still holds, is closed: "Hole 35"). Of
 > the 108, 74 are refusals this discipline means to make, 8 are the
 > library's and 26 are checker limits. See "Step 5" under "What is next".
 > One question is open with the project owner: 20 of the 74 are refused
@@ -1058,6 +1060,7 @@ bash tools/spike/owned-same.sh build/tur-old build/tur tools/spike/probes tests/
 bash tools/spike/owned-explain.sh                            # the refused and accepted examples of `tur explain TUR-E0724 <topic>` and the guide (step 7)
 python3 tools/spike/owned-explain-gen.py                     # write src/compiler/diag_osig.inc from them; --check fails if it is stale
 python3 tests/check-osig-reasons.py                          # every refuse() message has a row, a topic, a tested pair (Docs lint)
+bash tools/spike/owned-same.sh build/tur-step7 build/tur tools/spike/probes tests/fixtures DIR   # hole 35: 15 of 8,172 differ (build/tur-step7 is the compiler of commit 459ad488)
 IGNORE_HELP=1 bash tools/spike/owned-same.sh OLD NEW PATHS   # the same comparison, leaving TUR-E0724's help line out
 TUR_OSIG_TRIAL_CHECK=1 ./build/tur --enable=owned-sig emit-c FILE.tur >/dev/null   # walk every remembered trial answer again; prints a MISMATCH and the counts
 TUR_OSIG_TRIAL_MEMO=0 ...                                    # step 6's two changes off
@@ -1430,6 +1433,10 @@ is inline C that hands back, as a `(Map int int)`, a map it still holds. A
 container an inline-C function is declared to return is the caller's to free
 -- the convention the base compiler already has for `(Option T)` and
 `(Result T E)` boxes -- so that function needs a borrow-shaped signature.
+(Not since hole 35, 2026-12-24: that paragraph called a use of freed memory
+the flag causes "not a memory error the pass could have refused". The
+result of inline C outside the library is no longer the caller's to free,
+and the fixture passes with the flag forced on.)
 
 Run 5 refuses 41 more programs than run 4 and that is the price of hole 12:
 nearly all are typeclass instances that pass a parameter to an inline-C
@@ -2121,11 +2128,11 @@ Numbers as of run 58 (2026-12-23). The tables in "Results" have every run.
   - five break under ASan alone and fail the same way with the flag off;
   - `cli-run-program-args` compares the compiler's output and sees the
     experiment's warning line;
-  - `inline-c-tur-ret-heap-result` is the flag's: measured in step 7, it
-    passes under ASan with no flag and is a heap-use-after-free with it
-    ([owned-sig-inline-c-result-it-still-holds-is-freed](../reported/owned-sig-inline-c-result-it-still-holds-is-freed.md)).
+  - `inline-c-tur-ret-heap-result` was the flag's: measured in step 7, it
+    passed under ASan with no flag and was a heap-use-after-free with it
+    ([owned-sig-inline-c-result-it-still-holds-is-freed](../archive/owned-sig-inline-c-result-it-still-holds-is-freed.md)).
     This list said until step 7 that both fail without the flag too. That
-    was wrong.
+    was wrong. Since hole 35 it passes with the flag forced on.
 
   Apart from that timeout, the WRONG list has been the same, fixture for
   fixture, since run 31. Run 35's refused list is run 34's less two
@@ -2637,13 +2644,13 @@ Soundness (a program this accepts may still be wrong):
   nothing but its `^own` parameters; its value may view any argument"). A
   library leaf that stores an argument and is not in the table breaks the
   rule. Inline C outside the library no longer gets that trust for its
-  arguments (hole 12), but a container it is declared to return is still
-  taken as the caller's to free: inline C that returns one of its arguments
-  under an owning type gives one container two owners, and an overwrite
-  through one frees what the other reads (a use-after-free, tried). The
-  language's rule for inline C is that such a result is fresh; nothing
-  checks it. Inline C is also taken not to reach a Turmeric global it was
-  not handed.
+  arguments (hole 12) or for its result (hole 35): what it returns is
+  nobody's here, read and never freed, unless the function says `^own`
+  before its return type. `^own` on a body that returns a container it
+  still holds, or one of its arguments, gives one container two owners (a
+  use-after-free); the mark is trusted, nothing checks it. For the
+  library's own inline C a container result is still taken as new. Inline
+  C is also taken not to reach a Turmeric global it was not handed.
 - **Unchecked code and function values.** An unchecked body is kept away
   from functions that free under it only for calls by name and through a
   dictionary. A lambda that discards a container's elements, handed to an
@@ -3591,8 +3598,8 @@ How to read each row:
   by both. Neither prints a wrong answer of its own. Six WRONG are the
   same under both: five that ASan itself breaks and one that sees the
   experiment's warning line (see the note under run 20 above).
-  `owned-sig` has a seventh, `inline-c-tur-ret-heap-result`, inline C that
-  hands back a map it still holds. `owned-containers` changes the emitted
+  `owned-sig` had a seventh, `inline-c-tur-ret-heap-result`, inline C that
+  hands back a map it still holds (closed since: hole 35). `owned-containers` changes the emitted
   C of 162 fixtures that pass, `owned-sig` of 12.
 - **The probes** are `owned-sig`'s regression tests, so it passes all of
   them, as it must. Under `owned-containers`, 18 abort under
@@ -3905,7 +3912,8 @@ here (it would be a change to what the pass reports).
   use of freed memory". Both are corrected. Filed with three fix
   directions, the first of which (do not free what user inline C returns
   unless it says so) is a soundness fix that belongs before any beta:
-  [owned-sig-inline-c-result-it-still-holds-is-freed](../reported/owned-sig-inline-c-result-it-still-holds-is-freed.md).
+  [owned-sig-inline-c-result-it-still-holds-is-freed](../archive/owned-sig-inline-c-result-it-still-holds-is-freed.md).
+  **Closed the same day: "Hole 35" below.**
 - **A value passed to a user's inline-C parameter with no annotation is
   given up** (it leaks, with TUR-W0731); `^borrow` on the parameter makes
   the caller keep and free it. True since hole 12, and now in the guide,
@@ -3944,6 +3952,87 @@ by the help line. The generator's programs are not in the comparison; a
 change that emits the same C for 8,163 programs is not expected to move
 them, and that is an inference, not a run.
 
+### Hole 35 (2026-12-24): what inline C returns is not the caller's to free
+
+Step 7 found it: with the flag, a container that a function written in
+inline C returns while still holding it was freed by the caller. A program
+right without the flag read freed memory with it, and one suite fixture
+did (`inline-c-tur-ret-heap-result`). By the owner's order (soundness,
+then leaks, then refusals) it came before step 8.
+
+**The rule.** For a function whose body is inline C and which is not the
+library's:
+
+- What it returns is nobody's here unless the function says otherwise. It
+  may view any argument; it is read and never freed; storing it where an
+  owner is needed is refused ("a value nobody here owns is stored where an
+  owner is needed").
+- `^own` before the return type says each call makes a new value, and the
+  caller then owns and frees it: `(defn make-row [n : int] ^own : (Vec int)
+  ...)`. `^borrow` there says the body holds it. The marks sit where
+  `^fat` already does; they are parsed for every `defn` and read only for
+  such a function (`Binding.result_decl`).
+- With nothing written, a new container the body made leaks, and the
+  build says so once per function: `TUR-W0732`, with `tur explain
+  TUR-W0732`.
+- The rule covers a container and a sum or struct that holds one. The
+  first cut covered only a declared container; the same use of freed
+  memory then came back through `tur_some_ptr(held)` returned as
+  `(Option (Vec int))`. The box of an `Option` or `Result` is the base
+  compiler's to free, as with no flag.
+- A call through a function type takes the result as new, so two more
+  forms are refused, each a use of freed memory when tried: a function
+  written in C with no `^own` on its result **used as a value**, and a
+  **lambda written in C** that returns a value with an owner (a lambda
+  has no place for the mark). Two messages, both under the `fn-value`
+  topic, each with a help line; the first has a tested example pair.
+
+The library's own inline C keeps its convention (a container result is
+new). `^own` on a body that returns a container it still holds is a use of
+freed memory: the mark is trusted, as `^borrow` on a parameter is.
+
+**What it cost.** `owned-same.sh`, step 7's compiler against this one, on
+8,172 programs: 15 differ. Nine are the new probes. One is probe `n391`,
+whose inline C makes a new `Result` of a vector: it now says `^own` (the
+form with nothing written is kept as `n556`, a leak with `TUR-W0732`).
+The other five are files of the two suite programs with this shape,
+`inline-c-tur-ret-heap-result` and `r7rs-threads-lifecycle`: each gains
+the warning, and neither frees the map any more. No other program's C or
+diagnostics moved, so no program outside these was made to leak or was
+newly refused.
+
+| Check | Result |
+| --- | --- |
+| the report's repro, ASan, with the flag | `7 7`, no error (before: heap-use-after-free) |
+| `inline-c-tur-ret-heap-result` and `r7rs-threads-lifecycle`, flag forced on, ASan (`owned-suite.sh --asan`, filtered to them) | both pass (the first was the suite's one use of freed memory that was the flag's) |
+| `owned-probes.sh`, 595 probes (16 new: `n548` to `n563`) | 595 as expected |
+| `owned-score.sh`, 333 owned programs | 208 clean, 17 leak (0 with no warning), 108 refused, 0 unsound: the same |
+| `owned-ported.sh` | 10 of 10 clean |
+| `owned-explain.sh` | 57 as written, 0 not (2 new pairs) |
+| `tests/run.sh`, no flag | 5,279 passed, 0 failed (5,277 and two new fixtures) |
+| `tests/run-flags.sh` | 232 passed, 0 failed |
+| Docs lint | passes (50 reasons in 12 topics) |
+| `owned-fuzz.py --n 300 --seed 83` (a seed nothing had run) | 41 the base compiler rejects, 18 clean, 2 clean with a warning, 67 leak with a warning, 169 refused, 3 leak with nothing said that leak more with no flag; **0 use of freed memory, 0 wrong answer** |
+
+Not run again: the whole forced-on suite and the matrices. The byte
+comparison covers them: the same C and the same diagnostics for every
+program but the ones listed.
+
+**Why nothing had found it.** `tools/spike/owned-fuzz.py` and
+`tools/spike/owned-matrix.py` write no inline C at all, so "0 uses of
+freed memory in 8,100 generated programs" never said anything about it,
+and no run of either could have. 71 of the probes have inline C; none
+returned a held container. The fixture that did was in the suite's WRONG
+list from run 4, read as "not the pass's" until step 7. An inline-C leaf
+in the matrix (held and new, each way of returning) would have found this
+and would test the next change here; it is not built.
+
+**Also true, and not changed.** An instance method written in C, and
+inline C as the last form of a Turmeric body, were already taken as
+nobody's (probes `n562`, `n563`): right, and a new container from either
+leaks. Neither has a place for the mark yet, and neither is warned of.
+`extern-c` cannot declare a container result, so it is not a way in.
+
 ### Roadmap
 
 Four stages. Each has a bar, so that "releasable" means something that can
@@ -3961,10 +4050,10 @@ warning. Never a wrong answer and never a silent leak of the pass's own.
 | Part of the bar | Where it stands |
 | --- | --- |
 | no wrong answer | none of the pass's known since run 59: 420 probes compare their output with the flag-off build's, the suite has no new wrong answer, 20,100 generated programs have none of the pass's. Fifteen of those programs print a wrong answer or crash with the flag on because the base compiler does (four open reports). Not proved: what is order-free is decided by form |
-| no use of freed memory | **the generator's bar is met, once** (run 63): 0 in 8,100 generated programs on one build, 6,000 of them from 20 seeds nothing had run before; 0 in 333 owned programs and 576 probes; in the suite under ASan, of 3 reports 2 are not the pass's and **1 is the flag's** (`inline-c-tur-ret-heap-result`, inline C that returns a map it still holds: right with no flag; corrected in step 7, this row said "not the pass's"); 0 that the flag causes in the 2,052 programs of run 62's matrices. It is not proved: each of the first two runs of 6,000 found one (holes 32 and 34, closed), hole 34 was only half closed until run 62, and every change to the pass since has needed the run again |
+| no use of freed memory | **the generator's bar is met, once** (run 63): 0 in 8,100 generated programs on one build, 6,000 of them from 20 seeds nothing had run before; 0 in 333 owned programs and 576 probes; in the suite under ASan, of 3 reports at run 63, 2 are not the pass's and 1 was the flag's (`inline-c-tur-ret-heap-result`, inline C that returns a map it still holds: right with no flag; this row said "not the pass's" until step 7), **closed by hole 35**: the fixture passes with the flag forced on. The generator and the matrices write no inline C, so their counts say nothing about it; 0 that the flag causes in the 2,052 programs of run 62's matrices. It is not proved: each of the first two runs of 6,000 found one (holes 32 and 34, closed), hole 34 was only half closed until run 62, and every change to the pass since has needed the run again |
 | a program that builds without the flag builds with it, or is refused | **not met** (new in run 63): one shape fails to build with an error of the effect backend's, not a refusal ("Known holes and limits"). 4 of 2,100 generated programs did before run 63's fix; 0 of 8,100 after it |
 | every leak of the pass's own warns | **met for the owned programs, not met for function values** (run 64): 0 of the 17 leaking owned programs has no warning (2 before), and the score now counts it (SILENT). In run 62's matrices 228 of the 673 leaking programs have no warning (655 before); 223 of those leak no more than the flag-off build, 5 are the pass's own (a function-typed parameter a lambda that left had captured). Named and open: the five classes under "Run 64", `n529`, `n542`. A new warning can be wrong: none is on 961 clean matrix programs, 208 clean owned programs and the probes; four were on the way there, one of which only the generator caught ("Run 64") |
-| a refusal says what to change | **met for the common reasons, in part for the rest** (step 7): all 48 messages print a help line and name a `tur explain TUR-E0724 <topic>` entry; 26 messages, which are 764 of the 851 refusals in the known refused programs, have a refused program and a rewrite that is tested clean; 22 share their topic's entry with no pair of their own, 8 of them with no program known that triggers them |
+| a refusal says what to change | **met for the common reasons, in part for the rest** (step 7): all 48 messages print a help line and name a `tur explain TUR-E0724 <topic>` entry; 26 messages, which are 764 of the 851 refusals in the known refused programs, have a refused program and a rewrite that is tested clean; 22 share their topic's entry with no pair of their own, 8 of them with no program known that triggers them. Hole 35 added two messages, each with a tested pair: 50 messages, 28 with a pair of their own |
 | compile time is bounded | **met for every shape found, not proven** (step 6): the three nestings of finding 4 take under 0.5 s at depth 16; one shape constructed to defeat the fix doubles per level (2.5 s at depth 12), and nothing in the fixtures, probes or matrices has it |
 | what is not checked is written for users | **met** (step 7): `docs/guides/owned-sig-guide.md`, "What it does not check" and "How far to trust it" |
 
@@ -4038,8 +4127,8 @@ R1. Parity work (items 2 to 6) waits for the decision in step 5.
    15 and 16). Writing, no new rule. **Done 2026-12-24 ("Step 7")**: a
    help line on every refusal, 12 topic entries, 26 messages with a
    tested rewrite of their own, the guide. Left: pairs for the other 22
-   messages, and the inline-C result the flag frees under its holder
-   (a report, and a soundness fix to make before any beta).
+   messages. The inline-C result the flag freed under its holder, found
+   here, is closed ("Hole 35").
 8. Then, since step 5's decision is to replace: the 19 reports settled
    under this flag (item 9, step 4); the self tail call's argument and the
    path that ends in `panic` (small, 5 programs),

@@ -1303,6 +1303,12 @@ struct Binding {
     const struct Expr  *owned_optc_init;
     /* owned-containers-plan: bit i set when parameter i is declared `^own`. */
     uint32_t            own_param_mask;
+    /* owned-signatures-spike-plan (hole 35): what a defn says of its own
+     * value, written before the return type -- `(defn f [] ^own : (Vec int)
+     * ...)`.  1 `^own`: a new value, the caller's to free.  2 `^borrow`: one
+     * the function still holds.  0: nothing said.  Read for a function
+     * written in C outside the library, whose body nobody here can read. */
+    uint8_t             result_decl;
     /* owned-signatures-spike-plan (elab_ownsig.c).  On a function binding,
      * its summary: what its value is (OSIG_RET_*), the parameters that value
      * may be or view, and the parameters it consumes.  On a local, its role

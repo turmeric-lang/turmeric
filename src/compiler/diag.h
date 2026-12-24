@@ -631,6 +631,12 @@ typedef enum DiagCode {
      * pass would have freed where its scope ends is handed on, or has a
      * type with no free, and nothing else frees it.  Once per name. */
     TUR_W0731_LOCAL_OWNER_GIVEN_UP,
+    /* owned-signatures-spike-plan (--enable=owned-sig, hole 35): a function
+     * written in C outside the library returns a container and does not say
+     * whose it is (`^own` / `^borrow` before the return type).  It is taken
+     * as one the function still holds, so a new one leaks.  Once per
+     * function. */
+    TUR_W0732_INLINE_C_RESULT_NOT_FREED,
 } DiagCode;
 
 typedef enum DiagLevel {
