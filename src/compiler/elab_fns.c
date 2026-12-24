@@ -12023,7 +12023,9 @@ Expr *elab_defn(Elab *e, const Form *call) {
         !scope_lookup_visible(e, e->scope, name_f->as.sym))
         elab_pre_declare_toplevel_defn(e, e->arena, (Form *)call);
     Binding *existing = scope_lookup_visible(e, e->scope, name_f->as.sym);
-    if (existing && binding_private_elsewhere(e, existing)) existing = NULL;
+    /* module-imports-share-one-namespace: nor is another module's EXPORTED
+     * defn -- the same rewrite, reached by every importer of that module. */
+    if (existing && binding_owned_elsewhere(e, existing)) existing = NULL;
     /* bare-fat-result-monomorphization: a specialized clone re-elaborates the
      * same `(defn ...)` Form under a mangled name, so the original (lazy)
      * binding is still in scope under the source name.  Do not treat it as a
@@ -14727,12 +14729,12 @@ Expr *elab_defn(Elab *e, const Form *call) {
                     return NULL;
                 }
             }
-            if (lazy_defer) {
-                body = e_nil(e, call->span);
             /* defer-of-linear-consume-counts-at-registration: a parameter a
              * statement-level `defer` consumes is spent at function exit. */
             for (uint32_t i = 0; i < n_params; i++)
                 (void)elab_spend_deferred_linear(params[i], !lazy_defer);
+            if (lazy_defer) {
+                body = e_nil(e, call->span);
             } else {
             /* Phase R6: Warn on discarded result values in function bodies */
             if (g_warn_unused_result) {
@@ -17590,10 +17592,10 @@ static Expr *elab_fn_impl(Elab *e, const Form *call) {
                     return NULL;
                 }
             }
-            elab_note_discarded_linear(e, items, n_body - 1);
-            body = expr_new(e->arena, EX_DO, items[n_body - 1]->type, call->span);
             for (uint32_t i = 0; i < n_params; i++)
                 (void)elab_spend_deferred_linear(params[i], true);
+            elab_note_discarded_linear(e, items, n_body - 1);
+            body = expr_new(e->arena, EX_DO, items[n_body - 1]->type, call->span);
             body->as.do_.items = items;
             body->as.do_.n = n_body;
         }

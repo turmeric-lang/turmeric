@@ -1,0 +1,12 @@
+;; module-imports-share-one-namespace, the other import order: lib/two is
+;; loaded first and lib/one's `twice` and `same` are referred.  The bare names
+;; are lib/one's, and `t/...` is still lib/two's.
+(defmodule prog
+  (import lib/two :as t)
+  (import lib/one :refer [twice same])
+  (defn main [] : int
+    (println (twice 5))                  ;; 10
+    (println (t/twice 5 1))              ;; 12
+    (println (same 1))                   ;; 1001
+    (println (t/same 1))                 ;; 2001
+    0))

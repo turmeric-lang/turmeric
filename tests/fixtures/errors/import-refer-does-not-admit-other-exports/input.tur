@@ -1,0 +1,10 @@
+;; module-imports-share-one-namespace: `:refer [other]` brings in `other`
+;; and nothing else.  `twice` is lib/one's export, but this module did not
+;; refer it; it used to resolve anyway, to whichever module exporting a
+;; `twice` was loaded last.
+(defmodule prog
+  (import lib/one :refer [other])
+  (defn main [] : int
+    (println (other 1))
+    (println (twice 5))
+    0))

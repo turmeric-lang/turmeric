@@ -44,7 +44,7 @@ static void elab_forward_declare_defns(Elab *e, Form *const *items,
          * (private-name-collision-across-modules). */
         {
             Binding *prev = scope_lookup_visible(e, &e->global, fn_name_f->as.sym);
-            if (prev && !binding_private_elsewhere(e, prev)) continue;
+            if (prev && !binding_owned_elsewhere(e, prev)) continue;
         }
         /* SS3a / general: scan for return-type annotation in the defn
          * form to get the real result_kind for the forward declaration.
@@ -2304,6 +2304,7 @@ Expr *elab_defmodule(Elab *e, const Form *call) {
     DefModule *mod = (DefModule *)arena_alloc(e->arena, sizeof(DefModule));
     memset(mod, 0, sizeof(DefModule));
     mod->name = name_f->as.sym;
+    mod->file_id = call->span.file_id;
     mod->docstring = docstring;
 
     /* Copy exports to arena (used for marking after pass 2) */
@@ -2703,6 +2704,62 @@ void elab_force_load_module(Elab *e, const char *module_name) {
     (void)elab_load_module(e, sym, span);
 }
 
+/* module-imports-share-one-namespace: is `sym`, written in the module being
+ * elaborated, a plain name that found another module's exported global `b`
+ * without that module being asked for it?  Reports it when so.
+ *
+ * Not such a use:
+ *   - code outside any defmodule (the top level sees every module, as it
+ *     sees `tur/`), and a `#lang r7rs` file, whose `(import (lib))` brings a
+ *     library's whole export list in;
+ *   - the stdlib, which is imported everywhere;
+ *   - a name spelled with its module (`lib/b/Attr`, a renamed type) and a
+ *     constructor: a type is named by its bare name everywhere;
+ *   - text this module did not write: another module's macro template or
+ *     typeclass default method expanded here, or a file it `load`s -- told by
+ *     the file the name is written in.  What such text may name is its own
+ *     module's business. */
+static bool elab_plain_name_not_referred(Elab *e, const Symbol *sym,
+                                         const Binding *b, Span span) {
+    if (!e->current_module || !b->is_global || !b->is_exported) return false;
+    if (!binding_owned_elsewhere(e, b)) return false;
+    if (b->is_from_stdlib || elab_file_is_stdlib(b->span.file_id)) return false;
+    {
+        /* A stdlib module read where its file has no recorded path (the
+         * macro-time environment `load`s cstr.tur) is told by the module's
+         * own path key. */
+        const ElabModule *om = elab_find_loaded_module(e, b->defining_module_name);
+        if (om && om->path_key && strstr(om->path_key->name, "stdlib/"))
+            return false;
+    }
+    if (b->name != sym || memchr(sym->name, '/', sym->len)) return false;
+    if (span.file_id != e->current_module->file_id) return false;
+    if (lang_span_is_scheme(span)) return false;
+    if (elab_lookup_ctor(e, sym)) return false;
+    if (binding_chosen_by_module(e, b)) return false;
+
+    const Symbol *owner = b->defining_module_name;
+    const ImportSpec *via = NULL;
+    for (uint32_t i = 0; i < e->current_module->n_imports && !via; i++)
+        if (e->current_module->imports[i].module_name == owner)
+            via = &e->current_module->imports[i];
+    diag_emit_with_code(DIAG_ERROR, span, TUR_E0003_UNBOUND_SYMBOL,
+                        "'%s' is not in scope here: module '%s' exports it, "
+                        "but this module does not refer it",
+                        sym->name, owner->name);
+    if (via && via->alias)
+        diag_emit(DIAG_NOTE, span,
+                  "write %s/%s, or add it to the import: "
+                  "(import %s :as %s :refer [%s])",
+                  via->alias->name, sym->name, owner->name, via->alias->name,
+                  sym->name);
+    else
+        diag_emit(DIAG_NOTE, span,
+                  "write %s/%s, or refer it: (import %s :refer [%s])",
+                  owner->name, sym->name, owner->name, sym->name);
+    return true;
+}
+
 /* M1: Resolve a symbol with module visibility and qualified name support.
  * Returns the binding on success.
  * Returns NULL with *had_error = false: symbol not found, caller emits "unbound".
@@ -2747,6 +2804,16 @@ Binding *elab_lookup_sym(Elab *e, const Symbol *sym, Span span, bool *had_error)
             diag_emit(DIAG_NOTE, b->span,
                       "defined here; add '%s' to module '%s''s (export ...) list to expose it",
                       sym->name, b->defining_module_name->name);
+            *had_error = true;
+            return NULL;
+        }
+        /* module-imports-share-one-namespace: a plain name reaches another
+         * module's export only through `:refer` (the module guide's
+         * visibility rule).  Every loaded module's exports sit in the one
+         * global scope, so before this any of them answered a bare name --
+         * `(import lib/one :refer [other])` still let `twice` through, and
+         * with two modules exporting `twice` the one loaded last won. */
+        if (elab_plain_name_not_referred(e, sym, b, span)) {
             *had_error = true;
             return NULL;
         }

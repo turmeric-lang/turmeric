@@ -1964,6 +1964,8 @@ Binding *scope_lookup(Scope *s, const Symbol *name);
 /* private-name-collision-across-modules: scope_lookup, skipping a binding
  * private to another module (see elab_core.c). */
 bool binding_private_elsewhere(const Elab *e, const Binding *b);
+bool binding_owned_elsewhere(const Elab *e, const Binding *b);
+bool binding_chosen_by_module(const Elab *e, const Binding *b);
 Binding *scope_lookup_visible(const Elab *e, Scope *s, const Symbol *name);
 uint32_t scope_idx_newest(const Scope *s, const Symbol *name);
 void scope_rename_binding(Scope *s, Binding *b, const Symbol *name);
@@ -2187,13 +2189,13 @@ bool elab_expr_is_borrowed_view(const Expr *x);
  * value as `what`; false when it did. */
 bool ty_carries_linear(Type t);
 bool elab_check_linear_phantom_slot(const Type *t, Span span, const char *what);
-bool elab_fresh_linear_unowned(Elab *e, const Expr *x);
-void elab_note_discarded_linear(Elab *e, Expr *const *items, uint32_t n);
 /* defer-of-linear-consume-counts-at-registration (elab_forms.c): a body
  * statement that may be a scope-exit `defer`, and the scope-exit spend of what
  * such a defer consumes. */
 Expr *elab_body_stmt(Elab *e, Form *stmt);
 bool  elab_spend_deferred_linear(Binding *b, bool report);
+bool elab_fresh_linear_unowned(Elab *e, const Expr *x);
+void elab_note_discarded_linear(Elab *e, Expr *const *items, uint32_t n);
 uint32_t linear_state_snapshot_bindings(const Scope *scope,
     Binding ***out_bindings,
     bool **out_states);

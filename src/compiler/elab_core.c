@@ -643,10 +643,26 @@ bool binding_private_elsewhere(const Elab *e, const Binding *b) {
     return true;
 }
 
+/* module-imports-share-one-namespace: is `b` a definition that belongs to a
+ * module OTHER than the one being elaborated, exported or not?  A defn of
+ * the same name here is then a different function -- never that binding's
+ * forward declaration, and never a redefinition of it.  (An exported one
+ * used to be taken for the forward declaration, so defining `twice` in
+ * lib/two rewrote lib/one's exported `twice` signature in place, and every
+ * call of `o/twice` met lib/two's arity.)  The `tur/` namespace keeps its own
+ * rules: a stdlib name is one global, and a user defn over it is MF3's
+ * error. */
+bool binding_owned_elsewhere(const Elab *e, const Binding *b) {
+    const Symbol *m = b ? b->defining_module_name : NULL;
+    if (!m || m == e->current_module_name) return false;
+    if (m->len >= 4 && memcmp(m->name, "tur/", 4) == 0) return false;
+    return true;
+}
+
 /* exported-name-collision-ignores-refer: does module code being elaborated
  * name global binding `b` on purpose -- defined by this module, or brought in
  * by one of its imports' `:refer` lists? */
-static bool binding_chosen_by_module(const Elab *e, const Binding *b) {
+bool binding_chosen_by_module(const Elab *e, const Binding *b) {
     const DefModule *mod = e->current_module;
     if (!mod) return false;
     if (b->defining_module_name == e->current_module_name) return true;

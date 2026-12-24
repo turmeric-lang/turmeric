@@ -2373,6 +2373,10 @@ typedef struct {
 
 typedef struct DefModule {
     const Symbol *name;          /* module name, e.g. "geom/vector" */
+    /* module-imports-share-one-namespace: the file its `(defmodule ...)`
+     * form is written in.  A name in another file (a macro template, a
+     * spliced default method, a `load`ed file) is not this module's text. */
+    uint16_t      file_id;
     const char *docstring;       /* optional docstring (or NULL) */
     const Symbol **exports;           /* exported symbols */
     uint32_t n_exports;

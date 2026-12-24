@@ -65,7 +65,8 @@ differs from the plan below, which is kept as written.
   in `manifold/solid`, not `manifold/error`, because it needs `solid-free`.
   The spike also found that a linear value pushed into an inferred
   `(vec-new)` is not checked:
-  [linear-value-pushed-into-inferred-vec-is-not-checked](../../reported/linear-value-pushed-into-inferred-vec-is-not-checked.md).
+  [linear-value-pushed-into-inferred-vec-is-not-checked](../../archive/linear-value-pushed-into-inferred-vec-is-not-checked.md)
+  (fixed 2026-12-24: the push is TUR-E0110).
 - **M2.** The file code is C, in `c/manifold/turmanifold.c`: a spice module
   cannot `load` stdlib's `io.tur`. manifold's OBJ reader takes only
   triangles and parses indices with `std::stoi`, which aborts the program on
@@ -73,7 +74,8 @@ differs from the plan below, which is kept as written.
 - **M3.** The 2D twins are `section-union`, `section-translate` and so on, not
   `union` under an alias: imports share one namespace, so `cs/union` was the
   3D `union`
-  ([module-imports-share-one-namespace](../../reported/module-imports-share-one-namespace.md)).
+  ([module-imports-share-one-namespace](../../archive/module-imports-share-one-namespace.md),
+  fixed 2026-12-24).
   `FillRule` and `JoinType` constructors are prefixed (`FillPositive`,
   `JoinRound`). The `Csg` typeclass of section 5 is moot until that report is
   fixed.
@@ -95,8 +97,9 @@ differs from the plan below, which is kept as written.
 - **M6.** Also `render-png`, a hidden-window render to a file; the model
   carries a small lit shader because raylib's default does no lighting.
 - **M7.** `with-solid` still needs a body that produces a value: a
-  `defer`-based macro is refused
-  ([defer-of-linear-consume-counts-at-registration](../../reported/defer-of-linear-consume-counts-at-registration.md)).
+  `defer`-based macro was refused
+  ([defer-of-linear-consume-counts-at-registration](../../archive/defer-of-linear-consume-counts-at-registration.md);
+  fixed 2026-12-24, so a `tur` with that fix can take the macro).
   oneTBB is kept; measured, it doubles the build (19 s / 117 MB against
   10 s / 25 MB on eight cores), and a project cannot turn off a dependency's
   `:cmake-deps` option anyway. `tur fmt` was found printing `60.0` as `6e+01`
