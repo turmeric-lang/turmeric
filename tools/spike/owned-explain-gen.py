@@ -116,12 +116,18 @@ TOPICS = [
   "Refused: the `if` runs before `(vec-of 1 2)`, and cannot be bound.",
   "Accepted: bind it yourself.",
   []),
- ('tail', "a self tail call's new argument reads the parameter it replaces",
+ ('tail', "a self tail call hands on a new value",
   ["A function that calls itself in tail position runs as a loop, so",
-   "nothing can be freed after the call.  A new argument that is computed",
-   "from the parameter it replaces would need exactly that."],
-  "Refused: `(map-assoc m n n)` reads `m` and becomes the next `m`.",
-  "Accepted: bind the new argument first.",
+   "nothing can be freed after the call.  A new argument made from the",
+   "parameter it replaces is fine: the compiler makes the argument, frees",
+   "the old value, then calls.  For that the function has to own the",
+   "parameter, and every other use of the parameter is then a use of an",
+   "owned value: handing it to another call of the function moves it."],
+  "Refused: the last call hands `env` a new map, so `weigh` owns `env`.\n"
+  "`(weigh env 0)` then hands `env` on, and the next call reads it.",
+  "Accepted: bind the call's result.  The call is no longer a tail call,\n"
+  "so `weigh` only borrows `env`, and the new map is freed after the\n"
+  "call.  The recursion then uses the stack.",
   []),
  ('form', 'ownership inside a form the checker does not rewrite',
   ["A few forms are read but not rewritten, so no free can be placed",
@@ -253,7 +259,8 @@ REASONS = [
  ("a fresh value is read where the order of the operands before it cannot be kept: bind it with a let", 'order', "bind the new value with a `let` before the call"),
  ("a function value is computed before a fresh value the same call reads: bind one of them with a let", 'order', "bind the function value, or the new value, with a `let` before the call"),
  # tail
- ("a local a self tail call still views would have to be freed after the call (the loop would grow the stack): move it in", 'tail', "bind the new argument with a `let` before the tail call"),
+ ("a local a self tail call still views would have to be freed after the call (the loop would grow the stack): move it in", 'tail', "bind the new argument with a `let` before the tail call, or bind the call's result and return that (the call then uses the stack)"),
+ ("a parameter a self tail call replaces with a new value is used after it was handed on", 'tail', "bind the tail call's result with a `let` and return that (the call then uses the stack), so the function only borrows the parameter"),
  # form
  ("an owner is moved inside a form this spike does not rewrite", 'form', "bind the value with a `let` outside the form"),
  ("ownership cannot be placed inside a form this spike does not rewrite", 'form', "bind the value with a `let` outside the form; assign a `^mut` local with a plain `set!`, not through `&mut`"),

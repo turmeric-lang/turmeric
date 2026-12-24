@@ -158,7 +158,7 @@ There are 48 reasons in 12 topics:
 | `fn-value` | a function that takes a parameter, or returns a view, is used as a value | call it by name, or wrap it in a lambda |
 | `discard` | a container's elements are discarded while other code may hold them | do not hand an element to unread code first; an inline-C parameter that keeps nothing can say `^borrow` |
 | `order` | a new value cannot be bound without changing the order of operands | bind it, or the function value before it, with a `let` |
-| `tail` | a self tail call's new argument reads the parameter it replaces | bind the new argument with a `let` before the call |
+| `tail` | a self tail call hands a parameter a new value, and the function also hands that parameter on elsewhere | bind the tail call's result with a `let` and return that (the call then uses the stack) |
 | `form` | a value would have to be freed inside a form the checker does not rewrite | bind it with a `let` outside the form |
 
 The three you will meet first, each with its rewrite.
@@ -360,15 +360,14 @@ LeakSanitizer:
 
 | Programs | Result |
 | --- | --- |
-| the suite's 333 `owned-*` programs | 208 run clean, 17 leak with a warning, 108 are refused, 0 read freed memory or free twice |
-| 595 programs written to attack the rules | all 595 do what their header says (clean, refused, or a named leak) |
-| the other 4,946 fixtures, with the flag forced on | 4,833 pass, 94 are refused, 12 differ only in the C snapshot, 7 fail (below) |
+| the suite's 333 `owned-*` programs | 211 run clean, 17 leak with a warning, 105 are refused, 0 read freed memory or free twice |
+| 599 programs written to attack the rules | all 599 do what their header says (clean, refused, or a named leak) |
+| the other 4,946 fixtures, with the flag forced on | 4,835 pass, 93 are refused, 12 differ only in the C snapshot, 6 fail (below) |
 | 2,052 generated matrix programs | 961 clean, 673 leak, 406 refused, 12 memory errors, which are the base compiler's (the same with no flag) |
 
-Of the 7 that fail, five break under AddressSanitizer with or without the
-flag, one compares the compiler's output and sees the experiment's warning
-line, and one timed out under load and passes run alone. None is the
-flag's. An eighth was until 2026-12-24: `inline-c-tur-ret-heap-result`,
+Of the 6 that fail, five break under AddressSanitizer with or without the
+flag, and one compares the compiler's output and sees the experiment's
+warning line. None is the flag's. One more was until 2026-12-24: `inline-c-tur-ret-heap-result`,
 whose inline C returns a map it still holds, ran right without the flag
 and read freed memory with it. It passes now (what inline C returns is no
 longer freed unless it says `^own`; see

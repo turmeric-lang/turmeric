@@ -1,9 +1,12 @@
 ;; prints: 3
-(defn build [n : int m : (Map int int)] : (Map int int)
+(defn weigh [env : (Map int int) n : int] : int
   (if (= n 0)
-    m
-    (let [m2 (map-assoc m n n)]
-      (build (- n 1) m2))))
+    (map-count env)
+    (if (> n 3)
+      (+ (weigh env 0) (weigh env (- n 1)))
+      (let [env2 (map-assoc env n n)
+            r    (weigh env2 (- n 1))]
+        r))))
 (defn main [] : int
-  (println (map-count (build 3 (map-new))))
+  (println (weigh (map-new) 5))
   0)

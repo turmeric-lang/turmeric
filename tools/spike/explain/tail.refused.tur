@@ -1,8 +1,10 @@
-;; refused: a local a self tail call still views would have to be freed after the call (the loop would grow the stack): move it in
-(defn build [n : int m : (Map int int)] : (Map int int)
+;; refused: a parameter a self tail call replaces with a new value is used after it was handed on
+(defn weigh [env : (Map int int) n : int] : int
   (if (= n 0)
-    m
-    (build (- n 1) (map-assoc m n n))))
+    (map-count env)
+    (if (> n 3)
+      (+ (weigh env 0) (weigh env (- n 1)))
+      (weigh (map-assoc env n n) (- n 1)))))
 (defn main [] : int
-  (println (map-count (build 3 (map-new))))
+  (println (weigh (map-new) 5))
   0)

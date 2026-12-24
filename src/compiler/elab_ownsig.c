@@ -126,6 +126,9 @@ typedef struct OsFn {
                            * argument of a parameter its callee only calls (OPLink) */
     bool     link_bad;    /* ... or there, beside a function value that does
                            * something else with an argument */
+    bool     tails_bound; /* tail_args_bind has been over its body */
+    uint32_t tail_owned;  /* the parameters it owns because a self tail call hands them
+                           * a new value (said when one is then used after it moved) */
 } OsFn;
 
 /* A let-bound lambda `l` captured `b`: while the lambda stays where it was
@@ -1254,6 +1257,103 @@ static bool tail_has_call(Os *os, const Expr *x) {
     default: return false;
     }
 }
+/* ---- the arguments of a self tail call, computed before the turn ends ----
+ *
+ * `(build (- n 1) (map-assoc m n n))`: `m` ends with this turn, its free
+ * has to go before the call for the loop to stay a loop, and the new
+ * argument reads `m`.  That was refused ("a local a self tail call still
+ * views would have to be freed after the call"), and the rewrite the
+ * refusal asked for is the one made here, before the function is first
+ * walked: the arguments are computed into locals, in the order written, and
+ * the call is handed the locals --
+ *     (let [a0 (- n 1)  a1 (map-assoc m n n)] (build a0 a1))
+ * -- so the walk sees a local that owns (or views) the new argument, frees
+ * `m` after it is made, and the call still ends the turn.
+ *
+ * Only where it is needed: a tracked argument that is not a plain read and
+ * mentions a tracked local of this function other than a parameter the call
+ * passes on in its own place.  Every argument before the last such one is
+ * bound too unless its value cannot depend on when it is computed
+ * (order_free), so nothing runs in another order than written. */
+static bool order_free(const Expr *x);
+static bool hidden_local(const Binding *b) {
+    return b && b->name && strncmp(b->name->name, "__osig_", 7) == 0;
+}
+/* a local tail_args_bind made */
+static bool ta_local(const Binding *b) {
+    return b && b->name && strncmp(b->name->name, "__osig_ta", 9) == 0;
+}
+typedef struct { Os *os; const Expr *call; const FnDef *fd; bool hit; } OTaRef;
+static bool ta_refs_visit(const Expr *x, void *ud) {
+    OTaRef *r = (OTaRef *)ud;
+    if (!x || r->hit) return false;
+    if (x->kind == EX_VAR && x->as.var.binding) {
+        const Binding *b = x->as.var.binding;
+        if (b->is_global || !tracked(r->os, &b->type)) return false;
+        /* (a parameter the call hands on in its own place does not end) */
+        for (uint32_t i = 0; i < r->fd->n_params && i < r->call->as.call_.n_args; i++) {
+            const Expr *a = r->call->as.call_.args[i];
+            if (r->fd->params[i] == b && a && a->kind == EX_VAR && a->as.var.binding == b) return false;
+        }
+        r->hit = true;
+        return false;
+    }
+    cps_visit_children(x, ta_refs_visit, ud);
+    return false;
+}
+static void tail_args_bind(Os *os, Expr **slot, const FnDef *fd) {
+    Expr *x = *slot;
+    if (!x) return;
+    switch (x->kind) {
+    case EX_IF:
+        tail_args_bind(os, &x->as.if_.then_, fd);
+        if (x->as.if_.else_or_null) tail_args_bind(os, &x->as.if_.else_or_null, fd);
+        return;
+    case EX_LET: case EX_LETREC: tail_args_bind(os, &x->as.let_.body, fd); return;
+    case EX_ASCRIBE: tail_args_bind(os, &x->as.ascribe_.inner, fd); return;
+    case EX_DO: {
+        uint32_t n = x->as.do_.n;
+        while (n > 0 && x->as.do_.items[n - 1] && x->as.do_.items[n - 1]->kind == EX_DEFER) n--;
+        if (n) tail_args_bind(os, &x->as.do_.items[n - 1], fd);
+        return;
+    }
+    case EX_MATCH:
+        for (uint32_t i = 0; i < x->as.match_.n_arms; i++) tail_args_bind(os, &x->as.match_.arms[i].body, fd);
+        return;
+    case EX_CALL: {
+        const Binding *fb = loop_fn(x->as.call_.fn_binding);
+        if (x->as.call_.ctor || x->as.call_.fn_expr || x->as.call_.dict_arg || !fb || fb->source_fn_def != fd) return;
+        if (fd->is_variadic || x->as.call_.n_args != fd->n_params || x->as.call_.n_args > 32) return;
+        int last = -1;
+        for (uint32_t i = 0; i < x->as.call_.n_args; i++) {
+            const Expr *a = x->as.call_.args[i];
+            if (!a) return;
+            if (order_free(a) || !tracked(os, &a->type)) continue;
+            OTaRef r = { os, x, fd, false };
+            ta_refs_visit(a, &r);
+            if (r.hit) last = (int)i;
+        }
+        if (last < 0) return;
+        Elab *e = os->e;
+        Binding *bs[32];
+        Expr *inits[32];
+        memset(bs, 0, sizeof bs);
+        for (int i = 0; i <= last; i++) {
+            Expr *a = x->as.call_.args[i];
+            if (order_free(a)) continue;
+            bs[i] = mk_local(e, "ta", a->type, a->span);
+            inits[i] = a;
+            x->as.call_.args[i] = mk_var(e, bs[i], a->span);
+        }
+        Expr *body = x;
+        for (int i = last; i >= 0; i--)
+            if (bs[i]) body = mk_let1(e, bs[i], inits[i], body, x->span);
+        *slot = body;
+        return;
+    }
+    default: return;
+    }
+}
 static Expr *mk_drop(Os *os, Binding *b, Span sp);
 /* ---- a function value past a free, in a function that may perform -------
  *
@@ -1407,9 +1507,11 @@ static void place_drops(Os *os, Expr **slot, Binding **bs, uint32_t n) {
             if (reads) {
                 /* freeing after the call would turn a loop into recursion */
                 if (user_fn(os))
+                    /* (a hidden local made by tail_args_bind has no name
+                     * a user wrote) */
                     refuse(os, x->span, "a local a self tail call still views would have to be freed "
                                         "after the call (the loop would grow the stack): move it in",
-                           bs[0], NULL);
+                           hidden_local(bs[0]) ? NULL : bs[0], NULL);
                 for (uint32_t i = 0; i < n; i++) why_unfreed(os, "kept-for-tail-call", bs[i], x->span);
                 os->n_leak_given += n;
                 return;
@@ -3059,7 +3161,21 @@ static OVal walk_var(Os *os, Expr **slot, SCtx ctx) {
     if (fn_bind(b) && ctx == SX_USE && !g_head_walk) b->osig_plain = true;
     if (b->osig_role == ROLE_OWNER) {
         if (b->osig_moved != MV_NO) {
-            if (!share_fn(os, b, x->span)) refuse(os, x->span, "used after it was moved", b, &x->type);
+            if (!share_fn(os, b, x->span)) {
+                /* (why this function owns the parameter is not written
+                 * anywhere: a self tail call hands it a new value) */
+                bool tail_p = false;
+                for (uint32_t pi = 0; os->cur && pi < os->cur->fd->n_params && pi < 32; pi++)
+                    if (os->cur->fd->params[pi] == b)
+                        tail_p = (os->cur->tail_owned & (1u << pi)) &&
+                                 !(os->cur->fd->binding &&
+                                   (os->cur->fd->binding->own_param_mask & (1u << pi)));
+                if (tail_p)
+                    refuse(os, x->span, "a parameter a self tail call replaces with a new value is used "
+                                        "after it was handed on", b, &x->type);
+                else
+                    refuse(os, x->span, "used after it was moved", b, &x->type);
+            }
         }
         else if (b->osig_fmoved)
             refuse(os, x->span, "used whole after a field was moved out of it", b, &x->type);
@@ -4476,12 +4592,18 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
             if (code_disc && v.k == OM_VIEW && !v.temp) eop_add(os, NULL, v, EOP_CODE, (*as)->span);
         }
         if (i < 32 && v.k == OM_VIEW) aroot[i] = v.root;
-        if (self_tail && i < 32 && (v.k == OM_OWNED || (v.k == OM_VIEW && v.temp)) &&
+        /* (... or the local tail_args_bind bound a fresh argument to) */
+        bool ta_fresh = v.k == OM_VIEW && !v.temp && v.whole && ta_local(v.root) &&
+                        v.root->osig_role == ROLE_OWNER;
+        if (self_tail && i < 32 && (v.k == OM_OWNED || (v.k == OM_VIEW && v.temp) || ta_fresh) &&
             i + call_off(c) < os->cur->fd->n_params && os->cur->fd->params[i + call_off(c)] &&
-            os->cur->fd->params[i + call_off(c)]->osig_param_idx)
+            os->cur->fd->params[i + call_off(c)]->osig_param_idx) {
             /* a fresh value handed to the next turn of a loop: the function
              * has to own that parameter, or the loop is not one */
+            uint32_t tbit = 1u << (i + call_off(c));
+            if (i + call_off(c) < 32 && !(os->cur->tail_owned & tbit)) os->cur->tail_owned |= tbit;
             consume_param(os, os->cur->fd->params[i + call_off(c)], (*as)->span, NULL);
+        }
         bool views = known && tr_res && ret != R_OWNED && ret != R_BOT && (ret_params & bit);
         if (views && have_viewed) {
             /* the value may view a second argument.  A fresh one beside a
@@ -7061,6 +7183,10 @@ static void analyze_fn(Os *os, OsFn *f, bool apply) {
     os->gen_ctx = SX_USE;
     os->gen_give = false;
     os->n_tails = 0;
+    if (!f->tails_bound) {
+        f->tails_bound = true;
+        if (!f->is_closure && !f->is_method && user_fn(os)) tail_args_bind(os, &fd->body, fd);
+    }
     if (!keeps) tails_collect(os, fd->body);
     /* captures are views of nobody here */
     if (fd->closure)

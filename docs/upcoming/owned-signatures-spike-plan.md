@@ -1,17 +1,20 @@
 # Spike: container ownership from per-function summaries
 
-> **Status:** In progress, last measured 2026-12-24 (hole 35 closed: what
-> inline C outside the library returns is no longer the caller's to free
-> unless it says `^own`; see "Hole 35". Before it, step 7: every refusal
-> says what to change, `tur explain TUR-E0724 <topic>`, and a user guide),
-> reviewed 2026-12-23. **Decided 2026-12-23 (item 9): this flag replaces
+> **Status:** In progress, last measured 2026-12-24 (step 8 begun: a self
+> tail call's new argument is computed before the turn ends, 3 owned
+> programs and 1 ordinary fixture move from refused to clean; see "Step 8,
+> first part". Before it, hole 35 closed: what inline C outside the
+> library returns is no longer the caller's to free unless it says `^own`;
+> and step 7: every refusal says what to change, `tur explain TUR-E0724
+> <topic>`, and a user guide), reviewed 2026-12-23. **Decided 2026-12-23 (item 9): this flag replaces
 > `--enable=owned-containers`.** Nothing of `owned-containers` is deleted
 > until this flag meets R1, and this work may incubate for as long as that
 > takes. The decision followed step 5, which measured both flags with the
 > same tools and read the 108 owned programs this flag refuses. In short: `owned-containers` refuses nothing of the
 > 333 owned programs and 32 of 4,943 ordinary fixtures, and reads freed
 > memory on 15 small programs that are right without it (a new report);
-> this flag refuses 108 and 94, and has no known use of freed memory of
+> this flag refused 108 and 94 then (105 and 93 since step 8's first
+> part), and has no known use of freed memory of
 > its own (the one found in step 7, in inline C that returns a container
 > it still holds, is closed: "Hole 35"). Of
 > the 108, 74 are refusals this discipline means to make, 8 are the
@@ -4033,6 +4036,86 @@ nobody's (probes `n562`, `n563`): right, and a new container from either
 leaks. Neither has a place for the mark yet, and neither is warned of.
 `extern-c` cannot declare a container result, so it is not a way in.
 
+### Step 8, first part (2026-12-24): a self tail call's new argument
+
+The cheapest checker limit of step 5's reading: `(build (- n 1)
+(map-assoc m n n))` was refused, because `m` ends with the turn, its free
+has to go before the call for the loop to stay a loop, and the new
+argument reads `m`. Binding the argument by hand got all three programs
+accepted, so the pass now does that itself.
+
+**What changed** (`tail_args_bind`, `src/compiler/elab_ownsig.c`).
+
+- Before a named function of the program is first walked, each self tail
+  call with a tracked argument that is not a plain read, and that mentions
+  a tracked local other than a parameter the call passes on in its own
+  place, is rewritten: the arguments up to that one are computed into
+  locals, in the order written, and the call is handed the locals. An
+  argument whose value cannot depend on when it is computed (a literal, an
+  immutable local, a lambda) stays where it is. The walk then frees the
+  old value after the new one is made, and the call still ends the turn.
+- The local such an argument is bound to counts as the fresh value it
+  holds: the function has to own the parameter it goes to (the rule there
+  already was for a fresh argument). So a loop that only reads its
+  accumulator, `(if (= n 0) (map-count m) (total (map-assoc m n n) (- n
+  1)))`, is accepted with nothing written.
+- A parameter owned for that reason, and for no `^own`, gets its own
+  message when it is then used after it was handed on: "a parameter a
+  self tail call replaces with a new value is used after it was handed
+  on", with the help "bind the tail call's result with a `let` and return
+  that (the call then uses the stack), so the function only borrows the
+  parameter". That is the evaluator's shape (`owned-self-tail-call-env-
+  evaluator`: `(+ (ev env &a) (ev env &b))` beside a tail call that
+  extends `env`), which said "used after it was moved ('env')" with
+  nothing to say why `ev` owns `env`. The rewrite the help names was
+  tried on that fixture: accepted, clean, the expected output.
+- Not for a lambda, a named `let` loop or a method: those cannot own a
+  parameter the same way ("A named-let binder cannot be written `^own`").
+  `owned-named-let-accumulator` is still refused there.
+
+**What moved.** `owned-same.sh`, hole 35's compiler against this one, on
+8,185 programs: 30 differ, and **no program is newly refused**.
+
+- Refused before, accepted now (4): `owned-self-tail-call-accumulate-
+  return`, `-in-effect-program`, `-word-count` (the three this was for:
+  clean under ASan, the fixture's output) and the ordinary fixture
+  `named-let-compound-annotation-result`.
+- Still refused, fewer refusals (5): `owned-self-tail-call-fresh-
+  container` (8 to 4), `-fresh-container-kinds` (4 to 3), `-global-arg`
+  (3 to 2), `owned-named-let-accumulator` (4 to 3),
+  `owned-result-of-local-argument` (10 to 8). In the first, all four
+  loops are accepted now; what is left is `main` reading `m0` after
+  handing it to a function that owns it, a refusal this discipline means
+  to make.
+- Still refused with as many refusals (7): two say the new message
+  where they said "used after it was moved" (`owned-self-tail-call-env-
+  evaluator`, `borrow-of-match-view-binder`), and for five only the help
+  line of the old message changed.
+- Accepted before and now, with other C (11: the bound arguments), each
+  with the same verdict in the run that owns it (the score, the probes,
+  the forced-on suite).
+- The other 3 are probes written for this change (`n564` to `n566`).
+
+| Check | Result |
+| --- | --- |
+| `owned-score.sh`, 333 owned programs | **211 clean, 17 leak (0 with no warning), 105 refused, 0 unsound** (208 and 108 before; the three programs above are the whole difference) |
+| `owned-probes.sh`, 599 probes (4 new: `n564` to `n567`) | 599 as expected |
+| `owned-suite.sh --enable=owned-sig --asan`, the whole suite | 4,946 fixtures: **4,835 pass, 93 refused, 12 snapshot, 6 wrong** (4,833, 94, 12, 7 before). The 6: the five that break under ASan with or without the flag, and `cli-run-program-args`. `cps-tramp-resume-deep-1m`, which timed out in the run before, passed |
+| `owned-ported.sh` | 10 of 10 clean. Three of the ten are the hand ports of the programs above, which no longer need the edit |
+| `owned-explain.sh` | 57 as written, 0 not (the `tail` pair is new: the old refused example is accepted now) |
+| `tests/run.sh`, no flag | 5,279 passed, 0 failed; 5,281 with the two fixtures added after the run, each run alone |
+| `tests/run-flags.sh` | 232 passed, 0 failed |
+| `owned-fuzz.py --n 300 --seed 84` (a seed nothing had run) | 35 the base compiler rejects, 21 clean, 1 clean with a warning, 80 leak with a warning, 159 refused, 4 leak with nothing said that leak more with no flag; **0 use of freed memory, 0 wrong answer** |
+| a loop of 100,000 turns (`n564`, and 200,000 at `-O0` by hand) | no stack overflow, nothing leaked: the call is still `goto __tur_tailcall` |
+| the order arguments run in (`n565`: both arguments print) | the flag-off build's output |
+
+Not run again: the matrices (the comparison has their 2,052 programs:
+the same C for each).
+
+Of step 5's 26 checker limits, 3 are gone and 23 are left. Next in the
+order of work: the path that ends in `panic` (1 program), the library's
+getters (8), nested places (10), the drop flag (4), function types (7).
+
 ### Roadmap
 
 Four stages. Each has a bar, so that "releasable" means something that can
@@ -4053,12 +4136,12 @@ warning. Never a wrong answer and never a silent leak of the pass's own.
 | no use of freed memory | **the generator's bar is met, once** (run 63): 0 in 8,100 generated programs on one build, 6,000 of them from 20 seeds nothing had run before; 0 in 333 owned programs and 576 probes; in the suite under ASan, of 3 reports at run 63, 2 are not the pass's and 1 was the flag's (`inline-c-tur-ret-heap-result`, inline C that returns a map it still holds: right with no flag; this row said "not the pass's" until step 7), **closed by hole 35**: the fixture passes with the flag forced on. The generator and the matrices write no inline C, so their counts say nothing about it; 0 that the flag causes in the 2,052 programs of run 62's matrices. It is not proved: each of the first two runs of 6,000 found one (holes 32 and 34, closed), hole 34 was only half closed until run 62, and every change to the pass since has needed the run again |
 | a program that builds without the flag builds with it, or is refused | **not met** (new in run 63): one shape fails to build with an error of the effect backend's, not a refusal ("Known holes and limits"). 4 of 2,100 generated programs did before run 63's fix; 0 of 8,100 after it |
 | every leak of the pass's own warns | **met for the owned programs, not met for function values** (run 64): 0 of the 17 leaking owned programs has no warning (2 before), and the score now counts it (SILENT). In run 62's matrices 228 of the 673 leaking programs have no warning (655 before); 223 of those leak no more than the flag-off build, 5 are the pass's own (a function-typed parameter a lambda that left had captured). Named and open: the five classes under "Run 64", `n529`, `n542`. A new warning can be wrong: none is on 961 clean matrix programs, 208 clean owned programs and the probes; four were on the way there, one of which only the generator caught ("Run 64") |
-| a refusal says what to change | **met for the common reasons, in part for the rest** (step 7): all 48 messages print a help line and name a `tur explain TUR-E0724 <topic>` entry; 26 messages, which are 764 of the 851 refusals in the known refused programs, have a refused program and a rewrite that is tested clean; 22 share their topic's entry with no pair of their own, 8 of them with no program known that triggers them. Hole 35 added two messages, each with a tested pair: 50 messages, 28 with a pair of their own |
+| a refusal says what to change | **met for the common reasons, in part for the rest** (step 7): all 48 messages print a help line and name a `tur explain TUR-E0724 <topic>` entry; 26 messages, which are 764 of the 851 refusals in the known refused programs, have a refused program and a rewrite that is tested clean; 22 share their topic's entry with no pair of their own, 8 of them with no program known that triggers them. Hole 35 added two messages, each with a tested pair, and step 8's first part one, which took over the `tail` pair: 51 messages, 28 with a pair of their own |
 | compile time is bounded | **met for every shape found, not proven** (step 6): the three nestings of finding 4 take under 0.5 s at depth 16; one shape constructed to defeat the fix doubles per level (2.5 s at depth 12), and nothing in the fixtures, probes or matrices has it |
 | what is not checked is written for users | **met** (step 7): `docs/guides/owned-sig-guide.md`, "What it does not check" and "How far to trust it" |
 
 **R2. One ownership flag (item 9). Decided 2026-12-23: this flag
-replaces `owned-containers`, which stays in the tree until R1 is met.** 208 clean, 17 leak, 108 refused of 333,
+replaces `owned-containers`, which stays in the tree until R1 is met.** 211 clean, 17 leak, 105 refused of 333 (208 and 108 until step 8's first part),
 against `owned-containers`' 304 clean, 29 leak and no refusals on the same
 programs. Parity by adding rules is not the goal and cannot be: 74 of the
 108 are refusals by design, and the other 34 are the whole of what rules
@@ -4130,8 +4213,10 @@ R1. Parity work (items 2 to 6) waits for the decision in step 5.
    messages. The inline-C result the flag freed under its holder, found
    here, is closed ("Hole 35").
 8. Then, since step 5's decision is to replace: the 19 reports settled
-   under this flag (item 9, step 4); the self tail call's argument and the
-   path that ends in `panic` (small, 5 programs),
+   under this flag (item 9, step 4); the self tail call's argument
+   (**done 2026-12-24, "Step 8, first part"**: 3 of its 4 programs are
+   clean, the fourth has a message that says what to change) and the
+   path that ends in `panic` (1 program),
    then the library's getters (item 5), nested places (item 6), the drop
    flag, function types (item 4), and the ports (item 7).
 

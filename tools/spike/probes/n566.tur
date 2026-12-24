@@ -1,0 +1,13 @@
+;; expect: refused
+;; What is still refused of the self tail call: the last call hands env a new
+;; map, so weigh has to own env; the sum then hands env to one call and reads
+;; it for the next.
+(defn weigh [env : (Map int int) n : int] : int
+  (if (= n 0)
+    (map-count env)
+    (if (> n 3)
+      (+ (weigh env 0) (weigh env (- n 1)))
+      (weigh (map-assoc env n n) (- n 1)))))
+(defn main [] : int
+  (println (weigh (map-new) 5))
+  0)

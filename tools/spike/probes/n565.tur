@@ -1,0 +1,24 @@
+;; expect: clean
+;; warns: none
+;; prints: 2 30 1 20 0 10 3 2 300 1 200 0 100 101
+;; The same rewrite must not change the order arguments run in: both arguments
+;; print, and the output is the flag-off build's. go hands its vector on
+;; through a function that takes it; hop makes a new one from the old.
+(defn note [x : int] : int
+  (println x)
+  x)
+(defn grow [v : (Vec int) x : int] : (Vec int)
+  (vec-push! v (note (* x 10)))
+  v)
+(defn fresh [v : (Vec int) x : int] : (Vec int)
+  (let [w (:: (vec-new) (Vec int))]
+    (vec-push! w (+ (vec-len v) (note (* x 100))))
+    w))
+(defn go [n : int v : (Vec int)] : (Vec int)
+  (if (= n 0) v (go (note (- n 1)) (grow v n))))
+(defn hop [n : int v : (Vec int)] : (Vec int)
+  (if (= n 0) v (hop (note (- n 1)) (fresh v n))))
+(defn main [] : int
+  (println (vec-len (go 3 (vec-new))))
+  (println (vec-get (hop 3 (vec-new)) 0))
+  0)

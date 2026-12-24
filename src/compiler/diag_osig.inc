@@ -96,7 +96,9 @@ static const OsigReason osig_reasons_[] = {
     { "a function value is computed before a fresh value the same call reads: bind one of them with a let",
       "order", "bind the function value, or the new value, with a `let` before the call" },
     { "a local a self tail call still views would have to be freed after the call (the loop would grow the stack): move it in",
-      "tail", "bind the new argument with a `let` before the tail call" },
+      "tail", "bind the new argument with a `let` before the tail call, or bind the call's result and return that (the call then uses the stack)" },
+    { "a parameter a self tail call replaces with a new value is used after it was handed on",
+      "tail", "bind the tail call's result with a `let` and return that (the call then uses the stack), so the function only borrows the parameter" },
     { "an owner is moved inside a form this spike does not rewrite",
       "form", "bind the value with a `let` outside the form" },
     { "ownership cannot be placed inside a form this spike does not rewrite",
@@ -920,39 +922,55 @@ static const OsigTopic osig_topics_[] = {
       "      bind the function value, or the new value, with a `let` before the\n"
       "      call\n"
     },
-    { "tail", "a self tail call's new argument reads the parameter it replaces",
-      "TUR-E0724 tail: a self tail call's new argument reads the parameter it replaces\n"
+    { "tail", "a self tail call hands on a new value",
+      "TUR-E0724 tail: a self tail call hands on a new value\n"
       "\n"
       "A function that calls itself in tail position runs as a loop, so\n"
-      "nothing can be freed after the call.  A new argument that is computed\n"
-      "from the parameter it replaces would need exactly that.\n"
+      "nothing can be freed after the call.  A new argument made from the\n"
+      "parameter it replaces is fine: the compiler makes the argument, frees\n"
+      "the old value, then calls.  For that the function has to own the\n"
+      "parameter, and every other use of the parameter is then a use of an\n"
+      "owned value: handing it to another call of the function moves it.\n"
       "\n"
-      "Refused: `(map-assoc m n n)` reads `m` and becomes the next `m`.\n"
+      "Refused: the last call hands `env` a new map, so `weigh` owns `env`.\n"
+      "`(weigh env 0)` then hands `env` on, and the next call reads it.\n"
       "\n"
-      "    (defn build [n : int m : (Map int int)] : (Map int int)\n"
+      "    (defn weigh [env : (Map int int) n : int] : int\n"
       "      (if (= n 0)\n"
-      "        m\n"
-      "        (build (- n 1) (map-assoc m n n))))\n"
+      "        (map-count env)\n"
+      "        (if (> n 3)\n"
+      "          (+ (weigh env 0) (weigh env (- n 1)))\n"
+      "          (weigh (map-assoc env n n) (- n 1)))))\n"
       "    (defn main [] : int\n"
-      "      (println (map-count (build 3 (map-new))))\n"
+      "      (println (weigh (map-new) 5))\n"
       "      0)\n"
       "\n"
-      "Accepted: bind the new argument first.\n"
+      "Accepted: bind the call's result.  The call is no longer a tail call,\n"
+      "so `weigh` only borrows `env`, and the new map is freed after the\n"
+      "call.  The recursion then uses the stack.\n"
       "\n"
-      "    (defn build [n : int m : (Map int int)] : (Map int int)\n"
+      "    (defn weigh [env : (Map int int) n : int] : int\n"
       "      (if (= n 0)\n"
-      "        m\n"
-      "        (let [m2 (map-assoc m n n)]\n"
-      "          (build (- n 1) m2))))\n"
+      "        (map-count env)\n"
+      "        (if (> n 3)\n"
+      "          (+ (weigh env 0) (weigh env (- n 1)))\n"
+      "          (let [env2 (map-assoc env n n)\n"
+      "                r    (weigh env2 (- n 1))]\n"
+      "            r))))\n"
       "    (defn main [] : int\n"
-      "      (println (map-count (build 3 (map-new))))\n"
+      "      (println (weigh (map-new) 5))\n"
       "      0)\n"
       "\n"
       "The messages of this topic, each with what to change:\n"
       "\n"
       "  - a local a self tail call still views would have to be freed after the\n"
       "    call (the loop would grow the stack): move it in\n"
-      "      bind the new argument with a `let` before the tail call\n"
+      "      bind the new argument with a `let` before the tail call, or bind the\n"
+      "      call's result and return that (the call then uses the stack)\n"
+      "  - a parameter a self tail call replaces with a new value is used after\n"
+      "    it was handed on\n"
+      "      bind the tail call's result with a `let` and return that (the call\n"
+      "      then uses the stack), so the function only borrows the parameter\n"
     },
     { "form", "ownership inside a form the checker does not rewrite",
       "TUR-E0724 form: ownership inside a form the checker does not rewrite\n"
