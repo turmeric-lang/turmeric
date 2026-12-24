@@ -1048,7 +1048,7 @@ def test_lsp_inside_a_spice() -> None:
         """)
     user_src = textwrap.dedent("""\
         (defmodule user
-          (import mathy)
+          (import mathy :refer [double-it])
           (defn go [] : int
             (let [double-it 7]
               (+ double-it 1)))
@@ -1122,9 +1122,15 @@ def test_lsp_inside_a_spice() -> None:
               "lsp spice: rename edits the defining file")
         user_edits = changes.get(user_uri) or []
         shadow_line = caret(user_src, "let [double-it")["line"]
-        check(len(user_edits) == 1,
-              f"lsp spice: rename edits exactly the one real use "
-              f"(got {len(user_edits)})")
+        # Two edits: the call, and the `:refer` entry that brings the name in.
+        # Leaving the import behind would rename the module's use out from
+        # under it.
+        refer_line = caret(user_src, ":refer [double-it]")["line"]
+        use_line = caret(user_src, "(double-it 3)")["line"]
+        edit_lines = sorted(e["range"]["start"]["line"] for e in user_edits)
+        check(edit_lines == [refer_line, use_line],
+              f"lsp spice: rename edits the import's :refer entry and the "
+              f"one real use (got lines {edit_lines!r})")
         check(all(e["range"]["start"]["line"] != shadow_line for e in user_edits),
               "lsp spice: the sibling's own shadowing `let` is left alone")
 
