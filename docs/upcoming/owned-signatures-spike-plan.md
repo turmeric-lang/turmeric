@@ -1,9 +1,10 @@
 # Spike: container ownership from per-function summaries
 
 > **Status:** In progress, last measured 2026-12-24 (step 8 begun: a self
-> tail call's new argument is computed before the turn ends, 3 owned
-> programs and 1 ordinary fixture move from refused to clean; see "Step 8,
-> first part". Before it, hole 35 closed: what inline C outside the
+> tail call's new argument is computed before the turn ends, and a path
+> that ends in `panic` is ended; 4 owned programs and 1 ordinary fixture
+> move from refused to clean; see "Step 8, first part" and "second
+> part". Before it, hole 35 closed: what inline C outside the
 > library returns is no longer the caller's to free unless it says `^own`;
 > and step 7: every refusal says what to change, `tur explain TUR-E0724
 > <topic>`, and a user guide), reviewed 2026-12-23. **Decided 2026-12-23 (item 9): this flag replaces
@@ -13,7 +14,7 @@
 > same tools and read the 108 owned programs this flag refuses. In short: `owned-containers` refuses nothing of the
 > 333 owned programs and 32 of 4,943 ordinary fixtures, and reads freed
 > memory on 15 small programs that are right without it (a new report);
-> this flag refused 108 and 94 then (105 and 93 since step 8's first
+> this flag refused 108 and 94 then (104 and 93 since step 8's second
 > part), and has no known use of freed memory of
 > its own (the one found in step 7, in inline C that returns a container
 > it still holds, is closed: "Hole 35"). Of
@@ -4116,6 +4117,38 @@ Of step 5's 26 checker limits, 3 are gone and 23 are left. Next in the
 order of work: the path that ends in `panic` (1 program), the library's
 getters (8), nested places (10), the drop flag (4), function types (7).
 
+### Step 8, second part (2026-12-24): a path that ends in `panic`
+
+`(when (= k 0) (vec-push! rows (.xs a)) (panic "boom"))` followed by a
+read of `(.xs a)` was refused: the move was taken to reach the read. A
+`(panic ...)` now ends the path as a `return` does. The emitted C leaves
+the function right after it (`if (tur_panicking) return`), and a panic is
+only caught around a thunk (`catch-unwind`), never inside the function
+that raised it. One line in the walk's generic case.
+
+Nothing is freed on the way out, which was so before and is so of every
+panic that passes through a function, raised there or in a callee ("An
+owner live on a panic path leaks", under "Known holes and limits"; probe
+`n570` runs such a path under `catch-unwind`: no memory error, the leak,
+no double free of what was handed on before the panic).
+
+| Check | Result |
+| --- | --- |
+| `owned-same.sh`, hole 35's compiler against this one, 8,192 programs | 36 differ: the 30 of the first part, 5 files added since, and **one program this rule changes**, `owned-struct-field-moved-out-then-leave`, refused before and clean now |
+| `owned-score.sh`, 333 owned programs | **212 clean, 17 leak (0 with no warning), 104 refused, 0 unsound** |
+| `owned-probes.sh`, 602 probes (3 new: `n568` to `n570`) | 602 as expected |
+| `owned-suite.sh --enable=owned-sig --asan` | 4,950 fixtures: 4,839 pass, 93 refused, 12 snapshot, 6 wrong, the same six as the first part |
+| `owned-ported.sh`, `owned-explain.sh` | 10 of 10 clean; 57 as written |
+| `tests/run.sh`, no flag | 5,283 passed, 0 failed |
+| `tests/run-flags.sh` | 232 passed, 0 failed |
+| `owned-fuzz.py --n 300 --seed 85` (a seed nothing had run) | 37 the base compiler rejects, 29 clean, 2 clean with a warning, 67 leak with a warning, 163 refused, 2 leak with nothing said that leak more with no flag; 0 use of freed memory, 0 wrong answer |
+
+Fixtures `owned-sig-panic-ends-path` (leak-checked) and
+`errors/owned-sig-panic-arm-does-not-hide-move` (a panic on one arm does
+not hide a move on the other).
+
+Of step 5's 26 checker limits, 4 are gone and 22 are left.
+
 ### Roadmap
 
 Four stages. Each has a bar, so that "releasable" means something that can
@@ -4141,7 +4174,7 @@ warning. Never a wrong answer and never a silent leak of the pass's own.
 | what is not checked is written for users | **met** (step 7): `docs/guides/owned-sig-guide.md`, "What it does not check" and "How far to trust it" |
 
 **R2. One ownership flag (item 9). Decided 2026-12-23: this flag
-replaces `owned-containers`, which stays in the tree until R1 is met.** 211 clean, 17 leak, 105 refused of 333 (208 and 108 until step 8's first part),
+replaces `owned-containers`, which stays in the tree until R1 is met.** 212 clean, 17 leak, 104 refused of 333 (208 and 108 until step 8),
 against `owned-containers`' 304 clean, 29 leak and no refusals on the same
 programs. Parity by adding rules is not the goal and cannot be: 74 of the
 108 are refusals by design, and the other 34 are the whole of what rules
@@ -4216,7 +4249,8 @@ R1. Parity work (items 2 to 6) waits for the decision in step 5.
    under this flag (item 9, step 4); the self tail call's argument
    (**done 2026-12-24, "Step 8, first part"**: 3 of its 4 programs are
    clean, the fourth has a message that says what to change) and the
-   path that ends in `panic` (1 program),
+   path that ends in `panic` (**done 2026-12-24, "Step 8, second
+   part"**: its 1 program is clean),
    then the library's getters (item 5), nested places (item 6), the drop
    flag, function types (item 4), and the ports (item 7).
 

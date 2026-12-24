@@ -6884,6 +6884,13 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
         cps_visit_children(x, generic_visit, os);
         os->gen_ctx = saved;
         os->gen_give = sg;
+        /* A panic ends the path, as a return does: the emitted C leaves the
+         * function right after it (`if (tur_panicking) return`), and a
+         * panic is only ever caught around a thunk, never inside the
+         * function that raised it.  Nothing is freed on the way out: that
+         * is so of every panic that passes through a function, raised here
+         * or in a callee. */
+        if (x->kind == EX_PANIC || x->kind == EX_PANIC_WITH) os->dead = true;
         if (!tracked(os, &x->type)) return OV_NONE;
         OVal v = { OM_VIEW, NULL, false, NULL, 0, false, false, NULL };
         return finish(os, slot, v, ctx);

@@ -1,0 +1,14 @@
+;; expect: refused
+;; A panic on one arm does not hide a move on the other: v is moved on the
+;; arm that goes on, and read after.
+(defn keep [^own v : (Vec int) rows : (Vec (Vec int))] : int
+  (vec-push! rows v)
+  1)
+(defn f [k : int rows : (Vec (Vec int))] : int
+  (let [v (vec-of 1 2)]
+    (if (= k 0) (panic "boom") (keep v rows))
+    (vec-len v)))
+(defn main [] : int
+  (let [rows (:: (vec-new) (Vec (Vec int)))]
+    (println (f 1 rows))
+    0))

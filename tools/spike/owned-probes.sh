@@ -24,7 +24,8 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 ok=0; bad=0
 # PROBES=<glob> checks only the matching probes (e.g. PROBES='n3[45]?')
-for f in "$here"/probes/${PROBES:-*}.tur; do
+# PROBE_DIR=<dir under tools/spike> reads another set (e.g. PROBE_DIR=reports)
+for f in "$here"/${PROBE_DIR:-probes}/${PROBES:-*}.tur; do
     name=$(basename "$f" .tur)
     want=$(sed -n '1s/^;; expect: //p' "$f")
     got=clean

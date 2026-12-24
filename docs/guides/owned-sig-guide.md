@@ -360,9 +360,9 @@ LeakSanitizer:
 
 | Programs | Result |
 | --- | --- |
-| the suite's 333 `owned-*` programs | 211 run clean, 17 leak with a warning, 105 are refused, 0 read freed memory or free twice |
-| 599 programs written to attack the rules | all 599 do what their header says (clean, refused, or a named leak) |
-| the other 4,946 fixtures, with the flag forced on | 4,835 pass, 93 are refused, 12 differ only in the C snapshot, 6 fail (below) |
+| the suite's 333 `owned-*` programs | 212 run clean, 17 leak with a warning, 104 are refused, 0 read freed memory or free twice |
+| 602 programs written to attack the rules | all 602 do what their header says (clean, refused, or a named leak) |
+| the other 4,950 fixtures, with the flag forced on | 4,839 pass, 93 are refused, 12 differ only in the C snapshot, 6 fail (below) |
 | 2,052 generated matrix programs | 961 clean, 673 leak, 406 refused, 12 memory errors, which are the base compiler's (the same with no flag) |
 
 Of the 6 that fail, five break under AddressSanitizer with or without the
