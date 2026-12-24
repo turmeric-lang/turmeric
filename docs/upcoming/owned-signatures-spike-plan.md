@@ -1,7 +1,8 @@
 # Spike: container ownership from per-function summaries
 
-> **Status:** In progress, last measured 2026-12-23 (run 64 and step 5),
-> reviewed the same day. **Decided 2026-12-23 (item 9): this flag replaces
+> **Status:** In progress, last measured 2026-12-24 (step 6: the walks the
+> pass repeats no longer multiply, and no verdict changed; see "Step 6"),
+> reviewed 2026-12-23. **Decided 2026-12-23 (item 9): this flag replaces
 > `--enable=owned-containers`.** Nothing of `owned-containers` is deleted
 > until this flag meets R1, and this work may incubate for as long as that
 > takes. The decision followed step 5, which measured both flags with the
@@ -1050,6 +1051,10 @@ bash tools/spike/owned-suite.sh --enable=owned-containers --asan   # the other f
 python3 tools/spike/owned-matrix.py --flag=--enable=owned-containers --flag-on-only   # and the matrices
 bash tools/spike/owned-probes.sh --enable=owned-containers | grep UNSOUND   # and the probes: only UNSOUND means anything there
 bash tools/spike/owned-ported.sh                             # ten owned programs this flag refuses as written, each with its edit
+python3 tools/spike/owned-nest.py                            # compile time of four nested shapes, depth 4 to 16 (step 6)
+bash tools/spike/owned-same.sh build/tur-old build/tur tools/spike/probes tests/fixtures   # two builds: same C, same diagnostics?
+TUR_OSIG_TRIAL_CHECK=1 ./build/tur --enable=owned-sig emit-c FILE.tur >/dev/null   # walk every remembered trial answer again; prints a MISMATCH and the counts
+TUR_OSIG_TRIAL_MEMO=0 ...                                    # step 6's two changes off
 TUR_OSIG_TRACE=1 ./build/tur emit-c --enable=owned-sig FILE.tur >/dev/null   # summaries, unfreed reasons
 TUR_OSIG_TRACE=2 ...                                         # the same, library functions included
 ```
@@ -2589,11 +2594,16 @@ print the expected output.
 
 ## Known holes and limits
 
-**Compile time is not bounded** (review of 2026-12-23, finding 4 of "What is
-next"): a `let` whose value is a `match` on its own local, a `match` on a
-named owner and a `while` each walk their body more than once, and nested
-they multiply. Eight levels of the first shape take 8.4 s against 0.18 s
-with the flag off. Item 14 of "What is next".
+**Compile time is bounded for the shapes that were found, not in
+general** (step 6, 2026-12-24). A `let` whose value is a `match` on its
+own local, a `match` on a named owner and a `while` each walk their body
+more than once; nested, they multiplied (finding 4: 8.4 s at eight levels
+against 0.18 s with the flag off). A trial's answer is now remembered and
+a `while` inside a dry walk walks its body once: sixteen levels of each
+take under half a second. One constructed shape still doubles per level
+(2.5 s at twelve levels, 10 s at fourteen): a `match` whose arm moves its
+payload, nested, with the innermost arm reading every payload above it.
+"Step 6" of "What is next".
 
 Soundness (a program this accepts may still be wrong):
 
@@ -2907,7 +2917,8 @@ Findings, the worst first.
    (`tur emit-c` on the Debug build, one run each.) The `match` trial and
    the dry walk of a `while` body were there before and each double per
    level; run 56 added a third factor. No fixture nests deep enough to
-   show it in the suite's time.
+   show it in the suite's time. **Fixed in step 6 for these three shapes**
+   (0.28 s at depth 8, 0.33 s at 16); one constructed shape is left.
 5. **The one-minute checks could not see run 57's regression.** 19 fixtures
    failed in the 40-minute suite on a C warning `tests/run.sh` treats as a
    failure. The score never looked at C warnings: run 57's saved logs have
@@ -3703,6 +3714,100 @@ The project owner decided both questions.
    being thought through. So it is neither built nor dropped: item 17
    says what it would take, so the thinking has something to stand on.
 
+### Step 6 (2026-12-24): the walks the pass repeats no longer multiply
+
+Step 6 of "Order of work", item 14. Finding 4 of the review: compile time
+grew about 3.3 times per level of one nesting, 8.4 s at depth 8.
+
+**What was slow.** Three forms walk their body more than once, and each
+did so again inside every walk of the form around it:
+
+- a `let` whose value is a `match` on its own local (`let_needs_take`):
+  two trial walks, then the real one;
+- a `match` on a named owner (`match_needs_take`): one trial walk, then
+  the real one;
+- a `while`: one dry turn to find a local moved in the loop, then the
+  real one.
+
+**What changed.**
+
+- **A trial's answer is remembered** for the rest of the function's walk.
+  The key is the form and the state it can read: the context, and for
+  every local it mentions that is bound outside it, its state (moved,
+  role, what it views and whether that view is stale, what a lambda has
+  borrowed), and every live local's if the form holds a `return`. The
+  same form in the same state gets its answer without a walk.
+- **A `while` inside a dry walk walks its body once.** The dry turn and
+  the walk after it start from the same state in the same mode, so the
+  first stands for the second, unless the turn marked a lambda shared
+  (TUR-W0726), which the second walk would have seen from its start.
+
+Neither can make the pass accept what it refused. A trial only chooses
+between two walks, borrow or take, and each is a whole check on its own:
+a wrong answer could refuse a program or place a free elsewhere, not skip
+a check. `TUR_OSIG_TRIAL_CHECK=1` walks every remembered answer again and
+prints any that differs; `TUR_OSIG_TRIAL_MEMO=0` turns both changes off.
+
+**Times** (`tur emit-c`, Debug build, one run each;
+`python3 tools/spike/owned-nest.py`):
+
+| Shape | Depth | No flag | Run 64 | Now |
+| --- | --- | --- | --- | --- |
+| `let` of a `match` on its own local | 8 | 0.20 s | 6.88 s | 0.28 s |
+| | 16 | 0.25 s | not run (43 s at depth 10) | 0.33 s |
+| `match` on a named owner | 8 | 0.16 s | 9.84 s | 0.30 s |
+| | 16 | 0.22 s | not run | 0.47 s |
+| `while` in a `while` | 8 | 0.21 s | 0.23 s | 0.22 s |
+| | 16 | 0.15 s | 13.90 s | 0.24 s |
+| the shape below that is not bounded | 12 | 0.22 s | 2.40 s | 2.50 s |
+
+**No verdict changed.** The evidence is a comparison, not a count:
+
+- `tools/spike/owned-same.sh` runs `emit-c` with the flag under run 64's
+  compiler and the new one and compares the C and the diagnostics byte
+  for byte. **8,171 programs, 0 differ**: the 579 probes, all 5,531
+  `.tur` files under `tests/fixtures/` (the 333 owned programs among
+  them), the 2,052 matrix programs, 9 nests.
+- With `TUR_OSIG_TRIAL_CHECK=1`, on the 8,090 of them the pass reaches:
+  **41,540 remembered answers walked again, 0 differ**.
+- What the check mode shows about real programs is how seldom they nest
+  a trial: in 8,081 of them (those the pass reached), 9,274 trials were
+  walked and 293 answers remembered, in 42 programs. The other 41,247
+  remembered answers are the 9 nests'. So for the code there is today
+  this change is close to no change, in time as in verdicts, and the
+  check mode's 0 rests on 293 answers outside programs written for it.
+  The byte comparison is the stronger of the two.
+
+The standing checks on the new build:
+
+| Check | Result | Against run 64 |
+| --- | --- | --- |
+| `owned-score.sh`, 333 owned programs | 208 clean, 17 leak (0 with no warning), 108 refused, 0 unsound | the same |
+| `owned-probes.sh`, 579 probes | 579 as expected | the same |
+| `owned-ported.sh` | 10 of 10 clean, fixture output | the same |
+| `tests/run.sh`, no flag | 5,276 passed, 0 failed | the same |
+| `owned-suite.sh --asan`, 4,943 fixtures | 4,829 pass, 94 refused, 8 wrong, 0 build, 12 snapshot | one more wrong: see below |
+| `owned-matrix.py`, 2,052 programs, both arms | 961 clean, 673 leak, 406 refused, 12 memory errors (the base compiler's) | all 4,104 results the same, leak bytes included |
+| `owned-fuzz.py`, seeds 80 to 82, 900 programs | 0 failures | seeds no build had run |
+
+The suite's eighth WRONG is `cps-tramp-resume-deep-1m`, which timed out
+at its 60 s limit under ASan. Both compilers emit the same C for it, and
+it passes run alone with the same tool. The refused, build, and snapshot
+lists are run 64's line for line.
+
+**Not bounded: one shape, constructed for it.** A `match` on a named
+owner whose arm moves its payload, nested, with the innermost arm reading
+every payload above it (`owned-nest.py`'s `every`). Each level's trial
+fails, so its real walk follows; between the two the payload above is a
+view and then an owner, the inner forms mention it, so their keys differ
+and nothing is remembered. The walks still double per level, as in run
+64: 0.7 s at depth 10, 2.7 s at 12, 10 s at 14. Nothing in the fixtures,
+the probes or the matrices does this. Closing it needs the key to know
+that a local is only read (a view and an owner then answer alike), which
+is the walk's own logic again; or a budget on trial walks per function,
+which would refuse a program for its size. Neither is built. Filed:
+[owned-sig-compile-time-doubles-on-nested-failing-trials](../reported/owned-sig-compile-time-doubles-on-nested-failing-trials.md).
+
 ### Roadmap
 
 Four stages. Each has a bar, so that "releasable" means something that can
@@ -3724,7 +3829,7 @@ warning. Never a wrong answer and never a silent leak of the pass's own.
 | a program that builds without the flag builds with it, or is refused | **not met** (new in run 63): one shape fails to build with an error of the effect backend's, not a refusal ("Known holes and limits"). 4 of 2,100 generated programs did before run 63's fix; 0 of 8,100 after it |
 | every leak of the pass's own warns | **met for the owned programs, not met for function values** (run 64): 0 of the 17 leaking owned programs has no warning (2 before), and the score now counts it (SILENT). In run 62's matrices 228 of the 673 leaking programs have no warning (655 before); 223 of those leak no more than the flag-off build, 5 are the pass's own (a function-typed parameter a lambda that left had captured). Named and open: the five classes under "Run 64", `n529`, `n542`. A new warning can be wrong: none is on 961 clean matrix programs, 208 clean owned programs and the probes; four were on the way there, one of which only the generator caught ("Run 64") |
 | a refusal says what to change | **not met**: 33 messages, one `tur explain` entry for all |
-| compile time is bounded | **not met**: finding 4 |
+| compile time is bounded | **met for every shape found, not proven** (step 6): the three nestings of finding 4 take under 0.5 s at depth 16; one shape constructed to defeat the fix doubles per level (2.5 s at depth 12), and nothing in the fixtures, probes or matrices has it |
 | what is not checked is written for users | **not met**: it is in this plan only |
 
 **R2. One ownership flag (item 9). Decided 2026-12-23: this flag
@@ -3790,7 +3895,9 @@ R1. Parity work (items 2 to 6) waits for the decision in step 5.
    8, function types (item 4) 7, and three shapes with no item yet, a
    self tail call's argument (4), the drop flag (4) and a path that ends
    in `panic` (1). The structural free (item 2) moves none of the 108.
-6. **Bound the speculative walks** (item 14).
+6. **Bound the speculative walks** (item 14). **Done 2026-12-24 ("Step
+   6")** for the three shapes of finding 4, with no verdict changed on
+   8,171 programs. One constructed shape still doubles per level.
 7. **One `tur explain` entry per refusal reason, and a user guide** (items
    15 and 16). Writing, no new rule.
 8. Then, since step 5's decision is to replace: the 19 reports settled
@@ -4193,7 +4300,10 @@ function that cannot free the argument it does not return) and
     and the dry walk of a `while` body each walk a body again, and nest.
     Either remember a trial's answer for the rest of the enclosing trial, or
     decide without a second walk. Done when the depth-8 program of finding 4
-    compiles in under a second and no verdict changes.
+    compiles in under a second and no verdict changes. **Done in step 6**:
+    0.28 s, and 8,171 programs emit the same C and diagnostics as before.
+    Left open, with no item: the shape of "Step 6" that still doubles per
+    level, which needs the key to know that a local is only read.
 15. **A `tur explain` entry per refusal reason**, each with the rewrite
     that gets the program accepted (`^own`, a take instead of a read, a
     binding before the call). 33 messages today.
