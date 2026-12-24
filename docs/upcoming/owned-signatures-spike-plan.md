@@ -1,15 +1,17 @@
 # Spike: container ownership from per-function summaries
 
-> **Status:** In progress, last measured 2026-12-24 (step 6: the walks the
-> pass repeats no longer multiply, and no verdict changed; see "Step 6"),
-> reviewed 2026-12-23. **Decided 2026-12-23 (item 9): this flag replaces
+> **Status:** In progress, last measured 2026-12-24 (step 7: every refusal
+> says what to change, `tur explain TUR-E0724 <topic>`, and a user guide;
+> no verdict changed; see "Step 7"), reviewed 2026-12-23. **Decided 2026-12-23 (item 9): this flag replaces
 > `--enable=owned-containers`.** Nothing of `owned-containers` is deleted
 > until this flag meets R1, and this work may incubate for as long as that
 > takes. The decision followed step 5, which measured both flags with the
 > same tools and read the 108 owned programs this flag refuses. In short: `owned-containers` refuses nothing of the
 > 333 owned programs and 32 of 4,943 ordinary fixtures, and reads freed
 > memory on 15 small programs that are right without it (a new report);
-> this flag refuses 108 and 94, and has no known use of freed memory. Of
+> this flag refuses 108 and 94, and has one known use of freed memory, in
+> inline C that returns a container it still holds (one fixture; "Step
+> 7"). Of
 > the 108, 74 are refusals this discipline means to make, 8 are the
 > library's and 26 are checker limits. See "Step 5" under "What is next".
 > One question is open with the project owner: 20 of the 74 are refused
@@ -1053,6 +1055,10 @@ bash tools/spike/owned-probes.sh --enable=owned-containers | grep UNSOUND   # an
 bash tools/spike/owned-ported.sh                             # ten owned programs this flag refuses as written, each with its edit
 python3 tools/spike/owned-nest.py                            # compile time of four nested shapes, depth 4 to 16 (step 6)
 bash tools/spike/owned-same.sh build/tur-old build/tur tools/spike/probes tests/fixtures   # two builds: same C, same diagnostics?
+bash tools/spike/owned-explain.sh                            # the refused and accepted examples of `tur explain TUR-E0724 <topic>` and the guide (step 7)
+python3 tools/spike/owned-explain-gen.py                     # write src/compiler/diag_osig.inc from them; --check fails if it is stale
+python3 tests/check-osig-reasons.py                          # every refuse() message has a row, a topic, a tested pair (Docs lint)
+IGNORE_HELP=1 bash tools/spike/owned-same.sh OLD NEW PATHS   # the same comparison, leaving TUR-E0724's help line out
 TUR_OSIG_TRIAL_CHECK=1 ./build/tur --enable=owned-sig emit-c FILE.tur >/dev/null   # walk every remembered trial answer again; prints a MISMATCH and the counts
 TUR_OSIG_TRIAL_MEMO=0 ...                                    # step 6's two changes off
 TUR_OSIG_TRACE=1 ./build/tur emit-c --enable=owned-sig FILE.tur >/dev/null   # summaries, unfreed reasons
@@ -2113,8 +2119,13 @@ Numbers as of run 58 (2026-12-23). The tables in "Results" have every run.
   second either way; built alone at run 50 it took 74 s with the flag and
   78 s without. The 7:
   - five break under ASan alone and fail the same way with the flag off;
-  - two fail without the flag too, one of them the standing use-after-free
-    in `inline-c-tur-ret-heap-result`.
+  - `cli-run-program-args` compares the compiler's output and sees the
+    experiment's warning line;
+  - `inline-c-tur-ret-heap-result` is the flag's: measured in step 7, it
+    passes under ASan with no flag and is a heap-use-after-free with it
+    ([owned-sig-inline-c-result-it-still-holds-is-freed](../reported/owned-sig-inline-c-result-it-still-holds-is-freed.md)).
+    This list said until step 7 that both fail without the flag too. That
+    was wrong.
 
   Apart from that timeout, the WRONG list has been the same, fixture for
   fixture, since run 31. Run 35's refused list is run 34's less two
@@ -3808,6 +3819,131 @@ is the walk's own logic again; or a budget on trial walks per function,
 which would refuse a program for its size. Neither is built. Filed:
 [owned-sig-compile-time-doubles-on-nested-failing-trials](../reported/owned-sig-compile-time-doubles-on-nested-failing-trials.md).
 
+### Step 7 (2026-12-24): every refusal says what to change; a user guide
+
+Step 7 of "Order of work", items 15 and 16. Writing, no new rule: no
+message changed, and nothing the pass accepts or refuses changed.
+
+**What a refusal prints now.** The error as before, and under it a help
+line that says what to change and names the entry with the rewrite:
+
+```text
+app.tur:6:23: error [TUR-E0724]: owner not placed: used after it was moved ('v')
+app.tur:6:23: help: read what you need from it before the move, or move it last (`tur explain TUR-E0724 moved`)
+```
+
+**What was built.**
+
+- `refuse()` prints **48** distinct messages, counted from the source
+  (this plan said 33). Each has a row: the message, one of **12
+  topics**, one line of what to change. The table is
+  `src/compiler/diag_osig.inc`, written by
+  `tools/spike/owned-explain-gen.py`.
+- `tur explain TUR-E0724` lists the topics and the reasons in each;
+  `tur explain TUR-E0724 <topic>` prints one topic: what the rule is, a
+  refused program, the rewrite that is accepted, and every reason of the
+  topic with its line. The reason as the error printed it works in place
+  of the topic.
+- The examples are files, `tools/spike/explain/<topic>.refused.tur` and
+  `.accepted.tur`, and the entry is generated from them.
+  `bash tools/spike/owned-explain.sh` checks that each refused file is
+  refused with the message on its first line, and that each accepted file
+  builds with the flag, prints what its first line says, and runs under
+  AddressSanitizer with no error, no leak and no TUR-W07xx warning. **53
+  files (26 refused, 27 accepted), all as written.**
+- `docs/guides/owned-sig-guide.md`: the model (owner, view, move), the
+  two annotations, the refusals by topic with three worked rewrites, the
+  eight warnings, what is not checked, and how far to trust it. Every
+  Turmeric program it shows is one of the tested files.
+- `tests/check-osig-reasons.py`, in Docs lint (so in CI and before every
+  push): fails when a message `refuse()` prints has no row, a row has no
+  message, a topic has no example pair, the table is not what the
+  generator writes, or the guide shows a program that is not a tested
+  file. Tried both ways: a row renamed and a guide example edited each
+  fail it.
+- Fixture `errors/owned-sig-refusal-says-what-to-change` pins the help
+  line; `tests/run-flags.sh` `tur-explain-topic` checks that every topic
+  the index lists has an entry, that the printed reason finds it, and
+  that an unknown topic is an error.
+
+**How far the rewrites are tested.** Not every message has a pair of its
+own:
+
+| | Messages | Of the 851 refusals in 350 known refused programs |
+| --- | --- | --- |
+| a refused program and a tested rewrite of its own | 26 | 764 (90%) |
+| a help line and its topic's entry, no pair of its own | 22 | 87 |
+| of those: no program known that triggers it | 8 | 0 |
+
+The 851 are every TUR-E0724 printed by `tur check` for the 350 programs
+that are refused among the probes, the owned programs and the suite's
+refused fixtures. A pair shows one program per message, not every way the
+message arises: the rewrite is tested for that program. The 8 with no known program
+have a help line written from the message and the code that prints it,
+and nothing else: "a moved local is assigned inside a loop", "an owned
+value is assigned to a local that views another", "a view of a temporary
+leaves a branch", "the value of a `match` views its temporary scrutinee",
+"a view into a global container is passed to a function that may change
+one", "a lambda owns one function value it captured and borrows another",
+the global form of "discards elements", and "a fresh value is read where
+the order of the operands before it cannot be kept".
+
+One error can still print two reasons for one mistake: a value used after
+its move is also "an operand views a value a later operand moves" on the
+same span. Both help lines are true; the second is noise. Not changed
+here (it would be a change to what the pass reports).
+
+**Found while writing the examples.**
+
+- **A use of freed memory the flag causes, in the suite all along.**
+  `inline-c-tur-ret-heap-result` passes under ASan with no flag and is a
+  heap-use-after-free with the flag: its inline C returns, as a `(Map int
+  int)`, a map it still holds, and the pass takes a container an inline-C
+  function returns as new. The limit was written down ("Known holes and
+  limits"), but this plan's list of the suite's seven WRONG said the
+  fixture fails without the flag too, and the status line said "no known
+  use of freed memory". Both are corrected. Filed with three fix
+  directions, the first of which (do not free what user inline C returns
+  unless it says so) is a soundness fix that belongs before any beta:
+  [owned-sig-inline-c-result-it-still-holds-is-freed](../reported/owned-sig-inline-c-result-it-still-holds-is-freed.md).
+- **A value passed to a user's inline-C parameter with no annotation is
+  given up** (it leaks, with TUR-W0731); `^borrow` on the parameter makes
+  the caller keep and free it. True since hole 12, and now in the guide,
+  because every existing inline-C helper meets it.
+- **Two rewrites the `order` message offers leak.** Where the function
+  value is an `if` of two calls that return lambdas (`(if big (adder 10)
+  (adder 1))`), binding it with a `let`, or binding the fresh value
+  instead, is accepted and leaks 24 B with no warning (the no-flag build
+  leaks 80 B on the same two programs). It looks like the leak "a
+  function-valued local handed to a call" of run 64; not looked into. The
+  entry shows the shape that is clean (named functions in the `if`).
+- **The base compiler rejects its own C** for `(apply1 (if big add10
+  add1) 2)` with `apply1`'s parameter a function type: the `if` of two
+  named functions is passed as `void *` where `tur_poly_fn_t` is
+  expected. No flag needed. Filed:
+  [if-of-named-fns-as-fn-argument-emits-uncompilable-c](../reported/if-of-named-fns-as-fn-argument-emits-uncompilable-c.md).
+
+**No verdict changed.** The checks, on the build that has the table:
+
+| Check | Result |
+| --- | --- |
+| `owned-same.sh`, run 64's compiler against this one, help lines left out (`IGNORE_HELP=1`) | 8,163 programs (the 579 probes, the 5,532 `.tur` files under `tests/fixtures/`, the 2,052 matrix programs), **0 differ**; 736 of them are refused |
+| `owned-score.sh`, 333 owned programs | 208 clean, 17 leak (0 with no warning), 108 refused, 0 unsound: the same as step 6 |
+| `owned-probes.sh`, 579 probes | 579 as expected |
+| `owned-ported.sh` | 10 of 10 clean |
+| `tests/run.sh`, no flag | 5,277 passed, 0 failed (5,276 and the new fixture) |
+| `tests/run-flags.sh` | 232 passed, 0 failed. The first run failed one, `golden-help-explain`: the golden copy of `tur explain --help`, updated for the new usage line |
+| `owned-explain.sh` | 53 as written, 0 not |
+| every TUR-E0724 printed for the 350 known refused programs has a help line under it | 851 errors, 851 help lines, by topic: view 219, moved 159, part 143, outlives 82, global 79, kept 66, paths 37, fn-value 25, tail 23, form 13, discard 5 |
+| Docs lint | passes |
+
+Not run again: the forced-on suite, the matrices and the generator. For
+the suite's and the matrices' programs the byte comparison says what
+they would: the same C for every one, and diagnostics that differ only
+by the help line. The generator's programs are not in the comparison; a
+change that emits the same C for 8,163 programs is not expected to move
+them, and that is an inference, not a run.
+
 ### Roadmap
 
 Four stages. Each has a bar, so that "releasable" means something that can
@@ -3825,12 +3961,12 @@ warning. Never a wrong answer and never a silent leak of the pass's own.
 | Part of the bar | Where it stands |
 | --- | --- |
 | no wrong answer | none of the pass's known since run 59: 420 probes compare their output with the flag-off build's, the suite has no new wrong answer, 20,100 generated programs have none of the pass's. Fifteen of those programs print a wrong answer or crash with the flag on because the base compiler does (four open reports). Not proved: what is order-free is decided by form |
-| no use of freed memory | **the generator's bar is met, once** (run 63): 0 in 8,100 generated programs on one build, 6,000 of them from 20 seeds nothing had run before; 0 in 333 owned programs, 576 probes and the suite under ASan (the 3 reports there are not the pass's); 0 that the flag causes in the 2,052 programs of run 62's matrices. It is not proved: each of the first two runs of 6,000 found one (holes 32 and 34, closed), hole 34 was only half closed until run 62, and every change to the pass since has needed the run again |
+| no use of freed memory | **the generator's bar is met, once** (run 63): 0 in 8,100 generated programs on one build, 6,000 of them from 20 seeds nothing had run before; 0 in 333 owned programs and 576 probes; in the suite under ASan, of 3 reports 2 are not the pass's and **1 is the flag's** (`inline-c-tur-ret-heap-result`, inline C that returns a map it still holds: right with no flag; corrected in step 7, this row said "not the pass's"); 0 that the flag causes in the 2,052 programs of run 62's matrices. It is not proved: each of the first two runs of 6,000 found one (holes 32 and 34, closed), hole 34 was only half closed until run 62, and every change to the pass since has needed the run again |
 | a program that builds without the flag builds with it, or is refused | **not met** (new in run 63): one shape fails to build with an error of the effect backend's, not a refusal ("Known holes and limits"). 4 of 2,100 generated programs did before run 63's fix; 0 of 8,100 after it |
 | every leak of the pass's own warns | **met for the owned programs, not met for function values** (run 64): 0 of the 17 leaking owned programs has no warning (2 before), and the score now counts it (SILENT). In run 62's matrices 228 of the 673 leaking programs have no warning (655 before); 223 of those leak no more than the flag-off build, 5 are the pass's own (a function-typed parameter a lambda that left had captured). Named and open: the five classes under "Run 64", `n529`, `n542`. A new warning can be wrong: none is on 961 clean matrix programs, 208 clean owned programs and the probes; four were on the way there, one of which only the generator caught ("Run 64") |
-| a refusal says what to change | **not met**: 33 messages, one `tur explain` entry for all |
+| a refusal says what to change | **met for the common reasons, in part for the rest** (step 7): all 48 messages print a help line and name a `tur explain TUR-E0724 <topic>` entry; 26 messages, which are 764 of the 851 refusals in the known refused programs, have a refused program and a rewrite that is tested clean; 22 share their topic's entry with no pair of their own, 8 of them with no program known that triggers them |
 | compile time is bounded | **met for every shape found, not proven** (step 6): the three nestings of finding 4 take under 0.5 s at depth 16; one shape constructed to defeat the fix doubles per level (2.5 s at depth 12), and nothing in the fixtures, probes or matrices has it |
-| what is not checked is written for users | **not met**: it is in this plan only |
+| what is not checked is written for users | **met** (step 7): `docs/guides/owned-sig-guide.md`, "What it does not check" and "How far to trust it" |
 
 **R2. One ownership flag (item 9). Decided 2026-12-23: this flag
 replaces `owned-containers`, which stays in the tree until R1 is met.** 208 clean, 17 leak, 108 refused of 333,
@@ -3899,7 +4035,11 @@ R1. Parity work (items 2 to 6) waits for the decision in step 5.
    6")** for the three shapes of finding 4, with no verdict changed on
    8,171 programs. One constructed shape still doubles per level.
 7. **One `tur explain` entry per refusal reason, and a user guide** (items
-   15 and 16). Writing, no new rule.
+   15 and 16). Writing, no new rule. **Done 2026-12-24 ("Step 7")**: a
+   help line on every refusal, 12 topic entries, 26 messages with a
+   tested rewrite of their own, the guide. Left: pairs for the other 22
+   messages, and the inline-C result the flag frees under its holder
+   (a report, and a soundness fix to make before any beta).
 8. Then, since step 5's decision is to replace: the 19 reports settled
    under this flag (item 9, step 4); the self tail call's argument and the
    path that ends in `panic` (small, 5 programs),
@@ -4306,10 +4446,15 @@ function that cannot free the argument it does not return) and
     level, which needs the key to know that a local is only read.
 15. **A `tur explain` entry per refusal reason**, each with the rewrite
     that gets the program accepted (`^own`, a take instead of a read, a
-    binding before the call). 33 messages today.
+    binding before the call). 33 messages today. **Done in step 7 for 26
+    of what are now 48 messages** (90% of the refusals seen); every
+    message has a help line and a topic entry. To finish it: a tested
+    pair for each of the other 22, which needs a program for the 8 that
+    have none.
 16. **A user guide** in `docs/guides/`: what the flag checks, what it
     refuses and why, what it does not check (inline C, unchecked function
-    values, the limits under "Known holes and limits").
+    values, the limits under "Known holes and limits"). **Done in step
+    7**: `docs/guides/owned-sig-guide.md`.
 17. **Track and free a view of a global held across its assignment
     (groups c and d of "The 108 refused owned programs").** Not started;
     the project owner's ideal for these cases, still being thought
