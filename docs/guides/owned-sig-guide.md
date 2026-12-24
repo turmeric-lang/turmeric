@@ -362,18 +362,24 @@ LeakSanitizer:
 | --- | --- |
 | the suite's 333 `owned-*` programs | 208 run clean, 17 leak with a warning, 108 are refused, 0 read freed memory or free twice |
 | 595 programs written to attack the rules | all 595 do what their header says (clean, refused, or a named leak) |
-| the other 4,943 fixtures, with the flag forced on | 4,829 pass, 94 are refused, 12 differ only in the C snapshot, 8 fail (below) |
+| the other 4,946 fixtures, with the flag forced on | 4,833 pass, 94 are refused, 12 differ only in the C snapshot, 7 fail (below) |
 | 2,052 generated matrix programs | 961 clean, 673 leak, 406 refused, 12 memory errors, which are the base compiler's (the same with no flag) |
 
-Of the 8 that fail, five break under AddressSanitizer with or without the
+Of the 7 that fail, five break under AddressSanitizer with or without the
 flag, one compares the compiler's output and sees the experiment's warning
-line, one timed out under load and passes run alone, and one is the
-flag's: `inline-c-tur-ret-heap-result`, the inline-C limit above. It is the
-only program found that is right without the flag and reads freed memory
-with it. That is a statement about the programs that were tried, not a
-proof, and [What it does not check](#what-it-does-not-check) names shapes
-that would do the same. The plan says what each number rests on and how to
-run it again.
+line, and one timed out under load and passes run alone. None is the
+flag's. An eighth was until 2026-12-24: `inline-c-tur-ret-heap-result`,
+whose inline C returns a map it still holds, ran right without the flag
+and read freed memory with it. It passes now (what inline C returns is no
+longer freed unless it says `^own`; see
+[What it does not check](#what-it-does-not-check)).
+
+So no program is known today that is right without the flag and reads
+freed memory with it. That is a statement about the programs that were
+tried, not a proof: the generated programs contain no inline C at all,
+which is why they never found that one, and
+[What it does not check](#what-it-does-not-check) names shapes nothing
+checks. The plan says what each number rests on and how to run it again.
 
 ## See also
 

@@ -4012,11 +4012,11 @@ newly refused.
 | `tests/run.sh`, no flag | 5,279 passed, 0 failed (5,277 and two new fixtures) |
 | `tests/run-flags.sh` | 232 passed, 0 failed |
 | Docs lint | passes (50 reasons in 12 topics) |
+| `owned-suite.sh --enable=owned-sig --asan`, the whole suite (run after the commit, 18 minutes) | 4,946 fixtures: **4,833 pass, 94 refused, 12 snapshot, 7 wrong** (8 before: the flag's one is gone). Of the 7, 2 have an ASan report, neither the flag's (`gc-registry-growth`, `turi-option-result-map-deep-recursion`: the same with no flag), and 3 timed out; the 7 are the five that break under ASan with or without the flag, `cli-run-program-args` and `cps-tramp-resume-deep-1m` |
 | `owned-fuzz.py --n 300 --seed 83` (a seed nothing had run) | 41 the base compiler rejects, 18 clean, 2 clean with a warning, 67 leak with a warning, 169 refused, 3 leak with nothing said that leak more with no flag; **0 use of freed memory, 0 wrong answer** |
 
-Not run again: the whole forced-on suite and the matrices. The byte
-comparison covers them: the same C and the same diagnostics for every
-program but the ones listed.
+Not run again: the matrices. The byte comparison covers them: the same C
+and the same diagnostics for every one of their 2,052 programs.
 
 **Why nothing had found it.** `tools/spike/owned-fuzz.py` and
 `tools/spike/owned-matrix.py` write no inline C at all, so "0 uses of
