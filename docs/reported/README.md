@@ -34,6 +34,12 @@ sentence above does not cover them. If you touch this file, check
 `ls docs/reported/` against it -- an index that silently omits a quarter of the
 directory is worse for triage than no index.
 
+## Found resolving defer-of-linear-consume-counts-at-registration (filed 2026-12-24)
+
+| Report | Severity | One line |
+| --- | --- | --- |
+| [linear-value-borrowed-by-closure-outlives-its-consume](linear-value-borrowed-by-closure-outlives-its-consume.md) | medium (use-after-free, no diagnostic) | A lambda that only borrows a `^linear` value captures it without consuming it, and nothing ties the closure to the value: `(let [k (fn [] (h-peek h))] (h-free h) k)` compiles and reads freed memory. A partial application through a `^borrow` slot is tracked (TUR-E0150); a lambda is not |
+
 ## Found freeing a `^mut` container-sum local (filed 2026-12-16)
 
 | Report | Severity | One line |

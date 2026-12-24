@@ -7559,9 +7559,16 @@ Expr *elab_let(Elab *e, const Form *call) {
             } else {
                 Expr **items = (Expr **)arena_alloc(e->arena, body_count * sizeof(Expr *));
                 for (uint32_t k = 0; k < body_count; k++) {
-                    items[k] = elab_form(e, call->as.list.items[2 + k]);
+                    items[k] = elab_body_stmt(e, call->as.list.items[2 + k]);
                     if (!items[k]) { rc = -1; break; }
                 }
+                /* defer-of-linear-consume-counts-at-registration: a binding a
+                 * statement-level `defer` consumes is spent here, where the
+                 * defer runs.  One the body consumed as well is consumed
+                 * twice. */
+                for (uint32_t k = 0; k < n_binds; k++)
+                    if (!elab_spend_deferred_linear(binds[k].binding, rc == 0))
+                        rc = -1;
                 if (rc == 0) {
                     elab_note_discarded_linear(e, items, body_count - 1);
                     body = expr_new(e->arena, EX_DO, items[body_count - 1]->type, call->span);
@@ -11721,6 +11728,38 @@ Expr *elab_implicit_do(Elab *e, const Form *call, uint32_t start) {
     return out;
 }
 
+/* defer-of-linear-consume-counts-at-registration: elaborate one statement
+ * of a `let` / function body, recording that it is one so a `defer` written
+ * there knows it is registered on every path (elab_defer). */
+Expr *elab_body_stmt(Elab *e, Form *stmt) {
+    const Form *saved_stmt  = e->let_stmt_form;
+    Scope      *saved_scope = e->let_stmt_scope;
+    e->let_stmt_form  = stmt;
+    e->let_stmt_scope = e->scope;
+    Expr *out = elab_form(e, stmt);
+    e->let_stmt_form  = saved_stmt;
+    e->let_stmt_scope = saved_scope;
+    return out;
+}
+
+/* The other half: `b`'s scope has run its body.  A binding a statement-level
+ * `defer` consumes is spent here, where the defer runs; one the body consumed
+ * as well is consumed twice (TUR-E0101, reported when `report`).  Returns
+ * false after reporting. */
+bool elab_spend_deferred_linear(Binding *b, bool report) {
+    if (!b || !b->is_linear_deferred) return true;
+    b->is_linear_deferred = false;
+    bool twice = b->is_linear_consumed || b->is_moved;
+    b->is_linear_consumed = true;
+    if (!twice || !report) return true;
+    diag_emit_with_code(DIAG_ERROR, b->linear_defer_span,
+        TUR_E0101_LINEAR_USE_AFTER_CONSUME,
+        "linear value '%s' is consumed by this defer, which runs at scope "
+        "exit, and is consumed before that as well",
+        b->name->name);
+    return false;
+}
+
 /* Phase 4: defer — (defer body ...)
  * Records a body to be evaluated at scope exit, in LIFO order.
  * For now, only valid inside let/do/defn/while bodies.
@@ -11750,10 +11789,38 @@ Expr *elab_defer(Elab *e, const Form *call) {
         out->as.defer_.n_captures = 0;
         return out;
     }
+    /* defer-of-linear-consume-counts-at-registration: this defer is a
+     * statement of the enclosing `let`, so it is registered on every path and
+     * fires when that `let` ends.  What it consumes of the `let`'s own linear
+     * bindings is consumed THEN: the value stays usable (borrowed) for the
+     * rest of the body, and the `let` spends it once the body is done. */
+    bool stmt_of_let = e->let_stmt_form == call && e->let_stmt_scope == e->scope;
+    e->let_stmt_form = NULL;
+    uint32_t n_own = stmt_of_let ? e->scope->n : 0;
+    bool *own_before = NULL;
+    if (n_own > 0) {
+        own_before = (bool *)arena_alloc(e->arena, n_own * sizeof(bool));
+        for (uint32_t i = 0; i < n_own; i++)
+            own_before[i] = e->scope->bindings[i]->is_linear_consumed;
+    }
     /* Elaborate the body (forms 1..n as one implicit do) */
     Expr *body = elab_implicit_do(e, call, 1);
     if (!body) return NULL;
-    
+    for (uint32_t i = 0; i < n_own && i < e->scope->n; i++) {
+        Binding *ob = e->scope->bindings[i];
+        if (!ob->is_linear || own_before[i] || !ob->is_linear_consumed) continue;
+        if (ob->is_linear_deferred) {
+            diag_emit_with_code(DIAG_ERROR, call->span,
+                TUR_E0101_LINEAR_USE_AFTER_CONSUME,
+                "linear value '%s' is consumed by an earlier defer of this scope",
+                ob->name->name);
+            return NULL;
+        }
+        ob->is_linear_consumed = false;
+        ob->is_linear_deferred = true;
+        ob->linear_defer_span  = call->span;
+    }
+
     /* v1 lowering: Collect free variables (captures) for thunk lifting.
      * Per effects-plan.md §6.10.1, defers are entries in a list-on-frame.
      * For defers that reference local variables, we need to capture them

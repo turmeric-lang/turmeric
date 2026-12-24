@@ -14703,7 +14703,7 @@ Expr *elab_defn(Elab *e, const Form *call) {
         } else {
             Expr **items = (Expr **)arena_alloc(e->arena, n_body * sizeof(Expr *));
             for (uint32_t i = 0; i < n_body; i++) {
-                items[i] = elab_form(e, call->as.list.items[body_start + i]);
+                items[i] = elab_body_stmt(e, call->as.list.items[body_start + i]);
                 if (!items[i]) {
                     if (needs_lazy_probe) { lazy_defer = true; break; }
                     if (fn_declared_unsafe) e->unsafe_depth--;
@@ -14729,6 +14729,10 @@ Expr *elab_defn(Elab *e, const Form *call) {
             }
             if (lazy_defer) {
                 body = e_nil(e, call->span);
+            /* defer-of-linear-consume-counts-at-registration: a parameter a
+             * statement-level `defer` consumes is spent at function exit. */
+            for (uint32_t i = 0; i < n_params; i++)
+                (void)elab_spend_deferred_linear(params[i], !lazy_defer);
             } else {
             /* Phase R6: Warn on discarded result values in function bodies */
             if (g_warn_unused_result) {
@@ -17573,7 +17577,7 @@ static Expr *elab_fn_impl(Elab *e, const Form *call) {
         } else {
             Expr **items = (Expr **)arena_alloc(e->arena, n_body * sizeof(Expr *));
             for (uint32_t i = 0; i < n_body; i++) {
-                items[i] = elab_form(e, call->as.list.items[body_start + i]);
+                items[i] = elab_body_stmt(e, call->as.list.items[body_start + i]);
                 if (!items[i]) {
                     if (fn_declared_unsafe) e->unsafe_depth--;
                     e->fn_body_depth--;
@@ -17588,6 +17592,8 @@ static Expr *elab_fn_impl(Elab *e, const Form *call) {
             }
             elab_note_discarded_linear(e, items, n_body - 1);
             body = expr_new(e->arena, EX_DO, items[n_body - 1]->type, call->span);
+            for (uint32_t i = 0; i < n_params; i++)
+                (void)elab_spend_deferred_linear(params[i], true);
             body->as.do_.items = items;
             body->as.do_.n = n_body;
         }

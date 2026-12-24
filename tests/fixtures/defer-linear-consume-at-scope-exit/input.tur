@@ -1,0 +1,61 @@
+;; defer-of-linear-consume-counts-at-registration: a `defer` that is a
+;; statement of the `let` (or function) binding a linear value consumes it at
+;; scope exit, so the value can be borrowed for the rest of the body.  Each
+;; handle is freed exactly once, an early `return` included (leak-checked).
+(defopaque ^linear H :int)
+(defn h-new [n : int] : H
+  ```c
+  #include <stdlib.h>
+  int64_t *p = malloc(sizeof *p); *p = n; return (intptr_t)p;
+  ```)
+(defn h-free [h : H] : void
+  ```c
+  #include <stdlib.h>
+  free((void *)(intptr_t)h);
+  ```)
+(defn h-peek [^borrow h : H] : int
+  ```c
+  return *(int64_t *)(intptr_t)h;
+  ```)
+
+(defn shout [] : void
+  (let [h (h-new 7)]
+    (defer (h-free h))
+    (println (h-peek h))))
+
+(defn two [c : bool] : int
+  (let [h (h-new 7)
+        g (h-new 8)]
+    (defer (h-free h))
+    (defer (h-free g))
+    (when c (return (h-peek g)))
+    (println (h-peek h))
+    (+ (h-peek h) (h-peek g))))
+
+(defn param [h : H] : int
+  (defer (h-free h))
+  (println (h-peek h))
+  (+ 1 (h-peek h)))
+
+(defn in-loop [n : int] : int
+  (let [^mut i   0
+        ^mut acc 0]
+    (while (< i n)
+      (let [h (h-new i)]
+        (defer (h-free h))
+        (set! acc (+ acc (h-peek h)))
+        (set! i (+ i 1))))
+    acc))
+
+(defn main [] : int
+  (shout)
+  (println (two true))
+  (println (two false))
+  (println (param (h-new 4)))
+  (let [k (fn [h : H] : int
+            (defer (h-free h))
+            (println (h-peek h))
+            (+ 2 (h-peek h)))]
+    (println (k (h-new 5))))
+  (println (in-loop 5))
+  0)

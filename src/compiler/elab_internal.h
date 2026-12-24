@@ -841,6 +841,13 @@ typedef struct Elab {
      * `^construct` template (stdlib `some`/`ok`/`err`...), whose bare-ctor
      * body the emitter types from the spec's RESULT, not its bindings. */
     bool         in_construct_template;
+    /* defer-of-linear-consume-counts-at-registration: the body statement a
+     * `let` is elaborating right now, and the scope it runs in.  A `defer`
+     * that IS that statement is registered on every path through the `let`,
+     * in its frame, so what it consumes of the `let`'s own linear bindings is
+     * spent at scope exit (elab_defer). */
+    const Form  *let_stmt_form;
+    Scope       *let_stmt_scope;
     /* Phase G3: coerce special form */
     const Symbol *sym_coerce;
     /* Phase G3: (~ a b) equality constraint notation */
@@ -2182,6 +2189,11 @@ bool ty_carries_linear(Type t);
 bool elab_check_linear_phantom_slot(const Type *t, Span span, const char *what);
 bool elab_fresh_linear_unowned(Elab *e, const Expr *x);
 void elab_note_discarded_linear(Elab *e, Expr *const *items, uint32_t n);
+/* defer-of-linear-consume-counts-at-registration (elab_forms.c): a body
+ * statement that may be a scope-exit `defer`, and the scope-exit spend of what
+ * such a defer consumes. */
+Expr *elab_body_stmt(Elab *e, Form *stmt);
+bool  elab_spend_deferred_linear(Binding *b, bool report);
 uint32_t linear_state_snapshot_bindings(const Scope *scope,
     Binding ***out_bindings,
     bool **out_states);
