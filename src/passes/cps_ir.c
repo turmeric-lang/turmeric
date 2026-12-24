@@ -122,6 +122,18 @@ static const PapInline *pap_lookup(CpsB *b, const Binding *v) {
 }
 
 static const Expr *ascribe_peel(const Expr *e);   /* fwd */
+extern bool g_opt_owned_sig;
+/* owned-sig: `(let [__osig_rN V] (do DROPS __osig_rN))`, a value its pass
+ * carries past the frees of other owners. */
+static bool osig_carry_let(const Expr *l) {
+    if (!l || l->kind != EX_LET || l->as.let_.n != 1) return false;
+    const Binding *b = l->as.let_.bindings[0].binding;
+    if (!b || !b->name || strncmp(b->name->name, "__osig_r", 8) != 0) return false;
+    const Expr *d = ascribe_peel(l->as.let_.body);
+    if (!d || d->kind != EX_DO || d->as.do_.n == 0) return false;
+    const Expr *v = ascribe_peel(d->as.do_.items[d->as.do_.n - 1]);
+    return v && v->kind == EX_VAR && v->as.var.binding == b;
+}
 
 /* E2a thread-param set (populated by emit_cps_ir.c before each fn is translated). */
 static const Binding *g_thread_params[256];
@@ -1875,6 +1887,51 @@ static CTerm *cps_bind_let_init(CpsB *b, const Expr *let, uint32_t idx, CVar bx,
          * constructor call is that join's continuation. */
         else if (u->kind == CT_LETCONT) u = u->as.letcont.jbody;
         else break;
+    }
+    /* owned-sig: the init is a value its pass carries past a free,
+     *   (let [__sc_N (mk k)] (let [__osig_rM (match __sc_N ..)] (do DROPS __osig_rM)))
+     * The inner `let` named itself on the term that binds `__osig_rM`, and
+     * the emitter, asked about that local, says it leaves its scope (it is
+     * the let's value) and reaps nothing; the outer local was bound from a
+     * name and never asked about.  So the payload box of `(let [s (match
+     * (mk k) ..)] ..)` in a function that performs had no owner with the
+     * flag on.  The value is the outer local's: name the outer `let` on
+     * that term instead. */
+    if (t && g_opt_owned_sig) {
+        const Expr *carry = pinit;
+        for (int d = 0; carry && d < 8; d++) {
+            if (carry->kind != EX_LET) { carry = NULL; break; }
+            if (osig_carry_let(carry)) break;
+            carry = ascribe_peel(carry->as.let_.body);
+        }
+        int guard = 0;
+        for (CTerm *u = carry ? t : NULL; u && guard < 4096; guard++) {
+            if (u->kind == CT_AWAIT) {
+                if (u->as.await.sum_let == carry) { u->as.await.sum_let = let; u->as.await.sum_let_idx = idx; }
+                break;
+            }
+            if (u->kind == CT_LETCALL) {
+                if (u->as.letcall.sum_let == carry) {
+                    u->as.letcall.sum_let = let;
+                    u->as.letcall.sum_let_idx = idx;
+                }
+                u = u->as.letcall.body;
+            } else if (u->kind == CT_LETRAW) {
+                if (u->as.letraw.sum_let == carry) {
+                    u->as.letraw.sum_let = let;
+                    u->as.letraw.sum_let_idx = idx;
+                }
+                u = u->as.letraw.body;
+            } else if (u->kind == CT_LETCONT) {
+                if (u->as.letcont.sum_let == carry) {
+                    u->as.letcont.sum_let = let;
+                    u->as.letcont.sum_let_idx = idx;
+                }
+                u = u->as.letcont.jbody;
+            } else if (u->kind == CT_LETPRIM) u = u->as.letprim.body;
+            else if (u->kind == CT_LETVAL) u = u->as.letval.body;
+            else break;
+        }
     }
     return t;
 }

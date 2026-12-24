@@ -1,8 +1,8 @@
 # Spike: container ownership from per-function summaries
 
-> **Status:** In progress, last measured 2026-12-24 (**step 8, third and
-> fourth parts: the flag made 29 of the leak gate's 526 leak-free
-> fixtures leak, 10 with no warning; it is 24 and 3 now, and 19 that do
+> **Status:** In progress, last measured 2026-12-24 (**step 8, third to
+> fifth parts: the flag made 29 of the leak gate's 526 leak-free
+> fixtures leak, 10 with no warning; it is 21 and 0 now, and 34 that do
 > not leak are warned that they do. Open and next**; the one program that
 > failed to build with the flag is refused; the 18 open
 > `owned-containers` reports are measured under this flag and none is
@@ -4374,6 +4374,87 @@ for it. The forced-on suite showed it (94 refused), the rule was made
 all-or-nothing per lambda, and the whole chain was run again on that
 build: the numbers above.
 
+### Step 8, fifth part (2026-12-24): the last three leaks with nothing said
+
+The three fixtures the fourth part left. Each was the pass taking a free
+away from the base compiler and then not freeing; in each the base
+compiler's free stands again. Of the 526 leak-free fixtures, **21 leak
+with the flag now and every one is warned** (24 and 3).
+
+**1. A sum local over a `match`, in a function that performs
+(`sum-local-match-init-over-call-freed`).** The effect backend names the
+`let` on the term that binds its local and asks about that local when
+the value arrives. With the flag the value arrives in the pass's hidden
+local (`__osig_rN`), which is its own let's value and so "leaves": the
+question was never asked of `s`. The term is now named for the outer
+`let` (`src/passes/cps_ir.c`, flag-on only). Probe `n585`, fixture
+`owned-sig-sum-local-match-init-box-freed-cps`.
+
+**2. A struct of lambdas bound to the value of a `handle`
+(`closure-moved-into-result-struct-cps`).** The pass knows no owner of
+such a value (it is "a view of nobody") and never frees it, but it
+cleared the base compiler's free of the local's lambdas as it does for
+every struct local. Not for a local bound to a `handle`, an `await` or
+a `perform` now. Probe `n583`, fixture
+`owned-sig-struct-of-lambdas-from-handle-freed`.
+
+The first form of this rule was "any struct local whose value is a view
+of nobody", and it was **wrong**: a generic call the pass cannot read
+gives such a value too, and it can be one of the call's arguments.
+In `(let [o (Only ..) p (idg3 o)] ..)` the pass frees `o` and the base
+compiler then freed `p`, the same lambda. The probes, both scores and
+the generator passed; the forced-on suite under ASan caught it in the
+ordinary fixture `fnfield-struct-through-let-bound-generic-identity-kept`
+(3 fixtures with an ASan report where there had been 2). Narrowed to the
+three forms, attacked with probe `n587` (the generic call; a `handle`
+whose value comes from a clause and is a struct the function owns; a
+`perform` answered with a struct the handler's function owns), and the
+whole chain run again. Nothing of the first form was committed.
+
+**3. A `^fat` function parameter that is itself the operand of an
+`async` (`async-fn-param-spawn-awaited`).** A plain one is wrapped in a
+lambda, which the pass already read as "the spawn may keep it"; the
+`^fat` one arrives bare, was read as given away, so as consumed, and the
+caller dropped the base compiler's free of its lambda. Read as "may be
+kept" too. Probe `n584`, fixture
+`owned-sig-fat-fn-param-spawned-freed-by-caller`.
+
+**What the 21 are.** By the warning each gets: 10 TUR-W0727 (a local
+live across a `perform` in a program one of whose handlers resumes
+twice: the pass never frees it, the base compiler frees it once at the
+handler's boundary), 9 TUR-W0726 (a `^fat` parameter a lambda's value
+keeps), 2 TUR-W0731 alone. Probe `n586` is the first kind in 25 lines.
+
+**The count of wrong warnings was low.** `owned-score.sh` counted a
+clean program as wrongly warned only for TUR-W0731. TUR-W0726 and
+TUR-W0727 say "is never freed" as well. Counting all three, 34 of the
+leak gate's fixtures run leak-free with a warning that they leak (19
+by the old count, which was 19). The tool counts all three now. It also
+scored a program that ran out its 60 s as a memory error ("stdout
+mismatch (rc=124)"): two deep-recursion fixtures got that on this run
+from binaries byte-identical to ones scored clean. They are a TIMEOUT
+line now, and run alone both are clean (84 s and 97 s).
+
+| The leak gate's fixtures (547) | Clean | Leak | of which no warning | Refused | Memory error |
+| --- | --- | --- | --- | --- | --- |
+| no flag | 526 | 21 | | 0 | 0 |
+| the flag, fourth part | 473 | 39 | 13 | 35 | 0 |
+| the flag, now | **476** | **36** | **10** | 35 | 0 |
+
+The 10 with no warning leak with no flag too.
+
+| Check | Result |
+| --- | --- |
+| `owned-same.sh`, the fourth part's compiler against this one, 8,216 programs | 12 differ: the three fixtures above, 8 files added since, and `mut-cell-shared-by-struct-lambdas-cps` (a struct bound to a `handle`: it leaked 128 B, 64 B now); 743 refused, as before |
+| `owned-score.sh`, 333 owned programs | 212 clean, 17 leak (0 with no warning), 104 refused, 0 unsound: unchanged |
+| `SCORE_SET=leak-check owned-score.sh`, 547 fixtures | the table above |
+| `owned-probes.sh`, 619 probes (`n583` to `n587` new) | 619 as expected |
+| `owned-suite.sh --enable=owned-sig --asan` | 4,957 fixtures: 4,845 pass, 93 refused (the same 93), 11 snapshot (the same 11), 8 wrong: the same six, and two that ran out their time (`cps-tramp-resume-deep-1m`, `cps-tramp-resume-multicase-500k`; their C is byte-identical to the fourth part's, and they ran out their time again run alone) |
+| `owned-ported.sh`, `owned-explain.sh` | 10 of 10 clean; 59 as written |
+| `tests/run.sh`, no flag | 5,290 passed, 0 failed |
+| `tests/run-flags.sh` | 232 passed, 0 failed |
+| `owned-fuzz.py --n 300 --seed 90` (a seed nothing had run) | 24 the base compiler rejects, 30 clean, 1 clean with a warning, 68 leak with a warning, 174 refused, 3 leak with nothing said and leak as much with no flag; 0 use of freed memory, 0 wrong answer |
+
 ### Roadmap
 
 Four stages. Each has a bar, so that "releasable" means something that can
@@ -4393,7 +4474,7 @@ warning. Never a wrong answer and never a silent leak of the pass's own.
 | no wrong answer | none of the pass's known since run 59: 420 probes compare their output with the flag-off build's, the suite has no new wrong answer, 20,100 generated programs have none of the pass's. Fifteen of those programs print a wrong answer or crash with the flag on because the base compiler does (four open reports). Not proved: what is order-free is decided by form |
 | no use of freed memory | **the generator's bar is met, once** (run 63): 0 in 8,100 generated programs on one build, 6,000 of them from 20 seeds nothing had run before; 0 in 333 owned programs and 576 probes; in the suite under ASan, of 3 reports at run 63, 2 are not the pass's and 1 was the flag's (`inline-c-tur-ret-heap-result`, inline C that returns a map it still holds: right with no flag; this row said "not the pass's" until step 7), **closed by hole 35**: the fixture passes with the flag forced on. The generator and the matrices write no inline C, so their counts say nothing about it; 0 that the flag causes in the 2,052 programs of run 62's matrices. It is not proved: each of the first two runs of 6,000 found one (holes 32 and 34, closed), hole 34 was only half closed until run 62, and every change to the pass since has needed the run again |
 | a program that builds without the flag builds with it, or is refused | **met for every shape known, not proven** (step 8, third part): the one shape that failed with the effect backend's error is a refusal with a rewrite. 0 build failures in the 4,950 ordinary fixtures, the 547 of the leak gate, the 333 owned programs and 8,400 generated programs. The pass cannot ask the effect backend in advance, so another free that takes a function out of what that backend lowers would fail the same way |
-| every leak of the pass's own warns | **not met on ordinary programs** (step 8, third and fourth parts): of 526 fixtures the leak gate holds leak-free, 24 leak with the flag, 3 of them with no warning (29 and 10 when first measured); and 19 that do not leak are warned that they do ([report](../reported/owned-sig-adds-leaks-and-wrong-warnings-on-leak-checked-fixtures.md)). Before that measurement this row read: **met for the owned programs, not met for function values** (run 64): 0 of the 17 leaking owned programs has no warning (2 before), and the score now counts it (SILENT). In run 62's matrices 228 of the 673 leaking programs have no warning (655 before); 223 of those leak no more than the flag-off build, 5 are the pass's own (a function-typed parameter a lambda that left had captured). Named and open: the five classes under "Run 64", `n529`, `n542`. A new warning can be wrong: none is on 961 clean matrix programs, 208 clean owned programs and the probes; four were on the way there, one of which only the generator caught ("Run 64") |
+| every leak of the pass's own warns | **met on the leak gate's fixtures, not proven** (step 8, third to fifth parts): of 526 fixtures the gate holds leak-free, 21 leak with the flag, each with a warning (29, 10 of them with none, when first measured). The other way round is not met: 34 that do not leak are warned that they do ([report](../reported/owned-sig-adds-leaks-and-wrong-warnings-on-leak-checked-fixtures.md)). Before that measurement this row read: **met for the owned programs, not met for function values** (run 64): 0 of the 17 leaking owned programs has no warning (2 before), and the score now counts it (SILENT). In run 62's matrices 228 of the 673 leaking programs have no warning (655 before); 223 of those leak no more than the flag-off build, 5 are the pass's own (a function-typed parameter a lambda that left had captured). Named and open: the five classes under "Run 64", `n529`, `n542`. A new warning can be wrong: none is on 961 clean matrix programs, 208 clean owned programs and the probes; four were on the way there, one of which only the generator caught ("Run 64") |
 | a refusal says what to change | **met for the common reasons, in part for the rest** (step 7): all 48 messages print a help line and name a `tur explain TUR-E0724 <topic>` entry; 26 messages, which are 764 of the 851 refusals in the known refused programs, have a refused program and a rewrite that is tested clean; 22 share their topic's entry with no pair of their own, 8 of them with no program known that triggers them. Hole 35 added two messages, each with a tested pair, and step 8's first part one, which took over the `tail` pair: 51 messages, 28 with a pair of their own |
 | compile time is bounded | **met for every shape found, not proven** (step 6): the three nestings of finding 4 take under 0.5 s at depth 16; one shape constructed to defeat the fix doubles per level (2.5 s at depth 12), and nothing in the fixtures, probes or matrices has it |
 | what is not checked is written for users | **met** (step 7): `docs/guides/owned-sig-guide.md`, "What it does not check" and "How far to trust it" |
@@ -4478,10 +4559,16 @@ R1. Parity work (items 2 to 6) waits for the decision in step 5.
    part"**: its 1 program is clean). The reports are measured
    (**"Step 8, third part"**: none is closed by the flag; each has a
    status line), and that measurement found leaks the flag adds to
-   ordinary programs. So the order from here is: **function types (item
-   4) first**, for the 3 fixtures that still leak with no warning and the
-   21 that leak with one ("Step 8, fourth part" took 7 of the first 10),
-   and the 19 wrong "so it leaks" warnings with it;
+   ordinary programs. The 10 that leaked with no warning are fixed or
+   warned (fourth and fifth parts). So the order from here is: **a local
+   live across a `perform` under a handler that resumes twice
+   (TUR-W0727) first**: 10 of the 21 fixtures that still leak with the
+   flag only, and 14 of the 34 wrong warnings. The base compiler frees
+   such a local once, at the handler's boundary; the pass never frees
+   it, and for a struct of lambdas takes the base compiler's free away
+   as well. Then **function types (item 4)**, for the 9 that a `^fat`
+   parameter kept by a lambda leaks (TUR-W0726) and the rest of the
+   wrong warnings;
    then the library's getters (item 5), nested places (item 6), the drop
    flag, and the ports (item 7).
 

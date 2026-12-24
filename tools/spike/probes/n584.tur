@@ -1,0 +1,27 @@
+;; expect: clean
+;; warns: none
+;; prints: 5 10 6 9
+;; A `^fat` function parameter that is itself the operand of an `async`.
+;; A plain one is wrapped in a lambda and was already read as "may be
+;; kept"; the `^fat` one arrives bare, was read as given away, and so as
+;; consumed: the caller dropped the base compiler's free of its lambda and
+;; nobody freed it. 24 B a call, nothing said.
+(defn run-fat [^fat f : (fn [] int)] : int (await (async f)))
+(defn run-fat2 [^fat f : (fn [] int)] : int (+ (await (async f)) (await (async f))))
+;; ... spawned, then called here as well
+(defn run-fat3 [^fat f : (fn [] int)] : int
+  (let [a (await (async f))]
+    (+ a (f))))
+(defn through [^fat f : (fn [] int)] : int (+ 1 (run-fat f)))
+(defn fat [k : int] : int (run-fat (fn [] : int (+ k 1))))
+(defn fat2 [k : int] : int (run-fat2 (fn [] : int (+ k 1))))
+(defn fat3 [k : int] : int (run-fat3 (fn [] : int (- k 1))))
+(defn fat4 [k : int] : int
+  (let [g (fn [] : int (+ k 2))]
+    (+ (through g) (run-fat g))))
+(defn main [] : int
+  (println (fat 4))
+  (println (fat2 4))
+  (println (fat3 4))
+  (println (fat4 2))
+  0)

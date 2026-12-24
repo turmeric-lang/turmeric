@@ -1,0 +1,37 @@
+;; expect: clean
+;; warns: none
+;; prints: 7 1 8 2
+;; n579 in a function that performs. The effect backend names the `let`
+;; on the term that binds its local, and asks about that local when the
+;; value arrives. With the flag the value arrives in the pass's hidden
+;; local, which is the let's value and so "leaves": the payload box of `s`
+;; had no owner. 16 B a call, with the flag only.
+(defstruct Handler [f : (fn [int] int) n : int])
+(defeffect Ask [] int)
+(defn mk [k : int] : (Option Handler)
+  (if (> k 0)
+    (Some (Handler (fn [x : int] : int (+ x k)) 2))
+    (None)))
+(defn performing [k : int] #fx{Ask} : int
+  (let [s (match (mk k)
+            (Some p) (Some (Handler (fn [x : int] : int (* x 2)) (.n p)))
+            (None)   (None))
+        n (perform (Ask))]
+    (match s
+      (Some q) (+ n ((. q f) 3))
+      (None)   n)))
+;; the perform comes first, so the whole `let` is in a continuation
+(defn after [k : int] #fx{Ask} : int
+  (let [n (perform (Ask))
+        s (match (mk k)
+            (Some p) (Some (Handler (fn [x : int] : int (* x n)) (.n p)))
+            (None)   (None))]
+    (match s
+      (Some q) (+ n ((. q f) 3))
+      (None)   n)))
+(defn main [] : int
+  (println (handle (performing 1) (Ask [] c) (resume c 1)))
+  (println (handle (performing 0) (Ask [] c) (resume c 1)))
+  (println (handle (after 1) (Ask [] c) (resume c 2)))
+  (println (handle (after 0) (Ask [] c) (resume c 2)))
+  0)

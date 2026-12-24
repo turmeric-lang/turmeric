@@ -22,18 +22,43 @@ SCORE_SET=leak-check bash tools/spike/owned-score.sh --enable=owned-sig
 | no flag | 526 | 21 (the gate's known leaks) | | 0 | 0 |
 | `--enable=owned-sig`, as found | 464 | 48 | 24 | 35 | 0 |
 | `--enable=owned-sig`, after the first fix below | 468 | 44 | 20 | 35 | 0 |
-| `--enable=owned-sig`, after all the fixes below (current) | 473 | 39 | 13 | 35 | 0 |
+| `--enable=owned-sig`, after the second round of fixes below | 473 | 39 | 13 | 35 | 0 |
+| `--enable=owned-sig`, after all the fixes below (current) | 476 | 36 | 10 | 35 | 0 |
 
-Of the 526 that are clean with no flag, now: 472 are clean with the
-flag, 30 are refused, and **24 leak, 3 of them with no warning** (29 and
-10 after the first fix; the lists below are as first written, and
-"Fixed" at the end says which names have left them). Two defects.
+Of the 526 that are clean with no flag, now: 475 are clean with the
+flag, 30 are refused, and **21 leak, each with a warning** (29, 10 of
+them with none, when filed; the lists below are as first written, and
+the "Fixed" sections at the end say which names have left them). Two
+defects.
 
-**Still open, defect 1 with no warning (3):**
-`async-fn-param-spawn-awaited`, `closure-moved-into-result-struct-cps`,
-and the performing half of `sum-local-match-init-over-call-freed`.
-**Still open, defect 2 (19):** the 17 below and
-`fn-value-join-in-effectful-fn`, `fresh-closure-nonscalar-captures`.
+**Still open, defect 1: 21 fixtures leak with the flag only.** None
+without a warning. By warning: 10 TUR-W0727 (a local live across a
+`perform` in a program with a handler that resumes twice), 9 TUR-W0726
+(a `^fat` parameter kept by a lambda's value), 2 TUR-W0731 alone:
+
+`closure-arg-captured-by-factory-result-freed`,
+`closure-arg-owned-by-result-struct`, `closure-combinator-env-released`,
+`closure-moved-and-called`, `closure-moved-and-called-cps`,
+`closure-moved-past-pure-call-cps`, `closure-moved-to-its-destination`,
+`closure-struct-partly-owned`,
+`cps-fnfield-struct-handed-back-after-perform`,
+`fn-param-boxed-into-local-holder-freed`, `fn-value-join-box-reclaimed`,
+`fnfield-struct-binder-borrowed-closure`,
+`fnfield-struct-captured-by-factory-result-freed`,
+`fnfield-struct-lent-to-performing-reader-freed`,
+`fnfield-struct-not-returned-by-generic-freed`,
+`fnfield-struct-through-generic-identity-freed`,
+`mut-cell-owned-by-its-one-lambda`,
+`mut-cell-shared-by-struct-lambdas-cps`,
+`struct-closure-field-handed-out-freed`,
+`struct-field-closure-sum-freed`,
+`sum-closure-payload-fresh-call-dropped`.
+
+**Still open, defect 2: 34 fixtures run leak-free and are warned that
+they leak.** The count was 19 while the score counted TUR-W0731 only;
+TUR-W0726 and TUR-W0727 say "is never freed" too (14 of the 34 carry
+TUR-W0727). `grep '^WARNCLEAN'` in the score's `results` file lists
+them.
 
 ## 1. A leak the flag adds, with nothing said: 10 fixtures
 
@@ -139,6 +164,27 @@ walk). 4 of the 14 silent leaks first measured.
   `closure-combinator-env-released`): still a leak, warned now.** Probe
   `n578`. The same warning is wrong on 2 fixtures that do not leak (they
   joined defect 2).
+
+## Fixed 2026-12-24 (third round): the last three leaks with nothing said
+
+Each was the pass taking the base compiler's free away and not freeing.
+
+- **`sum-local-match-init-over-call-freed`, the performing half.** The
+  effect backend asked its question of the pass's hidden local, never of
+  the `let` local (`src/passes/cps_ir.c`). Probe `n585`, fixture
+  `owned-sig-sum-local-match-init-box-freed-cps`.
+- **`closure-moved-into-result-struct-cps`.** A struct of lambdas bound
+  to a `handle`'s value: the pass never frees it and no longer clears
+  the base compiler's free of it (`bind_role`,
+  `src/compiler/elab_ownsig.c`; for a `handle`, an `await` or a
+  `perform` only: the same rule for any "view of nobody" freed one
+  lambda twice, which the forced-on suite caught before a commit).
+  Probes `n583`, `n587`, fixture
+  `owned-sig-struct-of-lambdas-from-handle-freed`.
+- **`async-fn-param-spawn-awaited`.** A `^fat` function parameter handed
+  bare to `async` was read as consumed; it "may be kept", as a plain
+  one is. Probe `n584`, fixture
+  `owned-sig-fat-fn-param-spawned-freed-by-caller`.
 
 ## Fix directions
 

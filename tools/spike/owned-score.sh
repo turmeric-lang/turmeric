@@ -18,7 +18,8 @@
 #
 # Two more extra lines, neither a verdict.  SILENT: a LEAK whose build gave no
 # TUR-W07xx warning -- the bar "every leak warns" is this count at 0.
-# WARNCLEAN: a CLEAN program whose build said a local leaks (TUR-W0731) -- a
+# WARNCLEAN: a CLEAN program whose build said a local is never freed
+# (TUR-W0726, TUR-W0727, TUR-W0731) -- a
 # wrong warning, or a leak LeakSanitizer does not see.  Should be 0 too.
 #
 # Usage:
@@ -112,6 +113,13 @@ score_one() {
         esac
         return
     fi
+    # The 60 s limit ran out: no verdict.  (It was scored UNSOUND, "stdout
+    # mismatch (rc=124)", which two slow deep-recursion fixtures got on a
+    # loaded machine from binaries identical to ones scored CLEAN.)
+    if [ "$rc" -eq 124 ]; then
+        echo "TIMEOUT $name (60 s)"
+        return
+    fi
     if [ -f "$dir/expected.stdout" ] && ! cmp -s "$WORK/$name.out" "$dir/expected.stdout"; then
         echo "UNSOUND $name stdout mismatch (rc=$rc)"
         return
@@ -123,7 +131,9 @@ score_one() {
     # holds leaks when the global is assigned again, and a fresh argument of
     # a call that hands back either leaks unless it is the one handed back
     # and kept)
-    if grep -E 'warning \[TUR-W0731\]' "$WORK/$name.build" | grep -qvE "assigned again|kept by something that frees it"; then
+    # (TUR-W0726 and TUR-W0727 say "is never freed" too.  Until 2026-12-24
+    # only TUR-W0731 was counted, which left about half of these out.)
+    if grep -E 'warning \[TUR-W07(26|27|31)\]' "$WORK/$name.build" | grep -qvE "assigned again|kept by something that frees it"; then
         echo "WARNCLEAN $name"
     fi
     echo "CLEAN $name"
@@ -146,6 +156,6 @@ xargs -P "$JOBS" -I{} bash -c 'score_one "$@"' _ {} < "$WORK/list" | LC_ALL=C so
 cat "$WORK/results"
 echo
 echo "owned-score: flags='${SCORE_FLAGS}' set=${SCORE_SET:-owned} fixtures=$total"
-for c in CLEAN LEAK SILENT WARNCLEAN REFUSED UNSOUND CCFAIL CCWARN; do
+for c in CLEAN LEAK SILENT WARNCLEAN REFUSED UNSOUND TIMEOUT CCFAIL CCWARN; do
     printf '  %-8s %s\n' "$c" "$(grep -c "^$c " "$WORK/results")"
 done

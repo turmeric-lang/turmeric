@@ -5296,6 +5296,9 @@ static bool papc_tracked(Os *os, const Binding *b) {
     return b && b->name && strncmp(b->name->name, "__papc", 6) == 0 && b->let_init &&
            tracked(os, &b->let_init->type);
 }
+/* (set around the bind_role of a `let` local whose value is a `handle`, an
+ * `await` or a `perform`) */
+static bool g_bind_ctl_init;
 static void bind_role(Os *os, Binding *b, OVal v) {
     b->osig_moved = MV_NO;
     b->osig_fmoved = 0;
@@ -5321,7 +5324,21 @@ static void bind_role(Os *os, Binding *b, OVal v) {
      * value that already has one is still no owner: the base compiler reads
      * `(let [g (ident h)] ...)` as a fresh struct when `h` is `^mut`, and
      * registered the one lambda for a free under both names. */
-    if (!os->dry && b->type.kind != TY_FN && osig_type_droppable(os->e, &b->type)) {
+    /* ...but not a struct bound to a value this pass knows no owner of --
+     * the value of a `handle`, an `await`, a `perform`: it is a view of
+     * nobody here, which this pass never frees, so taking the base
+     * compiler's free away left nobody to free it.  `(let [c (handle
+     * (counter 5) ..)] ((.inc c)))` leaked both lambdas with nothing said
+     * (fixture closure-moved-into-result-struct-cps, probe n583).  The
+     * base compiler's rule for the local stands, as with the flag off. */
+    /* (Only those three forms.  A call's value can be a view of nobody too
+     * -- a generic callee this pass could not read -- and still be one of
+     * its arguments, which this pass frees under its own name: the base
+     * compiler's free of `p` in `(let [o (Only ..) p (idg3 o)] ..)` then
+     * ran beside this pass's free of `o`.  The forced-on suite caught that
+     * in fnfield-struct-through-let-bound-generic-identity-kept.) */
+    bool nobody = g_bind_ctl_init && v.k == OM_VIEW && !v.root && !v.g;
+    if (!os->dry && b->type.kind != TY_FN && osig_type_droppable(os->e, &b->type) && !nobody) {
         if (!lambda_struct_in_effect_fn(os, &b->type)) taken_add(b);
         else if (v.k == OM_VIEW && v.whole && v.root) vtaken_add(b, v.root);
     }
@@ -5757,7 +5774,14 @@ static OVal walk_let(Os *os, Expr **slot, SCtx ctx) {
             }
         }
         lb->binding->osig_let_bound = true;
-        bind_role(os, lb->binding, v);
+        {
+            const Expr *ci = lb->init;
+            while (ci && ci->kind == EX_ASCRIBE) ci = ci->as.ascribe_.inner;
+            g_bind_ctl_init = ci && (ci->kind == EX_HANDLE || ci->kind == EX_AWAIT ||
+                                     ci->kind == EX_PERFORM);
+            bind_role(os, lb->binding, v);
+            g_bind_ctl_init = false;
+        }
         if (lam && lb->binding->osig_role != ROLE_OWNER) caps_settle(os, lb->binding, 0);
     }
     SCtx bctx = !pap_lt && let_needs_take(os, l, live0, ctx) ? SX_STORE : ctx;
@@ -6971,6 +6995,25 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
         Expr *op = x->as.async_.fn_expr;
         while (op && op->kind == EX_ASCRIBE) op = op->as.ascribe_.inner;
         if (!x->as.async_.on_thread && op && op->kind == EX_CLOSURE) g_async_operand = op;
+        /* ...and the parameter itself as the operand, which is how a `^fat`
+         * one arrives (a plain one is wrapped in a lambda, above):
+         * `(defn run-fat [^fat f : (fn [] int)] : int (await (async f)))`.
+         * Read as given away it was "consumed", the caller dropped the base
+         * compiler's free of its lambda, and this function frees nothing
+         * it hands to a spawn: 24 B a call, nothing said (fixture
+         * async-fn-param-spawn-awaited, probe n584). */
+        if (!x->as.async_.on_thread && op && op->kind == EX_VAR && op->as.var.binding) {
+            Binding *b = op->as.var.binding;
+            if (b->is_param && fn_bind(b) && b->osig_param_idx && b->osig_param_idx <= 32 && os->cur &&
+                !os->cur->is_closure && !os->cur->is_method && !b->is_borrow && !borrowy(&b->type) &&
+                !b->is_mut) {
+                os->pinned |= 1u << (b->osig_param_idx - 1);
+                b->osig_given = true;
+                if (!tracked(os, &x->type)) return OV_NONE;
+                OVal av = { OM_VIEW, NULL, false, NULL, 0, false, false, NULL };
+                return finish(os, slot, av, ctx);
+            }
+        }
         goto generic;
     }
     case EX_DEFER:

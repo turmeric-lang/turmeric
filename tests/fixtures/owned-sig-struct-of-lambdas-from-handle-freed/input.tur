@@ -1,0 +1,39 @@
+;; A struct of lambdas bound to the value of a `handle`, an `await` or a
+;; `perform`. The pass knows no owner of such a value and never frees it,
+;; but it took the base compiler's free of the local's lambdas away all the
+;; same: 32 B a call, nothing said. The base compiler's rule stands now.
+(defstruct Holder [run : (fn [int] int)  tag : int])
+(defstruct Counter [inc : (fn [] int)  get : (fn [] int)])
+(defeffect Pick [] : bool)
+(defn picked [k : int] : Holder
+  (let [p (perform (Pick))
+        f (fn [x : int] : int (if p (+ x k) (- x k)))]
+    (Holder f 1)))
+(defn counter [k : int] : Counter
+  (let [p       (perform (Pick))
+        ^mut n  (if p k (* k 2))
+        inc     (fn [] : int (do (set! n (+ n 1)) n))
+        get     (fn [] : int n)]
+    (Counter inc get)))
+(defn via-handle [] : int
+  (let [h (handle (picked 3) (Pick [] k) (resume k true))]
+    ((.run h) 10)))
+(defn run-counter [] : int
+  (let [c (handle (counter 5) (Pick [] k) (resume k false))]
+    ((.inc c))
+    ((.get c))))
+;; the handle's value is a struct this function already owns
+(defn via-own [k : int] : int
+  (let [h0 (Holder (fn [x : int] : int (+ x k)) 2)
+        h  (handle (do (perform (Pick)) h0) (Pick [] c) (resume c true))]
+    ((.run h) 7)))
+;; both shots of a multi-shot resume build one
+(defn both [] : int
+  (handle (let [h (picked 2)] ((.run h) 6))
+    (Pick [] ^multishot k) (+ (resume k true) (resume k false))))
+(defn main [] : int
+  (println (via-handle))
+  (println (run-counter))
+  (println (via-own 3))
+  (println (+ (both) 12))
+  0)
