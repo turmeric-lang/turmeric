@@ -23,42 +23,34 @@ SCORE_SET=leak-check bash tools/spike/owned-score.sh --enable=owned-sig
 | `--enable=owned-sig`, as found | 464 | 48 | 24 | 35 | 0 |
 | `--enable=owned-sig`, after the first fix below | 468 | 44 | 20 | 35 | 0 |
 | `--enable=owned-sig`, after the second round of fixes below | 473 | 39 | 13 | 35 | 0 |
-| `--enable=owned-sig`, after all the fixes below (current) | 476 | 36 | 10 | 35 | 0 |
+| `--enable=owned-sig`, after the third round of fixes below | 476 | 36 | 10 | 35 | 0 |
+| `--enable=owned-sig`, after all the fixes below (current) | 484 | 28 | 10 | 35 | 0 |
 
-Of the 526 that are clean with no flag, now: 475 are clean with the
-flag, 30 are refused, and **21 leak, each with a warning** (29, 10 of
+Of the 526 that are clean with no flag, now: 483 are clean with the
+flag, 30 are refused, and **13 leak, each with a warning** (29, 10 of
 them with none, when filed; the lists below are as first written, and
 the "Fixed" sections at the end say which names have left them). Two
 defects.
 
-**Still open, defect 1: 21 fixtures leak with the flag only.** None
-without a warning. By warning: 10 TUR-W0727 (a local live across a
-`perform` in a program with a handler that resumes twice), 9 TUR-W0726
-(a `^fat` parameter kept by a lambda's value), 2 TUR-W0731 alone:
+**Still open, defect 1: 13 fixtures leak with the flag only.** None
+without a warning. By warning: 9 TUR-W0726 (a `^fat` parameter kept by a lambda's value), 2 TUR-W0727, 2 TUR-W0731 alone:
 
 `closure-arg-captured-by-factory-result-freed`,
-`closure-arg-owned-by-result-struct`, `closure-combinator-env-released`,
-`closure-moved-and-called`, `closure-moved-and-called-cps`,
-`closure-moved-past-pure-call-cps`, `closure-moved-to-its-destination`,
-`closure-struct-partly-owned`,
-`cps-fnfield-struct-handed-back-after-perform`,
-`fn-param-boxed-into-local-holder-freed`, `fn-value-join-box-reclaimed`,
-`fnfield-struct-binder-borrowed-closure`,
+`closure-combinator-env-released`, `closure-moved-and-called`,
+`closure-moved-and-called-cps`, `closure-moved-past-pure-call-cps`,
+`closure-struct-partly-owned`, `fn-param-boxed-into-local-holder-freed`,
+`fn-value-join-box-reclaimed`, `fnfield-struct-binder-borrowed-closure`,
 `fnfield-struct-captured-by-factory-result-freed`,
-`fnfield-struct-lent-to-performing-reader-freed`,
-`fnfield-struct-not-returned-by-generic-freed`,
-`fnfield-struct-through-generic-identity-freed`,
-`mut-cell-owned-by-its-one-lambda`,
-`mut-cell-shared-by-struct-lambdas-cps`,
 `struct-closure-field-handed-out-freed`,
 `struct-field-closure-sum-freed`,
 `sum-closure-payload-fresh-call-dropped`.
 
-**Still open, defect 2: 34 fixtures run leak-free and are warned that
+**Still open, defect 2: 35 fixtures run leak-free and are warned that
 they leak.** The count was 19 while the score counted TUR-W0731 only;
-TUR-W0726 and TUR-W0727 say "is never freed" too (14 of the 34 carry
-TUR-W0727). `grep '^WARNCLEAN'` in the score's `results` file lists
-them.
+TUR-W0726 and TUR-W0727 say "is never freed" too (14 of the 35 carry
+TUR-W0727, most of them on a lambda local, which the pass leaves to the
+base compiler and the base compiler frees). `grep '^WARNCLEAN'` in the
+score's `results` file lists them.
 
 ## 1. A leak the flag adds, with nothing said: 10 fixtures
 
@@ -185,6 +177,24 @@ Each was the pass taking the base compiler's free away and not freeing.
   bare to `async` was read as consumed; it "may be kept", as a plain
   one is. Probe `n584`, fixture
   `owned-sig-fat-fn-param-spawned-freed-by-caller`.
+
+## Fixed 2026-12-24 (fourth round): a struct of lambdas kept across a `perform`
+
+In a program with a handler that resumes twice, the pass never frees a
+local that is live across a `perform`; for a struct of lambdas it had
+also cleared the base compiler's free, which runs once at the handler's
+boundary. A local pinned that way, and for no other reason, keeps that
+free now (`pin_live`, `elab_ownsig_finish`, `src/compiler/elab_ownsig.c`),
+and TUR-W0727 is said for it only where the free does not stand. 8
+fixtures are clean again: `closure-arg-owned-by-result-struct`,
+`closure-moved-to-its-destination`,
+`cps-fnfield-struct-handed-back-after-perform`,
+`fnfield-struct-lent-to-performing-reader-freed`,
+`fnfield-struct-not-returned-by-generic-freed`,
+`fnfield-struct-through-generic-identity-freed`,
+`mut-cell-owned-by-its-one-lambda`,
+`mut-cell-shared-by-struct-lambdas-cps`. Probes `n588`, `n589`, fixture
+`owned-sig-struct-of-lambdas-across-multishot-perform-freed`.
 
 ## Fix directions
 

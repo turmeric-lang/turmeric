@@ -1,0 +1,47 @@
+;; A struct of lambdas live across a `perform`, in a program one of whose
+;; handlers resumes twice. The pass never frees such a local (a free in a
+;; continuation that runs twice would run twice). The base compiler frees
+;; its lambdas once, at the handler's boundary; the pass had taken that
+;; free away when it bound the local, so the lambda leaked, with
+;; TUR-W0727. The base compiler's free stands for a pinned local now.
+(defstruct Holder [run : (fn [int] int)  tag : int])
+(defstruct Only [g : (fn [int] int)])
+(defeffect Pick [] : bool)
+(defn idg [A] [x : A] : A x)
+;; read after the perform, in both shots
+(defn across [k : int] : int
+  (let [h (Holder (fn [x : int] : int (+ x k)) 1)
+        p (perform (Pick))]
+    (if p ((.run h) 10) ((.run h) 11))))
+;; two of them
+(defn two [k : int] : int
+  (let [a (Holder (fn [x : int] : int (+ x k)) 1)
+        b (Holder (fn [x : int] : int (* x k)) 2)
+        p (perform (Pick))]
+    (if p ((.run a) 10) ((.run b) 10))))
+;; under a second name, through a generic identity
+(defn named [k : int] : int
+  (let [o (Only (fn [x : int] : int (+ x k)))
+        q (idg o)
+        p (perform (Pick))]
+    (if p ((. q g) 5) ((. q g) 6))))
+;; pinned by a call of a function that performs
+(defn asks [] : int (if (perform (Pick)) 1 2))
+(defn by-call [k : int] : int
+  (let [h (Holder (fn [x : int] : int (+ x k)) 1)
+        n (asks)]
+    ((.run h) n)))
+;; on one arm only
+(defn one-arm [k : int c : bool] : int
+  (let [h (Holder (fn [x : int] : int (+ x k)) 1)]
+    (if c
+      (if (perform (Pick)) ((.run h) 1) ((.run h) 2))
+      ((.run h) 30))))
+(defn main [] : int
+  (println (handle (across 3) (Pick [] ^multishot k) (+ (resume k true) (resume k false))))
+  (println (handle (two 2) (Pick [] ^multishot k) (+ (resume k true) (resume k false) -6)))
+  (println (handle (named 1) (Pick [] ^multishot k) (+ (resume k true) (resume k false))))
+  (println (handle (by-call 12) (Pick [] ^multishot k) (+ (resume k true) (resume k false))))
+  (println (+ (handle (one-arm 2 true) (Pick [] ^multishot k) (+ (resume k true) (resume k false)))
+              (handle (one-arm 3 false) (Pick [] k) (resume k true))))
+  0)

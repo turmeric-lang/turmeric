@@ -798,6 +798,9 @@ static void refuse(Os *os, Span sp, const char *why, const Binding *b, const Typ
 
 static void why_unfreed(Os *os, const char *why, const Binding *b, Span sp);
 static void warn_given_up(Os *os, const Binding *b, Span sp, bool noglue);
+static void pinheld_add(Binding *b);
+static void pdropped_add(Binding *b);
+static void ptaken_add(Binding *b, Binding *root);
 static void taken_add(Binding *b);
 static void vtaken_add(Binding *b, Binding *root);
 static bool user_fn(const Os *os);
@@ -1053,6 +1056,7 @@ static Expr *mk_drop(Os *os, Binding *b, Span sp) {
     if (leaf) osig_set_fn_leaf(true);
     Expr *r = mk_drop_x(os, b, sp);
     if (leaf) osig_set_fn_leaf(false);
+    if (r) pdropped_add(b);
     if (r && leaf && !b->is_global) { frees_fns_mark(os, b); taken_add(b); }
     return r;
 }
@@ -1076,6 +1080,9 @@ static Expr *mk_drop_x(Os *os, Binding *b, Span sp) {
     if (b->osig_captured || cap_pinned(os, b)) {
         os->n_leak_capture++;
         if (b->osig_captured) warn_given_up(os, b, sp, false);
+        if (b->osig_ppin && !b->osig_fmoved && b->osig_moved == MV_NO && !os->dry && !b->is_param &&
+            !b->is_mut)
+            pinheld_add(b);
         return NULL;
     }
     if (b->osig_shell) {
@@ -2892,6 +2899,7 @@ static OTemp spill_open(Os *os, Expr **slot) {
     t.b->osig_fmoved = 0;
     t.b->osig_shell = false;
     t.b->osig_captured = false;
+    t.b->osig_ppin = false;
     t.b->osig_param_idx = 0;
     /* (a copy of a function value: its scope frees nothing) */
     if (fn_bind(t.b)) t.b->osig_fn_fate = 2;
@@ -3019,6 +3027,7 @@ static OTemp temp_open(Os *os, Expr **slot) {
     t.b->osig_fmoved = 0;
     t.b->osig_shell = false;
     t.b->osig_captured = false;
+    t.b->osig_ppin = false;
     t.b->osig_param_idx = 0;
     live_push(os, t.b);
     os->n_temps++;
@@ -3036,6 +3045,7 @@ static OTemp temp_open(Os *os, Expr **slot) {
         cb->osig_fmoved = 0;
         cb->osig_shell = false;
         cb->osig_captured = false;
+        cb->osig_ppin = false;
         cb->osig_param_idx = 0;
         live_push(os, cb);
         os->n_temps++;
@@ -4114,8 +4124,12 @@ static bool warn_skips(Os *os, const Binding *b, Span sp) {
            diag_file_is_stdlib(b->span.file_id) || !b->name ||
            (b->name->name[0] == '_' && !osig_temp_name(b));
 }
+static void pinned_emit(const Binding *b, Span sp);
 static void warn_pinned(Os *os, const Binding *b, Span sp) {
     if (warn_skips(os, b, sp)) return;
+    pinned_emit(b, sp);
+}
+static void pinned_emit(const Binding *b, Span sp) {
     for (uint32_t i = 0; i < g_n_pinned_warned; i++) if (g_pinned_warned[i] == b) return;
     if (g_n_pinned_warned == g_cap_pinned_warned) {
         g_cap_pinned_warned = g_cap_pinned_warned ? g_cap_pinned_warned * 2 : 16;
@@ -4352,6 +4366,85 @@ static void warn_abort(Os *os, const Binding *b, Span sp) {
                         "return without resuming (said once per name; `tur explain TUR-W0730`)",
                         b->name->name);
 }
+/* A struct of lambdas this pass pins: the base compiler frees a local's
+ * lambda fields once, at the handler's boundary, after every resume has run
+ * (Binding.drops_fn_fields_reaped), which is the free a handler that resumes
+ * twice needs.  This pass took that free away when it bound the local
+ * (bind_role) and then never freed the local: `(let [h (Holder (fn ..) 1)]
+ * (perform (Pick)) ((.run h) 1))` leaked the lambda in any program with a
+ * multi-shot handler, with a warning -- 10 of the 21 leak-gate fixtures
+ * that leaked with the flag only.  A local pinned here, and for no other
+ * reason, keeps the base compiler's free (pinheld_add, read by
+ * elab_ownsig_finish): this pass frees nothing of it, moves nothing out of
+ * it afterwards (a move of a captured owner is refused), and had moved
+ * nothing out of it before (osig_fmoved), so the base compiler's rule is
+ * the only free there is, as with the flag off.
+ *
+ * ...and where that free covers every field this pass would have freed
+ * (pin_fn_struct: a struct whose owned fields are all functions), nothing
+ * leaks and TUR-W0727 is not said.  Whether the free stands is known once
+ * every function is walked, so the warning for such a local waits until
+ * then (pinwarn_add, elab_ownsig_finish).
+ *
+ * A lambda local still gets TUR-W0727, though this pass frees a lambda
+ * local in two cases only (mk_drop_x) and otherwise leaves it to the base
+ * compiler, pinned or not: the base compiler frees most of them and the
+ * warning is then wrong (14 of the leak gate's fixtures), but it leaks
+ * some (three fixtures, with or without the flag), and this pass cannot
+ * tell which.  Dropping the warning made those three leak with nothing
+ * said.  Function types (plan item 4) decide it. */
+static bool base_fn_marks(const Binding *b) {
+    return b->drops_fn_fields || b->drops_fn_fields_reaped;
+}
+static bool pin_fn_struct(Os *os, const Binding *b) {
+    if (!b || b->is_param || b->is_mut || fn_bind(b)) return false;
+    const Type *t = &b->type;
+    if (t->kind != TY_ADT || !t->as.adt_.def || !osig_type_droppable(os->e, t)) return false;
+    const AdtDef *d = t->as.adt_.def;
+    uint32_t owned = osig_struct_owned_fields(os->e, t);
+    osig_set_fn_leaf(true);
+    owned |= osig_struct_owned_fields(os->e, t);
+    osig_set_fn_leaf(false);
+    if (!owned || d->n_ctors != 1 || !d->ctors[0]) return false;
+    for (uint32_t fi = 0; fi < d->ctors[0]->n_fields && fi < 31; fi++) {
+        if (!(owned & (1u << fi))) continue;
+        const Type *ft = d->ctors[0]->fields[fi].full_type;
+        if (!ft || ft->kind != TY_FN) return false;
+    }
+    return true;
+}
+typedef struct { const Binding *b; Span sp; } OPinWarn;
+static OPinWarn *g_pinwarn;
+static uint32_t g_n_pinwarn, g_cap_pinwarn;
+static void pinwarn_add(const Binding *b, Span sp) {
+    for (uint32_t i = 0; i < g_n_pinwarn; i++) if (g_pinwarn[i].b == b) return;
+    if (g_n_pinwarn == g_cap_pinwarn) {
+        g_cap_pinwarn = g_cap_pinwarn ? g_cap_pinwarn * 2 : 16;
+        g_pinwarn = (OPinWarn *)realloc(g_pinwarn, g_cap_pinwarn * sizeof *g_pinwarn);
+    }
+    g_pinwarn[g_n_pinwarn].b = b;
+    g_pinwarn[g_n_pinwarn++].sp = sp;
+}
+static Binding **g_pinheld;
+static uint32_t g_n_pinheld, g_cap_pinheld;
+static void pinheld_add(Binding *b) {
+    for (uint32_t i = 0; i < g_n_pinheld; i++) if (g_pinheld[i] == b) return;
+    if (g_n_pinheld == g_cap_pinheld) {
+        g_cap_pinheld = g_cap_pinheld ? g_cap_pinheld * 2 : 16;
+        g_pinheld = (Binding **)realloc(g_pinheld, g_cap_pinheld * sizeof *g_pinheld);
+    }
+    g_pinheld[g_n_pinheld++] = b;
+}
+/* (a local this pass wrote a free of: never one whose base free stands) */
+static Binding **g_pdropped;
+static uint32_t g_n_pdropped, g_cap_pdropped;
+static void pdropped_add(Binding *b) {
+    if (g_n_pdropped == g_cap_pdropped) {
+        g_cap_pdropped = g_cap_pdropped ? g_cap_pdropped * 2 : 64;
+        g_pdropped = (Binding **)realloc(g_pdropped, g_cap_pdropped * sizeof *g_pdropped);
+    }
+    g_pdropped[g_n_pdropped++] = b;
+}
 /* `eff`: the effect performed, or NULL for `call`, a call to a function
  * that performs (or NULL for both: a shift, call/cc, yield). */
 static void pin_live(Os *os, Span sp, const Symbol *eff, const Expr *call) {
@@ -4365,8 +4458,16 @@ static void pin_live(Os *os, Span sp, const Symbol *eff, const Expr *call) {
     for (uint32_t i = 0; i < os->n_live; i++)
         if (os->live[i]->osig_moved == MV_NO && !os->live[i]->osig_captured) {
             why_unfreed(os, "live-across-perform", os->live[i], sp);
-            warn_pinned(os, os->live[i], sp);
+            {
+                Binding *pb = os->live[i];
+                if (pin_fn_struct(os, pb)) {
+                    if (!warn_skips(os, pb, sp)) pinwarn_add(pb, sp);
+                } else {
+                    warn_pinned(os, pb, sp);
+                }
+            }
             os->live[i]->osig_captured = true;
+            os->live[i]->osig_ppin = true;
             if (!os->dry) os->n_leak_given++;
         }
 }
@@ -4932,6 +5033,26 @@ static void vtaken_add(Binding *b, Binding *root) {
     g_vtaken[g_n_vtaken++] = b;
     g_vtaken[g_n_vtaken++] = root;
 }
+/* A second name for the whole of a struct local (not the hole-34 kind): if
+ * the first name's base free is left standing (pinheld) and the base
+ * compiler had put the free on this name instead -- for `(let [p (idg o)]
+ * ..)` it picks `p` -- this name's stands. */
+static Binding **g_ptaken;   /* pairs: the second name, the first */
+static uint32_t g_n_ptaken, g_cap_ptaken;
+static void ptaken_add(Binding *b, Binding *root) {
+    if (g_n_ptaken + 2 > g_cap_ptaken) {
+        g_cap_ptaken = g_cap_ptaken ? g_cap_ptaken * 2 : 32;
+        g_ptaken = (Binding **)realloc(g_ptaken, g_cap_ptaken * sizeof *g_ptaken);
+    }
+    g_ptaken[g_n_ptaken++] = b;
+    g_ptaken[g_n_ptaken++] = root;
+}
+static bool pin_stands(const Binding *b) {
+    bool held = false;
+    for (uint32_t i = 0; !held && i < g_n_pinheld; i++) held = g_pinheld[i] == b;
+    for (uint32_t i = 0; held && i < g_n_pdropped; i++) if (g_pdropped[i] == b) held = false;
+    return held;
+}
 void elab_ownsig_finish(Elab *e) {
     (void)e;
     for (uint32_t i = 0; i + 1 < g_n_vtaken; i += 2) {
@@ -4946,15 +5067,50 @@ void elab_ownsig_finish(Elab *e) {
     g_n_vtaken = g_cap_vtaken = 0;
     for (uint32_t i = 0; i < g_n_taken; i++) {
         Binding *b = g_taken[i];
+        /* (pin_live: a local pinned across a `perform` keeps the base
+         * compiler's free of its lambdas, and so does its second name
+         * where the base compiler put the free there) */
+        if (pin_stands(b)) {
+            if (g_trace) fprintf(stderr, "osig: pin-held '%s'\n", b->name ? b->name->name : "?");
+            continue;
+        }
+        bool alias_stands = false;
+        for (uint32_t k = 0; !alias_stands && k + 1 < g_n_ptaken; k += 2)
+            alias_stands = g_ptaken[k] == b && pin_stands(g_ptaken[k + 1]) &&
+                           !base_fn_marks(g_ptaken[k + 1]) &&
+                           !g_ptaken[k + 1]->drops_fn_field_part &&
+                           !g_ptaken[k + 1]->drops_fn_field_part_reaped;
+        for (uint32_t k = 0; alias_stands && k < g_n_pdropped; k++)
+            if (g_pdropped[k] == b) alias_stands = false;
+        if (alias_stands) {
+            if (g_trace) fprintf(stderr, "osig: pin-held '%s' (second name)\n", b->name ? b->name->name : "?");
+            continue;
+        }
         b->drops_fn_fields = false;
         b->drops_fn_fields_reaped = false;
         b->drops_fn_field_part = false;
         b->drops_fn_field_part_reaped = false;
         b->fnfield_part_mask = 0;
     }
+    /* TUR-W0727 for a struct of lambdas pinned across a `perform`: said
+     * unless the base compiler's free of it stands, under its own name or
+     * under a second name the base compiler put the free on. */
+    for (uint32_t i = 0; i < g_n_pinwarn; i++) {
+        const Binding *b = g_pinwarn[i].b;
+        bool freed = base_fn_marks(b);
+        for (uint32_t k = 0; !freed && k + 1 < g_n_ptaken; k += 2)
+            freed = g_ptaken[k + 1] == b && base_fn_marks(g_ptaken[k]);
+        if (!freed) pinned_emit(b, g_pinwarn[i].sp);
+    }
+    free(g_pinwarn);
+    g_pinwarn = NULL;
+    g_n_pinwarn = g_cap_pinwarn = 0;
     free(g_taken);
     g_taken = NULL;
     g_n_taken = g_cap_taken = 0;
+    free(g_pinheld); free(g_pdropped); free(g_ptaken);
+    g_pinheld = g_pdropped = g_ptaken = NULL;
+    g_n_pinheld = g_cap_pinheld = g_n_pdropped = g_cap_pdropped = g_n_ptaken = g_cap_ptaken = 0;
 }
 
 /* A binding introduced inside the walk: its role, from the value it holds. */
@@ -5307,6 +5463,7 @@ static void bind_role(Os *os, Binding *b, OVal v) {
     b->osig_whole = false;
     b->osig_param_idx = 0;
     b->osig_captured = false;
+    b->osig_ppin = false;
     b->osig_given = false;
     b->osig_gsrc = NULL;
     b->osig_plain = false;
@@ -5339,8 +5496,12 @@ static void bind_role(Os *os, Binding *b, OVal v) {
      * in fnfield-struct-through-let-bound-generic-identity-kept.) */
     bool nobody = g_bind_ctl_init && v.k == OM_VIEW && !v.root && !v.g;
     if (!os->dry && b->type.kind != TY_FN && osig_type_droppable(os->e, &b->type) && !nobody) {
-        if (!lambda_struct_in_effect_fn(os, &b->type)) taken_add(b);
-        else if (v.k == OM_VIEW && v.whole && v.root) vtaken_add(b, v.root);
+        if (!lambda_struct_in_effect_fn(os, &b->type)) {
+            taken_add(b);
+            if (v.k == OM_VIEW && v.whole && v.root && v.root != &g_groot && v.root != &g_caproot &&
+                !v.root->osig_param_idx)
+                ptaken_add(b, v.root);
+        } else if (v.k == OM_VIEW && v.whole && v.root) vtaken_add(b, v.root);
     }
     if (v.k == OM_BOT) { b->osig_role = ROLE_BOT; b->osig_deep = v.nul; return; }
     if (v.k == OM_OWNED && !borrowy(&b->type)) {
@@ -6494,6 +6655,7 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
             os->g_sets = true;
             t->osig_role = ROLE_OWNER;
             t->osig_captured = false;
+            t->osig_ppin = false;
             t->osig_shell = false;
             t->osig_param_idx = 0;
             st_set(t, 0);
@@ -6563,6 +6725,7 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
             }
             st_set(t, 0);
             t->osig_captured = false;
+            t->osig_ppin = false;
             t->osig_role = ROLE_NONE;
             g_groot.osig_gen = ++g_gen_ctr;
             return OV_NONE;
@@ -6672,6 +6835,7 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
                 os->g_sets = true;
                 g->osig_role = ROLE_OWNER;
                 g->osig_captured = false;
+                g->osig_ppin = false;
                 g->osig_shell = false;
                 g->osig_param_idx = 0;
                 st_set(g, 0);
@@ -6714,6 +6878,7 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
                 }
                 st_set(g, 0);
                 g->osig_captured = false;
+                g->osig_ppin = false;
                 g->osig_role = ROLE_NONE;
                 g_groot.osig_gen = ++g_gen_ctr;
                 return OV_NONE;
@@ -7420,6 +7585,7 @@ static void analyze_fn(Os *os, OsFn *f, bool apply) {
         p->osig_root = NULL;
         p->osig_whole = false;
         p->osig_captured = false;
+        p->osig_ppin = false;
         p->osig_given = false;
         p->osig_gsrc = NULL;
         p->osig_param_idx = 0;
@@ -7730,6 +7896,7 @@ static void tl_exit_build(Os *os, Expr **const *v, uint32_t n) {
         g->osig_fmoved = 0;
         g->osig_shell = false;
         g->osig_captured = false;
+        g->osig_ppin = false;
         Os o2;
         memset(&o2, 0, sizeof o2);
         o2.e = e;
