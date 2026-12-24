@@ -1,10 +1,13 @@
 # A linear value pushed into a `(vec-new)` whose type is inferred is not checked
 
+> Status: resolved 2026-12-24. The push that fixes an inferred container's
+> element to a linear type is TUR-E0110. See "Resolved" below.
+
 **Severity:** medium (a silent leak in a program the linearity check accepted).
 
 Since 2026-11-28 a linear argument to a type parameter that reaches no field
 -- `(Vec H)` -- is TUR-E0110
-([linear-value-in-a-generic-container-is-not-checked](../archive/linear-value-in-a-generic-container-is-not-checked.md)).
+([linear-value-in-a-generic-container-is-not-checked](linear-value-in-a-generic-container-is-not-checked.md)).
 That holds when the vector's type is written. When it is inferred from a later
 push, the check never sees it. Found 2026-12-15 measuring `^linear` against
 `^affine` + `Drop` for tur-manifold's `Solid`; verified on `main` at
@@ -55,3 +58,16 @@ check, and nothing re-runs it.
 2. Or check at the call: a linear argument whose parameter type is a type
    variable that is a phantom slot of another argument's container type
    (`vec-push!`'s `v : (Vec A)`, `x : A`) is TUR-E0110 at the push.
+
+## Resolved (2026-12-24)
+
+Fix direction 2, at the place the type is fixed. A generic call that grounds
+an argument local's open type -- `(vec-push! v (h-new 1))` turning `v` from
+`(Vec ?a)` into `(Vec H)` -- rewrites the binding's type in
+`elab_call_fn_inner` (`src/compiler/elab_call.c`, the forwarding loop under
+`generic-local-takes-callee-tyvar-name`). That rewrite now runs
+`elab_check_linear_phantom_slot` on the new type, so both `inferred-temp` and
+`inferred-bound` above are TUR-E0110 at the push, with the same message
+`written` gets at its `let`.
+
+Pinned by `tests/fixtures/errors/linear-pushed-into-inferred-vec`.

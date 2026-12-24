@@ -1,0 +1,21 @@
+;; linear-value-pushed-into-inferred-vec-is-not-checked: the push that fixes
+;; an inferred `(vec-new)`'s element to a linear type is TUR-E0110, as a
+;; written `(Vec H)` is at the `let`.
+(defopaque ^linear H :int)
+(defn h-new [n : int] : H
+  ```c
+  #include <stdlib.h>
+  int64_t *p = malloc(sizeof *p); *p = n; return (intptr_t)p;
+  ```)
+
+(defn inferred-temp [] : int
+  (let [v (vec-new)]
+    (vec-push! v (h-new 1))
+    (vec-len v)))
+
+(defn inferred-bound [] : int
+  (let [v (vec-new)
+        h (h-new 1)]
+    (vec-push! v h)
+    (vec-len v)))
+(defn main [] : int (+ (inferred-temp) (inferred-bound)))

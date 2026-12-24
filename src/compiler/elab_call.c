@@ -14908,6 +14908,18 @@ static Expr *elab_call_fn_inner(Elab *e, const Form *call, Binding *fn_binding) 
                     inst.substruct = vb->type.substruct;
                     vb->type = inst;
                     args[i]->type = inst;
+                    /* linear-value-pushed-into-inferred-vec-is-not-checked:
+                     * the `let` checked `(vec-new)` while its element was
+                     * still open; the push that fixes it to a linear type is
+                     * where a phantom slot first holds one (TUR-E0110). */
+                    {
+                        char what[160];
+                        snprintf(what, sizeof what, "'%s'",
+                                 vb->name ? vb->name->name : "?");
+                        if (!elab_check_linear_phantom_slot(&inst, args[i]->span,
+                                                            what))
+                            return NULL;
+                    }
                     if (inst_open) continue;
                     /* let-bound-nullary-generic-retyped-invalid-c: the binder's
                      * initializer, a generic call still open in the same
