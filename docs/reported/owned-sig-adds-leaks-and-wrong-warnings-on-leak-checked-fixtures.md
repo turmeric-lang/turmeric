@@ -24,26 +24,25 @@ SCORE_SET=leak-check bash tools/spike/owned-score.sh --enable=owned-sig
 | `--enable=owned-sig`, after the first fix below | 468 | 44 | 20 | 35 | 0 |
 | `--enable=owned-sig`, after the second round of fixes below | 473 | 39 | 13 | 35 | 0 |
 | `--enable=owned-sig`, after the third round of fixes below | 476 | 36 | 10 | 35 | 0 |
-| `--enable=owned-sig`, after all the fixes below (current) | 484 | 28 | 10 | 35 | 0 |
+| `--enable=owned-sig`, after the fourth round of fixes below | 484 | 28 | 10 | 35 | 0 |
+| `--enable=owned-sig`, after all the fixes below (current) | 488 | 24 | 10 | 35 | 0 |
 
-Of the 526 that are clean with no flag, now: 483 are clean with the
-flag, 30 are refused, and **13 leak, each with a warning** (29, 10 of
+Of the 526 that are clean with no flag, now: 487 are clean with the
+flag, 30 are refused, and **9 leak, each with a warning** (29, 10 of
 them with none, when filed; the lists below are as first written, and
 the "Fixed" sections at the end say which names have left them). Two
 defects.
 
-**Still open, defect 1: 13 fixtures leak with the flag only.** None
-without a warning. By warning: 9 TUR-W0726 (a `^fat` parameter kept by a lambda's value), 2 TUR-W0727, 2 TUR-W0731 alone:
+**Still open, defect 1: 9 fixtures leak with the flag only.** None
+without a warning. By warning: 5 TUR-W0726, 2 TUR-W0727 without it, 2 TUR-W0731 alone:
 
 `closure-arg-captured-by-factory-result-freed`,
-`closure-combinator-env-released`, `closure-moved-and-called`,
-`closure-moved-and-called-cps`, `closure-moved-past-pure-call-cps`,
-`closure-struct-partly-owned`, `fn-param-boxed-into-local-holder-freed`,
-`fn-value-join-box-reclaimed`, `fnfield-struct-binder-borrowed-closure`,
+`closure-combinator-env-released`, `closure-struct-partly-owned`,
+`fn-param-boxed-into-local-holder-freed`, `fn-value-join-box-reclaimed`,
+`fnfield-struct-binder-borrowed-closure`,
 `fnfield-struct-captured-by-factory-result-freed`,
 `struct-closure-field-handed-out-freed`,
-`struct-field-closure-sum-freed`,
-`sum-closure-payload-fresh-call-dropped`.
+`struct-field-closure-sum-freed`.
 
 **Still open, defect 2: 35 fixtures run leak-free and are warned that
 they leak.** The count was 19 while the score counted TUR-W0731 only;
@@ -195,6 +194,17 @@ fixtures are clean again: `closure-arg-owned-by-result-struct`,
 `mut-cell-owned-by-its-one-lambda`,
 `mut-cell-shared-by-struct-lambdas-cps`. Probes `n588`, `n589`, fixture
 `owned-sig-struct-of-lambdas-across-multishot-perform-freed`.
+
+## Fixed 2026-12-25 (fifth round): a lambda called by name while its struct holds it
+
+`(let [cap (fn ..) h (Holder cap 1)] (cap 2) .. h)` was read as two
+holders of `cap` and marked never-freed (TUR-W0726). The call is a
+borrow of `h`'s field while `h` is still owned whole, unmoved and in
+scope (`held_live`, `src/compiler/elab_ownsig.c`). 4 fixtures are clean
+again: `closure-moved-and-called`, `closure-moved-and-called-cps`,
+`closure-moved-past-pure-call-cps`,
+`sum-closure-payload-fresh-call-dropped`. Probes `n590`, `n591`, fixture
+`owned-sig-lambda-called-by-name-while-its-struct-holds-it`.
 
 ## Fix directions
 

@@ -1,0 +1,44 @@
+;; expect: leak
+;; warns: TUR-W0726
+;; prints: 4 8 8 8 12 4 4
+;; n590's rule attacked: the local that took the lambda is gone by the time
+;; the lambda is called by name -- freed by a callee on one path, freed by
+;; a callee earlier in the same call's arguments, freed before a later
+;; binding, freed in one arm of an `if`, or out of scope. Each is two
+;; holders again: the lambda is marked never-freed and TUR-W0726 says so.
+;; No memory error is the point.
+(defstruct Holder [run : (fn [int] int)  tag : int])
+(defn eat [^own h : Holder] : int ((.run h) 1))
+(defn use [h : Holder] : int ((.run h) 1))
+(defn add2 [a : int b : int] : int (+ a b))
+(defn one-path [k : int c : bool] : int
+  (let [cap (fn [x : int] : int (+ x k))
+        h   (Holder cap 1)]
+    (if c (println (eat h)) nil)
+    (cap 1)))
+(defn earlier-arg [k : int] : int
+  (let [cap (fn [x : int] : int (+ x k))
+        h   (Holder cap 1)]
+    (add2 (eat h) (cap 1))))
+(defn earlier-binding [k : int] : int
+  (let [cap (fn [x : int] : int (+ x k))
+        h   (Holder cap 1)
+        y   (eat h)]
+    (+ y (cap 1))))
+(defn one-arm [k : int c : bool] : int
+  (let [cap (fn [x : int] : int (+ x k))
+        h   (Holder cap 1)
+        y   (if c (eat h) (use h))]
+    (+ y (if c 0 (cap 1)))))
+(defn scoped [k : int] : int
+  (let [cap (fn [x : int] : int (+ x k))]
+    (let [h (Holder cap 1)]
+      (println (use h)))
+    (cap 1)))
+(defn main [] : int
+  (println (+ (one-path 3 true) (one-path 3 false)))
+  (println (earlier-arg 3))
+  (println (earlier-binding 3))
+  (println (+ (one-arm 3 true) (one-arm 3 false)))
+  (println (scoped 3))
+  0)

@@ -3163,6 +3163,64 @@ static bool discard_here(Os *os, Expr **slot, OVal d) {
  * analyze_fn).  A struct that holds a lambda is still refused, and so are a
  * plain function-typed parameter (a {code, data} pair, whose data word can
  * be a bare code pointer with no header to mark) and a `match` binder. */
+/* ---- ...unless the second holder is only a call by its own name -------
+ *
+ * `(let [cap (fn ..) h (Holder cap 1)] (cap 2) .. h)`: the constructor took
+ * the lambda, so `h` owns it, and the name `cap` is still called.  That is
+ * one holder and a borrow of its field, as long as `h` is where it was
+ * bound: a local this function still owns whole (not moved, not a field
+ * moved out of it, not `^mut` -- a field of a `^mut` local can be assigned,
+ * which frees the lambda --, not captured, not pinned) and still in scope.
+ * Then the call needs no mark and nothing leaks.  Only a call's head: a
+ * second name for the lambda, or handing it on again, is a second holder.
+ *
+ * walk_let notes the holder (the lambda locals its binding's constructor
+ * moved); a holder left over from another walk is not in `os->live`. */
+static bool g_call_head;   /* the variable being walked is the head of a call */
+static bool held_live(Os *os, const Binding *b) {
+    Binding *h = b->osig_holder;
+    if (!h || b->is_mut || b->is_param || !b->osig_let_bound) return false;
+    if (h->osig_role != ROLE_OWNER || h->is_mut || h->is_param || h->osig_moved != MV_NO ||
+        h->osig_fmoved || h->osig_captured || cap_any(os, h))
+        return false;
+    for (uint32_t i = 0; i < os->n_live; i++)
+        if (os->live[i] == h) {
+            if (g_trace && g_final && !os->dry)
+                fprintf(stderr, "osig: held-live '%s' by '%s'\n", b->name ? b->name->name : "?",
+                        h->name ? h->name->name : "?");
+            return true;
+        }
+    return false;
+}
+/* The lambda locals a constructor names as arguments, before it is walked
+ * (holder_cands), and the ones it moved, once its value is bound to `h`. */
+static uint32_t holder_cands(Os *os, const Expr *init, Binding **out, uint32_t cap) {
+    (void)os;
+    while (init && init->kind == EX_ASCRIBE) init = init->as.ascribe_.inner;
+    Expr **vs = NULL;
+    uint32_t n = 0, w = 0;
+    if (init && init->kind == EX_MAKE_STRUCT) {
+        vs = init->as.make_struct_.field_values; n = init->as.make_struct_.n_fields;
+    } else if (init && init->kind == EX_CALL && init->as.call_.ctor) {
+        vs = init->as.call_.args; n = init->as.call_.n_args;
+    }
+    for (uint32_t i = 0; i < n && w < cap; i++) {
+        const Expr *a = vs[i];
+        while (a && a->kind == EX_ASCRIBE) a = a->as.ascribe_.inner;
+        if (!a || a->kind != EX_VAR) continue;
+        Binding *b = a->as.var.binding;
+        if (b && !b->is_global && b->type.kind == TY_FN && b->osig_role == ROLE_OWNER &&
+            b->osig_moved == MV_NO && !b->is_mut && !b->is_param)
+            out[w++] = b;
+    }
+    return w;
+}
+static void holder_note(Binding *h, Binding **cands, uint32_t n) {
+    for (uint32_t i = 0; i < n; i++)
+        cands[i]->osig_holder = (h && h->osig_role == ROLE_OWNER && !h->is_mut &&
+                                 cands[i]->osig_moved == MV_YES) ? h : NULL;
+}
+
 static const Binding **g_shared_warned;
 static uint32_t g_n_shared_warned, g_cap_shared_warned;
 static bool share_fn(Os *os, const Binding *cb, Span sp) {
@@ -3298,7 +3356,11 @@ static OVal walk_var(Os *os, Expr **slot, SCtx ctx) {
     if (fn_bind(b) && ctx == SX_USE && !g_head_walk) b->osig_plain = true;
     if (b->osig_role == ROLE_OWNER) {
         if (b->osig_moved != MV_NO) {
-            if (!share_fn(os, b, x->span)) {
+            if (g_call_head && ctx == SX_USE && held_live(os, b)) {
+                /* (called by its own name while the local that took it
+                 * still holds it: held_live) */
+            }
+            else if (!share_fn(os, b, x->span)) {
                 /* (why this function owns the parameter is not written
                  * anywhere: a self tail call hands it a new value) */
                 bool tail_p = false;
@@ -4579,6 +4641,7 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
     OVal head = OV_NONE;
     if (c->as.call_.fn_expr) {
         g_head_walk = c->as.call_.fn_expr->kind == EX_VAR;
+        g_call_head = g_head_walk;
         const Expr *hb0[HEAD_BOXES];
         uint32_t nhb0 = g_n_head_box;
         memcpy(hb0, g_head_box, sizeof hb0);
@@ -4588,12 +4651,14 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
         memcpy(g_head_box, hb0, sizeof hb0);
         g_n_head_box = nhb0;
         g_head_walk = false;
+        g_call_head = false;
     }
     else if (c->as.call_.fn_binding && !c->as.call_.fn_binding->is_global) {
         /* a local function value called by name is read like any other */
         Binding *hb = c->as.call_.fn_binding;
         if (hb->osig_role == ROLE_OWNER && hb->osig_moved != MV_NO) {
-            if (!share_fn(os, hb, c->span)) refuse(os, c->span, "used after it was moved", hb, &hb->type);
+            if (held_live(os, hb)) { /* (the local that took it still holds it) */ }
+            else if (!share_fn(os, hb, c->span)) refuse(os, c->span, "used after it was moved", hb, &hb->type);
         }
         else if (hb->osig_role == ROLE_VIEW) {
             view_check(os, hb, c->span, &hb->type);
@@ -5859,6 +5924,8 @@ static OVal walk_let(Os *os, Expr **slot, SCtx ctx) {
         if (lb->init && !lb->binding->let_init && lb->binding->name &&
             strncmp(lb->binding->name->name, "__papc", 6) == 0)
             lb->binding->let_init = lb->init;
+        Binding *hc[8];
+        uint32_t n_hc = 0;
         if (lb->init) {
             /* (a lambda bound to a name lends what it captures while it
              * stays there; a second name for one is a view of it) */
@@ -5874,6 +5941,7 @@ static OVal walk_let(Os *os, Expr **slot, SCtx ctx) {
                 g_n_head_box = 0;
                 head_boxes_collect(lb->init);
             }
+            n_hc = holder_cands(os, lb->init, hc, 8);
             v = walk(os, &lb->init, SX_USE);
             if (chead) {
                 memcpy(g_head_box, hb0, sizeof hb0);
@@ -5942,6 +6010,7 @@ static OVal walk_let(Os *os, Expr **slot, SCtx ctx) {
                                      ci->kind == EX_PERFORM);
             bind_role(os, lb->binding, v);
             g_bind_ctl_init = false;
+            holder_note(lb->binding, hc, n_hc);
         }
         if (lam && lb->binding->osig_role != ROLE_OWNER) caps_settle(os, lb->binding, 0);
     }

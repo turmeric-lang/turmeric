@@ -346,7 +346,7 @@ the list to read before trusting an accepted program.
 
 **It can make a program leak that does not leak without it, and it can
 warn of a leak that does not happen.** Of 526 ordinary programs the
-suite holds leak-free, 13 leak with the flag on, each with a warning;
+suite holds leak-free, 9 leak with the flag on, each with a warning;
 each hands a function value on or stores one. Another 35
 run leak-free and still build with a warning that says "never freed":
 the pass warns of what it does not free itself and does not know what
@@ -370,9 +370,9 @@ LeakSanitizer:
 | Programs | Result |
 | --- | --- |
 | the suite's 333 `owned-*` programs | 212 run clean, 17 leak with a warning, 104 are refused, 0 read freed memory or free twice |
-| 621 programs written to attack the rules | all 621 do what their header says (clean, refused, or a named leak) |
-| the other 4,958 fixtures, with the flag forced on | 4,847 pass, 93 are refused, 11 differ only in the C snapshot, 7 fail (below; one of them only by running out its time on this run) |
-| 547 of those that the suite holds leak-free, run for leaks | 484 clean (35 of them with a warning of a leak that does not happen), 28 leak (10 with no warning, which leak with no flag too), 35 refused, 0 memory errors. With no flag: 526 clean, 21 leak |
+| 623 programs written to attack the rules | all 623 do what their header says (clean, refused, or a named leak) |
+| the other 4,959 fixtures, with the flag forced on | 4,847 pass, 93 are refused, 11 differ only in the C snapshot, 8 fail (below; two of them only by running out their time on this run) |
+| 547 of those that the suite holds leak-free, run for leaks | 488 clean (35 of them with a warning of a leak that does not happen), 24 leak (10 with no warning, which leak with no flag too), 35 refused, 0 memory errors. With no flag: 526 clean, 21 leak |
 | 2,052 generated matrix programs | 961 clean, 673 leak, 406 refused, 12 memory errors, which are the base compiler's (the same with no flag) |
 
 Of the 6 that fail, five break under AddressSanitizer with or without the
