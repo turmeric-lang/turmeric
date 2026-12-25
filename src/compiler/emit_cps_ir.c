@@ -4113,6 +4113,15 @@ static bool fn_sig_ok(const FnDef *fd) {
                     if (cap->type.kind == TY_ADT && cap->type.as.adt_.def
                         && cap->type.as.adt_.def->n_type_params > 0) return false;
                     break;
+                case TY_APP:
+                    /* cps-performing-lambda-capturing-generic-sum-refused: a
+                     * CONCRETE application -- `(Option int)`, `(Option Pt)`
+                     * -- has no type variable, so it has the one env layout a
+                     * concrete struct has.  One that carries a type variable
+                     * is a monomorph clone's, and stays out. */
+                    if (!type_app_is_concrete_adt((Type *)&cap->type)
+                        || type_has_unresolved_tyvar(&cap->type)) return false;
+                    break;
                 case TY_TYVAR:
                     /* await-parks-only-to-the-nearest-c-frame: a lambda
                      * inside a generic that captures a bare `T` and may
