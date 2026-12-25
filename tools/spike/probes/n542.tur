@@ -1,12 +1,12 @@
-;; expect: leak
+;; expect: clean
 ;; warns: none
 ;; prints: 104
-;; OPEN, an unwarned leak: an Option whose payload is a struct holding a
-;; lambda, live across a `perform`.  The pass frees the lambda; the 16 B box
-;; the Option keeps the struct in is the base compiler's to free at the
-;; local's scope end, and on the effects path the base compiler does not
-;; (flag off: 40 B, the box and the lambda).  Without the `perform` it is
-;; clean.  Found while writing probe n540, run 62.
+;; An Option whose payload is a struct holding a lambda, live across a
+;; `perform`.  The pass frees the lambda; the 16 B box the Option keeps the
+;; struct in is the base compiler's to free, and in a function that
+;; performs it did not when the constructor's argument held a call (an
+;; unwarned leak, open from run 62 until step 8's thirteenth part; see
+;; n634 and n643).  With no flag the lambda still leaks, 24 B.
 (defeffect Ask [n : int] : int)
 (defstruct Hd [f : (fn [int] int) n : int])
 (defn mkh [k : int] : Hd (Hd (fn [x : int] : int (+ x k)) k))
