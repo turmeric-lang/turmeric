@@ -1,0 +1,20 @@
+;; expect: leak
+;; warns: TUR-W0731
+;; prints: 960
+;; In a function that performs, a `^mut` local lambda is not freed when it is
+;; assigned (the `set!` could run once per resume): said.
+(defn mk0 [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+(defeffect Ask [n : int] : int)
+(defn b1-work [i : int] : int
+  (let [^mut g (mk0 1)
+        a      (perform (Ask i))]
+    (set! g (mk0 a))
+    (g 1)))
+(defn b1 [i : int] : int
+  (handle (b1-work i)
+    (Ask [n] ^multishot k) (+ (resume k n) (resume k (+ n 1)))))
+(defn run [i : int n : int acc : int] : int
+  (if (= i n) acc (run (+ i 1) n (+ acc (b1 i)))))
+(defn main [] : int
+  (println (run 0 30 0))
+  0)

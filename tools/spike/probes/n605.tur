@@ -1,16 +1,16 @@
-;; expect: leak
+;; expect: clean
 ;; warns: none
 ;; prints: 465
-;; OPEN, and not from this part: a `^mut` local that holds a lambda and is
-;; given another. 24 B a turn with the flag (48 B without), and nothing says
-;; so. Found here because TUR-W0731 on a factory used to be printed beside it.
+;; A `^mut` local that holds a lambda and is given another: the one it held
+;; is freed at the `set!` (step 8, tenth part; this leaked 24 B a turn with
+;; nothing said before).
 (defn mk0 [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
-(defn body [i : int] : int
+(defn b1 [i : int] : int
   (let [^mut g (mk0 1)]
     (set! g (mk0 i))
     (g 1)))
 (defn run [i : int n : int acc : int] : int
-  (if (= i n) acc (run (+ i 1) n (+ acc (body i)))))
+  (if (= i n) acc (run (+ i 1) n (+ acc (b1 i)))))
 (defn main [] : int
   (println (run 0 30 0))
   0)

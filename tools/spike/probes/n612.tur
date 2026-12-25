@@ -1,0 +1,15 @@
+;; expect: refused
+;; The same when the local was bound to a named function (which nothing
+;; frees: the rule does not look at what the local holds).
+(defn mk0 [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+(defn inc1 [x : int] : int (+ x 1))
+(defn b1 [i : int] : int
+  (let [^mut g inc1
+        h      g]
+    (set! g (mk0 i))
+    (+ (h 1) (g 1))))
+(defn run [i : int n : int acc : int] : int
+  (if (= i n) acc (run (+ i 1) n (+ acc (b1 i)))))
+(defn main [] : int
+  (println (run 0 30 0))
+  0)

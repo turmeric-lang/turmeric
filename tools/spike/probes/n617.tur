@@ -1,0 +1,19 @@
+;; expect: leak
+;; warns: none
+;; prints: 465
+;; OPEN: a `^mut` local lambda in a handler clause is not freed when it is
+;; assigned, and nothing says so (the pass does not walk a clause's body as a
+;; scope). Same 48 B a turn with no flag.
+(defn mk0 [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+(defeffect Ask [n : int] : int)
+(defn b1-work [i : int] : int (perform (Ask i)))
+(defn b1 [i : int] : int
+  (handle (b1-work i)
+    (Ask [n] k) (let [^mut g (mk0 1)]
+                  (set! g (mk0 n))
+                  (resume k (g 1)))))
+(defn run [i : int n : int acc : int] : int
+  (if (= i n) acc (run (+ i 1) n (+ acc (b1 i)))))
+(defn main [] : int
+  (println (run 0 30 0))
+  0)

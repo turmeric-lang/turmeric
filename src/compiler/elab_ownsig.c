@@ -1079,6 +1079,24 @@ static bool g_take_fn_params = true;
  * takes over (walk_call; read where a local lambda's move is recorded). */
 static bool g_take_slot = false;
 static bool cur_param(const Os *os, const Binding *b);
+/* TUR_OSIG_NO_SET_FREE=1: a `set!` of a `^mut` local that holds a lambda
+ * frees nothing (the behaviour before step 8's tenth part). */
+static bool g_free_replaced_fn = true;
+static bool user_fn(const Os *os);
+/* A `^mut` local that holds a lambda as a box with a header, whose one
+ * owner the local is.  Not one a lambda captured (it lives in a cell the
+ * lambda shares), one with a second holder, or in a function that
+ * performs (a `set!` after a `perform` runs once per resume). */
+static bool mut_fn_local_shape(const Os *os, const Binding *b) {
+    return g_free_replaced_fn && b->is_mut && !b->is_param && !b->is_global && !b->is_mut_cell &&
+           !b->is_borrow && b->type.kind == TY_FN && b->type.as.fn.boxed && !b->type.as.fn.cfnptr &&
+           !b->is_poly_fn && !b->is_fat && os->cur && !os->cur->opaque && user_fn(os) &&
+           !os->performs && !os->cur->performs;
+}
+static bool mut_fn_local_free_ok(const Os *os, const Binding *b) {
+    return mut_fn_local_shape(os, b) && !b->osig_shared && !b->osig_counted &&
+           b->osig_role == ROLE_OWNER;
+}
 /* A plain function-typed parameter (the by-value {env, fn} pair) that the
  * function being walked took over.  Not in a lambda or a method, which are
  * called through a type that cannot say "takes over"; not in a function
@@ -1143,6 +1161,27 @@ static Expr *mk_drop_x(Os *os, Binding *b, Span sp) {
         os->n_drops++;
         /* (read into a local first: such a global is a pointer in C, not
          * the carrier word the drop's cast starts from) */
+        return mk_let1(e, tn, mk_var(e, b, sp), cd, sp);
+    }
+    if (fn_bind(b) && mut_fn_local_free_ok(os, b)) {
+        /* the lambda a `^mut` local holds, wherever the walk frees an
+         * owner: at a `set!` of the local (the value it held), on a path
+         * that did not hand it on, at a `return`, where its scope ends.
+         * The base compiler frees a let-bound lambda where its scope ends
+         * and nothing where it is replaced, and judges the scope end by
+         * the lambda the local was bound to; so for these the scope's own
+         * free is off (scope_end) and every free is this pass's.  Through
+         * the header, which knows what the lambda's captured data needs
+         * released and leaves a named function's constant box alone. */
+        Binding *tn = mk_local(e, "d", b->type, sp);
+        scope_add(e->scope, tn);
+        Expr *cd = osig_build_closure_drop(e, tn, sp);
+        if (!cd) { os->n_leak_nodrop++; return NULL; }
+        os->n_drops++;
+        if (g_trace && !os->dry)
+            fprintf(stderr, "osig: mut-lambda-freed '%s' (line %u%s)\n",
+                    b->name ? b->name->name : "?", (unsigned)sp.line,
+                    g_drop_replaced == 1 ? ", replaced" : "");
         return mk_let1(e, tn, mk_var(e, b, sp), cd, sp);
     }
     if (fn_bind(b) && plain_fn_owned(os, b)) {
@@ -2323,6 +2362,20 @@ static void warn_arg_given_up(Os *os, Span sp) {
     gu_say(sp, "the value of this argument is not freed here: the call may hand back it or another "
                "argument, so it leaks unless the call's value is kept by something that frees it "
                "(said once per argument; `tur explain TUR-W0731`)");
+}
+/* A `^mut` local that holds a function value is assigned in a function
+ * that performs: neither this pass (mut_fn_local_shape) nor the base
+ * compiler frees the lambda it held. */
+static void warn_mut_fn_set(Os *os, const Binding *t, Span sp) {
+    if (os->dry || !g_final || gu_skips(os, sp) || !t->name || diag_file_is_stdlib(t->span.file_id)) return;
+    if (!g_free_replaced_fn || !(os->performs || (os->cur && os->cur->performs))) return;
+    OGu *u = gu_get(t, true);
+    if (!u || u->warned) return;
+    u->warned = true;
+    gu_say(sp, "the lambda '%s' holds is not freed when '%s' is assigned here, so it leaks: the "
+               "owned-sig pass frees what a `^mut` local of function type held only in a function "
+               "that performs no effect (said once per name; `tur explain TUR-W0731`)",
+           t->name->name, t->name->name);
 }
 static void give_x(Os *os, OVal v, bool mark) {
     if (v.k != OM_VIEW || !v.root) return;
@@ -5863,6 +5916,15 @@ static void bind_role(Os *os, Binding *b, OVal v) {
                 ptaken_add(b, v.root);
         } else if (v.k == OM_VIEW && v.whole && v.root) vtaken_add(b, v.root);
     }
+    /* (a `^mut` local of function type bound to a named function: it owns
+     * whatever a later `set!` gives it, so it is an owner from the start.
+     * The free goes through the header, which leaves a named function's
+     * constant box alone, and does nothing on a null.) */
+    if (v.k == OM_BOT && fn_bind(b) && mut_fn_local_shape(os, b)) {
+        b->osig_role = ROLE_OWNER;
+        live_push(os, b);
+        return;
+    }
     if (v.k == OM_BOT) { b->osig_role = ROLE_BOT; b->osig_deep = v.nul; return; }
     if (v.k == OM_OWNED && !borrowy(&b->type)) {
         b->osig_role = ROLE_OWNER;
@@ -5900,6 +5962,13 @@ static void scope_end(Os *os, uint32_t from, Expr **bodyp, Span sp) {
     if (!os->dry)
         for (uint32_t i = from; i < os->n_live; i++) {
             Binding *b = os->live[i];
+            /* (a `^mut` local that holds a lambda: every free of it is
+             * this pass's, mk_drop_x; neither backend frees it) */
+            if (fn_bind(b) && mut_fn_local_free_ok(os, b)) {
+                b->osig_fn_fate = 2;
+                b->osig_fn_to_callee = true;
+                continue;
+            }
             if (!fn_bind(b) || b->osig_fn_fate == 2 || b->osig_fn_fate == 3) continue;
             /* (one with more than one holder is nobody's to free here: the
              * base compiler's scope-end free does not go through the header
@@ -5908,6 +5977,11 @@ static void scope_end(Os *os, uint32_t from, Expr **bodyp, Span sp) {
             bool owned_here = b->osig_role == ROLE_OWNER && b->osig_moved == MV_NO &&
                               !b->osig_captured && b->type.kind == TY_FN && !b->is_poly_fn;
             b->osig_fn_fate = (owned_here && !b->osig_plain) ? 1 : 0;
+            if (g_trace)
+                fprintf(stderr, "osig: fn-fate '%s' = %d (role %d moved %d captured %d plain %d kind %d poly %d)\n",
+                        b->name ? b->name->name : "?", (int)b->osig_fn_fate, (int)b->osig_role,
+                        (int)b->osig_moved, (int)b->osig_captured, (int)b->osig_plain,
+                        (int)b->type.kind, (int)b->is_poly_fn);
             /* The free goes through the lambda's header, which knows what
              * its captured data needs released: right for any lambda whose
              * one owner this is.  One that keeps a lambda its caller also
@@ -7039,6 +7113,8 @@ static OVal walk_kind(Os *os, Expr **slot, SCtx ctx) {
                 g_drop_replaced = 1;
                 Expr *d = mk_drop(os, t, x->span);
                 g_drop_replaced = 0;
+                if (!d && fn_bind(t) && t->is_mut && !t->is_param && !t->osig_shared)
+                    warn_mut_fn_set(os, t, x->span);
                 if (d) {
                     setdrop_add(t);
                     Expr *val = x->as.set_.value;
@@ -7161,6 +7237,9 @@ static OVal walk_kind(Os *os, Expr **slot, SCtx ctx) {
                 os->gives_cap = true;
             else t->osig_given = true;
         }
+        if (!t->is_global && fn_bind(t) && t->is_mut && !t->is_param && !t->is_mut_cell &&
+            t->osig_role == ROLE_BOT)
+            warn_mut_fn_set(os, t, x->span);
         (void)walk(os, &x->as.set_.value, t->is_global ? SX_STORE : SX_GIVE);
         return OV_NONE;
     }
@@ -8368,6 +8447,7 @@ void elab_ownsig_program(Elab *e, Expr **items, uint32_t n_items) {
     g_trace = getenv("TUR_OSIG_TRACE") != NULL;
     g_count_fns = getenv("TUR_OSIG_NO_COUNT") == NULL;
     g_take_fn_params = getenv("TUR_OSIG_NO_TAKE_FN") == NULL;
+    g_free_replaced_fn = getenv("TUR_OSIG_NO_SET_FREE") == NULL;
     g_n_fns = 0;
     gu_reset();
     g_unk_sets = g_unk_reads = false;
