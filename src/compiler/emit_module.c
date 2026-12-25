@@ -24761,6 +24761,7 @@ static int emit_program_inner(Buf *out, const Expr *program) {
     if (g_emit_ffi_export_shims) emit_ffi_export_shims(&ctx, out, program);
 
     cstr_codegen_splice(out, cstr_band_at);
+    platform_macro_undef_splice(out, cstr_band_at);
 
     buf_free(&file);
     buf_free(&body);
@@ -26914,6 +26915,7 @@ static int emit_implementation_inner(Buf *out, const char *module_name, const Ex
     static_init_emit(out, false);
 
     cstr_codegen_splice(out, cstr_band_at);
+    platform_macro_undef_splice(out, cstr_band_at);
 
     buf_free(&file);
     buf_free(&body);
@@ -27090,7 +27092,25 @@ int emit_header(Buf *out, const char *module_name, const Expr *program,
                 const ForcedAbiSpec *forced, uint32_t n_forced) {
     EmitModArgs a = { out, module_name, program, separate_compilation,
                       forced, n_forced, NULL, NULL };
-    return tur_run_on_big_stack(emit_header_job, &a);
+    size_t start = out->len;
+    int rc = tur_run_on_big_stack(emit_header_job, &a);
+    /* param-or-field-named-far-or-near-fails-on-windows: a module's header
+     * carries its exported structs' fields and its prototypes' parameter
+     * names, and is read by every importer before that importer's own
+     * `#undef`s.  After the fixed includes, the first of which (the shared
+     * runtime header) is what brings the Windows headers in.  A header for a
+     * C consumer (`tur emit-h`, not separate compilation) is left alone: the
+     * consumer's macros are its own. */
+    if (rc == 0 && separate_compilation && out->len > start) {
+        static const char last_inc[] = "#include <string.h>\n";
+        buf_putc(out, '\0');
+        const char *hit = strstr(out->data + start, last_inc);
+        buf_truncate(out, out->len - 1);
+        if (hit)
+            platform_macro_undef_splice(
+                out, (size_t)(hit - out->data) + sizeof(last_inc) - 1);
+    }
+    return rc;
 }
 
 static int emit_implementation_job(void *p) {

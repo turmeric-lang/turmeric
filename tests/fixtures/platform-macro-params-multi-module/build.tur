@@ -1,0 +1,8 @@
+(defpackage tur-platform-macro-params-multi-module
+  :name        "tur-platform-macro-params-multi-module"
+  :version     "0.1.0"
+  :description "Pins param-or-field-named-far-or-near-fails-on-windows across a module boundary: one module exports a struct with fields near / far and functions with parameters of those names, a second imports them. Each module's .h and .c must #undef the Windows macros it names."
+  :exports #map{
+    "app/main" ["main"]
+    "app/geom" ["Clip" "span" "c-span" "widen"]
+  })

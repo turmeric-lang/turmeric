@@ -1,0 +1,11 @@
+;; app/main -- reads the imported struct's fields, so its own translation
+;; unit names `near` and `far` although it declares neither.
+
+(defmodule app/main
+  (import app/geom :refer [Clip span c-span widen])
+
+  (defn main [] : int
+    (let [c (widen (Clip 0.75 100.5) 0.25)]
+      (println (span (.near c) (.far c)))
+      (println (c-span 0.25 7.5))
+      0)))
