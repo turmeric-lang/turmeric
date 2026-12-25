@@ -383,7 +383,7 @@ captures it, and for an `if` that yields one of two such lambdas. A lambda
 that consumes the handle instead owns it, and is itself linear. The check
 follows locals only: a borrowing lambda stored in a struct, or handed to a
 callee that keeps it, is not followed
-([linear-value-borrowed-by-closure-outlives-its-consume](../reported/linear-value-borrowed-by-closure-outlives-its-consume.md)).
+([linear-value-borrowed-by-closure-outlives-its-consume](https://github.com/turmeric-lang/turmeric/blob/main/docs/reported/linear-value-borrowed-by-closure-outlives-its-consume.md)).
 
 ### Borrowed views: `(defn ^borrow ...)`
 
