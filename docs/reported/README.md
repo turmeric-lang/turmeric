@@ -34,6 +34,12 @@ sentence above does not cover them. If you touch this file, check
 `ls docs/reported/` against it -- an index that silently omits a quarter of the
 directory is worse for triage than no index.
 
+## Found narrowing linear-value-borrowed-by-closure-outlives-its-consume (filed 2026-12-25)
+
+| Report | Severity | One line |
+| --- | --- | --- |
+| [kept-partial-application-env-captured-by-lambda-leaks](kept-partial-application-env-captured-by-lambda-leaks.md) | low (24 B a call, CPS backend) | A let-bound partial application captured by a lambda that is handed on (`(let [k (add n)] (let [j (fn [x] (k x))] (call1 j 10)))`) leaks its env: `cps_closure_env_freeable` reads `k` as escaping, and a partial application is not given the `owned_by_capture` mark a lambda in its place gets. These programs did not compile before [pap-inlined-let-binding-captured-by-later-init-undeclared](../archive/pap-inlined-let-binding-captured-by-later-init-undeclared.md). |
+
 ## Found resolving defer-of-linear-consume-counts-at-registration (filed 2026-12-24)
 
 | Report | Severity | One line |

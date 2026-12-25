@@ -1,0 +1,40 @@
+;; pap-inlined-let-binding-captured-by-later-init-undeclared: a let-bound
+;; lambda that is one call of a named function over its captures --
+;; `(fn [] (peek n))` -- is inlined at its calls by the CPS backend, and its
+;; binding dropped.  A LATER binding of the same let that captures it still
+;; needs the closure: the emitted C used to name a local nobody declared.
+;; Leak-checked: the kept closure is freed with the one that captures it.
+(defn peek [h : int] : int (+ h 0))
+(defn call0 [f : (fn [] int)] : int (f))
+
+;; captured by a later lambda that is handed on
+(defn captured [n : int] : int
+  (let [k (fn [] : int (peek n))
+        j (fn [] : int (k))]
+    (call0 j)))
+
+;; ...with a third binding and a use of the first in the body
+(defn captured-and-called [n : int] : int
+  (let [k (fn [] : int (peek n))
+        j (fn [] : int (+ 100 (k)))
+        r (call0 j)]
+    (+ r (k))))
+
+;; captured by a lambda of an inner let, and by one written at the call
+(defn captured-inner [n : int] : int
+  (let [k (fn [] : int (peek n))]
+    (let [j (fn [] : int (+ 1 (k)))]
+      (+ (call0 j) (call0 (fn [] : int (+ 2 (k))))))))
+
+;; a later binding that only CALLS it still inlines
+(defn called-only [n : int] : int
+  (let [k (fn [] : int (peek n))
+        r (k)]
+    (+ r (k))))
+
+(defn main [] : int
+  (println (captured 4))
+  (println (captured-and-called 4))
+  (println (captured-inner 5))
+  (println (called-only 6))
+  0)

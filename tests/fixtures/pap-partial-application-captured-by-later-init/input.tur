@@ -1,0 +1,27 @@
+;; pap-inlined-let-binding-captured-by-later-init-undeclared, the partial
+;; application: `(add n)` bound by a let and captured by a later lambda that
+;; is handed on.  The emitted C used to name an undeclared local.
+;; Not leak-checked: the kept partial application's env has no owner on this
+;; path yet (kept-partial-application-env-captured-by-lambda-leaks).
+(defn add [a : int b : int] : int (+ a b))
+(defn call1 [f : (fn [int] int) x : int] : int (f x))
+
+(defn sibling [n : int] : int
+  (let [k (add n)
+        j (fn [x : int] : int (k x))]
+    (+ (call1 j 10) (k 1))))
+
+(defn inner [n : int] : int
+  (let [k (add n)]
+    (let [j (fn [x : int] : int (k x))]
+      (call1 j 10))))
+
+(defn at-the-call [n : int] : int
+  (let [k (add n)]
+    (call1 (fn [x : int] : int (k x)) 10)))
+
+(defn main [] : int
+  (println (sibling 5))
+  (println (inner 6))
+  (println (at-the-call 7))
+  0)

@@ -4768,6 +4768,19 @@ static bool pap_register_let(CpsB *b, const Expr *let) {
             b->pap[b->n_pap].rem_arity = rem;
             b->pap[b->n_pap].is_alias = false;
             b->pap[b->n_pap].is_env_call = false;
+            /* pap-inlined-let-binding-captured-by-later-init-undeclared: the
+             * two checks above ask whether the local leaves as a value.  A
+             * lambda that captures it and only calls it -- `j (fn [] (k))`,
+             * in a later init or the body -- does not count as that, and
+             * still needs the closure for its env; so does a later init that
+             * uses it as a value.  The binding stays then; calls through it
+             * are rewritten all the same.  Dropping it left the capturing
+             * env's fill naming a local no one declared. */
+            b->pap[b->n_pap].keep_binding = let_var_captured(let, i, vb);
+            for (uint32_t j = i + 1;
+                 !b->pap[b->n_pap].keep_binding && j < let->as.let_.n; j++)
+                b->pap[b->n_pap].keep_binding =
+                    closure_binding_escapes(let->as.let_.bindings[j].init, vb);
             b->n_pap++;
             continue;
         }
@@ -4798,6 +4811,7 @@ static bool pap_register_let(CpsB *b, const Expr *let) {
             b->pap[b->n_pap].rem_arity = vb->type.as.fn.arity;
             b->pap[b->n_pap].is_alias = false;
             b->pap[b->n_pap].is_env_call = true;
+            b->pap[b->n_pap].keep_binding = false;
             b->n_pap++;
         }
     }
