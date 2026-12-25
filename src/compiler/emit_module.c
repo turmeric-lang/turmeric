@@ -6348,6 +6348,14 @@ static bool abi_fn_type_mentions_float_tyvar(const Type *t,
     return false;
 }
 
+static bool abi_fn_type_mentions_float_tyvar_deep(const Type *t,
+        const AbiTypeBinding *bindings, uint8_t n_bindings, uint32_t depth) {
+    if (!t || t->kind != TY_FN || depth > 8) return false;
+    if (abi_fn_type_mentions_float_tyvar(t, bindings, n_bindings)) return true;
+    return abi_fn_type_mentions_float_tyvar_deep(t->as.fn.result_full_type,
+                                                 bindings, n_bindings, depth + 1);
+}
+
 static bool emit_inner_closure_needs_float_spec(Binding *inner,
         const AbiTypeBinding *bindings, uint8_t n_bindings) {
     if (!inner || inner->type.kind != TY_FN) return false;
@@ -6355,6 +6363,11 @@ static bool emit_inner_closure_needs_float_spec(Binding *inner,
         return true;
     if (abi_type_binds_to_byval_aggregate(inner->type.as.fn.result_full_type,
                                           bindings, n_bindings))
+        return true;
+    /* The closure this one RETURNS, to any depth: `(fn [a : int] (fn [b :
+     * int] : A x))` at A = float. */
+    if (abi_fn_type_mentions_float_tyvar_deep(inner->type.as.fn.result_full_type,
+                                              bindings, n_bindings, 0))
         return true;
     for (uint32_t i = 0; i < inner->type.as.fn.arity; i++) {
         const Type *at = inner->type.as.fn.arg_full_types
@@ -7019,6 +7032,73 @@ static void emit_abi_link_nested_passed_closures(
             emit_abi_link_nested_passed_closures(ctx, x_idx, xfd->body,
                                                  items, n_items, depth + 1);
         }
+    }
+}
+
+/* float-through-generic-fn-value-reads-wrong-register (shape 2): a returned-
+ * closure clone whose own body RETURNS a closure -- `(fn [a : int] (fn [b :
+ * int] : A x))`.  The outer spec clones one level; the closure that level
+ * returns was built from the base, which hands a float back as its bits.
+ * Clone it under the same bindings and link it to the clone that builds it,
+ * to any depth. */
+static void emit_abi_link_returned_closure_chain(
+        EmitCtx *ctx, uint32_t clone_idx, Binding *clone_binding,
+        const Expr **items, uint32_t n_items, uint32_t depth) {
+    if (!clone_binding || depth > 8) return;
+    Binding *xclo = clone_binding->returns_closure_fn_binding;
+    if (!xclo || xclo == clone_binding || xclo->type.kind != TY_FN) return;
+    AbiTypeBinding cb[ABI_TYPE_BINDINGS_MAX];
+    uint8_t ncb = ctx->abi_specializations[clone_idx].n_bindings;
+    if (ncb == 0 || ncb > ABI_TYPE_BINDINGS_MAX) return;
+    memcpy(cb, ctx->abi_specializations[clone_idx].bindings,
+           ncb * sizeof(AbiTypeBinding));
+    if (!emit_inner_closure_needs_float_spec(xclo, cb, ncb)) return;
+    if (emit_inner_closure_spec_for_binding(
+            ctx, &ctx->abi_specializations[clone_idx], xclo))
+        return;                                         /* already linked */
+    const Expr *xexpr = emit_abi_find_fn_expr(items, n_items, xclo);
+    if (!xexpr || xexpr->kind != EX_FN_DEF || !xexpr->as.fn_def_.fn) return;
+    FnDef *xfd = xexpr->as.fn_def_.fn;
+    if (xfd->n_params > MAX_FN_ARITY) return;
+    Type xargs[MAX_FN_ARITY];
+    uint32_t xn = xfd->n_params;
+    bool x_has_env = xfd->closure != NULL;
+    for (uint8_t i = 0; i < xn; i++) {
+        if (i == 0 && x_has_env) { xargs[i] = xfd->param_types[0]; continue; }
+        const Type *aft = (xclo->type.as.fn.arg_full_types &&
+                           i < xclo->type.as.fn.arity)
+            ? xclo->type.as.fn.arg_full_types[i] : NULL;
+        xargs[i] = emit_abi_instantiate_type(
+            aft ? aft : &xfd->param_types[i], cb, ncb, ctx->type_arena);
+    }
+    Type xres = xclo->type.as.fn.result_full_type
+        ? emit_abi_instantiate_type(xclo->type.as.fn.result_full_type,
+                                    cb, ncb, ctx->type_arena)
+        : emit_type_from_kind(xclo->type.as.fn.result_kind);
+    uint32_t x_before = ctx->n_abi_specializations;
+    EmitAbiSpecialization *xspec = emit_abi_intern_spec(
+        ctx, xclo, xexpr, xfd, cb, ncb, xargs, (uint8_t)xn, xres, NULL, false);
+    bool x_is_new = ctx->n_abi_specializations != x_before;
+    emit_assign_inner_env_override(ctx, xfd, xres, xspec);
+    uint32_t x_idx = (uint32_t)(xspec - ctx->abi_specializations);
+    EmitAbiSpecialization *osp = &ctx->abi_specializations[clone_idx];
+    if (osp->inner_closure_spec_idx < 0)
+        osp->inner_closure_spec_idx = (int32_t)x_idx;
+    else if (osp->n_extra_inner_closure_spec_idx < TUR_EXTRA_INNER_CLOSURE_MAX)
+        osp->extra_inner_closure_spec_idx[
+            osp->n_extra_inner_closure_spec_idx++] = (int32_t)x_idx;
+    if (x_is_new && xfd->body) {
+        const EmitAbiSpecialization *saved_c = ctx->current_abi_specialization;
+        bool saved_in = saved_c >= ctx->abi_specializations &&
+                        saved_c < ctx->abi_specializations + ctx->n_abi_specializations;
+        uint32_t saved_ci = saved_in
+            ? (uint32_t)(saved_c - ctx->abi_specializations) : 0;
+        ctx->current_abi_specialization = &ctx->abi_specializations[x_idx];
+        emit_abi_scan_expr(ctx, xfd->body, items, n_items);
+        ctx->current_abi_specialization = saved_in
+            ? &ctx->abi_specializations[saved_ci] : saved_c;
+        emit_abi_link_returned_closure_chain(ctx, x_idx, xclo, items, n_items,
+                                             depth + 1);
     }
 }
 
@@ -9293,6 +9373,10 @@ static void emit_abi_register_call(EmitCtx *ctx, const Expr *call,
                 if (inner_passed)
                     emit_abi_link_nested_passed_closures(ctx, inner_idx,
                                                          inner_fd->body,
+                                                         items, n_items, 0);
+                if (inner_float)
+                    emit_abi_link_returned_closure_chain(ctx, inner_idx,
+                                                         inner_closure,
                                                          items, n_items, 0);
             }
         }

@@ -151,8 +151,8 @@ consumers over concrete and generic producers, and generics that return a
 parameter, a join, a named generic, a captureless lambda and a capturing
 one. Compiled (gcc and clang), JIT and interpreter agree.
 
-**Not fixed, and not new.** A FLOAT through these shapes is still wrong in
-several places where it was wrong or crashed before:
-[float-through-generic-fn-value-reads-wrong-register](../reported/float-through-generic-fn-value-reads-wrong-register.md).
+**Left by this fix, fixed the same day.** A FLOAT through these shapes was
+still wrong where it was wrong or crashed before:
+[float-through-generic-fn-value-reads-wrong-register](float-through-generic-fn-value-reads-wrong-register.md).
 Two of its lines (`(gapp-v (curried-f 1.5) 2.25)` and `((gret (konst2 2.5))
-10)`) segfaulted before this fix and print a wrong float after it.
+10)`) segfaulted before this fix and printed a wrong float after it.

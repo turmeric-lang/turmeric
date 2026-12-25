@@ -1,0 +1,70 @@
+;; float-generic-nested-closure -- a closure that a generic's returned
+;; closure RETURNS is built at the instantiation too, and a clone calls it
+;; that way.
+;;
+;; Regression for float-through-generic-fn-value-reads-wrong-register,
+;; shapes 2 and 3.  A returned closure was cloned per instantiation at one
+;; level only, so at A := float `konst2`'s innermost lambda was the base
+;; one, which hands `x` back as its bits in a general register:
+;;
+;;   (((konst2 7.25) 1) 2)                  ; printed 4.6e-310
+;;
+;; and a generic consumer's float clone called a nested function value
+;; with its parameter at `double` and its result read as a word, which no
+;; closure satisfies -- one written at concrete types returns `double`:
+;;
+;;   (gapp-v (curried-f 1.5) 2.25)          ; printed 4.7e-310
+;;
+;; Every level is cloned now, and the clone calls with `double` both ways.
+
+(defn konst2 [A] [x : A] : (fn [int] (fn [int] A))
+  (fn [a : int] : (fn [int] A)
+    (fn [b : int] : A x)))
+(defn ret-ret [A] [x : A] : (fn [] (fn [] A))
+  (fn [] : (fn [] A) (fn [] : A x)))
+(defn konst3 [A] [x : A] : (fn [int] (fn [int] (fn [int] A)))
+  (fn [a : int] : (fn [int] (fn [int] A))
+    (fn [b : int] : (fn [int] A)
+      (fn [c : int] : A x))))
+(defn mk-id [A] [x : A] : (fn [int] (fn [A] A))
+  (fn [a : int] : (fn [A] A)
+    (fn [y : A] : A y)))
+(defn add3 [A] [x : A f : (fn [A A] A)] : (fn [A] (fn [A] A))
+  (fn [a : A] : (fn [A] A)
+    (fn [b : A] : A (f x (f a b)))))
+(defn fadd [a : float b : float] : float (+ a b))
+(defn iadd [a : int b : int] : int (+ a b))
+
+;; Written at concrete types: typed at every level without any clone.
+(defn curried-f [k : float] : (fn [int] (fn [float] float))
+  (fn [a : int] : (fn [float] float)
+    (fn [b : float] : float (+ b k))))
+
+;; Generic consumers of a function that returns a function.
+(defn gapp2 [A] [f : (fn [int] (fn [int] A))] : A ((f 1) 2))
+(defn gapp-v [A] [f : (fn [int] (fn [A] A)) v : A] : A ((f 1) v))
+(defn gret [A] [f : (fn [int] (fn [int] A))] : (fn [int] A) (f 5))
+
+(defn main [] : int
+  ;; Shape 2: called down the chain, and bound first.
+  (println (((konst2 7.25) 1) 2))               ; 7.25
+  (println (((ret-ret 5.5))))                   ; 5.5
+  (println ((((konst3 1.75) 1) 2) 3))           ; 1.75
+  (println (((add3 1.5 fadd) 2.25) 4.5))        ; 8.25
+  (let [k (konst2 7.25)
+        j (k 1)]
+    (println (j 2))                             ; 7.25
+    (println ((k 3) 4)))                        ; 7.25
+  ;; Shape 3: one clone, a generic producer and a concrete one.
+  (println (gapp2 (konst2 7.25)))               ; 7.25
+  (println (gapp-v (mk-id 0.5) 9.75))           ; 9.75
+  (println (gapp-v (curried-f 1.5) 2.25))       ; 3.75
+  (println ((gret (konst2 2.5)) 10))            ; 2.5
+  ;; A word is carried the same way at every level; these held.
+  (println (((konst2 7) 1) 2))                  ; 7
+  (println (((konst2 "s") 1) 2))                ; s
+  (println ((((konst3 9) 1) 2) 3))              ; 9
+  (println (((add3 1 iadd) 2) 4))               ; 7
+  (println (gapp2 (konst2 7)))                  ; 7
+  (println (gapp-v (mk-id 0) 9))                ; 9
+  0)

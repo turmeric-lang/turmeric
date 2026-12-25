@@ -18101,10 +18101,8 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                      * (*)(void *, int64_t, tur_adt_Point *)` while the box
                      * returns `tur_adt_Point *`.  Take the declared result too
                      * when it resolves to a pointer, and hand the call's word
-                     * back to the erased consumer.  A float result stays as it
-                     * was: a box built erased returns its bits in rax, and
-                     * reading xmm0 instead would turn a type mismatch into a
-                     * wrong answer. */
+                     * back to the erased consumer.  A float result is taken
+                     * below, and only inside a clone. */
                     /* generator-thunk-call-site-returns-void-ptr-not-carrier:
                      * NOT when the closure-head block above already read the
                      * thunk's own recorded return spelling.  There the `int` is
@@ -18134,6 +18132,23 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                      * takes and returns words, and the parameters below are
                      * already cast that way.  The call's own type is the
                      * float: read the word and take its bits. */
+                    /* float-through-generic-fn-value-reads-wrong-register:
+                     * inside a clone the declared result RESOLVES to the
+                     * float, and every closure that reaches here was built
+                     * at that instantiation (a returned closure's own
+                     * returned closure included), so it returns in xmm0. */
+                    if (!head_sig_known && !word_back &&
+                        ctx->current_abi_specialization &&
+                        disp_result.kind == TY_INT &&
+                        fn_binding->type.kind == TY_FN &&
+                        fn_binding->type.as.fn.result_full_type) {
+                        Type sres = emit_resolve_type(ctx,
+                            *fn_binding->type.as.fn.result_full_type);
+                        if (sres.kind == TY_FLOAT || sres.kind == TY_FLOAT64) {
+                            disp_result = sres;
+                            ret_c = type_c_name(disp_result);
+                        }
+                    }
                     bool float_bits_back = false;
                     const char *float_bits_c = NULL;
                     if (!head_sig_known && !word_back &&

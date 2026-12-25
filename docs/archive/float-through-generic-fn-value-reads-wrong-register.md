@@ -1,13 +1,16 @@
 # A float through a generic function value is read from the wrong register
 
+> **Status: RESOLVED 2026-12-25.** All three shapes are fixed; see the
+> "Fixed" note under each. One narrower case is left and has its own
+> report:
+> [generic-fn-result-only-tyvar-built-erased-at-float](../reported/generic-fn-result-only-tyvar-built-erased-at-float.md).
+
 **Severity: medium-high (silent wrong answer, no diagnostic).** Compiled
 path and `tur jit`; `tur --interpret` prints the right values. Found
 2026-12-25 beside
-[curried-fn-param-with-tyvar-result-called-thin](../archive/curried-fn-param-with-tyvar-result-called-thin.md),
+[curried-fn-param-with-tyvar-result-called-thin](curried-fn-param-with-tyvar-result-called-thin.md),
 and on `main` before it. Every repro is right at `int` and at `cstr`: a
 word and a float differ only in which register carries them.
-
-**Shape 1 is FIXED (2026-12-25); shapes 2 and 3 are open.**
 
 Three shapes, three mechanisms. They share one cause: the code that builds a
 closure and the code that calls it each pick "typed" (`double` in xmm0) or
@@ -52,7 +55,14 @@ The base closure reads its argument as a word and returns a word; `app1`'s
 instantiation calls it through `tur_thunk_double_double_t`. `(app1 (compose
 half half) 9.0)` prints 0 the same way.
 
-## 2. A generic's nested closures are not cloned for a float
+## 2. A generic's nested closures are not cloned for a float -- FIXED
+
+> **Fixed 2026-12-25.** `emit_inner_closure_needs_float_spec` asks about
+> the closure a returned closure RETURNS, to any depth, and
+> `emit_abi_link_returned_closure_chain` (`src/compiler/emit_module.c`)
+> clones each level under the outer instantiation's bindings and links it to
+> the clone that builds it. `(let [k (konst2 7.25) j (k 1)] (j 2))` is
+> right too: the value is typed whoever calls it.
 
 ```turmeric
 (defn konst2 [A] [x : A] : (fn [int] (fn [int] A))
@@ -73,7 +83,19 @@ instantiation at one level (`inner_float`, `emit_abi_register_call`,
 `(((ret-ret 5.5)))` with `ret-ret [A] [x : A] : (fn [] (fn [] A))` is the
 same.
 
-## 3. One instantiation is handed both conventions
+## 3. One instantiation is handed both conventions -- FIXED
+
+> **Fixed 2026-12-25**, with shape 2: they were one decision. Once every
+> level of a generic's returned closure is built at the instantiation, a
+> clone has one convention to call with. Inside a clone, a function value
+> whose declared result RESOLVES to a float is called with a `double`
+> result (`src/compiler/emit_expr.c`, beside `float_bits_back`), where it
+> used to pass `double` and read a word. Fixing shape 2 alone made
+> `(gapp2 (konst2 7.25))` wrong, which is why they landed together.
+>
+> `(gapp-v ident2 4.5)` prints 4.5 now, but by the register it leaves
+> alone, not by construction: `ident2`'s lambda is still built erased.
+> That is the case left open.
 
 ```turmeric
 (defn curried-f [k : float] : (fn [int] (fn [float] float))
@@ -106,15 +128,11 @@ The comment at the result cast (`src/compiler/emit_expr.c`, the
 "fnsan-parametric-fn-field-read-by-spec" block) records the choice: a float
 result is left as a word because "a box built erased returns its bits".
 
-## Fix directions
+## What pins it
 
-- **1**: done, above.
-- **2**: clone the closures nested inside a returned closure with it, or
-  keep the whole chain erased and have the caller read words (the declared
-  result of the head is still `A` there, which is what
-  `float_bits_back` in `emit_expr.c` keys on for one level).
-- **3**: adapt at the boundary. The call site of `gapp-v` sees the
-  argument's own type: a concrete `(fn [int] (fn [float] float))` yields
-  typed inner closures, a generic one with an unbound variable yields erased
-  ones. The one-level adapters exist (`word_params`, `erased_result` on
-  `EX_FN_TO_FAT`); a function-typed RESULT inside the argument has none.
+`tests/fixtures/float-generic-fn-value-as-argument/` (shape 1) and
+`tests/fixtures/float-generic-nested-closure/` (shapes 2 and 3; nine of its
+ten float lines printed garbage before). Compiled with gcc and clang, the
+JIT and the interpreter agree on both. `bash tests/run.sh` passes with no
+snapshot moved, and the second fixture leaks 29 allocations where it leaked
+32.
