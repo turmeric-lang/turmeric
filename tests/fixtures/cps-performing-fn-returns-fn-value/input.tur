@@ -1,0 +1,99 @@
+;; cps-performing-fn-returning-fn-value-refused: a function that performs and
+;; then returns a function value.  The result is one pointer word (a lambda's
+;; env, or the box of a named function), so it crosses the DK slot as that
+;; word.  Refused before: "this effect operation has no lowering here".
+;;
+;; Not leak-checked: the caller of a function that may suspend does not own
+;; the closure it returns (fn_tail_may_suspend), so each env here is leaked.
+;; That is the rule the last case depends on: `mk-before` builds its lambda
+;; before it performs, so a handler that resumes twice is handed the one env
+;; twice, and a caller that freed its result would free it twice.
+(defeffect Ask [] : int)
+(defeffect Pick [] : float)
+
+(defn inc [x : int] : int (+ x 1))
+(defn dec [x : int] : int (- x 1))
+
+;; A capturing lambda, built after the perform.
+(defn mk-perf [k : int] : (fn [int] int)
+  (let [n (perform (Ask))]
+    (fn [x : int] : int (+ x k n))))
+
+;; The lambda built before the perform, and returned after it.
+(defn mk-before [k : int] : (fn [int] int)
+  (let [f (fn [x : int] : int (+ x k))
+        n (perform (Ask))]
+    (println n)
+    f))
+
+;; A float capture and a float result.
+(defn scale [] : (fn [float] float)
+  (let [s (perform (Pick))]
+    (fn [x : float] : float (* x s))))
+
+;; A parameter handed back, or a named function.
+(defn through [f : (fn [int] int)] : (fn [int] int)
+  (let [n (perform (Ask))]
+    (if (> n 5) f inc)))
+
+;; One of two lambdas.
+(defn either [k : int] : (fn [int] int)
+  (let [n (perform (Ask))]
+    (if (> n k)
+      (fn [x : int] : int (+ x n))
+      (fn [x : int] : int (- x n)))))
+
+;; A named function, or a lambda with no capture.
+(defn pick [k : int] : (fn [int] int)
+  (let [n (perform (Ask))]
+    (if (> n k) inc (fn [x : int] : int x))))
+
+;; Named functions only.
+(defn thin [k : int] : (fn [int] int)
+  (if (> (perform (Ask)) k) inc dec))
+
+;; A cstr capture.
+(defn named [s : cstr] : (fn [] cstr)
+  (let [n (perform (Ask))]
+    (if (> n 0) (fn [] : cstr s) (fn [] : cstr "none"))))
+
+(defn main [] : int
+  (println ((handle (mk-perf 2) (Ask [] k) (resume k 10)) 1))
+  (println ((handle (scale) (Pick [] k) (resume k 7.1)) 2.5))
+  (println
+    ((handle (through (fn [x : int] : int (* x 3)))
+       (Ask [] k) (resume k 10))
+      4))
+  (println
+    ((handle (through (fn [x : int] : int (* x 3)))
+       (Ask [] k) (resume k 1))
+      4))
+  (println ((handle (either 2) (Ask [] k) (resume k 10)) 1))
+  (println ((handle (either 20) (Ask [] k) (resume k 10)) 1))
+  (println ((handle (pick 2) (Ask [] k) (resume k 10)) 1))
+  (println ((handle (pick 20) (Ask [] k) (resume k 10)) 1))
+  (println ((handle (thin 2) (Ask [] k) (resume k 10)) 5))
+  (println ((handle (thin 20) (Ask [] k) (resume k 10)) 5))
+  (println ((handle (named "hi") (Ask [] k) (resume k 1))))
+  (println ((handle (named "hi") (Ask [] k) (resume k 0))))
+  ;; The result bound, and called twice.
+  (let [f (handle (mk-perf 5) (Ask [] k) (resume k 100))]
+    (println (+ (f 1) (f 2))))
+  ;; The result called inside the handle.
+  (println (handle ((mk-perf 2) 1) (Ask [] k) (resume k 10)))
+  (println
+    (handle (let [f (mk-perf 2)]
+              (+ (f 1) (f 2)))
+      (Ask [] k) (resume k 10)))
+  (println (handle ((either 2) (perform (Ask))) (Ask [] k) (resume k 10)))
+  ;; Resumed twice: each shot builds, and is handed, an env of its own.
+  (println
+    (handle ((mk-perf 2) 1)
+      (Ask [] ^multishot k) (+ (resume k 10) (resume k 20))))
+  ;; Resumed twice: both shots are handed the one env.
+  (println
+    (handle ((mk-before 2) 1)
+      (Ask [] ^multishot k) (+ (resume k 10) (resume k 20))))
+  (let [g (handle (mk-before 5) (Ask [] k) (resume k 7))]
+    (println (g 1)))
+  0)

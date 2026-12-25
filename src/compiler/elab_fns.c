@@ -14731,8 +14731,11 @@ Expr *elab_defn(Elab *e, const Form *call) {
             }
             /* defer-of-linear-consume-counts-at-registration: a parameter a
              * statement-level `defer` consumes is spent at function exit. */
-            for (uint32_t i = 0; i < n_params; i++)
+            for (uint32_t i = 0; i < n_params; i++) {
+                if (!lazy_defer)
+                    (void)elab_deferred_borrow_stays(params[i], items[n_body - 1]);
                 (void)elab_spend_deferred_linear(params[i], !lazy_defer);
+            }
             if (lazy_defer) {
                 body = e_nil(e, call->span);
             } else {
@@ -17592,8 +17595,10 @@ static Expr *elab_fn_impl(Elab *e, const Form *call) {
                     return NULL;
                 }
             }
-            for (uint32_t i = 0; i < n_params; i++)
+            for (uint32_t i = 0; i < n_params; i++) {
+                (void)elab_deferred_borrow_stays(params[i], items[n_body - 1]);
                 (void)elab_spend_deferred_linear(params[i], true);
+            }
             elab_note_discarded_linear(e, items, n_body - 1);
             body = expr_new(e->arena, EX_DO, items[n_body - 1]->type, call->span);
             body->as.do_.items = items;
@@ -17716,6 +17721,34 @@ static Expr *elab_fn_impl(Elab *e, const Form *call) {
                  (cb->is_moved && !lin_snap[si].was_moved)))
                 capture_consumes_unique = true;
             break;
+        }
+    }
+
+    /* linear-value-borrowed-by-closure-outlives-its-consume: the captures the
+     * body only LENDS -- a ^linear binding it captured and left unconsumed,
+     * which is what a `^borrow` argument slot does to it.  The closure reads
+     * such a capture whenever it runs, so it is good only while the capture
+     * is: `elab_let` ties a local holding this lambda to them.  A borrowing
+     * closure this one captures lends its own borrows on.
+     *
+     * ^linear only.  An ^affine capture is not lent: capturing it is its one
+     * use, the env owns it from then on and releases it, and a later use of
+     * the binding is already TUR-E0150.  A `^borrow` parameter is left out
+     * too: this function never consumes it, and how long the caller's value
+     * lasts is the caller's to say. */
+    Binding *lin_borrows[16];
+    uint8_t n_lin_borrows = 0;
+    for (uint32_t ci = 0; ci < n_captures; ci++) {
+        Binding *cb = captures[ci];
+        if (!cb || cb->is_continuation || cb->is_borrow) continue;
+        bool lent = cb->is_linear && !cb->is_linear_consumed && !cb->is_moved;
+        for (uint32_t k = 0; k <= cb->n_lin_borrows; k++) {
+            Binding *lb = k < cb->n_lin_borrows ? cb->lin_borrows[k]
+                                                : (lent ? cb : NULL);
+            bool seen = !lb;
+            for (uint8_t q = 0; !seen && q < n_lin_borrows; q++)
+                seen = lin_borrows[q] == lb;
+            if (!seen && n_lin_borrows < 16) lin_borrows[n_lin_borrows++] = lb;
         }
     }
 
@@ -18190,6 +18223,14 @@ static Expr *elab_fn_impl(Elab *e, const Form *call) {
         memcpy(arena_captures, captures, n_captures * sizeof(Binding *));
         closure->captures = arena_captures;
         closure->n_captures = n_captures;
+        closure->lin_borrows = NULL;
+        closure->n_lin_borrows = n_lin_borrows;
+        if (n_lin_borrows) {
+            closure->lin_borrows = (Binding **)arena_alloc(
+                e->arena, n_lin_borrows * sizeof(Binding *));
+            memcpy(closure->lin_borrows, lin_borrows,
+                   n_lin_borrows * sizeof(Binding *));
+        }
         closure->env_name = env_name_sym;
         closure->is_shift_receiver = false;   /* arena mem is not zeroed */
         closure->is_effect_payload = false;

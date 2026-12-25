@@ -270,11 +270,12 @@ the CPS coloring: a perform, shift, reset, handler, resume, call/cc, yield
 or await anywhere in the step, a lambda's body included; a call through a
 value; a function value or an `any` handed to a builtin or a C function;
 inline C (`#lang r7rs`'s call/cc re-enters by copying the stack); or a
-callee whose body may, followed by name. A step that can suspend has no
-fixture, because neither shape that would pin it compiles today. A function
-that performs and returns a closure is refused
-([cps-performing-fn-returning-fn-value-refused](cps-performing-fn-returning-fn-value-refused.md)),
-and so is a sum local matched into a binder or a lambda after a perform
+callee whose body may, followed by name. A function that performs and
+returns a closure compiles since 2026-12-25
+([cps-performing-fn-returning-fn-value-refused](../archive/cps-performing-fn-returning-fn-value-refused.md)),
+and `tests/fixtures/cps-performing-fn-returns-fn-value` resumes one twice:
+each shot is handed an env of its own, and none is freed. A sum local
+matched into a binder or a lambda after a perform is still refused
 ([cps-join-of-capturing-lambdas-refused](cps-join-of-capturing-lambdas-refused.md)).
 
 Since 2026-12-13 an arm may also run statements before the binder it

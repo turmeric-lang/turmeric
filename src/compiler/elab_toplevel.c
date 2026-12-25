@@ -980,6 +980,9 @@ static Expr *elab_form_impl(Elab *e, Form *f) {
                 if (!elab_once_fn_value_ok(e, f, ot, b->name->name, f->span))
                     return NULL;
             }
+            /* linear-value-borrowed-by-closure-outlives-its-consume */
+            if (b->n_lin_borrows && !elab_closure_borrows_live(b, f->span))
+                return NULL;
             /* LT1: Check for use-after-consume of a linear binding */
             if (b->is_linear) {
                 if (b->is_linear_consumed) {

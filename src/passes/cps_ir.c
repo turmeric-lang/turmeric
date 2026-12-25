@@ -4768,6 +4768,19 @@ static bool pap_register_let(CpsB *b, const Expr *let) {
             b->pap[b->n_pap].rem_arity = rem;
             b->pap[b->n_pap].is_alias = false;
             b->pap[b->n_pap].is_env_call = false;
+            /* pap-inlined-let-binding-captured-by-later-init-undeclared: the
+             * two checks above ask whether the local leaves as a value.  A
+             * lambda that captures it and only calls it -- `j (fn [] (k))`,
+             * in a later init or the body -- does not count as that, and
+             * still needs the closure for its env; so does a later init that
+             * uses it as a value.  The binding stays then; calls through it
+             * are rewritten all the same.  Dropping it left the capturing
+             * env's fill naming a local no one declared. */
+            b->pap[b->n_pap].keep_binding = let_var_captured(let, i, vb);
+            for (uint32_t j = i + 1;
+                 !b->pap[b->n_pap].keep_binding && j < let->as.let_.n; j++)
+                b->pap[b->n_pap].keep_binding =
+                    closure_binding_escapes(let->as.let_.bindings[j].init, vb);
             b->n_pap++;
             continue;
         }
@@ -4798,6 +4811,7 @@ static bool pap_register_let(CpsB *b, const Expr *let) {
             b->pap[b->n_pap].rem_arity = vb->type.as.fn.arity;
             b->pap[b->n_pap].is_alias = false;
             b->pap[b->n_pap].is_env_call = true;
+            b->pap[b->n_pap].keep_binding = false;
             b->n_pap++;
         }
     }
@@ -6370,6 +6384,22 @@ static CTerm *cps_tail(CpsB *b, Expr *e, CKont kont) {
     }
     if (is_delegatable_owning(e) || is_delegatable_struct(e) || is_delegatable_value(e)) {
         /* bind the delegated op's result, then deliver it to the continuation. */
+        CVar x = fresh_cvar(b, &e->type);
+        CTerm *ac = new_term(b, CT_APPCONT);
+        ac->as.appcont.kont = kont; ac->as.appcont.v = atom_cvar(x);
+        return build_letraw(b, e, x, ac);
+    }
+    /* cps-performing-fn-returning-fn-value-refused: a capturing lambda that
+     * is the function's RESULT.  Its env goes to the caller, as it does on the
+     * direct path, and whether the caller frees it is the caller's question
+     * (returns_fresh_closure) -- not this path's, which is what keeps a
+     * capturing closure from being a leaf anywhere else
+     * (is_delegatable_value).  Built the way cps_bind builds one, and never
+     * reaped: a handler that resumes twice may be handed the one env twice. */
+    if (kont.kind == KK_RET && e->kind == EX_CLOSURE && e->as.closure_.closure
+        && e->as.closure_.closure->n_captures > 0
+        && !e->as.closure_.closure->is_shift_receiver
+        && !e->as.closure_.closure->is_effect_payload) {
         CVar x = fresh_cvar(b, &e->type);
         CTerm *ac = new_term(b, CT_APPCONT);
         ac->as.appcont.kont = kont; ac->as.appcont.v = atom_cvar(x);

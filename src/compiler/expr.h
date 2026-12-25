@@ -457,6 +457,12 @@ struct Binding {
      * in between is TUR-E0101. */
     bool          is_linear_deferred;
     Span          linear_defer_span;
+    /* linear-value-borrowed-by-closure-outlives-its-consume: this local holds
+     * a lambda that captures these ^linear bindings without consuming them
+     * (Closure.lin_borrows).  The closure reads them when it runs, so a use
+     * of this local after one of them is consumed is refused (TUR-E0101). */
+    struct Binding **lin_borrows;
+    uint8_t          n_lin_borrows;
     /* Theme 1 (ref<T> deref/auto-drop): true when this ref binding is a
      * non-owning view obtained from `ref/from-rc` -- it shares the rc's
      * payload and must NOT auto-drop.  Such a ref relies on deref being a
@@ -2192,6 +2198,12 @@ struct Closure {
      * Both arrays are NULL when no capture implements Drop (the common case). */
     struct TypeClassInstance **capture_drop_insts;
     struct TypeClassInstance **capture_clone_insts;
+    /* linear-value-borrowed-by-closure-outlives-its-consume: the ^linear
+     * captures the body leaves unconsumed -- it only lends them to `^borrow`
+     * parameters -- and those of the borrowing closures it captures.  NULL
+     * when there are none (the common case). */
+    Binding      **lin_borrows;
+    uint8_t        n_lin_borrows;
     /* cps-native-handle-in-reset (Reduction B): set when this closure is the
      * RECEIVER of a cross-function `shift` desugared onto __Shift -- i.e. the
      * single argument of `(perform (__Shift recv))`.  Such a receiver is invoked

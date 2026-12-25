@@ -9179,6 +9179,8 @@ static Expr *elab_partial_apply(Elab *e, const Form *call, Binding *fn_binding,
     struct Closure *pap_closure = (struct Closure *)arena_alloc(e->arena, sizeof(struct Closure));
     pap_closure->fn = pap_fd;
     pap_closure->owned_capture_mask = 0;   /* arena mem is not zeroed */
+    pap_closure->lin_borrows = NULL;
+    pap_closure->n_lin_borrows = 0;
     pap_closure->consumes_capture = false;
     pap_closure->emit_state = (struct ClosureEmitState *)arena_alloc(e->arena, sizeof(struct ClosureEmitState));
     pap_closure->emit_state->spawn_shared = false;
@@ -15903,6 +15905,10 @@ static Expr *elab_call_fn_inner(Elab *e, const Form *call, Binding *fn_binding) 
  * there. */
 static bool call_consume_linear_callable(Binding *fn_binding, const Form *call) {
     if (!fn_binding) return true;
+    /* linear-value-borrowed-by-closure-outlives-its-consume */
+    if (fn_binding->n_lin_borrows &&
+            !elab_closure_borrows_live(fn_binding, call->span))
+        return false;
     if (fn_binding->is_continuation || fn_binding->type.kind == TY_CONT) return true;
     if (fn_binding->is_unique) {
         /* The unique half: a second invocation is a second use of a
@@ -16269,6 +16275,8 @@ static bool convert_mapper_to_dict_closure(Elab *e, Expr *pw, FnDef *M,
     struct Closure *clo = (struct Closure *)arena_alloc(e->arena, sizeof(struct Closure));
     clo->fn = M;
     clo->fat_captures_borrowed = false;   /* arena mem is not zeroed */
+    clo->lin_borrows = NULL;
+    clo->n_lin_borrows = 0;
     clo->emit_state = (struct ClosureEmitState *)arena_alloc(e->arena, sizeof(struct ClosureEmitState));
     clo->emit_state->spawn_shared = false;
     clo->emit_state->alloc_emitted = false;
