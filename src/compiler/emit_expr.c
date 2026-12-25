@@ -20828,6 +20828,24 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                                    pk == TY_UINT64 || pk == TY_PTR_VOID);
                         if (g_sr1_sum_byvalue && int_carrier_param &&
                             !matched_spec && emit_type_is_byvalue_sum(ctx, rarg)) {
+                            /* recursive-field-binder-pushed-into-vec-emits-
+                             * bad-c: the sum twin of the struct arm below.  A
+                             * by-value sum PARAMETER, and a match binder of a
+                             * boxed recursive field (the SR4 borrow), are both
+                             * `const T *`, so `raw` names the pointer: the
+                             * bridge's `*box = raw` assigned a pointer to a
+                             * struct, and the pass-by-ptr deref further down
+                             * then dereferenced the box word it got back and
+                             * boxed that again.  Hand the bridge the pointee
+                             * and say the word is already the carrier. */
+                            if (expr_is_pbp_param(ctx, emit_arg)) {
+                                Buf _db; buf_init(&_db);
+                                buf_printf(&_db, "(*(%s))", raw);
+                                free(raw);
+                                raw = strdup(_db.data);
+                                buf_free(&_db);
+                                pbp_carrier_cast = true;
+                            }
                             raw = emit_carrier_bridge_escaping(
                                       ctx, body, raw, CK_CONCRETE, CK_CARRIER, rarg);
                         } else if ((pk == TY_TYVAR || pk == TY_FORALL || pk == TY_EXISTS) &&

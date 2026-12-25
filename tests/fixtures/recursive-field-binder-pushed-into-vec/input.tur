@@ -1,0 +1,57 @@
+;; recursive-field-binder-pushed-into-vec-emits-bad-c: a by-value sum that
+;; reaches a call as `const T *` -- a match binder of a boxed recursive field
+;; (the SR4 borrow), or a by-value sum parameter -- pushed into a Vec.  The
+;; element box was filled with `*box = r;`, a pointer assigned to a struct,
+;; and the box word was then dereferenced and boxed a second time: two cc
+;; errors, for a program the interpreter runs.
+;;
+;; Not leak-checked: the pushed element is owned by nobody.
+
+(defdata L (Nil) (Cons int L))
+(defn mkf [n : int] : L (if (= n 0) (Nil) (Cons n (mkf (- n 1)))))
+(defn sum [l : L] : int
+  (match l
+    (Cons x r) (+ x (sum r))
+    (Nil)      0))
+
+;; A recursive-field binder pushed into a local Vec, then read back.
+(defn tails [l : L] : int
+  (let [k (vec-new)]
+    (match l
+      (Cons x r) (do (vec-push! k r)
+                     (+ (* 100 (vec-len k)) (sum (vec-get k 0))))
+      (Nil)      0)))
+
+;; A by-value sum PARAMETER pushed whole.
+(def ^mut kept : (Vec L) (vec-new))
+(defn keep [l : L] : int (do (vec-push! kept l) (vec-len kept)))
+
+(defdata D (Drag (Vec int) int) (Stop))
+(def ^mut kd : (Vec D) (vec-new))
+(defn keep-d [d : D] : int (do (vec-push! kd d) 1))
+(defn weight [d : D] : int
+  (match d
+    (Drag v n) (+ n (vec-len v))
+    (Stop)     0))
+
+;; Both arms of one match, one of them the binder.
+(defn either [l : L pick : bool] : int
+  (let [k (vec-new)]
+    (match l
+      (Cons x r) (do (if pick (vec-push! k r) (vec-push! k (Nil)))
+                     (sum (vec-get k 0)))
+      (Nil)      -1)))
+
+(defn main [] : int
+  (println (tails (mkf 3)))
+  (println (keep (mkf 4)))
+  (println (keep (Nil)))
+  (println (sum (vec-get kept 0)))
+  (println (sum (vec-get kept 1)))
+  (println (keep-d (Drag (vec-of 1 2 3) 7)))
+  (println (keep-d (Stop)))
+  (println (weight (vec-get kd 0)))
+  (println (weight (vec-get kd 1)))
+  (println (either (mkf 5) true))
+  (println (either (mkf 5) false))
+  0)

@@ -450,8 +450,9 @@ leaf, as does a leaf that names a field the statements name. A move under
 not push leaks that one Vec, which is safe.
 
 Fixture `owned-dsum-take-moves-binder-out`: 18552 B in 702 allocations
-before, clean now. The interpreter prints the same lines. Its flag-off build hits an unrelated cc error, now
-[recursive-field-binder-pushed-into-vec-emits-bad-c](recursive-field-binder-pushed-into-vec-emits-bad-c.md).
+before, clean now. The interpreter prints the same lines. Its flag-off build hit an unrelated cc error,
+[recursive-field-binder-pushed-into-vec-emits-bad-c](../archive/recursive-field-binder-pushed-into-vec-emits-bad-c.md)
+(resolved 2026-12-25; the flag-off build now prints the same lines).
 
 Still open, flag on (each leaks; none is a memory error):
 
@@ -593,9 +594,10 @@ global's Vec in another owner on every call
 Fixture `owned-csum-param-kept-on-one-path`: 4912 B in 191 allocations
 before, clean now, with `local-whole` left out. The baseline cannot compile
 that function (the TUR-E0201 above). The interpreter prints the same lines,
-with the flag on and off. The flag-off build fails in cc on pushing a
+with the flag on and off. The flag-off build failed in cc on pushing a
 by-pointer parameter into a `Vec`
-([recursive-field-binder-pushed-into-vec-emits-bad-c](recursive-field-binder-pushed-into-vec-emits-bad-c.md)).
+([recursive-field-binder-pushed-into-vec-emits-bad-c](../archive/recursive-field-binder-pushed-into-vec-emits-bad-c.md),
+resolved 2026-12-25; it now prints the same lines).
 
 Still open, flag on (each leaks; none is a memory error):
 
