@@ -159,6 +159,12 @@ parameter after the lambda is made, the parameter is not freed and
 `TUR-W0731` says so. A caller that goes on using a lambda it passed is
 fine: that lambda has two holders and is counted.
 
+A `^mut` local that holds a lambda owns it like any other owner: the
+lambda it held is freed when the local is assigned, and the one it holds
+at the end is freed where its scope ends. A second name for the lambda
+cannot be used after the local is assigned. In a function that performs
+an effect nothing is freed at the assignment, and `TUR-W0731` says so.
+
 ## When the compiler refuses: `TUR-E0724`
 
 ```text
@@ -390,7 +396,7 @@ It also still leaks, with no warning, in shapes that are listed in the plan
 under "Known holes and limits": among them an owner live on a path that
 ends in `panic`, a lambda moved into a local struct, an element of a
 container whose element type holds a lambda, and a `^mut` local that
-holds a lambda and is given another.
+holds a lambda and is assigned in a handler clause's body.
 
 Compile time: three nested shapes that used to multiply the checker's work
 are bounded; one constructed shape still doubles per level of nesting
@@ -404,8 +410,8 @@ LeakSanitizer:
 | Programs | Result |
 | --- | --- |
 | the suite's 333 `owned-*` programs | 212 run clean, 17 leak with a warning, 104 are refused, 0 read freed memory or free twice |
-| 637 programs written to attack the rules | all 637 do what their header says (clean, refused, or a named leak) |
-| the other 4,961 fixtures, with the flag forced on | 4,849 pass, 93 are refused, 11 differ only in the C snapshot, 8 fail (below; two of them only by running out their time on this run) |
+| 649 programs written to attack the rules | all 649 do what their header says (clean, refused, or a named leak) |
+| the other 4,961 fixtures, with the flag forced on | 4,851 pass, 93 are refused, 11 differ only in the C snapshot, 6 fail (below) |
 | 547 of those that the suite holds leak-free, run for leaks | 496 clean (31 of them with a warning of a leak that does not happen), 16 leak (11 with no warning, which leak with no flag too), 35 refused, 0 memory errors. With no flag: 526 clean, 21 leak |
 | 2,052 generated matrix programs | 961 clean, 673 leak, 406 refused, 12 memory errors, which are the base compiler's (the same with no flag) |
 

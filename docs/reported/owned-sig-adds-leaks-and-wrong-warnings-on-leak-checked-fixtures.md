@@ -258,9 +258,24 @@ that leaked 24 B each (`closure-handed-back-by-generic-call`,
 `closure-in-confined-struct-multishot`). This score found the second;
 nothing else did.
 
-**Found beside it, open, not from this round:** a `^mut` local that
-holds a lambda and is given another leaks with the flag (24 B a turn;
-48 B without it) and nothing says so (probe `n605`).
+**Found beside it, not from this round:** a `^mut` local that holds a
+lambda and is given another leaked with the flag (24 B a turn; 48 B
+without it) and nothing said so (probe `n605`).
+
+## Fixed 2026-12-25 (eighth round): a `^mut` local that holds a lambda
+
+Step 8's tenth part of the plan. The pass frees the lambda such a local
+held when the local is assigned, and writes its scope-end free itself.
+`n605` is clean. The gate's numbers do not move (none of its fixtures
+has the shape): 496 clean, 16 leak, 11 of them with no warning, 35
+refused, 31 warned though clean; the 3 that leak with the flag only are
+the same three. Two fixtures outside the gate that leaked with the flag
+are clean with it (`mut-closure-local-reassigned`,
+`fn-cell-capturing-closure`).
+
+**Still open from that shape:** the same local in a handler clause's
+body leaks with nothing said (probe `n617`; the same with no flag). In a
+function that performs it leaks and TUR-W0731 says so.
 
 ## Fix directions
 

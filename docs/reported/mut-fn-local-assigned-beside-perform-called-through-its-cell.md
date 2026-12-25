@@ -58,8 +58,55 @@ does (`(*f19_13) = (*f19_13);`). So the call site of a function-valued
 local does not go through the by-reference read (`is_byref_mut`,
 `src/compiler/emit_cps_ir.c`) that a plain read of the same local does.
 
+## A second shape, with no effect in the program (2026-12-25)
+
+Found while testing step 8's tenth part of the owned-sig plan. The local
+is assigned inside a `while` that also lends it to a call, and is called
+after the loop:
+
+```turmeric
+(defn inc1 [x : int] : int (+ x 1))
+(defn dbl [x : int] : int (* x 2))
+(defn app [f : (fn [int] int) x : int] : int (f x))
+(defn body [n : int] : int
+  (let [^mut g inc1
+        ^mut k 0
+        ^mut s 0]
+    (while (< k n)
+      (set! s (+ s (app g k)))
+      (set! g dbl)
+      (set! k (+ k 1)))
+    (+ s (g 1))))
+(defn main [] : int
+  (println (body 4))
+  0)
+```
+
+Expected `15`, which the interpreter prints. Built with gcc 13 it is a
+segmentation fault, with three `-Wint-conversion` warnings in the C;
+clang 18 rejects the C. The flag changes nothing.
+
+| Change | Result |
+| --- | --- |
+| as above | segmentation fault |
+| the body ends in `s` (no call of `g` after the loop) | `13`, right |
+| `(g k)` in the loop in place of `(app g k)` | right |
+| the loop written in `main` | right |
+
+The call after the loop is the same wrong read as in the first shape:
+
+```c
+int64_t * g_12 = __cap->f1;
+int64_t __ps_205 = ((*( tur_thunk_int64_t_int64_t_t *)((void *)(intptr_t)(g_12)))
+                        ((void *)(intptr_t)(g_12), INT64_C(1)));
+```
+
+The lend inside the loop reads `*g_12`, correctly. The three warnings are
+the cell pointer stored into and read out of continuation records with no
+cast, which is harmless under gcc and an error under clang.
+
 ## Fix directions
 
 - Where the effects emitter lowers a call whose callee is a local, read a
   by-reference `^mut` binder through its cell, as the value read does.
-- A fixture with the table above.
+- A fixture with the two tables above.
