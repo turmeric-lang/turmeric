@@ -36739,6 +36739,7 @@ static bool osig_sfield_boxed(const Type *t, const AdtDef *def, const Type *ft) 
  * free goes through.  Off everywhere else -- a local holding a lambda is
  * the base compiler's to free. */
 void osig_set_fn_leaf(bool on) { g_osig_fn_leaf = on; }
+bool osig_fn_leaf_on(void) { return g_osig_fn_leaf; }
 /* TUR_OSIG_NO_POSITIONAL=1: a by-value product whose owning fields have no
  * names has no free (the behaviour before step 8's eleventh part). */
 static bool g_osig_positional = true;

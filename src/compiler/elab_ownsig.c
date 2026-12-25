@@ -1027,11 +1027,43 @@ static bool fn_global_free_ok(const Binding *g) {
  * value: a free there takes it out of the forms the effect backend lowers
  * (lambda_struct_in_effect_fn).  Not in the library.  Not a `^mut` local, whose replaced values the base compiler
  * may have freed. */
+/* A struct one of whose fields holds a lambda where this pass builds no
+ * free of it: a sum of lambdas kept behind its box, `(defstruct M [f : (fn
+ * [int] int) b : Box n : int])` with `(defdata Box (B (fn [int] int)) (E))`
+ * (the field's type is dropped and the sum's def kept, with the struct's
+ * drop glue reaching it: a layout osig_sclass does not read).  The base
+ * compiler frees such a field of a struct local it sees built and used in
+ * place (struct_scp_let_freeable), unless the local is marked as one whose
+ * lambdas this pass frees.  So the mark is not for such a struct: the pass
+ * freed `f`, marked the local, and `b` -- the box and its lambda -- leaked
+ * with the flag only and nothing said (three functions of the fixture
+ * struct-field-closure-sum-freed; step 8's twelfth part).
+ * TUR_OSIG_NO_UNCOVERED=1: as before. */
+static bool g_uncovered_rule = true;
+static bool holds_closure_erased(const Type *t);
+static bool fn_field_uncovered(Os *os, const Type *t) {
+    if (!g_uncovered_rule || !t || t->kind != TY_ADT || !t->as.adt_.def) return false;
+    const AdtDef *d = t->as.adt_.def;
+    if (d->n_ctors != 1 || !d->ctors[0] || d->n_type_params != 0) return false;
+    bool was = osig_fn_leaf_on();
+    osig_set_fn_leaf(true);
+    uint32_t m = osig_struct_owned_fields(os->e, t);
+    osig_set_fn_leaf(was);
+    for (uint32_t fi = 0; fi < d->ctors[0]->n_fields && fi < 31; fi++) {
+        const CtorField *f = &d->ctors[0]->fields[fi];
+        if ((m & (1u << fi)) || f->full_type) continue;
+        const AdtDef *in = f->drop_inner_def ? f->drop_inner_def : f->erased_adt;
+        if (!in) continue;
+        Type it = type_adt((AdtDef *)in);
+        if (holds_closure_erased(&it)) return true;
+    }
+    return false;
+}
 static bool local_fn_leaf(Os *os, const Type *t) {
     return t && t->kind != TY_FN && !borrowy(t) && user_fn(os) &&
            (!holds_counted(t) || (!os->performs && !(os->cur && os->cur->performs))) &&
            holds_closure(t, 0) &&
-           osig_type_droppable_fn(os->e, t);
+           osig_type_droppable_fn(os->e, t) && !fn_field_uncovered(os, t);
 }
 static bool local_frees_fns(Os *os, const Binding *b) {
     return b && !b->is_global && !b->is_mut && local_fn_leaf(os, &b->type);
@@ -8469,6 +8501,7 @@ void elab_ownsig_program(Elab *e, Expr **items, uint32_t n_items) {
     g_free_replaced_fn = getenv("TUR_OSIG_NO_SET_FREE") == NULL;
     osig_set_positional(getenv("TUR_OSIG_NO_POSITIONAL") == NULL);
     g_take_fn_structs = getenv("TUR_OSIG_NO_TAKE_FNSTRUCT") == NULL;
+    g_uncovered_rule = getenv("TUR_OSIG_NO_UNCOVERED") == NULL;
     g_n_fns = 0;
     gu_reset();
     g_unk_sets = g_unk_reads = false;

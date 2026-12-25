@@ -1,0 +1,19 @@
+;; expect: refused
+;; The boxed sum handed back out of the struct local.
+(defdata Box (B (fn [int] int)) (E))
+(defstruct M [f : (fn [int] int) b : Box n : int])
+(defn mk [g : (fn [int] int)] : Box (B g))
+(defn mkb [k : int] : Box (B (fn [x : int] : int (+ x k 1000))))
+(defn use-box [o : Box] : int (match o (B h) (h 5) (E) -1))
+(defn b1-outb [k : int] : Box
+  (let [w (M (fn [x : int] : int (* x 2)) (B (fn [x : int] : int (+ x k))) 3)]
+    (.b w)))
+(defn b1 [k : int] : int (use-box (b1-outb k)))
+(defn run [i : int n : int acc : int] : int
+  (if (= i n)
+    acc
+    (run (+ i 1) n
+      (+ acc (b1 i)))))
+(defn main [] : int
+  (println (run 0 30 0))
+  0)

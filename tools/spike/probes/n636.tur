@@ -1,0 +1,37 @@
+;; expect: clean
+;; warns: none
+;; prints: 4395
+;; The same struct in a program with an effect handler, and live across a
+;; `perform`, under a handler that resumes once and one that resumes twice.
+(defeffect Ask [] : int)
+(defdata Box (B (fn [int] int)) (E))
+(defstruct M [f : (fn [int] int) b : Box n : int])
+(defn mk [g : (fn [int] int)] : Box (B g))
+(defn mkb [k : int] : Box (B (fn [x : int] : int (+ x k 1000))))
+(defn use-box [o : Box] : int (match o (B h) (h 5) (E) -1))
+(defn b1 [k : int] : int
+  (let [w (M (fn [x : int] : int (* x 2)) (B (fn [x : int] : int (+ x k))) 3)]
+    (+ ((.f w) 1) (match (.b w) (B h) (h 1) (E) 0))))
+(defn b2-c [k : int] : int
+  (let [w (M (fn [x : int] : int (* x 2)) (B (fn [x : int] : int (+ x k))) 3)
+        j (perform (Ask))]
+    (+ ((.f w) j) (match (.b w) (B h) (h j) (E) 0))))
+(defn b2 [k : int] : int
+  (+ (handle (b2-c k) (Ask [] r) (resume r 4))
+     (handle (b2-c k) (Ask [] ^multishot r) (+ (resume r 1) (resume r 2)))))
+(defn b3-c [n : int acc : int] : int
+  (if (= n 0) acc
+    (let [w (M (fn [x : int] : int (+ x n)) (B (fn [x : int] : int (+ x n))) 1)
+          j (perform (Ask))]
+      (b3-c (- n 1) (+ acc ((.f w) j) (match (.b w) (B h) (h j) (E) 0))))))
+(defn b3 [k : int] : int (handle (b3-c 5 k) (Ask [] r) (resume r 2)))
+(defn run [i : int n : int acc : int] : int
+  (if (= i n)
+    acc
+    (run (+ i 1) n
+      (+ acc (b1 i)
+         (b2 i)
+         (b3 i)))))
+(defn main [] : int
+  (println (run 0 30 0))
+  0)

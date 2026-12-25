@@ -1,0 +1,77 @@
+;; owned-sig: a struct with a function field beside a sum of lambdas kept
+;; behind its box, `(defstruct M [f : (fn [int] int) b : Box n : int])`.
+;; The pass frees the function field; the boxed sum is the base compiler's
+;; to free, and the pass had switched that free off: the box and its
+;; lambda leaked with the flag only, and nothing said so (three functions
+;; of struct-field-closure-sum-freed).  Leak-checked.
+(defeffect Ask [] : int)
+(defdata Box (B (fn [int] int)) (E))
+(defstruct M [f : (fn [int] int) b : Box n : int])
+(defn mk [g : (fn [int] int)] : Box (B g))
+(defn mkb [k : int] : Box (B (fn [x : int] : int (+ x k 1000))))
+(defn use-box [o : Box] : int (match o (B h) (h 5) (E) -1))
+(defn b1 [k : int] : int
+  (let [w (M (fn [x : int] : int (* x 2)) (B (fn [x : int] : int (+ x k))) 3)]
+    (+ ((.f w) 1) (match (.b w) (B h) (h 1) (E) 0))))
+(defn b2 [k : int] : int
+  (let [w (M (fn [x : int] : int x) (mk (fn [x : int] : int (+ x k 7))) 3)]
+    (match (.b w) (B h) (h 1) (E) 0)))
+(defn b3 [k : int] : int
+  (let [w (M (fn [x : int] : int x) (mkb k) 3)]
+    (match (.b w) (B h) (h 1) (E) 0)))
+(defn b4-mkm [k : int] : M (M (fn [x : int] : int (* x 2)) (B (fn [x : int] : int (+ x k))) 3))
+(defn b4 [k : int] : int
+  (let [w (b4-mkm k)]
+    (+ ((.f w) 1) (match (.b w) (B h) (h 1) (E) 0))))
+(defn b5-rd [m : M] : int (+ ((.f m) 1) (use-box (.b m))))
+(defn b5 [k : int] : int
+  (let [w (M (fn [x : int] : int (* x 2)) (B (fn [x : int] : int (+ x k))) 3)]
+    (b5-rd w)))
+(defn b6-rd [m : M] : int (+ ((.f m) 1) (use-box (.b m))))
+(defn b6 [k : int] : int
+  (b6-rd (M (fn [x : int] : int (* x 2)) (B (fn [x : int] : int (+ x k))) 3)))
+(defn b7-outf [k : int] : (fn [int] int)
+  (let [w (M (fn [x : int] : int (* x k)) (B (fn [x : int] : int (+ x k))) 3)]
+    (.f w)))
+(defn b7 [k : int] : int (let [g (b7-outf k)] (g 2)))
+(defn b8-mkm [k : int] : M (M (fn [x : int] : int (* x 2)) (B (fn [x : int] : int (+ x k))) 3))
+(defn b8 [k : int] : int
+  (let [w (b8-mkm k)]
+    (+ ((.f w) 1) (use-box (.b w)) (use-box (.b w)))))
+(defn b9 [k : int] : int
+  (let [w (M (fn [x : int] : int (* x 2)) (B (fn [x : int] : int (+ x k))) 3)]
+    (if (> k 10) (return k) 0)
+    (+ ((.f w) 1) (match (.b w) (B h) (h 1) (E) 0))))
+(defstruct VB [v : (Vec int) b : Box])
+(defn b10 [k : int] : int
+  (let [w (VB (vec-of k 2 3) (B (fn [x : int] : int (+ x k))))]
+    (+ (vec-len (.v w)) (match (.b w) (B h) (h 1) (E) 0))))
+(defstruct MX [f : (fn [int] int) o : (Option (fn [int] int)) b : Box])
+(defn b11 [k : int] : int
+  (let [w (MX (fn [x : int] : int (* x 2)) (Some (fn [x : int] : int (- x k))) (B (fn [x : int] : int (+ x k))))]
+    (+ ((.f w) 1) (match (.o w) (Some h) (h 1) (None) 0) (match (.b w) (B h) (h 1) (E) 0))))
+(defn b12-c [n : int acc : int] : int
+  (if (= n 0) acc
+    (let [w (M (fn [x : int] : int (+ x n)) (B (fn [x : int] : int (+ x n))) 1)
+          j (perform (Ask))]
+      (b12-c (- n 1) (+ acc ((.f w) j) (match (.b w) (B h) (h j) (E) 0))))))
+(defn b12 [k : int] : int (handle (b12-c 5 k) (Ask [] r) (resume r 2)))
+(defn run [i : int n : int acc : int] : int
+  (if (= i n)
+    acc
+    (run (+ i 1) n
+      (+ acc (b1 i)
+         (b2 i)
+         (b3 i)
+         (b4 i)
+         (b5 i)
+         (b6 i)
+         (b7 i)
+         (b8 i)
+         (b9 i)
+         (b10 i)
+         (b11 i)
+         (b12 i)))))
+(defn main [] : int
+  (println (run 0 30 0))
+  0)
