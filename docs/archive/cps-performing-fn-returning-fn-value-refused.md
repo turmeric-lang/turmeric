@@ -1,7 +1,8 @@
 # A performing function that returns a function value is refused
 
-> Status: resolved 2026-12-25. A curried result is still refused:
-> [cps-performing-fn-returning-curried-fn-refused](../reported/cps-performing-fn-returning-curried-fn-refused.md).
+> Status: resolved 2026-12-25. A curried result was refused until later the
+> same day:
+> [cps-performing-fn-returning-curried-fn-refused](cps-performing-fn-returning-curried-fn-refused.md).
 
 **Severity: low (false refusal, compile error).** Flag-independent, compiled
 path; `tur --interpret` runs it. Filed 2026-12-13, looking for a fixture for
@@ -95,6 +96,6 @@ error.
   not free the result. Freeing it when the handler is known to be one-shot
   belongs with
   [closure-sum-field-handed-out-leaks](../reported/closure-sum-field-handed-out-leaks.md).
-- A curried result, `(fn [int] (fn [int] int))`:
-  [cps-performing-fn-returning-curried-fn-refused](../reported/cps-performing-fn-returning-curried-fn-refused.md).
+- A curried result, `(fn [int] (fn [int] int))`, since admitted:
+  [cps-performing-fn-returning-curried-fn-refused](cps-performing-fn-returning-curried-fn-refused.md).
 

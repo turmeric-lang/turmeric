@@ -1,0 +1,39 @@
+;; cps-performing-fn-returning-curried-fn-refused: a function that performs
+;; and returns a function that returns a function.  Refused before ("this
+;; effect operation has no lowering here"), even with no call of it in the
+;; program: a curried result was not a closure handle by its type, so the
+;; CPS signature check had no carrier for it.
+(defeffect Ask [] : int)
+
+(defn perf [k : int] : (fn [int] (fn [int] int))
+  (let [z (perform (Ask))]
+    (fn [a : int] : (fn [int] int)
+      (fn [b : int] : int (+ a b k z)))))
+
+;; The perform after the closure is built.
+(defn after [k : int] : (fn [int] (fn [int] int))
+  (let [f (fn [a : int] : (fn [int] int)
+            (fn [b : int] : int (* k (+ a b))))
+        z (perform (Ask))]
+    (if (> z 5) f (perf k))))
+
+(defn app [f : (fn [int] (fn [int] int)) x : int] : int ((f x) 3))
+
+(defn use [k : int] : int
+  (let [f (perf k)
+        g (f 2)]
+    (g 3)))
+
+(defn main [] : int
+  (println (handle (((perf 1) 2) 3) (Ask [] r) (resume r 10)))
+  (let [f (handle (perf 1) (Ask [] r) (resume r 10))
+        g (f 2)]
+    (println (g 3)))
+  (println (handle (app (perf 1) 2) (Ask [] r) (resume r 10)))
+  (println (handle (app (after 2) 2) (Ask [] r) (resume r 10)))
+  (println (handle (app (after 2) 2) (Ask [] r) (resume r 1)))
+  ;; Resumed twice: two closures, one from each run.
+  (println
+    (handle (use 1)
+      (Ask [] ^multishot r) (+ (resume r 10) (resume r 20))))
+  0)

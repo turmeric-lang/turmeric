@@ -1215,6 +1215,23 @@ bool fn_result_type_is_fat_normalized(const Type *t) {
     return !fn_type_sig_has_named_tyvar_(t);
 }
 
+/* curried-fn-value-called-thin-without-its-producer: mark the results NESTED
+ * in a fn type that is itself a fat handle, as the param-annotation pass
+ * does for `f : (fn [int] (fn [int] int))`.  A producer whose declared result
+ * is a function returns a fat handle at every level, so `((f 1) 2)` reads
+ * `(f 1)` as one whichever expression `f` came from. */
+void fn_type_mark_nested_results_boxed(Type *t) {
+    /* A C function pointer's result is whatever the C side returns.
+     * repr_of in RESULT position is the arbiter of which results are
+     * handles (a type variable in the signature leaves one out). */
+    if (!t || t->kind != TY_FN || t->as.fn.cfnptr) return;
+    for (Type *nr = t->as.fn.result_full_type;
+         nr && nr->kind == TY_FN && !nr->as.fn.boxed &&
+         repr_of(nr, REPR_POS_RESULT) == REPR_FAT_HANDLE;
+         nr = nr->as.fn.result_full_type)
+        nr->as.fn.boxed = true;
+}
+
 /* Append `name` folded to a valid C-identifier component: any non-[A-Za-z0-9_]
  * byte becomes '_'.  Mirrors mangle_field_name (emit_core.c) and
  * adt_byval_c_name so a monomorph name built here agrees, byte for byte, with

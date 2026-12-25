@@ -34,13 +34,13 @@ sentence above does not cover them. If you touch this file, check
 `ls docs/reported/` against it -- an index that silently omits a quarter of the
 directory is worse for triage than no index.
 
-## Found narrowing linear-value-borrowed-by-closure-outlives-its-consume and resolving cps-performing-fn-returning-fn-value-refused (filed 2026-12-25)
+## Found narrowing linear-value-borrowed-by-closure-outlives-its-consume and resolving the function-value reports around it (filed 2026-12-25)
 
 | Report | Severity | One line |
 | --- | --- | --- |
 | [kept-partial-application-env-captured-by-lambda-leaks](kept-partial-application-env-captured-by-lambda-leaks.md) | low (24 B a call, CPS backend) | A let-bound partial application captured by a lambda that is handed on (`(let [k (add n)] (let [j (fn [x] (k x))] (call1 j 10)))`) leaks its env: `cps_closure_env_freeable` reads `k` as escaping, and a partial application is not given the `owned_by_capture` mark a lambda in its place gets. These programs did not compile before [pap-inlined-let-binding-captured-by-later-init-undeclared](../archive/pap-inlined-let-binding-captured-by-later-init-undeclared.md). |
-| [handle-yielding-curried-fn-value-called-as-code](handle-yielding-curried-fn-value-called-as-code.md) | medium (segfault at run time) | `(let [f (handle (curried 1) (Ask [] k) (resume k 10)) g (f 2)] (g 3))`, with `curried` returning `(fn [int] (fn [int] int))` and never performing, builds and dies with SIGSEGV: `(f 2)` casts the closure handle to a function pointer and enters its env as code. Fine without the `handle`, and for a result that is not curried. |
-| [cps-performing-fn-returning-curried-fn-refused](cps-performing-fn-returning-curried-fn-refused.md) | low (false refusal, compile error) | A function that performs and returns a curried function, `(fn [int] (fn [int] int))`, is still SIG-REJECTed: its C result is the `int64_t` carrier and its type is not `boxed`, the bit both `fn_value_ret` and `slot_ok_t` read. Left over from [cps-performing-fn-returning-fn-value-refused](../archive/cps-performing-fn-returning-fn-value-refused.md), which admitted the rest. |
+| [curried-fn-param-with-tyvar-result-called-thin](curried-fn-param-with-tyvar-result-called-thin.md) | medium (segfault at run time) | `(defn gapp2 [A] [f : (fn [int] (fn [int] A))] : A ((f 1) 2))` called with a closure: `(f 1)` is dispatched fat and its result is called as a bare code pointer. A nested function result with a type variable is not marked a fat handle. A concrete inner result, or `A` for the whole inner function, works. |
+| [curried-call-chain-intermediate-closures-leak](curried-call-chain-intermediate-closures-leak.md) | low (leak, two closures a chain) | `(((curried 0) acc) n)` leaks the env of each level's lambda, 56 B a chain; `((adder acc) n)`, one level, frees its closure. Same through a `let` and through a curried parameter. |
 
 ## Found resolving defer-of-linear-consume-counts-at-registration (filed 2026-12-24)
 

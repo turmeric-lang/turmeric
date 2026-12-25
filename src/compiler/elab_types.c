@@ -1973,6 +1973,13 @@ Type *type_expr_from_form(Elab *e, const Form *form, const Symbol *rec_name,
             /* typed-c-abi-function-pointers: a (c-fn ...) is a bare C function
              * pointer, never a closure box. */
             fn_t->as.fn.cfnptr = is_cfnptr;
+            /* curried-fn-value-called-thin-without-its-producer: a function
+             * a function returns is a fat handle, in every annotation -- a
+             * parameter's (where the param pass already said so), a struct
+             * field's, a sum payload's, a `(Vec (fn [int] (fn [int] int)))`
+             * element's.  Left unmarked, `((f 1) 2)` called `(f 1)` as a
+             * bare code pointer wherever `f` was read from one of those. */
+            fn_type_mark_nested_results_boxed(fn_t);
             /* refined-fn-types D1: the side-car refinements.  Set last, on the
              * finished type, so nothing above can branch on them. */
             if (any_refined_arg || fn_ret_pred) {
@@ -2147,6 +2154,9 @@ Type *type_expr_from_form(Elab *e, const Form *form, const Symbol *rec_name,
                 fn_t->as.fn.arg_full_types = aFT;
                 if (poly_result || aggregate_result) fn_t->as.fn.result_full_type = result_type;
             }
+            /* curried-fn-value-called-thin-without-its-producer: see the
+             * `(fn ...)` spelling above. */
+            fn_type_mark_nested_results_boxed(fn_t);
 
             /* LT2: Store arg_linear flags if any were annotated */
             {

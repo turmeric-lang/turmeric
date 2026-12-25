@@ -24,12 +24,11 @@
 (defn pick [] : (fn [int] int) inc)
 (defn const-inc [a : int] : (fn [int] int) inc)
 
-;; arrow-spelled curried parameter, applied twice.  NOTE: a fn-typed
-;; parameter carries a *thin* function pointer, so the function passed in
-;; must itself return a thin (captureless) function -- const-inc does.
-;; Passing a function that returns a *fat* closure (e.g. adder) through a
-;; thin fn-typed parameter is a separate, pre-existing limitation; see the
-;; report's "Remaining limitation" section.
+;; arrow-spelled curried parameter, applied twice.  const-inc returns a
+;; captureless function.  One that returns a capturing closure (adder)
+;; passes through such a parameter too, since function values were
+;; normalized onto the fat protocol:
+;; tests/fixtures/curried-fn-value-without-its-producer has that case.
 (defn apply-arrow [f : (-> int (-> int int)) a : int b : int] : int
   ((f a) b))
 

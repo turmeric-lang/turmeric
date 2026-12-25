@@ -10397,7 +10397,42 @@ static bool fn_body_ret_fn_visit(const Expr *c, void *ud) {
     }
     return cps_visit_children(c, fn_body_ret_fn_visit, ud);
 }
+/* chained-call-on-fn-returning-a-named-fn-typed-int: a tail leaf that NAMES
+ * a function which returns a closure -- `(defn mk [] : (fn [int] (fn [int]
+ * int)) adder)`.  expr_closure_fn_binding answers such a name with the
+ * closure a CALL of it returns, which is what a call head wants; as a
+ * function's tail value it is one level off.  `mk` returns `adder`, not the
+ * lambda `adder` returns, and stamping that lambda made `((mk) 1)` a call of
+ * its code: typed `int`, so `(((mk) 1) 41)` was "not callable". */
+static bool fn_tail_names_closure_returning_fn(const Expr *x) {
+    if (!x) return false;
+    switch (x->kind) {
+        case EX_REINTERPRET:
+            return fn_tail_names_closure_returning_fn(x->as.reinterpret_.expr);
+        case EX_ASCRIBE:
+            return fn_tail_names_closure_returning_fn(x->as.ascribe_.inner);
+        case EX_VAR:
+            return x->as.var.binding &&
+                   !x->as.var.binding->closure_fn_binding &&
+                   x->as.var.binding->returns_closure_fn_binding;
+        case EX_LET:
+        case EX_LETREC:
+            return fn_tail_names_closure_returning_fn(x->as.let_.body);
+        case EX_DO:
+            for (int i = (int)x->as.do_.n - 1; i >= 0; i--) {
+                if (x->as.do_.items[i]->kind == EX_DEFER) continue;
+                return fn_tail_names_closure_returning_fn(x->as.do_.items[i]);
+            }
+            return false;
+        case EX_IF:
+            return fn_tail_names_closure_returning_fn(x->as.if_.then_) ||
+                   fn_tail_names_closure_returning_fn(x->as.if_.else_or_null);
+        default:
+            return false;
+    }
+}
 static Binding *fn_body_closure_fn_binding(const Expr *body) {
+    if (fn_tail_names_closure_returning_fn(body)) return NULL;
     Binding *b = expr_closure_fn_binding(body);
     if (!b || !body) return b;
     FnBodyRetUd u = { b, false };
@@ -14266,12 +14301,12 @@ Expr *elab_defn(Elab *e, const Form *call) {
              * pre-marked bit as "already done"). */
             if (rft && rft->kind == TY_FN && !rft->as.fn.boxed &&
                 !result_fat &&
-                rft->as.fn.result_kind != TY_FN &&
                 rft->as.fn.result_kind != TY_UNKNOWN &&
                 fn_result_type_is_fat_normalized(rft) &&
                 !(existing->name && existing->name->name &&
                   strncmp(existing->name->name, "__inst_", 7) == 0)) {
                 rft->as.fn.boxed = true;
+                fn_type_mark_nested_results_boxed(rft);
                 premarked_self_fat_result = true;
             }
         }
@@ -16513,21 +16548,23 @@ Expr *elab_defn(Elab *e, const Form *call) {
      * (__inst_) keep their dict-driven carrier path (emit_inst_fn_return_carrier),
      * and ^fat returns are already shimmed into a fat box at the call site.
      *
-     * Scope this narrowly to the exact mis-lowered shape: type_c_name(TY_FN)
-     * only picks the *result* type's C name when the result kind is a concrete
-     * leaf (not TY_FN/TY_UNKNOWN).  A curried/nested closure return
-     * (result_kind == TY_FN or TY_UNKNOWN) is already carried as int64_t there,
-     * so it is correct as-is and must not be re-spelled to void*. */
+     * A result of unknown kind (result_kind == TY_UNKNOWN) is left out: it
+     * already lowers to the int64_t carrier.  A CURRIED result (result_kind
+     * == TY_FN) used to be left out on the same reasoning, and is not any
+     * more: its C spelling was fine, but its TYPE then did not say the value
+     * is a closure handle, and a consumer with no closure_fn_binding called
+     * it as a bare code pointer
+     * (handle-yielding-curried-fn-value-called-as-code). */
     if (b->returns_boxed_closure &&
         fn_type.as.fn.result_full_type &&
         fn_type.as.fn.result_full_type->kind == TY_FN &&
         !fn_type.as.fn.result_full_type->as.fn.boxed &&
-        fn_type.as.fn.result_full_type->as.fn.result_kind != TY_FN &&
         fn_type.as.fn.result_full_type->as.fn.result_kind != TY_UNKNOWN &&
         !fn_type.as.fn.result_fat &&
         !(b->name && b->name->name &&
           strncmp(b->name->name, "__inst_", 7) == 0)) {
         fn_type.as.fn.result_full_type->as.fn.boxed = true;
+        fn_type_mark_nested_results_boxed(fn_type.as.fn.result_full_type);
     }
     /* Phase M6: Store ^:export-as C name on the binding */
     b->c_export_name = c_export_name;
@@ -16572,9 +16609,11 @@ Expr *elab_defn(Elab *e, const Form *call) {
      * leaves are normalized (thin shimmed, carrier param boxed via
      * poly-to-fat, fat passed through) and the result is marked boxed so
      * every consumer rides the existing boxed-result plumbing.  Same
-     * narrowed claim as stage 1 (the shared predicate); the nested-result
-     * (result_kind == TY_FN/TY_UNKNOWN) and ^fat-result carve-outs mirror
-     * the returns_boxed_closure block above. */
+     * narrowed claim as stage 1 (the shared predicate); the unknown-result
+     * (result_kind == TY_UNKNOWN) and ^fat-result carve-outs mirror the
+     * returns_boxed_closure block above.  A curried result is normalized
+     * like any other since handle-yielding-curried-fn-value-called-as-code,
+     * and the function results nested in it are marked with it. */
     {
         Type *rft = fn_type.as.fn.result_full_type;
         /* `premarked_self_fat_result` means the RR1 recursion block already
@@ -16585,7 +16624,6 @@ Expr *elab_defn(Elab *e, const Form *call) {
         if (body && rft && rft->kind == TY_FN &&
             (premarked_self_fat_result || !rft->as.fn.boxed) &&
             !fn_type.as.fn.result_fat &&
-            rft->as.fn.result_kind != TY_FN &&
             rft->as.fn.result_kind != TY_UNKNOWN &&
             fn_result_type_is_fat_normalized(rft) &&
             !(b->name && b->name->name &&
@@ -16593,6 +16631,7 @@ Expr *elab_defn(Elab *e, const Form *call) {
             elab_normalize_fn_tail_leaves(e, &body, rft, NULL);
             (void)fn_ret_leaf_walk(e, body, 2, rft);
             rft->as.fn.boxed = true;
+            fn_type_mark_nested_results_boxed(rft);
             tail_normalized = true;
         }
     }
@@ -18030,12 +18069,12 @@ static Expr *elab_fn_impl(Elab *e, const Form *call) {
         Type *rft = fn_type.as.fn.result_full_type;
         if (body && rft && rft->kind == TY_FN && !rft->as.fn.boxed &&
             !fn_type.as.fn.result_fat &&
-            rft->as.fn.result_kind != TY_FN &&
             rft->as.fn.result_kind != TY_UNKNOWN &&
             fn_result_type_is_fat_normalized(rft)) {
             elab_normalize_fn_tail_leaves(e, &body, rft, NULL);
             (void)fn_ret_leaf_walk(e, body, 2, rft);
             rft->as.fn.boxed = true;
+            fn_type_mark_nested_results_boxed(rft);
         }
     }
     /* let-bound-sf-loses-outer-arg-type: see the defn path -- record whether the
@@ -18062,10 +18101,10 @@ static Expr *elab_fn_impl(Elab *e, const Form *call) {
         fn_type.as.fn.result_full_type &&
         fn_type.as.fn.result_full_type->kind == TY_FN &&
         !fn_type.as.fn.result_full_type->as.fn.boxed &&
-        fn_type.as.fn.result_full_type->as.fn.result_kind != TY_FN &&
         fn_type.as.fn.result_full_type->as.fn.result_kind != TY_UNKNOWN &&
         !fn_type.as.fn.result_fat) {
         fn_type.as.fn.result_full_type->as.fn.boxed = true;
+        fn_type_mark_nested_results_boxed(fn_type.as.fn.result_full_type);
     }
 
     /* Build FnDef */
