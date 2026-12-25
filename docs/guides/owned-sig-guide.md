@@ -159,6 +159,16 @@ parameter after the lambda is made, the parameter is not freed and
 `TUR-W0731` says so. A caller that goes on using a lambda it passed is
 fine: that lambda has two holders and is counted.
 
+The same goes for a struct whose only owned parts are function fields:
+the lambda a function returns over such a struct parameter takes the
+struct, and freeing the lambda frees each field. A struct that also
+holds a container or another struct is not taken; it leaks, with
+`TUR-W0731`.
+
+A `defdata` with one constructor is freed like a struct, whether its
+fields have names or not: `(defdata Hold (Hd int (fn [int] int)))`,
+`(let [p (Hd 3 f)] ..)` frees what `p` holds where its scope ends.
+
 A `^mut` local that holds a lambda owns it like any other owner: the
 lambda it held is freed when the local is assigned, and the one it holds
 at the end is freed where its scope ends. A second name for the lambda
@@ -385,8 +395,8 @@ the list to read before trusting an accepted program.
 
 **It can make a program leak that does not leak without it, and it can
 warn of a leak that does not happen.** Of 526 ordinary programs the
-suite holds leak-free, 6 leak with the flag on, each with a warning;
-each hands a function value on or stores one. Another 32
+suite holds leak-free, 1 leaks with the flag on, with a warning (a
+struct with a lambda field, live across a `perform`). Another 32
 run leak-free and still build with a warning that says "never freed":
 the pass warns of what it does not free itself and does not know what
 the compiler still frees
@@ -395,8 +405,10 @@ the compiler still frees
 It also still leaks, with no warning, in shapes that are listed in the plan
 under "Known holes and limits": among them an owner live on a path that
 ends in `panic`, a lambda moved into a local struct, an element of a
-container whose element type holds a lambda, and a `^mut` local that
-holds a lambda and is assigned in a handler clause's body.
+container whose element type holds a lambda, a `^mut` local that
+holds a lambda and is assigned in a handler clause's body, and a
+one-constructor `defdata` with unnamed fields that is a `^mut` local or
+sits inside another value.
 
 Compile time: three nested shapes that used to multiply the checker's work
 are bounded; one constructed shape still doubles per level of nesting
@@ -410,9 +422,9 @@ LeakSanitizer:
 | Programs | Result |
 | --- | --- |
 | the suite's 333 `owned-*` programs | 212 run clean, 17 leak with a warning, 104 are refused, 0 read freed memory or free twice |
-| 649 programs written to attack the rules | all 649 do what their header says (clean, refused, or a named leak) |
-| the other 4,961 fixtures, with the flag forced on | 4,851 pass, 93 are refused, 11 differ only in the C snapshot, 6 fail (below) |
-| 547 of those that the suite holds leak-free, run for leaks | 496 clean (31 of them with a warning of a leak that does not happen), 16 leak (11 with no warning, which leak with no flag too), 35 refused, 0 memory errors. With no flag: 526 clean, 21 leak |
+| 666 programs written to attack the rules | all 666 do what their header says (clean, refused, or a named leak) |
+| the other 4,963 fixtures, with the flag forced on | 4,853 pass, 93 are refused, 11 differ only in the C snapshot, 6 fail (below) |
+| 547 of those that the suite holds leak-free, run for leaks | 498 clean (32 of them with a warning of a leak that does not happen), 14 leak (11 with no warning, which leak with no flag too), 35 refused, 0 memory errors. With no flag: 526 clean, 21 leak |
 | 2,052 generated matrix programs | 961 clean, 673 leak, 406 refused, 12 memory errors, which are the base compiler's (the same with no flag) |
 
 Of the 6 that fail, five break under AddressSanitizer with or without the

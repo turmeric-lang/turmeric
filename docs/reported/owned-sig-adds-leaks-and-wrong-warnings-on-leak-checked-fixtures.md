@@ -27,10 +27,11 @@ SCORE_SET=leak-check bash tools/spike/owned-score.sh --enable=owned-sig
 | `--enable=owned-sig`, after the fourth round of fixes below | 484 | 28 | 10 | 35 | 0 |
 | `--enable=owned-sig`, after the fifth round of fixes below | 488 | 24 | 10 | 35 | 0 |
 | `--enable=owned-sig`, after the sixth round of fixes below | 493 | 19 | 11 | 35 | 0 |
-| `--enable=owned-sig`, after all the fixes below (current) | 496 | 16 | 11 | 35 | 0 |
+| `--enable=owned-sig`, after the eighth round of fixes below | 496 | 16 | 11 | 35 | 0 |
+| `--enable=owned-sig`, after all the fixes below (current) | 498 | 14 | 11 | 35 | 0 |
 
-Of the 526 that are clean with no flag, now: 493 are clean with the
-flag, 30 are refused, and **3 leak, each with a warning** (29, 10 of
+Of the 526 that are clean with no flag, now: 495 are clean with the
+flag, 30 are refused, and **1 leaks, with a warning** (29, 10 of
 them with none, when filed; the lists below are as first written, and
 the "Fixed" sections at the end say which names have left them). Two
 defects. (The 11th leak with no warning is
@@ -38,22 +39,14 @@ defects. (The 11th leak with no warning is
 lost a TUR-W0726 about lambdas that are freed now, and what it still
 leaks is the base compiler's.)
 
-**Still open, defect 1: 3 fixtures leak with the flag only.** None
-without a warning:
+**Still open, defect 1: 1 fixture leaks with the flag only**, with a
+warning:
 
-- `fn-param-boxed-into-local-holder-freed` (1,696 B, TUR-W0731): a
-  function parameter put in a local `Some` or a constructor
-  (`(let [p (Hd 3 f)] (match p (Hd n h) (h n)))`). The function owns the
-  parameter, the holder takes it, and the pass has no free for the
-  holder's type.
-- `fnfield-struct-captured-by-factory-result-freed` (144 B, TUR-W0731
-  and TUR-W0727): a struct with a lambda field, captured by the lambda
-  its factory returns.
-- `struct-field-closure-sum-freed` (72 B, TUR-W0727): a struct with a
+- `struct-field-closure-sum-freed` (152 B, TUR-W0727): a struct with a
   sum-of-lambda field, live across a `perform` a handler may resume
   twice.
 
-**Still open, defect 2: 31 fixtures run leak-free and are warned that
+**Still open, defect 2: 32 fixtures run leak-free and are warned that
 they leak.** The count was 19 while the score counted TUR-W0731 only;
 TUR-W0726 and TUR-W0727 say "is never freed" too (14 of the 32 carry
 TUR-W0727, most of them on a lambda local, which the pass leaves to the
@@ -277,12 +270,40 @@ are clean with it (`mut-closure-local-reassigned`,
 body leaks with nothing said (probe `n617`; the same with no flag). In a
 function that performs it leaks and TUR-W0731 says so.
 
+## Fixed 2026-12-25 (ninth round): an unnamed-field constructor, and a struct of lambdas a factory's lambda captured
+
+Step 8's eleventh part of the plan. Two of the three fixtures that
+leaked with the flag only are clean:
+
+- `fn-param-boxed-into-local-holder-freed` (1,696 B before): a
+  one-constructor `defdata` with unnamed fields had no free
+  (`(let [p (Hd 3 f)] ..)`); it has one now, a `match` that binds each
+  owning field and frees it.
+- `fnfield-struct-captured-by-factory-result-freed` (144 B before): the
+  lambda a factory returns now owns the struct parameter it captured,
+  when everything the struct owns is a function field. **It keeps two
+  TUR-W0727 warnings, which are wrong now**: it is one more in defect 2
+  (32).
+
+The gate: 498 clean, 14 leak, 11 of them with no warning, 35 refused,
+32 warned though clean. One fixture outside the gate that leaked with
+the flag is clean with it
+(`fnfield-struct-captured-by-factory-result-kept`).
+
+**Still open, found in that work, each leaking with nothing said and
+each the same or worse with no flag** (the probes pin them; none is one
+of the gate's fixtures): a `^mut` local of such a `defdata` (`n623`);
+such a value inside another (`n624`); the 16-byte box of an `Option` of
+a struct that holds a lambda, in a program that has an effect handler
+(`n634`). And one more wrong warning: a factory's result live across a
+`perform` that a handler resumes twice gets TUR-W0727 and is freed
+(`n632`).
+
 ## Fix directions
 
-- For defect 1: the three left each need a free the pass does not have:
-  for a constructor or `Some` that holds a function parameter, and for a
-  struct with a lambda field that a leaving lambda captured or that is
-  live across a `perform` a handler may resume twice.
+- For defect 1: the one left needs a free the pass does not have, for a
+  struct with a lambda field that is live across a `perform` a handler
+  may resume twice.
 - For defect 2: ask the base compiler's own "does this local get a free"
   (the marks it sets on the binding and its init) before saying "so it
   leaks", or drop "so it leaks" from the three wordings where the pass
