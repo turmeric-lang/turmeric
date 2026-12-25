@@ -3323,6 +3323,7 @@ bool any_widen_payload_deeply_fresh(const Expr *payload);
 bool elab_body_returns_fresh_sum_box(const Expr *e);
 /* ... and its stamping form: sets both returns_fresh_sum_box and
  * fresh_sum_via_param_mask on `b` from the elaborated body. */
+bool elab_fn_result_normalize_body(Elab *e, Expr **body, Type *rft);
 void elab_stamp_sum_freshness(Binding *b, Binding **params, uint32_t n_params,
                               const Expr *body);
 /* The non-retaining parameter masks (fn / ptr-scalar / sum), inferred from the

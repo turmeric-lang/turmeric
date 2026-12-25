@@ -5608,6 +5608,16 @@ static Expr *elab_definstance_inner(Elab *e, const Form *call) {
         scope_free(&method_scope);
 
         FnDef *method_fd = mp->method_fd;
+        /* typeclass-method-fn-result-has-no-one-representation: a declared
+         * function result is a closure handle, as a defn's is.  The arrow
+         * head refines its result from the body below instead. */
+        if (!mp->arrow_return && method_body &&
+            method_body->kind != EX_INLINE_C && method_fd->binding &&
+            method_fd->binding->type.kind == TY_FN &&
+            !method_fd->binding->type.as.fn.result_fat)
+            (void)elab_fn_result_normalize_body(
+                e, &method_body,
+                method_fd->binding->type.as.fn.result_full_type);
         method_fd->body = method_body;
         /* owned-drop-parameter-is-never-dropped: a Drop method that hands its
          * value to a helper is that helper's instruction to release it. */

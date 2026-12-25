@@ -9683,6 +9683,14 @@ static void elab_box_thin_fn_tail_leaves(Elab *e, Expr **slot,
     }
 }
 
+/* Set while an instance method's result is normalized
+ * (elab_fn_result_normalize_body): a thin leaf takes the static box.  No
+ * caller of a method owns its result -- a dictionary call cannot know which
+ * instance ran -- so a box made per call would never be freed.  The static
+ * box's keep glue makes a drop of it a no-op, and the emitter falls back to
+ * the heap box for anything that is not a function symbol. */
+static bool g_norm_leaf_static_box = false;
+
 /* fn-value-fat-normalization stage 2: normalize EVERY tail leaf of a defn
  * whose declared result is a concrete effect-free fn type
  * (fn_param_type_is_fat_normalized) onto the fat handle: a thin bare-fn leaf
@@ -9782,6 +9790,10 @@ static void elab_normalize_fn_tail_leaves(Elab *e, Expr **slot,
         bt.as.fn.boxed = true;
         Expr *shim = expr_new(e->arena, EX_FN_TO_FAT, bt, x->span);
         shim->as.fn_to_fat_.inner = x;
+        if (g_norm_leaf_static_box) {
+            shim->as.fn_to_fat_.static_ok = true;
+            shim->as.fn_to_fat_.opaque_static = true;
+        }
         *slot = shim;
     }
 }
@@ -9813,6 +9825,24 @@ static unsigned fn_ret_leaf_walk(Elab *e, Expr *body, int mode, Type *rft) {
     FnRetLeafUd u = { e, mode, 0, rft };
     if (body) (void)fn_ret_leaf_visit(body, &u);
     return u.acc;
+}
+
+/* typeclass-method-fn-result-has-no-one-representation: stage 2 for a body
+ * built outside elab_defn -- an instance method's.  `rft` is the declared
+ * result on the function's own type; true when it was normalized. */
+bool elab_fn_result_normalize_body(Elab *e, Expr **body, Type *rft) {
+    if (!body || !*body || !rft || rft->kind != TY_FN || rft->as.fn.boxed ||
+        rft->as.fn.result_kind == TY_UNKNOWN ||
+        repr_of(rft, REPR_POS_RESULT) != REPR_FAT_HANDLE)
+        return false;
+    bool saved = g_norm_leaf_static_box;
+    g_norm_leaf_static_box = true;
+    elab_normalize_fn_tail_leaves(e, body, rft, NULL);
+    (void)fn_ret_leaf_walk(e, *body, 2, rft);
+    g_norm_leaf_static_box = saved;
+    rft->as.fn.boxed = true;
+    fn_type_mark_nested_results_boxed(rft);
+    return true;
 }
 
 /* fn-value-through-if-or-match-loses-its-representation, the returned join:

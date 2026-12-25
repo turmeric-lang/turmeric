@@ -1,5 +1,7 @@
 # A typeclass method's function result has no one representation
 
+**Status: RESOLVED 2026-12-25** -- see "Fix" at the end.
+
 **Severity: medium (segfault in an accepted program; a type error for the
 direct form).** A method declared to return a function, `(mk-one [x : T] :
 (fn [int] int))`, returns whatever its instance body yields: a bare C
@@ -8,7 +10,7 @@ body is a lambda. The call's type says neither, so a consumer cannot call
 the result, and one that passes it on passes on the wrong kind of word.
 
 Found 2026-12-25 while resolving
-[handle-yielding-curried-fn-value-called-as-code](../archive/handle-yielding-curried-fn-value-called-as-code.md).
+[handle-yielding-curried-fn-value-called-as-code](handle-yielding-curried-fn-value-called-as-code.md).
 On `main` before that fix too. `tur --interpret` runs every program below.
 
 ## Repro
@@ -111,3 +113,44 @@ on the impl's elaborated body.
 - Until then, refuse what cannot work: an ascription of a method's function
   result to a function type, and a `defn` tail that returns one, could be a
   diagnostic instead of a segfault.
+
+## Fix (2026-12-25)
+
+The first direction. `elab_definstance` normalizes the method's result once
+its body is elaborated (pass 2), through a helper that shares the `defn`
+code: `elab_fn_result_normalize_body` (`src/compiler/elab_fns.c`) converts
+every tail leaf and every `(return v)`, marks the declared result `boxed`,
+and marks the function results nested in it. Nothing else changed:
+
+- `method_callable_result_type` already returns a `boxed` result, so the
+  method call now carries the declared type. The direct call, the ascription
+  and the wrapper `defn` work, at any depth of currying.
+- `emit_inst_fn_return_carrier` already steps aside for a `boxed` result, so
+  the dict field and the impl signature are both `void *`.
+
+A thin leaf -- a named function or a captureless lambda -- takes the
+**static** closure box rather than a box allocated per call. Without that
+each call of such a method leaked 24 bytes, which the old bare pointer did
+not: no caller owns a method's result, since a call through a dictionary
+cannot know which instance ran.
+
+Left as they were: an inline-C body, a declared result with a type variable
+in it, and the arrow head (`[^f]`), whose result is refined from its body.
+
+**What changes for existing code.** A method result read from inline C is a
+closure handle from every instance now. Four fixtures
+(`instance-closure-return-simple`, `-bool`, `-float`, `-nested`) applied a
+captureless result through a cast to a bare function pointer, the only way
+to call one before; they call it directly now.
+
+**Not fixed.** A capturing lambda returned by a method is a fresh env that
+nothing frees (24 bytes per call in `instance-closure-return-capture-int`,
+before and after). A `defn` factory's caller frees its result because the
+factory is marked `returns_fresh_closure`; an instance method is not.
+
+Pinned by `tests/fixtures/typeclass-method-fn-result/`: three instances with
+a named function, a lambda and a join of the two as bodies, each read
+directly, through a constrained generic, through a wrapper `defn`, as an
+argument, from a struct field, from a `let` and from a `Vec`. Compiled, JIT
+and interpreter agree. Guide:
+[typeclass-internals-guide](../guides/typeclass-internals-guide.md).

@@ -881,32 +881,54 @@ carrier. The emitted impl then `return`s a closure handle from a
 
 The fix mirrors the regular `defn` path ("Issue 1b" in `elab_fns.c`): when the
 declared return is a `TY_FN`, `elab_definstance` attaches it as
-`result_full_type`. `emit_inst_fn_return_carrier` (`emit_core.c`) then picks
-the carrier, and the dict field (`emit_stmt.c`) and the impl signature
-(`emit_fns.c`) both consult it:
+`result_full_type`.
 
-| Method body | Dict field / impl return | Call-result binding |
+Since 2026-12-25 the result is also **normalized**, as a `defn`'s declared
+function result is. Once the body is elaborated (pass 2),
+`elab_fn_result_normalize_body` (`elab_fns.c`) converts every tail leaf and
+every `(return v)` to a closure handle and marks the declared result `boxed`.
+A method's result is then one kind of word whatever its instance:
+
+| Method body | What the impl returns | Dict field / impl return |
 |---|---|---|
-| Captureless lambda (`body_yields_thin_fn`) | the fn-ptr typedef, e.g. `tur_fnptr_int64_t_int64_t_t` | `tur_fnptr_int64_t_int64_t_t v = __inst_...(...)` |
-| Capturing lambda (a fat box) | `int64_t` | `int64_t g = (int64_t)(intptr_t)(__ps_N)` |
+| A named function, or a captureless lambda | the function's static closure box (no allocation) | `void *` |
+| A capturing lambda | its env, a fresh box | `void *` |
+| A fat parameter, or a call that yields a handle | the handle, unchanged | `void *` |
 
-For a **curried** return (a closure returning a closure) the
-`result_full_type` is a `TY_FN` whose result kind is again `TY_FN`;
-`type_c_name`'s rule above carries it as `int64_t` rather than recursing to
-unknown-void.
+The static box matters here. No caller of a method owns its result -- a call
+through a dictionary cannot know which instance ran -- so a box allocated per
+call would never be freed. The static box has no-op drop glue, so a consumer
+that does drop it (a struct's function field) is still correct.
+
+Three kinds of method keep the older carriers, picked by
+`emit_inst_fn_return_carrier` (`emit_core.c`), which the dict field
+(`emit_stmt.c`) and the impl signature (`emit_fns.c`) both consult:
+
+- an **inline-C** body (the bare fn-ptr typedef or `int64_t`, by the body);
+- a declared result with a **type variable** in it, which is not a
+  normalized function type;
+- the **arrow head** (`[^f]`), whose result is refined from the body.
+
+For a **curried** return (a closure returning a closure) the function results
+nested in the declared type are marked `boxed` too, so each level is called
+as a handle.
 
 ### Calling a closure returned from a method
 
-The returned handle obeys the usual captureless-vs-fat distinction:
+Call it like any function value: `((arr-of w 100) 21)`, or bind it and call
+the binding. The call carries the declared function type, so the result can
+be passed to a `(fn [int] int)` parameter, stored in a struct field, or
+returned from a `defn` with that declared result.
 
-- A returned closure that **captures** free variables is a fat box -- apply it
-  through `TUR_APPLY1(f, x)` (the standard protocol).
-- A returned closure that **captures nothing** is a bare function pointer --
-  apply it through a thin cast `((int64_t(*)(int64_t))(intptr_t)f)(x)`.
+From inline C the result is a closure handle: apply it through
+`TUR_APPLY1(f, x)`. A cast to a bare function pointer was right for a
+captureless body before the normalization and is wrong now.
 
-The `tests/fixtures/instance-closure-return-*` fixtures cover both, plus int and
-struct captures, float and bool results, curried returns, and two methods
-composed at the call site.
+The `tests/fixtures/instance-closure-return-*` fixtures cover int and struct
+captures, float and bool results, curried returns, and two methods composed
+at the call site; `tests/fixtures/typeclass-method-fn-result` covers every
+body shape through a direct call, a constrained generic, a wrapper `defn`, a
+struct field and a `Vec`.
 
 ---
 

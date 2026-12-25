@@ -10,8 +10,9 @@
 ;; thin closure return is carried as the matching fn-ptr typedef on both the
 ;; dict field and the impl signature, so the bare pointer flows through cleanly.
 ;;
-;; The returned closure captures nothing, so it is a bare function pointer;
-;; apply it through a thin (captureless) cast.
+;; Since typeclass-method-fn-result-has-no-one-representation the result is a
+;; closure handle whatever the instance body is, and is called like any
+;; function value; this fixture used to read it through an inline-C cast.
 
 (defclass HasArr [a]
   (arr-of [self] : (fn [float] float)))
@@ -23,10 +24,6 @@
   (arr-of [self]
     (fn [x :float] :float (*. x 2.0))))
 
-;; Apply a captureless closure (a bare double(*)(double) function pointer).
-(defn call-thin [f :int x :float] :float
-  ```c return ((double(*)(double))(intptr_t)f)(x); ```)
-
 (defn main [] :int
-  (println (call-thin (.arr-of (:: (make-struct ArrW 0) (ArrW int))) 1.5))   ;; 3.0
+  (println ((.arr-of (:: (make-struct ArrW 0) (ArrW int))) 1.5))   ;; 3.0
   0)
