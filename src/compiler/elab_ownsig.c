@@ -1075,6 +1075,9 @@ static bool fn_join_free(Os *os, const Binding *b) {
  * parameter it captured, and a path that keeps none does not free it (the
  * behaviour before step 8's ninth part). */
 static bool g_take_fn_params = true;
+/* The function-typed argument being walked goes to a parameter its callee
+ * takes over (walk_call; read where a local lambda's move is recorded). */
+static bool g_take_slot = false;
 static bool cur_param(const Os *os, const Binding *b);
 /* A plain function-typed parameter (the by-value {env, fn} pair) that the
  * function being walked took over.  Not in a lambda or a method, which are
@@ -2906,6 +2909,7 @@ static OVal finish(Os *os, Expr **slot, OVal v, SCtx ctx) {
             refuse(os, sp, "a value a closure or an untyped call may still hold is moved", r, ty);
         r->osig_moved = MV_YES;
         if (!os->dry && fn_bind(r)) r->osig_fn_fate = 2;
+        if (!os->dry && fn_bind(r) && g_take_slot) r->osig_fn_to_callee = true;
         if (!os->dry && !fn_bind(r)) taken_add(r);
         frees_fns_mark(os, r);
         if (ctx == SX_RET) ret_note(os, R_OWNED, 0);
@@ -3158,6 +3162,7 @@ static OTemp spill_open(Os *os, Expr **slot) {
     t.b->osig_param_idx = 0;
     /* (a copy of a function value: its scope frees nothing) */
     if (fn_bind(t.b)) t.b->osig_fn_fate = 2;
+    if (fn_bind(t.b) && g_take_slot) t.b->osig_fn_to_callee = true;
     taken_add(t.b);
     return t;
 }
@@ -5113,9 +5118,22 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
             /* (a callee that only may keep it: so may this function -- a
              * parameter of it is not taken over, as for a container below) */
             g_link_walk = (linked_m & bit) != 0;
+            bool take0 = g_take_slot;
+            g_take_slot = takes;
             OVal fv = walk(os, as, takes ? SX_STORE : (opaque || back) ? SX_GIVE
                                    : ((c_given & bit) || pair_hand) ? SX_HAND : SX_ARG);
+            g_take_slot = take0;
             g_link_walk = false;
+            /* (the argument as it stands after the walk, which may have put
+             * a hidden local in its place) */
+            if (takes && !os->dry) {
+                const Expr *pa = *as;
+                while (pa && (pa->kind == EX_ASCRIBE || pa->kind == EX_POLY_WRAP))
+                    pa = pa->kind == EX_ASCRIBE ? pa->as.ascribe_.inner : pa->as.poly_wrap_.inner;
+                if (pa && pa->kind == EX_VAR && pa->as.var.binding && fn_bind(pa->as.var.binding) &&
+                    !pa->as.var.binding->is_global && !pa->as.var.binding->is_param)
+                    pa->as.var.binding->osig_fn_to_callee = true;
+            }
             g_c_disc = c_disc;
             garg_check(os, c_sets, fv, (*as)->span);
             fly_note(fly, &n_fly, fv, (*as)->span);

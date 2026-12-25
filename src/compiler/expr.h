@@ -1358,6 +1358,11 @@ struct Binding {
                                           * on); 2 it does not (moved into another owner); 3 a `match`
                                           * binder that took a lambda out of a node the base compiler
                                           * frees nothing of: the owned-sig pass frees it */
+    bool                osig_fn_to_callee; /* a local function value handed to a parameter its callee
+                                          * takes over: the callee (or the lambda that took the
+                                          * parameter) frees it, so the continuation-style backend's
+                                          * own free of the local is off (cps_ir.c).  Any other move
+                                          * leaves that backend's rule as it was. */
     bool                osig_fn_vouched; /* osig_fn_fate 1, and the value may be freed through its header
                                           * whatever expression made it (scope_end) */
     bool                osig_frees_fns;  /* a local whose lambdas (in a sum, or in a sum in a struct) the

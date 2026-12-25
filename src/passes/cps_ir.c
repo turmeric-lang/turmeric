@@ -1394,7 +1394,7 @@ static bool cps_closure_env_freeable(const Expr *let, uint32_t idx) {
     if (b->owned_by_capture) return false;     /* ...or the capturing lambda's env does */
     /* owned-sig: the lambda was moved into another owner, which frees it
      * (the direct emitter's let_binding_env_freeable asks the same). */
-    if (g_opt_owned_sig && b->osig_fn_fate == 2) return false;
+    if (g_opt_owned_sig && b->osig_fn_to_callee) return false;
     if (b->type.kind != TY_FN) return false;
     switch (b->type.as.fn.result_kind) {
         case TY_INT: case TY_FLOAT: case TY_FLOAT32: case TY_FLOAT64:
@@ -1760,12 +1760,14 @@ static CTerm *cps_bind_let_init(CpsB *b, const Expr *let, uint32_t idx, CVar bx,
     if (let->kind == EX_LET && let->as.let_.bindings[idx].binding &&
         emit_let_binding_ccont_owned(let, idx))
         rest = ccont_reap_after(b, let, idx, rest);
-    /* owned-sig: a function value its pass moved into another owner (a
-     * callee that takes its parameter over, a struct, a global) is that
-     * owner's to free -- the direct emitter's let_binding_env_freeable asks
-     * the same of every kind of init. */
+    /* owned-sig: a function value handed to a parameter its callee takes
+     * over is the callee's to free (the lambda that took the parameter, or
+     * the callee on a path that made none).  Only that: a lambda the pass
+     * moved anywhere else is still reaped here as it was before, which is
+     * what frees one in a struct that is kept across a `perform`
+     * (closure-handed-back-by-generic-call). */
     bool osig_moved = g_opt_owned_sig && let->as.let_.bindings[idx].binding &&
-                      let->as.let_.bindings[idx].binding->osig_fn_fate == 2;
+                      let->as.let_.bindings[idx].binding->osig_fn_to_callee;
     if (!osig_moved &&
         (cps_closure_env_freeable(let, idx) || cps_fresh_call_env_freeable(b, let, idx)
          || cps_local_closure_env_freeable(let, idx) || cps_fn_join_box_freeable(let, idx))) {
