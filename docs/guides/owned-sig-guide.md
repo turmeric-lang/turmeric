@@ -131,8 +131,9 @@ may have more than one holder. Store a lambda under its name in a struct
 and in a global and go on calling it, and the three holders are counted
 while the program runs: the last one to let go frees the lambda. Where
 the compiler cannot tell when a holder takes it (an `if` picks which
-lambda is stored, another lambda captured it), it is kept for the life of
-the program instead, with `TUR-W0726`.
+lambda is stored, another lambda captured it, it is handed on as a
+`ptr<void>` or to inline C), it is kept for the life of the program
+instead, with `TUR-W0726`.
 
 ## When the compiler refuses: `TUR-E0724`
 
@@ -282,7 +283,7 @@ per name.
 | Code | What is kept, and why |
 | --- | --- |
 | `TUR-W0725` | the value a `set!` of a `^mut` global replaces, when a copy of it or a call through it may still be in use |
-| `TUR-W0726` | a function value handed to something that keeps it and then used again, where the checker cannot count its holders (an `if` picks it, another lambda captured it, it is live across a `perform` a handler may resume twice). Elsewhere the holders are counted and the last one frees it |
+| `TUR-W0726` | a function value handed to something that keeps it and then used again, where the checker cannot count its holders (an `if` picks it, another lambda captured it, it is live across a `perform` a handler may resume twice, it leaves as a `ptr<void>` or to code the checker has not read). Elsewhere the holders are counted and the last one frees it |
 | `TUR-W0727` | a value live across a `perform`, in a program where a handler may resume a continuation twice |
 | `TUR-W0730` | a value live across a `perform`, in a program where a handler may return without resuming |
 | `TUR-W0728` | the last value of a `^thread-local` global when its thread ends, for the types no free is built for |
@@ -378,8 +379,8 @@ LeakSanitizer:
 | Programs | Result |
 | --- | --- |
 | the suite's 333 `owned-*` programs | 212 run clean, 17 leak with a warning, 104 are refused, 0 read freed memory or free twice |
-| 625 programs written to attack the rules | all 625 do what their header says (clean, refused, or a named leak) |
-| the other 4,959 fixtures, with the flag forced on | 4,847 pass, 93 are refused, 11 differ only in the C snapshot, 8 fail (below; two of them only by running out their time on this run) |
+| 626 programs written to attack the rules | all 626 do what their header says (clean, refused, or a named leak) |
+| the other 4,960 fixtures, with the flag forced on | 4,849 pass, 93 are refused, 11 differ only in the C snapshot, 7 fail (below; one of them only by running out its time on this run) |
 | 547 of those that the suite holds leak-free, run for leaks | 493 clean (32 of them with a warning of a leak that does not happen), 19 leak (11 with no warning, which leak with no flag too), 35 refused, 0 memory errors. With no flag: 526 clean, 21 leak |
 | 2,052 generated matrix programs | 961 clean, 673 leak, 406 refused, 12 memory errors, which are the base compiler's (the same with no flag) |
 

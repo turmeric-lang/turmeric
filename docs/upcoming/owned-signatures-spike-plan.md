@@ -4640,6 +4640,7 @@ before, which makes any retain already written do nothing.
 | another lambda captures `g` | that lambda's body stores `g` without the count |
 | `g` is live across a `perform`, in a program where a handler may resume twice | the release at the end of the scope would run once per resume |
 | a tail call is handed `g` both to keep and to read | the release cannot go after the call (the loop would grow the stack) and cannot be dropped against the retain (the next turn may let its hold go and read on) |
+| `g` leaves by a route other than a call's head, a second name, an argument, a store or a function-typed value: read as a plain word, the value of a function of type `ptr<void>`, handed to code the pass has not read, the value of one arm of a join, a view of it kept or returned | nothing there takes a hold, and the name's release at the end of its scope would end the lambda under whoever read it |
 | a lambda's own `^fat` parameter; a name first found shared on the last walk; a `^mut` name | as before |
 
 A tail call handed `g` only to keep is the one place a retain is taken
@@ -4673,13 +4674,26 @@ table above: leak, TUR-W0726, no memory error). `n591`, the seventh
 part's attack, is clean with no warning. Fixture
 `owned-sig-lambda-holders-counted`.
 
-**Three things were wrong on the way, each found before this was
-measured as a whole.** The retain in front of a tail call was first
+**Four things were wrong on the way.** Three were found before this was
+measured as a whole. The retain in front of a tail call was first
 taken back whenever the name's release came next, which is wrong when
 the call also reads the name (the fourth row of the table; no program
 in the tree has it, `n593` does now). The table was a list scanned on
 every retain and drop. And it was written into every program that calls
 a function value in a function that performs.
+
+**The fourth was a use-after-free, and the forced-on suite found it, not
+a probe.** `vec-captureless-fat-closure-readback` and
+`vec-typed-fat-closure-readback` have a `^fat` parameter that a self
+tail call takes and that is also the value of the function, whose type
+is `ptr<void>`. The parameter was counted, the function's value was a
+view of it that nothing counted, and the release at the end of the
+function freed the lambda the caller then called. A counted name is now
+marked instead whenever it leaves by a route the count does not cover
+(the fifth row of the table). Both fixtures leak what they leak with no
+flag (184 B and 192 B) and say so. Probe `n594` is the first of them.
+The 625 probes, both scores and the generator all passed with this
+fault in the tree: none of them had the shape.
 
 **Still open.**
 
@@ -4715,7 +4729,26 @@ Of the 526 clean with no flag: 490 clean, 30 refused, **6 leak, each
 with a warning** (9 after the seventh part, 29 as found). 32 run
 leak-free with a warning that they leak.
 
-@@CHECKS@@
+**Checks, all on the build this was committed from** (after the fourth
+fix; the chain was stopped and started again three times before it, once
+for each of the first three, and run once more in full after the
+fourth).
+
+| Check | Result |
+| --- | --- |
+| `IGNORE_TEMP_NUMBERS=1 owned-same.sh`, the seventh part's compiler against this one, 8,226 programs | 96 differ, 743 refused by both. 90 of the 96 carried TUR-W0726 on the seventh part's compiler: 70 lost it (9 of those are refused by both compilers, for another reason) and 20 keep it (2 refused by both). 5 differ only in the numbers of hidden locals the option does not cover. 1, `hkt-generic-forwarded-continuation`, was marked never-freed without a warning before and has the warning now; it leaks 48 B either way, and with no flag |
+| `owned-score.sh`, 333 owned programs | 212 clean, 17 leak (0 with no warning), 104 refused, 0 unsound: unchanged |
+| `SCORE_SET=leak-check owned-score.sh`, 547 fixtures | the table above (491 clean and the usual 2 that ran out their 60 s); the same verdict for every fixture before and after the fourth fix |
+| `owned-probes.sh`, 626 probes (`n592`, `n593`, `n594` new; 36 re-headed) | 626 as expected |
+| `owned-suite.sh --enable=owned-sig --asan` | 4,960 fixtures: 4,849 pass, 93 refused (the same 93), 11 snapshot (the same 11), 7 wrong: the same six, and `cps-tramp-resume-deep-1m` out of time. **Before the fourth fix: 9 wrong, the two `vec-*-fat-closure-readback` fixtures with a use-after-free** |
+| `owned-ported.sh`, `owned-explain.sh` | 10 of 10 clean; 59 as written |
+| `tests/run.sh`, no flag | 5,293 passed, 0 failed |
+| `tests/run-flags.sh` | 232 passed, 0 failed |
+| `owned-fuzz.py --n 300 --seed 95` (a seed nothing had run) | 40 the base compiler rejects, 26 clean, 4 clean with a warning, 81 leak with a warning, 148 refused; 0 use of freed memory, 0 wrong answers the flag adds. 1 prints a wrong answer with and without the flag: the base compiler's, reported as [if-arm-generic-call-at-option-of-vec-unwraps-the-other-arm](../reported/if-arm-generic-call-at-option-of-vec-unwraps-the-other-arm.md) |
+
+Not measured: `tests/run-leak-check.sh` as a whole (the leak-gate score
+above runs its 547 fixtures with the flag on, by another harness), and a
+counted lambda in a program built from more than one C file.
 
 ### Roadmap
 

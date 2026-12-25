@@ -226,6 +226,13 @@ flag: `closure-move-refused`, `closure-moved-to-its-destination-kept`.
 the mark and the warning (probe `n593`). Probes `n592`, `n593`, fixture
 `owned-sig-lambda-holders-counted`.
 
+The count as first built had a use-after-free that no fixture of the
+leak gate showed: a counted `^fat` parameter that also left as the value
+of a function of type `ptr<void>` was freed under its reader. The
+forced-on suite found it (`vec-captureless-fat-closure-readback`,
+`vec-typed-fat-closure-readback`); such a name keeps the mark now
+(probe `n594`).
+
 ## Fix directions
 
 - For defect 1: the pass needs to know whether a callee frees a function
