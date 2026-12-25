@@ -9658,7 +9658,21 @@ static bool emit_abi_scan_one_fn_value(EmitCtx *ctx, Binding *vb,
         if (!abi_changes && !instance_changes && vb->is_lifted_lambda && vfd->body &&
             emit_subtree_dispatches_on_spec_tyvar(vfd->body, NULL, bindings, n_bindings))
             lambda_dispatch = true;
-        if (!abi_changes && !instance_changes && !lambda_dispatch) return false;
+        /* float-through-generic-fn-value-reads-wrong-register: a lifted
+         * lambda that RETURNS a function over a float-bound variable --
+         * `(fn [a : int] : (fn [A A] A) (fn [y : A z : A] : A z))`.  Its own
+         * signature is the same at every `A`, but the lambda it returns is
+         * boxed inside its body, and only a clone's body boxes the float
+         * one. */
+        bool nested_float = false;
+        if (!abi_changes && !instance_changes && !lambda_dispatch &&
+            vb->is_lifted_lambda &&
+            abi_fn_type_mentions_float_tyvar_deep(
+                vb->type.as.fn.result_full_type, bindings, n_bindings, 0))
+            nested_float = true;
+        if (!abi_changes && !instance_changes && !lambda_dispatch &&
+            !nested_float)
+            return false;
 
         /* Per-instantiation monomorphization: skip inline-C bodies without
          * `__TUR_TY_<NAME>__` markers unless a slot escapes the carrier ABI
@@ -9687,7 +9701,8 @@ static bool emit_abi_scan_one_fn_value(EmitCtx *ctx, Binding *vb,
             v_args, v_nargs, v_result, NULL,
             /* instance-only clones share a signature, so they must be kept
              * apart by their type BINDINGS or they dedup into one body. */
-            !abi_changes && (instance_changes || lambda_dispatch));
+            !abi_changes && (instance_changes || lambda_dispatch ||
+                             nested_float));
         /* Newly created: recurse into the clone body so nested fn-values
          * specialize too.  (Already-interned specs were scanned when created.) */
         if (ctx->n_abi_specializations != before) {
@@ -9696,6 +9711,11 @@ static bool emit_abi_scan_one_fn_value(EmitCtx *ctx, Binding *vb,
             ctx->current_abi_specialization = &ctx->abi_specializations[before];
             emit_abi_scan_expr(ctx, vfd->body, items, n_items);
             ctx->current_abi_specialization = saved;
+            /* ...and a CAPTURING lambda the clone returns is built from its
+             * own clone, linked here as a returned closure's is. */
+            if (nested_float)
+                emit_abi_link_returned_closure_chain(ctx, before, vb, items,
+                                                     n_items, 0);
         }
         return child != NULL;
     }
@@ -10356,9 +10376,39 @@ static void emit_abi_scan_expr(EmitCtx *ctx, const Expr *e,
          * 5.0)` then called the BASE `twice`, whose closure takes and
          * returns words, where `(let [t (twice half)] (app-f t 5.0))` called
          * the float clone. */
-        case EX_FN_TO_FAT:
-            emit_abi_scan_expr(ctx, e->as.fn_to_fat_.inner, items, n_items);
+        case EX_FN_TO_FAT: {
+            /* A lambda that captures nothing is lifted to a global and the
+             * body just names it.  Inside a clone, the box built here is
+             * spelled at the instantiation (its sink_fn_type resolves
+             * through the spec), so the lambda under it must be the
+             * instantiation's too: a `double (double, double)` entry over
+             * the base `int64_t (int64_t, int64_t)` reads `z` from the
+             * register `y` was passed in.  Clone it under the active
+             * bindings, which are its own -- a lifted lambda shares the
+             * enclosing generic's variables -- and atom_var names the
+             * clone. */
+            const Expr *in = e->as.fn_to_fat_.inner;
+            const EmitAbiSpecialization *cs = ctx->current_abi_specialization;
+            bool cs_in = cs >= ctx->abi_specializations &&
+                         cs < ctx->abi_specializations + ctx->n_abi_specializations;
+            if (cs_in && cs->n_bindings > 0 &&
+                cs->n_bindings <= ABI_TYPE_BINDINGS_MAX &&
+                !e->as.fn_to_fat_.inner_is_fat &&
+                in && in->kind == EX_VAR && in->as.var.binding &&
+                in->as.var.binding->is_lifted_lambda) {
+                uint32_t cs_idx = (uint32_t)(cs - ctx->abi_specializations);
+                AbiTypeBinding cb[ABI_TYPE_BINDINGS_MAX];
+                uint8_t ncb = cs->n_bindings;
+                memcpy(cb, cs->bindings, ncb * sizeof(AbiTypeBinding));
+                (void)emit_abi_scan_one_fn_value(ctx, in->as.var.binding,
+                                                 cb, ncb, items, n_items);
+                /* Interning may have moved the array. */
+                ctx->current_abi_specialization =
+                    &ctx->abi_specializations[cs_idx];
+            }
+            emit_abi_scan_expr(ctx, in, items, n_items);
             break;
+        }
         case EX_POLY_TO_FAT:
             emit_abi_scan_expr(ctx, e->as.poly_to_fat_.inner, items, n_items);
             break;

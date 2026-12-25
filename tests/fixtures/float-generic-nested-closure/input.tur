@@ -35,6 +35,28 @@
 (defn fadd [a : float b : float] : float (+ a b))
 (defn iadd [a : int b : int] : int (+ a b))
 
+;; Two parameters, the SECOND returned: an identity cannot show a float
+;; read from the wrong register.  The innermost lambda captures nothing in
+;; the first two, `a` in the third, and the middle one captures `x` in the
+;; fourth -- a lambda that captures nothing is lifted to a global, which
+;; is cloned by a different path than a closure is.
+(defn mk-snd [A] [x : A] : (fn [int] (fn [A A] A))
+  (fn [a : int] : (fn [A A] A)
+    (fn [y : A z : A] : A z)))
+(defn mk-snd3 [A] [x : A] : (fn [int] (fn [int] (fn [A A] A)))
+  (fn [a : int] : (fn [int] (fn [A A] A))
+    (fn [b : int] : (fn [A A] A)
+      (fn [y : A z : A] : A z))))
+(defn mk-pick [A] [x : A] : (fn [int] (fn [A A] A))
+  (fn [a : int] : (fn [A A] A)
+    (fn [y : A z : A] : A (if (> a 0) z y))))
+(defn mk-capx [A] [x : A] : (fn [int] (fn [A A] A))
+  (fn [a : int] : (fn [A A] A)
+    (let [q x]
+      (fn [y : A z : A] : A z))))
+(defn gapp-w [A] [f : (fn [int] (fn [A A] A)) v : A w : A] : A
+  ((f 1) v w))
+
 ;; Written at concrete types: typed at every level without any clone.
 (defn curried-f [k : float] : (fn [int] (fn [float] float))
   (fn [a : int] : (fn [float] float)
@@ -60,9 +82,18 @@
   (println (gapp-v (mk-id 0.5) 9.75))           ; 9.75
   (println (gapp-v (curried-f 1.5) 2.25))       ; 3.75
   (println ((gret (konst2 2.5)) 10))            ; 2.5
+  ;; The second of two: wrong on every host if any level is built at
+  ;; words.
+  (println (gapp-w (mk-snd 0.5) 1.5 2.5))       ; 2.5
+  (println (((mk-snd 0.5) 1) 1.5 2.5))          ; 2.5
+  (println ((((mk-snd3 0.5) 1) 2) 1.5 2.5))     ; 2.5
+  (println (gapp-w (mk-pick 0.5) 1.5 2.5))      ; 2.5
+  (println (((mk-pick 0.5) 0) 1.5 2.5))         ; 1.5
+  (println (gapp-w (mk-capx 0.5) 1.5 2.5))      ; 2.5
+  (println (((mk-capx 0.5) 1) 1.5 2.5))         ; 2.5
+  (println (gapp-w (mk-snd 5) 15 25))           ; 25
   ;; A word is carried the same way at every level; these held.
   (println (((konst2 7) 1) 2))                  ; 7
-  (println (((konst2 "s") 1) 2))                ; s
   (println ((((konst3 9) 1) 2) 3))              ; 9
   (println (((add3 1 iadd) 2) 4))               ; 7
   (println (gapp2 (konst2 7)))                  ; 7

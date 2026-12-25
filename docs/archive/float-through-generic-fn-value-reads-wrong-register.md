@@ -128,11 +128,50 @@ The comment at the result cast (`src/compiler/emit_expr.c`, the
 "fnsan-parametric-fn-field-read-by-spec" block) records the choice: a float
 result is left as a word because "a box built erased returns its bits".
 
+## A lambda that captures nothing (found by the Windows JIT job)
+
+The first version of the shape 2 fix passed everywhere but Windows, where
+`(gapp-v (mk-id 0.5) 9.75)` printed 0. `mk-id`'s lambdas capture nothing,
+so they are lifted to globals and the closure-clone path never saw them:
+the innermost was still the base, taking and returning words, under a box
+spelled `double (double)`. It printed 9.75 on Linux and macOS only because
+it is an IDENTITY: the caller put the float in xmm0 and read xmm0 back.
+Windows passes the second argument in xmm1 whatever the first is.
+
+A lambda returning the SECOND of two parameters shows it on every host, and
+showed more: `(defn mk [A] [x : A] : (fn [A A] A) (fn [y : A z : A] : A
+z))` with `((mk 0.5) 1.5 2.5)` printed 1.5 -- right on `main`, broken by
+the type-variable-result change in the same PR, which boxed the base lambda
+behind a typed entry. Three changes:
+
+- `emit_abi_scan_expr` clones a lifted lambda under the active bindings
+  where a clone boxes it (the `EX_FN_TO_FAT` case), and
+  `emit_abi_scan_one_fn_value` clones one whose own signature is unchanged
+  but which RETURNS a function over a float-bound variable, linking a
+  capturing lambda it returns.
+- A function result's box in a clone is checked against the boxed
+  function's RECORDED signature, as an argument's box already was
+  (`src/compiler/emit_expr.c`, the sink-aware block): a named generic
+  returned from a generic (`(defn mk-gid [A] [x : A] : (fn [A] A) gid)`)
+  is the base `gid`, and gets a converting adapter.
+- A function-typed slot whose result is itself a function reads that
+  result as a handle, never the erased word (`fn_sink_result_is_handle`),
+  and a pointer result from a callee whose declared result is still a type
+  variable is read as the word it is.
+
+The whole corpus runs clean under `tests/run-fnsan.sh` with these. What it
+still finds, at `cstr`, predates this work:
+[generic-returned-closure-at-cstr-not-type-exact](../reported/generic-returned-closure-at-cstr-not-type-exact.md).
+
+**Probe with two float parameters and return the second.** An identity, or
+any one-parameter function, cannot show a signature mismatch on a host that
+passes words and floats in separate register sequences.
+
 ## What pins it
 
 `tests/fixtures/float-generic-fn-value-as-argument/` (shape 1) and
-`tests/fixtures/float-generic-nested-closure/` (shapes 2 and 3; nine of its
-ten float lines printed garbage before). Compiled with gcc and clang, the
-JIT and the interpreter agree on both. `bash tests/run.sh` passes with no
-snapshot moved, and the second fixture leaks 29 allocations where it leaked
-32.
+`tests/fixtures/float-generic-nested-closure/` (shapes 2 and 3, with
+second-of-two lambdas at every depth and capture pattern). Compiled with gcc
+and clang, the JIT and the interpreter agree on both, and both are clean
+under `-fsanitize=function`. `bash tests/run.sh` passes with no snapshot
+moved.

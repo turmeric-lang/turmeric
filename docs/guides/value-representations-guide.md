@@ -151,8 +151,11 @@ is chosen (`carrier_ok`, `src/compiler/elab_fns.c` ~3600):
    instantiation every closure a generic returns is cloned, to any depth,
    so it takes and returns `double`
    ([`float-through-generic-fn-value-reads-wrong-register`](https://github.com/turmeric-lang/turmeric/blob/main/docs/archive/float-through-generic-fn-value-reads-wrong-register.md));
-   a generic that names its variable only in a function result is the
-   exception
+   a lambda that captures nothing is lifted to a global and cloned where
+   a clone boxes it. Probe these with a lambda that returns the SECOND of
+   two float parameters: an identity reads back the register it was given
+   and passes on Linux and macOS whatever its signature. A generic that
+   names its variable only in a function result is the exception
    ([`generic-fn-result-only-tyvar-built-erased-at-float`](https://github.com/turmeric-lang/turmeric/blob/main/docs/reported/generic-fn-result-only-tyvar-built-erased-at-float.md)).
 5. **Struct-field-fat** -- `defstruct` fn-typed fields, normalized to the fat
    representation uniformly after the same bug was fixed there
