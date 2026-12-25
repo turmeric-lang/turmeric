@@ -1,8 +1,10 @@
 # A curried parameter whose inner result has a type variable calls that result as a bare function pointer
 
+**Status: RESOLVED 2026-12-25** -- see "Fix" at the end.
+
 **Severity: medium (segfault at run time, no diagnostic).** Compiled path and
 `tur jit`; `tur --interpret` prints `4`. Filed 2026-12-25, left over from
-[handle-yielding-curried-fn-value-called-as-code](../archive/handle-yielding-curried-fn-value-called-as-code.md),
+[handle-yielding-curried-fn-value-called-as-code](handle-yielding-curried-fn-value-called-as-code.md),
 and on `main` before it.
 
 ## Repro
@@ -93,3 +95,64 @@ was attempted; the experiment was reverted.
   with a type variable and no `boxed` mark, called again, could be a compile
   error that names the workaround (a concrete inner result, or a type
   variable for the whole inner function).
+
+## Fix (2026-12-25)
+
+The first direction: `fn_result_type_is_fat_normalized`
+(`src/compiler/types.c`) is the parameter rule now, type variables
+included. A function-typed result is a closure handle whether or not its
+signature names a type variable, at every level, from every producer.
+
+The repro was the narrow end of it. These crashed on `main` too, with no
+curried parameter in sight, because a generic that returns a function
+PARAMETER returned the parameter's handle while its caller called a bare
+pointer:
+
+```turmeric
+(defn same [A] [f : (fn [A] A)] : (fn [A] A) f)
+((same inc) 1)                          ; segfault
+
+(defn pick [A] [c : bool f : (fn [A] A) g : (fn [A] A)] : (fn [A] A)
+  (if c f g))
+((pick true inc (fn [x : int] : int (* x 10))) 4)   ; segfault
+```
+
+The two obstacles recorded under "Tried" above, and what cleared them:
+
+- **The clone of a generic's captureless returned lambda.** The recognizer
+  in `emit_abi_register_call` (`src/compiler/emit_module.c`, `lifted_ret`)
+  looks through the bare-to-fat shim the tail normalizer puts round the
+  lifted lambda's name.
+- **The shim typed per instantiation.** The shim the normalizer builds
+  carries the declared result as its `sink_fn_type`
+  (`elab_normalize_fn_tail_leaves`, `src/compiler/elab_fns.c`). The emitter
+  already resolves that type through the instantiation and spells the box's
+  adapter to match, so `mk-f`'s float clone boxes
+  `__fn_13__spec__..._double` behind an adapter taking `double`. With a
+  type variable left in it, the generic word shim is that adapter.
+
+One call site needed the mirror. `((ident2 1) 3.5)` with `ident2 [A] [a :
+int] : (fn [A] A)` builds its lambda with `A` unknown, so the box takes and
+returns words. The call cast its parameter that way and read the result as
+`double` -- right on `main` only because the bare lambda left the argument
+in the float register. The fat call reads the word and takes its bits when
+the callee's declared result is still a type variable (`float_bits_back`,
+`src/compiler/emit_expr.c`).
+
+A generic's thin leaf takes the STATIC box (`static_ok`, `opaque_static`).
+Its result reaches consumers that cannot tell a box made per call from a
+parameter's handle handed back, so none of them would free one. The lines of
+the fixture that already worked leak 6 allocations where they leaked 8.
+
+`bash tests/run.sh` passes; one snapshot moved
+(`generic-returned-lambda-heap-app`, whose output is unchanged). Pinned by
+`tests/fixtures/generic-fn-result-is-a-handle/`: the curried-parameter
+consumers over concrete and generic producers, and generics that return a
+parameter, a join, a named generic, a captureless lambda and a capturing
+one. Compiled (gcc and clang), JIT and interpreter agree.
+
+**Not fixed, and not new.** A FLOAT through these shapes is still wrong in
+several places where it was wrong or crashed before:
+[float-through-generic-fn-value-reads-wrong-register](../reported/float-through-generic-fn-value-reads-wrong-register.md).
+Two of its lines (`(gapp-v (curried-f 1.5) 2.25)` and `((gret (konst2 2.5))
+10)`) segfaulted before this fix and print a wrong float after it.

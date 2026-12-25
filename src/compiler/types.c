@@ -1165,12 +1165,13 @@ bool type_is_transparent_int_newtype(Type t) {
  * other nominal fn param.  Pinned by
  * tests/fixtures/effect-capturing-closure-thin-param/.
  *
- * Note the asymmetry with fn_result_type_is_fat_normalized below: a tyvar-sig
- * fn type is normalized in PARAM position but not as a declared RESULT.  The
- * stage-2 tail normalizer would otherwise double-box against the
- * hrt-curried-result poly-call protocol, which boxes returned closures
- * itself.  The two sides may differ safely because the call-site shim
- * normalizes whatever it is handed. */
+ * fn_result_type_is_fat_normalized below used to be narrower: a tyvar-sig fn
+ * type was normalized in PARAM position but not as a declared RESULT.  That
+ * left a function-typed result with a type variable in it with no one
+ * representation -- a bare pointer from a captureless lambda or a returned
+ * parameter's thin view, a handle from a capturing one -- and its consumers
+ * guessing (curried-fn-param-with-tyvar-result-called-thin).  The two
+ * positions agree since 2026-12-25. */
 static bool fn_sig_type_has_tyvar(const Type *t) {
     if (!t) return false;
     if (t->kind == TY_TYVAR) return true;
@@ -1187,7 +1188,9 @@ static bool fn_sig_type_has_tyvar(const Type *t) {
     return false;
 }
 
-static bool fn_type_sig_has_named_tyvar_(const Type *t) {
+/* Does a fn type's signature name a type variable, at any depth? */
+bool fn_type_sig_mentions_tyvar(const Type *t) {
+    if (!t || t->kind != TY_FN) return false;
     if (t->as.fn.result_kind == TY_TYVAR) return true;
     if (fn_sig_type_has_tyvar(t->as.fn.result_full_type)) return true;
     for (uint32_t i = 0; i < t->as.fn.arity; i++) {
@@ -1208,11 +1211,12 @@ bool fn_param_type_is_fat_normalized(const Type *t) {
 
 /* The RESULT-position twin: a defn whose declared result is a fn type returns
  * a fat handle (stage-2 tail normalization), and a nested fn result inside a
- * param annotation is marked boxed to match.  Narrower than the param rule --
- * see the asymmetry note above. */
+ * param annotation is marked boxed to match.  The same rule as the param
+ * position, type variables included: a generic's thin tail leaf is boxed with
+ * an adapter spelled per instantiation (the shim's sink_fn_type, resolved
+ * through the spec). */
 bool fn_result_type_is_fat_normalized(const Type *t) {
-    if (!fn_param_type_is_fat_normalized(t)) return false;
-    return !fn_type_sig_has_named_tyvar_(t);
+    return fn_param_type_is_fat_normalized(t);
 }
 
 /* curried-fn-value-called-thin-without-its-producer: mark the results NESTED

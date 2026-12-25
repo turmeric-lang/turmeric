@@ -18126,6 +18126,30 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                                     !emit_repr_type_mentions_tyvar(&decl_ptr_res) &&
                                     !type_is_b4box_closure_slot(decl_ptr_res);
                     }
+                    /* curried-fn-param-with-tyvar-result-called-thin: the
+                     * mirror for a float.  A callee whose DECLARED result is
+                     * still a type variable here was built by code that did
+                     * not know the instantiation -- `((ident2 1) 3.5)` with
+                     * `ident2 [A] [a : int] : (fn [A] A)` -- so its box
+                     * takes and returns words, and the parameters below are
+                     * already cast that way.  The call's own type is the
+                     * float: read the word and take its bits. */
+                    bool float_bits_back = false;
+                    const char *float_bits_c = NULL;
+                    if (!head_sig_known && !word_back &&
+                        fn_binding->type.kind == TY_FN &&
+                        (disp_result.kind == TY_FLOAT ||
+                         disp_result.kind == TY_FLOAT64)) {
+                        const Type *drf = fn_binding->type.as.fn.result_full_type;
+                        Type dres = drf ? emit_resolve_type(ctx, *drf)
+                            : emit_type_from_kind(fn_binding->type.as.fn.result_kind);
+                        if (dres.kind == TY_TYVAR) {
+                            float_bits_back = true;
+                            float_bits_c = ret_c;
+                            disp_result = emit_type_from_kind(TY_INT);
+                            ret_c = type_c_name(disp_result);
+                        }
+                    }
                     Type arg_types[MAX_FN_ARITY];
                     char **arg_strs = (n > 0)
                         ? (char **)malloc(n * sizeof(char *)) : NULL;
@@ -18174,6 +18198,9 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                      * parameters were already cast at their declared types. */
                     Buf out; buf_init(&out);
                     if (word_back) buf_puts(&out, "(int64_t)(intptr_t)(");
+                    if (float_bits_back)
+                        buf_printf(&out, "((union { int64_t d; %s s; }){.d = (",
+                                   float_bits_c);
                     /* narrow-closure-result-read-through-int64-carrier: slot 0
                      * (and the typed-thunk typedef) return a narrow result
                      * widened; convert back to the declared type. */
@@ -18301,6 +18328,10 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                     if (narrow_back) buf_puts(&out, ")");
                     if (carrier_unbox) buf_puts(&out, ")");
                     if (word_back) buf_puts(&out, ")");
+                    if (float_bits_back) {
+                        buf_puts(&out, ")}).s");
+                        ret_c = float_bits_c;
+                    }
                     buf_putc(&out, '\0');
                     char *result = site_fn_value_call(ctx, e, strdup(out.data), ret_c);
                     buf_free(&out);

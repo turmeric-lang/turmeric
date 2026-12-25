@@ -7425,6 +7425,22 @@ TUR_FATBOX_DECL(__tur_fatbox_1);
 static const tur_site_t __tur_site_118 = { "vec.tur", 658 };
 static const tur_site_t __tur_site_120 = { "vec.tur", 658 };
 typedef int64_t (*tur_thunk_int64_t_int64_t_t)(void *, int64_t);
+TUR_FATBOX_DECL(__tur_fatbox_2);
+static tur_adt_Box__float * __tur_adapt1_tur_adt_Box__float___double_as_tur_adt_Box__float___double(void *__e, double a0) {
+    tur_adt_Box__float * r = ((tur_adt_Box__float * (*)(double))(intptr_t)((int64_t *)__e)[1])(a0);
+    return r;
+}
+TUR_FATBOX_DECL(__tur_fatbox_3);
+static tur_adt_Box__int * __tur_adapt1_tur_adt_Box__int___int64_t_as_tur_adt_Box__int___int64_t(void *__e, int64_t a0) {
+    tur_adt_Box__int * r = ((tur_adt_Box__int * (*)(int64_t))(intptr_t)((int64_t *)__e)[1])(a0);
+    return r;
+}
+TUR_FATBOX_DECL(__tur_fatbox_4);
+static tur_adt_Box__cstr * __tur_adapt1_tur_adt_Box__cstr___const_char___as_tur_adt_Box__cstr___const_char__(void *__e, const char * a0) {
+    tur_adt_Box__cstr * r = ((tur_adt_Box__cstr * (*)(const char *))(intptr_t)((int64_t *)__e)[1])(a0);
+    return r;
+}
+TUR_FATBOX_DECL(__tur_fatbox_5);
 #if defined(__GNUC__) && !defined(__clang__)
 #define TUR_ANY_DROP_ATTR __attribute__((noinline, noclone))
 #else
@@ -7902,7 +7918,7 @@ static int64_t with_hyuntrailed(int64_t);
 static void trail_hyreset_ex(void);
 static int64_t trail_slautolink_hyhint(void);
 static int64_t with_hyregion(int64_t);
-static int64_t mk_hyf(int64_t);
+static void * mk_hyf(int64_t);
 static void * mk_hyk(int64_t);
 static void * mk_hyp(int64_t);
 static void * mk_hyc(int64_t);
@@ -7910,15 +7926,15 @@ static tur_adt_Cons__int * tcons__spec__tur_adt_Cons__int___int64_t_int64_t(int6
 static int64_t tur_mutmap_boxed___spec__int64_t_const_void__(const void *);
 static tur_adt_Vec__int * vec_empty_like____spec__tur_adt_Vec__int___int64_t(int64_t);
 static tur_adt_Vec__int * vec_new__spec__tur_adt_Vec__int__(void);
-static int64_t mk_f__spec__int64_t_double(double);
+static void * mk_f__spec__void___double(double);
 static tur_adt_Box__float * __fn_13__spec__tur_adt_Box__float___double(double);
 static void * mk_k__spec__void___double(double);
 static tur_adt_Box__float * __fn_17__spec__tur_adt_Box__float___void___double(void *, double);
-static int64_t mk_f__spec__int64_t_int64_t(int64_t);
+static void * mk_f__spec__void___int64_t(int64_t);
 static tur_adt_Box__int * __fn_13__spec__tur_adt_Box__int___int64_t(int64_t);
 static void * mk_k__spec__void___int64_t(int64_t);
 static tur_adt_Box__int * __fn_17__spec__tur_adt_Box__int___void___int64_t(void *, int64_t);
-static int64_t mk_f__spec__int64_t_const_char__(const char *);
+static void * mk_f__spec__void___const_char__(const char *);
 static tur_adt_Box__cstr * __fn_13__spec__tur_adt_Box__cstr___const_char__(const char *);
 static void * mk_k__spec__void___const_char__(const char *);
 static tur_adt_Box__cstr * __fn_17__spec__tur_adt_Box__cstr___void___const_char__(void *, const char *);
@@ -12243,41 +12259,42 @@ static int64_t with_hyregion(int64_t body) {
         return ((int64_t (*)(void*))(intptr_t)((int64_t *)((void *)(intptr_t)(body)))[0])((void *)(intptr_t)(body));
 }
 
-static int64_t mk_hyf(int64_t x) {
-        return (int64_t)(intptr_t)__fn_13;
+static void * mk_hyf(int64_t x) {
+        void *__t209 = TUR_OPAQUE_PTR((char *)&__tur_fatbox_2 + sizeof(void *));
+        return __t209;
 }
 
 static void * mk_hyk(int64_t x) {
-        void *__t210 = malloc(sizeof(void *) + sizeof(struct __env_19));
-        *(void (**)(void *))__t210 = drop_glue___env_19;
-        struct __env_19 *__t209 = (struct __env_19 *)((char *)__t210 + sizeof(void *));
-        __t209->__fn = (int64_t)(intptr_t)__fn_17;
-        __t209->x = x;
-        TUR_REGION_NOTE_WORDS(&(__t209->x), sizeof(__t209->x));
-        void *__t211 = __t209;
-        return __t211;
+        void *__t211 = malloc(sizeof(void *) + sizeof(struct __env_19));
+        *(void (**)(void *))__t211 = drop_glue___env_19;
+        struct __env_19 *__t210 = (struct __env_19 *)((char *)__t211 + sizeof(void *));
+        __t210->__fn = (int64_t)(intptr_t)__fn_17;
+        __t210->x = x;
+        TUR_REGION_NOTE_WORDS(&(__t210->x), sizeof(__t210->x));
+        void *__t212 = __t210;
+        return __t212;
 }
 
 static void * mk_hyp(int64_t x) {
-        void *__t213 = malloc(sizeof(void *) + sizeof(struct __env_26));
-        *(void (**)(void *))__t213 = drop_glue___env_26;
-        struct __env_26 *__t212 = (struct __env_26 *)((char *)__t213 + sizeof(void *));
-        __t212->__fn = (int64_t)(intptr_t)__fn_24;
-        __t212->x = x;
-        TUR_REGION_NOTE_WORDS(&(__t212->x), sizeof(__t212->x));
-        void *__t214 = __t212;
-        return __t214;
+        void *__t214 = malloc(sizeof(void *) + sizeof(struct __env_26));
+        *(void (**)(void *))__t214 = drop_glue___env_26;
+        struct __env_26 *__t213 = (struct __env_26 *)((char *)__t214 + sizeof(void *));
+        __t213->__fn = (int64_t)(intptr_t)__fn_24;
+        __t213->x = x;
+        TUR_REGION_NOTE_WORDS(&(__t213->x), sizeof(__t213->x));
+        void *__t215 = __t213;
+        return __t215;
 }
 
 static void * mk_hyc(int64_t x) {
-        void *__t216 = malloc(sizeof(void *) + sizeof(struct __env_33));
-        *(void (**)(void *))__t216 = drop_glue___env_33;
-        struct __env_33 *__t215 = (struct __env_33 *)((char *)__t216 + sizeof(void *));
-        __t215->__fn = (int64_t)(intptr_t)__fn_31;
-        __t215->x = x;
-        TUR_REGION_NOTE_WORDS(&(__t215->x), sizeof(__t215->x));
-        void *__t217 = __t215;
-        return __t217;
+        void *__t217 = malloc(sizeof(void *) + sizeof(struct __env_33));
+        *(void (**)(void *))__t217 = drop_glue___env_33;
+        struct __env_33 *__t216 = (struct __env_33 *)((char *)__t217 + sizeof(void *));
+        __t216->__fn = (int64_t)(intptr_t)__fn_31;
+        __t216->x = x;
+        TUR_REGION_NOTE_WORDS(&(__t216->x), sizeof(__t216->x));
+        void *__t218 = __t216;
+        return __t218;
 }
 
 int main(int argc, char **argv) {
@@ -12297,131 +12314,137 @@ int main(int argc, char **argv) {
     _setmode(_fileno(stderr), _O_BINARY);
 #endif
     tur_root_unwind = 1;
-        tur_adt_Box__float * __t218;
+        tur_adt_Box__float * __t219;
         {
-            int64_t __ps_219 = (mk_f__spec__int64_t_double(2.5));
-            int64_t (*__call_head_36)(double) = (int64_t (*)(double))(intptr_t)(__ps_219);
-            (void)__call_head_36;
-            tur_adt_Box__float * __ps_220 = (((tur_adt_Box__float * (*)(double))(intptr_t)__call_head_36)(7.1));
+            void * __ps_220 = (mk_f__spec__void___double(2.5));
             if (tur_panicking) { tur_panic_root_exit(); }
-            __t218 = __ps_220;
+            int64_t _un_uncall_unhead_un36_37 = (int64_t)(intptr_t)(__ps_220);
+            (void)_un_uncall_unhead_un36_37;
+            tur_adt_Box__float * __ps_221 = (((tur_adt_Box__float * (*)(void*, double))(intptr_t)((int64_t *)((void *)(intptr_t)(_un_uncall_unhead_un36_37)))[0])((void *)(intptr_t)(_un_uncall_unhead_un36_37), 7.1));
+            if (tur_panicking) { tur_panic_root_exit(); }
+            __t219 = __ps_221;
+            TUR_CLOSURE_DROP(_un_uncall_unhead_un36_37);
         }
-        printf("%g\n", (double)((double)((tur_adt_Box__float *)(intptr_t)(__t218))->v));
-        tur_adt_Box__float * __t221;
+        printf("%g\n", (double)((double)((tur_adt_Box__float *)(intptr_t)(__t219))->v));
+        tur_adt_Box__float * __t222;
         {
-            void * __ps_222 = (mk_k__spec__void___double(2.5));
+            void * __ps_223 = (mk_k__spec__void___double(2.5));
             if (tur_panicking) { tur_panic_root_exit(); }
-            int64_t _un_uncall_unhead_un38_39 = (int64_t)(intptr_t)(__ps_222);
+            int64_t _un_uncall_unhead_un38_39 = (int64_t)(intptr_t)(__ps_223);
             (void)_un_uncall_unhead_un38_39;
-            tur_adt_Box__float * __ps_223 = (__fn_17__spec__tur_adt_Box__float___void___double((void *)(intptr_t)(_un_uncall_unhead_un38_39), 7.1));
+            tur_adt_Box__float * __ps_224 = (__fn_17__spec__tur_adt_Box__float___void___double((void *)(intptr_t)(_un_uncall_unhead_un38_39), 7.1));
             if (tur_panicking) { tur_panic_root_exit(); }
-            __t221 = __ps_223;
+            __t222 = __ps_224;
             TUR_CLOSURE_DROP(_un_uncall_unhead_un38_39);
         }
-        printf("%g\n", (double)((double)((tur_adt_Box__float *)(intptr_t)(__t221))->v));
-        tur_adt_Box__int * __t224;
+        printf("%g\n", (double)((double)((tur_adt_Box__float *)(intptr_t)(__t222))->v));
+        tur_adt_Box__int * __t225;
         {
-            int64_t __ps_225 = (mk_f__spec__int64_t_int64_t(INT64_C(3)));
-            int64_t (*__call_head_40)(int64_t) = (int64_t (*)(int64_t))(intptr_t)(__ps_225);
-            (void)__call_head_40;
-            tur_adt_Box__int * __ps_226 = (((tur_adt_Box__int * (*)(int64_t))(intptr_t)__call_head_40)(INT64_C(4)));
+            void * __ps_226 = (mk_f__spec__void___int64_t(INT64_C(3)));
             if (tur_panicking) { tur_panic_root_exit(); }
-            __t224 = __ps_226;
+            int64_t _un_uncall_unhead_un40_41 = (int64_t)(intptr_t)(__ps_226);
+            (void)_un_uncall_unhead_un40_41;
+            tur_adt_Box__int * __ps_227 = (((tur_adt_Box__int * (*)(void*, int64_t))(intptr_t)((int64_t *)((void *)(intptr_t)(_un_uncall_unhead_un40_41)))[0])((void *)(intptr_t)(_un_uncall_unhead_un40_41), INT64_C(4)));
+            if (tur_panicking) { tur_panic_root_exit(); }
+            __t225 = __ps_227;
+            TUR_CLOSURE_DROP(_un_uncall_unhead_un40_41);
         }
-        printf("%lld\n", (long long)((int64_t)((tur_adt_Box__int *)(intptr_t)(__t224))->v));
-        tur_adt_Box__int * __t227;
+        printf("%lld\n", (long long)((int64_t)((tur_adt_Box__int *)(intptr_t)(__t225))->v));
+        tur_adt_Box__int * __t228;
         {
-            void * __ps_228 = (mk_k__spec__void___int64_t(INT64_C(3)));
+            void * __ps_229 = (mk_k__spec__void___int64_t(INT64_C(3)));
             if (tur_panicking) { tur_panic_root_exit(); }
-            int64_t _un_uncall_unhead_un42_43 = (int64_t)(intptr_t)(__ps_228);
+            int64_t _un_uncall_unhead_un42_43 = (int64_t)(intptr_t)(__ps_229);
             (void)_un_uncall_unhead_un42_43;
-            tur_adt_Box__int * __ps_229 = (__fn_17__spec__tur_adt_Box__int___void___int64_t((void *)(intptr_t)(_un_uncall_unhead_un42_43), INT64_C(4)));
+            tur_adt_Box__int * __ps_230 = (__fn_17__spec__tur_adt_Box__int___void___int64_t((void *)(intptr_t)(_un_uncall_unhead_un42_43), INT64_C(4)));
             if (tur_panicking) { tur_panic_root_exit(); }
-            __t227 = __ps_229;
+            __t228 = __ps_230;
             TUR_CLOSURE_DROP(_un_uncall_unhead_un42_43);
         }
-        printf("%lld\n", (long long)((int64_t)((tur_adt_Box__int *)(intptr_t)(__t227))->v));
-        tur_adt_Box__cstr * __t230;
+        printf("%lld\n", (long long)((int64_t)((tur_adt_Box__int *)(intptr_t)(__t228))->v));
+        tur_adt_Box__cstr * __t231;
         {
-            int64_t __ps_231 = (mk_f__spec__int64_t_const_char__(__tur_str_1));
-            int64_t (*__call_head_44)(const char *) = (int64_t (*)(const char *))(intptr_t)(__ps_231);
-            (void)__call_head_44;
-            tur_adt_Box__cstr * __ps_232 = (((tur_adt_Box__cstr * (*)(const char *))(intptr_t)__call_head_44)(__tur_str_2));
+            void * __ps_232 = (mk_f__spec__void___const_char__(__tur_str_1));
             if (tur_panicking) { tur_panic_root_exit(); }
-            __t230 = __ps_232;
+            int64_t _un_uncall_unhead_un44_45 = (int64_t)(intptr_t)(__ps_232);
+            (void)_un_uncall_unhead_un44_45;
+            tur_adt_Box__cstr * __ps_233 = (((tur_adt_Box__cstr * (*)(void*, const char *))(intptr_t)((int64_t *)((void *)(intptr_t)(_un_uncall_unhead_un44_45)))[0])((void *)(intptr_t)(_un_uncall_unhead_un44_45), __tur_str_2));
+            if (tur_panicking) { tur_panic_root_exit(); }
+            __t231 = __ps_233;
+            TUR_CLOSURE_DROP(_un_uncall_unhead_un44_45);
         }
-        puts((const char *)((tur_adt_Box__cstr *)(intptr_t)(__t230))->v);
-        tur_adt_Box__cstr * __t233;
+        puts((const char *)((tur_adt_Box__cstr *)(intptr_t)(__t231))->v);
+        tur_adt_Box__cstr * __t234;
         {
-            void * __ps_234 = (mk_k__spec__void___const_char__(__tur_str_1));
+            void * __ps_235 = (mk_k__spec__void___const_char__(__tur_str_1));
             if (tur_panicking) { tur_panic_root_exit(); }
-            int64_t _un_uncall_unhead_un46_47 = (int64_t)(intptr_t)(__ps_234);
+            int64_t _un_uncall_unhead_un46_47 = (int64_t)(intptr_t)(__ps_235);
             (void)_un_uncall_unhead_un46_47;
-            tur_adt_Box__cstr * __ps_235 = (__fn_17__spec__tur_adt_Box__cstr___void___const_char__((void *)(intptr_t)(_un_uncall_unhead_un46_47), __tur_str_2));
+            tur_adt_Box__cstr * __ps_236 = (__fn_17__spec__tur_adt_Box__cstr___void___const_char__((void *)(intptr_t)(_un_uncall_unhead_un46_47), __tur_str_2));
             if (tur_panicking) { tur_panic_root_exit(); }
-            __t233 = __ps_235;
+            __t234 = __ps_236;
             TUR_CLOSURE_DROP(_un_uncall_unhead_un46_47);
         }
-        puts((const char *)((tur_adt_Box__cstr *)(intptr_t)(__t233))->v);
+        puts((const char *)((tur_adt_Box__cstr *)(intptr_t)(__t234))->v);
         {
-            tur_adt_Pt__float __t236;
+            tur_adt_Pt__float __t237;
             {
-                void * __ps_237 = (mk_p__spec__void___double(1.25));
+                void * __ps_238 = (mk_p__spec__void___double(1.25));
                 if (tur_panicking) { tur_panic_root_exit(); }
-                int64_t _un_uncall_unhead_un48_49 = (int64_t)(intptr_t)(__ps_237);
+                int64_t _un_uncall_unhead_un48_49 = (int64_t)(intptr_t)(__ps_238);
                 (void)_un_uncall_unhead_un48_49;
-                tur_adt_Pt__float __ps_238 = (__fn_24__spec__tur_adt_Pt__float_void___double((void *)(intptr_t)(_un_uncall_unhead_un48_49), 3.5));
+                tur_adt_Pt__float __ps_239 = (__fn_24__spec__tur_adt_Pt__float_void___double((void *)(intptr_t)(_un_uncall_unhead_un48_49), 3.5));
                 if (tur_panicking) { tur_panic_root_exit(); }
-                __t236 = __ps_238;
+                __t237 = __ps_239;
                 TUR_CLOSURE_DROP(_un_uncall_unhead_un48_49);
             }
-            tur_adt_Pt__float p_50 = __t236;
+            tur_adt_Pt__float p_50 = __t237;
             (void)p_50;
             printf("%g\n", (double)((double)(p_50).x));
             printf("%g\n", (double)((double)(p_50).y));
         }
         {
-            tur_adt_Pt__int __t239;
+            tur_adt_Pt__int __t240;
             {
-                void * __ps_240 = (mk_p__spec__void___int64_t(INT64_C(5)));
+                void * __ps_241 = (mk_p__spec__void___int64_t(INT64_C(5)));
                 if (tur_panicking) { tur_panic_root_exit(); }
-                int64_t _un_uncall_unhead_un51_52 = (int64_t)(intptr_t)(__ps_240);
+                int64_t _un_uncall_unhead_un51_52 = (int64_t)(intptr_t)(__ps_241);
                 (void)_un_uncall_unhead_un51_52;
-                tur_adt_Pt__int __ps_241 = (__fn_24__spec__tur_adt_Pt__int_void___int64_t((void *)(intptr_t)(_un_uncall_unhead_un51_52), INT64_C(6)));
+                tur_adt_Pt__int __ps_242 = (__fn_24__spec__tur_adt_Pt__int_void___int64_t((void *)(intptr_t)(_un_uncall_unhead_un51_52), INT64_C(6)));
                 if (tur_panicking) { tur_panic_root_exit(); }
-                __t239 = __ps_241;
+                __t240 = __ps_242;
                 TUR_CLOSURE_DROP(_un_uncall_unhead_un51_52);
             }
-            tur_adt_Pt__int q_53 = __t239;
+            tur_adt_Pt__int q_53 = __t240;
             (void)q_53;
             printf("%lld\n", (long long)(((int64_t)(q_53).x) + ((int64_t)(q_53).y)));
         }
         {
-            tur_adt_Cons__float * __t242;
+            tur_adt_Cons__float * __t243;
             {
-                void * __ps_243 = (mk_c__spec__void___double(2.5));
+                void * __ps_244 = (mk_c__spec__void___double(2.5));
                 if (tur_panicking) { tur_panic_root_exit(); }
-                int64_t _un_uncall_unhead_un54_55 = (int64_t)(intptr_t)(__ps_243);
+                int64_t _un_uncall_unhead_un54_55 = (int64_t)(intptr_t)(__ps_244);
                 (void)_un_uncall_unhead_un54_55;
-                tur_adt_Cons__float * __ps_244 = (__fn_31__spec__tur_adt_Cons__float___void___double((void *)(intptr_t)(_un_uncall_unhead_un54_55), 7.1));
+                tur_adt_Cons__float * __ps_245 = (__fn_31__spec__tur_adt_Cons__float___void___double((void *)(intptr_t)(_un_uncall_unhead_un54_55), 7.1));
                 if (tur_panicking) { tur_panic_root_exit(); }
-                __t242 = __ps_244;
+                __t243 = __ps_245;
                 TUR_CLOSURE_DROP(_un_uncall_unhead_un54_55);
             }
-            tur_adt_Cons__float * c_56 = __t242;
+            tur_adt_Cons__float * c_56 = __t243;
             (void)c_56;
-            double __ps_245 = (thead__spec__double_tur_adt_Cons__float__(c_56));
+            double __ps_246 = (thead__spec__double_tur_adt_Cons__float__(c_56));
             if (tur_panicking) { tur_panic_root_exit(); }
-            printf("%g\n", (double)(__ps_245));
-            tur_adt_Cons__float * __ps_246 = (ttail__spec__tur_adt_Cons__float___tur_adt_Cons__float__(c_56));
+            printf("%g\n", (double)(__ps_246));
+            tur_adt_Cons__float * __ps_247 = (ttail__spec__tur_adt_Cons__float___tur_adt_Cons__float__(c_56));
             if (tur_panicking) { tur_panic_root_exit(); }
-            double __ps_247 = (thead__spec__double_tur_adt_Cons__float__(__ps_246));
+            double __ps_248 = (thead__spec__double_tur_adt_Cons__float__(__ps_247));
             if (tur_panicking) { tur_panic_root_exit(); }
-            printf("%g\n", (double)(__ps_247));
+            printf("%g\n", (double)(__ps_248));
         }
-        int64_t __t248;
-        __t248 = INT64_C(0);
-        return (int)__t248;
+        int64_t __t249;
+        __t249 = INT64_C(0);
+        return (int)__t249;
 }
 
 static tur_adt_Cons__int * tcons__spec__tur_adt_Cons__int___int64_t_int64_t(int64_t h, int64_t t) {
@@ -12433,9 +12456,9 @@ static int64_t tur_mutmap_boxed___spec__int64_t_const_void__(const void * x) {
 }
 
 static tur_adt_Vec__int * vec_empty_like____spec__tur_adt_Vec__int___int64_t(int64_t witness) {
-        tur_adt_Vec__int * __ps_249 = (vec_new__spec__tur_adt_Vec__int__());
+        tur_adt_Vec__int * __ps_250 = (vec_new__spec__tur_adt_Vec__int__());
         if (tur_panicking) return ((tur_adt_Vec__int *)0);
-        return __ps_249;
+        return __ps_250;
 }
 
 static tur_adt_Vec__int * vec_new__spec__tur_adt_Vec__int__(void) {
@@ -12452,8 +12475,9 @@ static tur_adt_Box__float * __fn_13__spec__tur_adt_Box__float___double(double y)
         TUR_MUSTTAIL return ctor_Box_Box__float(y);
 }
 
-static int64_t mk_f__spec__int64_t_double(double x) {
-        return (int64_t)(intptr_t)__fn_13__spec__tur_adt_Box__float___double;
+static void * mk_f__spec__void___double(double x) {
+        void *__t251 = TUR_OPAQUE_PTR((char *)&__tur_fatbox_3 + sizeof(void *));
+        return __t251;
 }
 
 struct __env_19__spec__tur_adt_Box__float__ { int64_t __fn; double x; };
@@ -12467,13 +12491,13 @@ static tur_adt_Box__float * __fn_17__spec__tur_adt_Box__float___void___double(vo
 }
 
 static void * mk_k__spec__void___double(double x) {
-        void *__t251 = malloc(sizeof(void *) + sizeof(struct __env_19__spec__tur_adt_Box__float__));
-        *(void (**)(void *))__t251 = drop_glue___env_19__spec__tur_adt_Box__float__;
-        struct __env_19__spec__tur_adt_Box__float__ *__t250 = (struct __env_19__spec__tur_adt_Box__float__ *)((char *)__t251 + sizeof(void *));
-        __t250->__fn = (int64_t)(intptr_t)__fn_17__spec__tur_adt_Box__float___void___double;
-        __t250->x = x;
-        void *__t252 = __t250;
-        return __t252;
+        void *__t253 = malloc(sizeof(void *) + sizeof(struct __env_19__spec__tur_adt_Box__float__));
+        *(void (**)(void *))__t253 = drop_glue___env_19__spec__tur_adt_Box__float__;
+        struct __env_19__spec__tur_adt_Box__float__ *__t252 = (struct __env_19__spec__tur_adt_Box__float__ *)((char *)__t253 + sizeof(void *));
+        __t252->__fn = (int64_t)(intptr_t)__fn_17__spec__tur_adt_Box__float___void___double;
+        __t252->x = x;
+        void *__t254 = __t252;
+        return __t254;
 }
 
 static tur_adt_Box__int * __fn_13__spec__tur_adt_Box__int___int64_t(int64_t y) {
@@ -12481,8 +12505,9 @@ static tur_adt_Box__int * __fn_13__spec__tur_adt_Box__int___int64_t(int64_t y) {
         TUR_MUSTTAIL return ctor_Box_Box__int(y);
 }
 
-static int64_t mk_f__spec__int64_t_int64_t(int64_t x) {
-        return (int64_t)(intptr_t)__fn_13__spec__tur_adt_Box__int___int64_t;
+static void * mk_f__spec__void___int64_t(int64_t x) {
+        void *__t255 = TUR_OPAQUE_PTR((char *)&__tur_fatbox_4 + sizeof(void *));
+        return __t255;
 }
 
 static tur_adt_Box__int * __fn_17__spec__tur_adt_Box__int___void___int64_t(void * __env_p_20, int64_t y) {
@@ -12491,22 +12516,23 @@ static tur_adt_Box__int * __fn_17__spec__tur_adt_Box__int___void___int64_t(void 
 }
 
 static void * mk_k__spec__void___int64_t(int64_t x) {
-        void *__t254 = malloc(sizeof(void *) + sizeof(struct __env_19));
-        *(void (**)(void *))__t254 = drop_glue___env_19;
-        struct __env_19 *__t253 = (struct __env_19 *)((char *)__t254 + sizeof(void *));
-        __t253->__fn = (int64_t)(intptr_t)__fn_17__spec__tur_adt_Box__int___void___int64_t;
-        __t253->x = x;
-        TUR_REGION_NOTE_WORDS(&(__t253->x), sizeof(__t253->x));
-        void *__t255 = __t253;
-        return __t255;
+        void *__t257 = malloc(sizeof(void *) + sizeof(struct __env_19));
+        *(void (**)(void *))__t257 = drop_glue___env_19;
+        struct __env_19 *__t256 = (struct __env_19 *)((char *)__t257 + sizeof(void *));
+        __t256->__fn = (int64_t)(intptr_t)__fn_17__spec__tur_adt_Box__int___void___int64_t;
+        __t256->x = x;
+        TUR_REGION_NOTE_WORDS(&(__t256->x), sizeof(__t256->x));
+        void *__t258 = __t256;
+        return __t258;
 }
 
 static tur_adt_Box__cstr * __fn_13__spec__tur_adt_Box__cstr___const_char__(const char * y) {
         return ctor_Box_Box__cstr(y);
 }
 
-static int64_t mk_f__spec__int64_t_const_char__(const char * x) {
-        return (int64_t)(intptr_t)__fn_13__spec__tur_adt_Box__cstr___const_char__;
+static void * mk_f__spec__void___const_char__(const char * x) {
+        void *__t259 = TUR_OPAQUE_PTR((char *)&__tur_fatbox_5 + sizeof(void *));
+        return __t259;
 }
 
 struct __env_19__spec__tur_adt_Box__cstr__ { int64_t __fn; const char * x; };
@@ -12520,14 +12546,14 @@ static tur_adt_Box__cstr * __fn_17__spec__tur_adt_Box__cstr___void___const_char_
 }
 
 static void * mk_k__spec__void___const_char__(const char * x) {
-        void *__t257 = malloc(sizeof(void *) + sizeof(struct __env_19__spec__tur_adt_Box__cstr__));
-        *(void (**)(void *))__t257 = drop_glue___env_19__spec__tur_adt_Box__cstr__;
-        struct __env_19__spec__tur_adt_Box__cstr__ *__t256 = (struct __env_19__spec__tur_adt_Box__cstr__ *)((char *)__t257 + sizeof(void *));
-        __t256->__fn = (int64_t)(intptr_t)__fn_17__spec__tur_adt_Box__cstr___void___const_char__;
-        __t256->x = x;
-        TUR_REGION_NOTE_WORDS(&(__t256->x), sizeof(__t256->x));
-        void *__t258 = __t256;
-        return __t258;
+        void *__t261 = malloc(sizeof(void *) + sizeof(struct __env_19__spec__tur_adt_Box__cstr__));
+        *(void (**)(void *))__t261 = drop_glue___env_19__spec__tur_adt_Box__cstr__;
+        struct __env_19__spec__tur_adt_Box__cstr__ *__t260 = (struct __env_19__spec__tur_adt_Box__cstr__ *)((char *)__t261 + sizeof(void *));
+        __t260->__fn = (int64_t)(intptr_t)__fn_17__spec__tur_adt_Box__cstr___void___const_char__;
+        __t260->x = x;
+        TUR_REGION_NOTE_WORDS(&(__t260->x), sizeof(__t260->x));
+        void *__t262 = __t260;
+        return __t262;
 }
 
 struct __env_26__spec__tur_adt_Pt__float { int64_t __fn; double x; };
@@ -12537,37 +12563,37 @@ static void drop_glue___env_26__spec__tur_adt_Pt__float(void *__p) {
 }
 static tur_adt_Pt__float __fn_24__spec__tur_adt_Pt__float_void___double(void * __env_p_27, double y) {
         struct __env_26__spec__tur_adt_Pt__float *__env___env_26__spec__tur_adt_Pt__float = (struct __env_26__spec__tur_adt_Pt__float *)__env_p_27;
-        tur_adt_Pt__float __ps_259 = (ctor_Pt_Pt__float(__env___env_26__spec__tur_adt_Pt__float->x, y));
+        tur_adt_Pt__float __ps_263 = (ctor_Pt_Pt__float(__env___env_26__spec__tur_adt_Pt__float->x, y));
         if (tur_panicking) return (tur_adt_Pt__float){0};
-        return __ps_259;
+        return __ps_263;
 }
 
 static void * mk_p__spec__void___double(double x) {
-        void *__t261 = malloc(sizeof(void *) + sizeof(struct __env_26__spec__tur_adt_Pt__float));
-        *(void (**)(void *))__t261 = drop_glue___env_26__spec__tur_adt_Pt__float;
-        struct __env_26__spec__tur_adt_Pt__float *__t260 = (struct __env_26__spec__tur_adt_Pt__float *)((char *)__t261 + sizeof(void *));
-        __t260->__fn = (int64_t)(intptr_t)__fn_24__spec__tur_adt_Pt__float_void___double;
-        __t260->x = x;
-        void *__t262 = __t260;
-        return __t262;
+        void *__t265 = malloc(sizeof(void *) + sizeof(struct __env_26__spec__tur_adt_Pt__float));
+        *(void (**)(void *))__t265 = drop_glue___env_26__spec__tur_adt_Pt__float;
+        struct __env_26__spec__tur_adt_Pt__float *__t264 = (struct __env_26__spec__tur_adt_Pt__float *)((char *)__t265 + sizeof(void *));
+        __t264->__fn = (int64_t)(intptr_t)__fn_24__spec__tur_adt_Pt__float_void___double;
+        __t264->x = x;
+        void *__t266 = __t264;
+        return __t266;
 }
 
 static tur_adt_Pt__int __fn_24__spec__tur_adt_Pt__int_void___int64_t(void * __env_p_27, int64_t y) {
         struct __env_26 *__env___env_26 = (struct __env_26 *)__env_p_27;
-        tur_adt_Pt__int __ps_263 = (ctor_Pt_Pt__int(__env___env_26->x, y));
+        tur_adt_Pt__int __ps_267 = (ctor_Pt_Pt__int(__env___env_26->x, y));
         if (tur_panicking) return (tur_adt_Pt__int){0};
-        return __ps_263;
+        return __ps_267;
 }
 
 static void * mk_p__spec__void___int64_t(int64_t x) {
-        void *__t265 = malloc(sizeof(void *) + sizeof(struct __env_26));
-        *(void (**)(void *))__t265 = drop_glue___env_26;
-        struct __env_26 *__t264 = (struct __env_26 *)((char *)__t265 + sizeof(void *));
-        __t264->__fn = (int64_t)(intptr_t)__fn_24__spec__tur_adt_Pt__int_void___int64_t;
-        __t264->x = x;
-        TUR_REGION_NOTE_WORDS(&(__t264->x), sizeof(__t264->x));
-        void *__t266 = __t264;
-        return __t266;
+        void *__t269 = malloc(sizeof(void *) + sizeof(struct __env_26));
+        *(void (**)(void *))__t269 = drop_glue___env_26;
+        struct __env_26 *__t268 = (struct __env_26 *)((char *)__t269 + sizeof(void *));
+        __t268->__fn = (int64_t)(intptr_t)__fn_24__spec__tur_adt_Pt__int_void___int64_t;
+        __t268->x = x;
+        TUR_REGION_NOTE_WORDS(&(__t268->x), sizeof(__t268->x));
+        void *__t270 = __t268;
+        return __t270;
 }
 
 struct __env_33__spec__tur_adt_Cons__float__ { int64_t __fn; double x; };
@@ -12577,22 +12603,22 @@ static void drop_glue___env_33__spec__tur_adt_Cons__float__(void *__p) {
 }
 static tur_adt_Cons__float * __fn_31__spec__tur_adt_Cons__float___void___double(void * __env_p_34, double y) {
         struct __env_33__spec__tur_adt_Cons__float__ *__env___env_33__spec__tur_adt_Cons__float__ = (struct __env_33__spec__tur_adt_Cons__float__ *)__env_p_34;
-        tur_adt_Cons__float * __ps_267 = (tnil__spec__tur_adt_Cons__float__());
-        tur_adt_Cons__float * __ps_268 = (tcons_of__spec__tur_adt_Cons__float___double_tur_adt_Cons__float__(__env___env_33__spec__tur_adt_Cons__float__->x, (tur_adt_Cons__float *)(intptr_t)(__ps_267)));
+        tur_adt_Cons__float * __ps_271 = (tnil__spec__tur_adt_Cons__float__());
+        tur_adt_Cons__float * __ps_272 = (tcons_of__spec__tur_adt_Cons__float___double_tur_adt_Cons__float__(__env___env_33__spec__tur_adt_Cons__float__->x, (tur_adt_Cons__float *)(intptr_t)(__ps_271)));
         if (tur_panicking) return ((tur_adt_Cons__float *)0);
-        tur_adt_Cons__float * __ps_269 = (tcons_of__spec__tur_adt_Cons__float___double_tur_adt_Cons__float__(y, (tur_adt_Cons__float *)(intptr_t)(__ps_268)));
+        tur_adt_Cons__float * __ps_273 = (tcons_of__spec__tur_adt_Cons__float___double_tur_adt_Cons__float__(y, (tur_adt_Cons__float *)(intptr_t)(__ps_272)));
         if (tur_panicking) return ((tur_adt_Cons__float *)0);
-        return __ps_269;
+        return __ps_273;
 }
 
 static void * mk_c__spec__void___double(double x) {
-        void *__t271 = malloc(sizeof(void *) + sizeof(struct __env_33__spec__tur_adt_Cons__float__));
-        *(void (**)(void *))__t271 = drop_glue___env_33__spec__tur_adt_Cons__float__;
-        struct __env_33__spec__tur_adt_Cons__float__ *__t270 = (struct __env_33__spec__tur_adt_Cons__float__ *)((char *)__t271 + sizeof(void *));
-        __t270->__fn = (int64_t)(intptr_t)__fn_31__spec__tur_adt_Cons__float___void___double;
-        __t270->x = x;
-        void *__t272 = __t270;
-        return __t272;
+        void *__t275 = malloc(sizeof(void *) + sizeof(struct __env_33__spec__tur_adt_Cons__float__));
+        *(void (**)(void *))__t275 = drop_glue___env_33__spec__tur_adt_Cons__float__;
+        struct __env_33__spec__tur_adt_Cons__float__ *__t274 = (struct __env_33__spec__tur_adt_Cons__float__ *)((char *)__t275 + sizeof(void *));
+        __t274->__fn = (int64_t)(intptr_t)__fn_31__spec__tur_adt_Cons__float___void___double;
+        __t274->x = x;
+        void *__t276 = __t274;
+        return __t276;
 }
 
 static tur_adt_Cons__float * tcons_of__spec__tur_adt_Cons__float___double_tur_adt_Cons__float__(double h, tur_adt_Cons__float * t) {
@@ -12620,9 +12646,9 @@ static void __defer_206(void *__env) {
 
 static void __defer_201(void *__env) {
     struct __defer_env_200 *__e = (struct __defer_env_200 *)__env;
-    bool __ps_273 = (bt_hyundo_hyto_ex(__e->m));
+    bool __ps_277 = (bt_hyundo_hyto_ex(__e->m));
     /* panic-return-signal: ret ctype unknown; no propagation here */
-    (void)(__ps_273);
+    (void)(__ps_277);
 }
 
 
@@ -12648,10 +12674,18 @@ static void __tur_module_def_init(void) {
 
 TUR_FATBOX_DEF(__tur_fatbox_0, __tur_fatshim_bool_int64_t_int64_t, __fn_1001102)
 TUR_FATBOX_DEF(__tur_fatbox_1, __tur_fatshim_bool_int64_t_int64_t, __fn_1001595)
+TUR_FATBOX_DEF(__tur_fatbox_2, __tur_fatshim1, __fn_13)
+TUR_FATBOX_DEF(__tur_fatbox_3, __tur_adapt1_tur_adt_Box__float___double_as_tur_adt_Box__float___double, __fn_13__spec__tur_adt_Box__float___double)
+TUR_FATBOX_DEF(__tur_fatbox_4, __tur_adapt1_tur_adt_Box__int___int64_t_as_tur_adt_Box__int___int64_t, __fn_13__spec__tur_adt_Box__int___int64_t)
+TUR_FATBOX_DEF(__tur_fatbox_5, __tur_adapt1_tur_adt_Box__cstr___const_char___as_tur_adt_Box__cstr___const_char__, __fn_13__spec__tur_adt_Box__cstr___const_char__)
 
 static void __tur_fatbox_init(void) {
     TUR_FATBOX_FILL(__tur_fatbox_0, __tur_fatshim_bool_int64_t_int64_t, __fn_1001102);
     TUR_FATBOX_FILL(__tur_fatbox_1, __tur_fatshim_bool_int64_t_int64_t, __fn_1001595);
+    TUR_FATBOX_FILL(__tur_fatbox_2, __tur_fatshim1, __fn_13);
+    TUR_FATBOX_FILL(__tur_fatbox_3, __tur_adapt1_tur_adt_Box__float___double_as_tur_adt_Box__float___double, __fn_13__spec__tur_adt_Box__float___double);
+    TUR_FATBOX_FILL(__tur_fatbox_4, __tur_adapt1_tur_adt_Box__int___int64_t_as_tur_adt_Box__int___int64_t, __fn_13__spec__tur_adt_Box__int___int64_t);
+    TUR_FATBOX_FILL(__tur_fatbox_5, __tur_adapt1_tur_adt_Box__cstr___const_char___as_tur_adt_Box__cstr___const_char__, __fn_13__spec__tur_adt_Box__cstr___const_char__);
 }
 
 /* S1b: explicit static initialization -- see docs/archive/jit-engine-plan.md.

@@ -55,3 +55,17 @@ and see which test declines the nested head: the callee of `((curried 0) acc)`
 is a closure value, not a function stamped `returns_fresh_closure`. A lambda
 whose body is a capturing lambda returns a fresh closure as much as a defn
 does.
+
+## Looked at again 2026-12-25 (not fixed)
+
+The release of a call-head temporary's closure is decided by
+`let_binding_env_freeable` (`src/compiler/emit_expr.c`), from the callee's
+`returns_fresh_closure` stamp. That function and the rules round it are
+being rewritten by the ownership-signature work, so this is left for it: the
+missing fact here -- "a call through a closure value returns a fresh
+closure" -- is a signature on a function VALUE, which is what that work
+adds.
+
+Since the same day a function result a GENERIC returns from a thin leaf (a
+named function, a captureless lambda) is a static box and is not part of
+this leak; the envs of capturing lambdas still are.

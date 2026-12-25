@@ -158,8 +158,8 @@ both engines) and `cps-performing-fn-returns-curried-fn`.
 ## Left over
 
 - A curried PARAMETER whose inner result has a type variable,
-  `[f : (fn [int] (fn [int] A))]`, still calls `(f 1)` thin:
-  [curried-fn-param-with-tyvar-result-called-thin](../reported/curried-fn-param-with-tyvar-result-called-thin.md).
+  `[f : (fn [int] (fn [int] A))]`, called `(f 1)` thin. Fixed the same day:
+  [curried-fn-param-with-tyvar-result-called-thin](curried-fn-param-with-tyvar-result-called-thin.md).
 - The closures a chained call makes are leaked, before and after:
   [curried-call-chain-intermediate-closures-leak](../reported/curried-call-chain-intermediate-closures-leak.md).
 

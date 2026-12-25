@@ -136,13 +136,20 @@ is chosen (`carrier_ok`, `src/compiler/elab_fns.c` ~3600):
    ([`fat-sink-shim-box-leaks-per-call`](https://github.com/turmeric-lang/turmeric/blob/main/docs/archive/fat-sink-shim-box-leaks-per-call.md),
    gated by `tests/run-fat-shim-leak.sh`.)
 
-   Two predicates, both in `src/compiler/types.c`, and they deliberately
-   disagree: `fn_param_type_is_fat_normalized` (param position, tyvars
-   included) and `fn_result_type_is_fat_normalized` (declared result and
-   nested result annotations, concrete only -- widening it double-boxes
-   against the hrt-curried-result poly-call protocol, which boxes returned
-   closures itself). `repr_of` routes on `REPR_POS_PARAM`, so the
-   `--emit-abi-trace` output reports the same split.
+   Two predicates, both in `src/compiler/types.c`:
+   `fn_param_type_is_fat_normalized` (param position) and
+   `fn_result_type_is_fat_normalized` (declared result and nested result
+   annotations). They used to disagree -- a result with a type variable in
+   its signature was left out -- which gave such a result no one
+   representation: `(defn same [A] [f : (fn [A] A)] : (fn [A] A) f)`
+   returned its parameter's handle and `((same inc) 1)` called a bare
+   pointer. Since 2026-12-25 they are the same rule
+   ([`curried-fn-param-with-tyvar-result-called-thin`](https://github.com/turmeric-lang/turmeric/blob/main/docs/archive/curried-fn-param-with-tyvar-result-called-thin.md)).
+   A generic's thin tail leaf is boxed behind an adapter spelled per
+   instantiation: the shim carries the declared result as its
+   `sink_fn_type`, which the emitter resolves through the spec. A FLOAT
+   through a generic function value is still wrong in several shapes
+   ([`float-through-generic-fn-value-reads-wrong-register`](https://github.com/turmeric-lang/turmeric/blob/main/docs/reported/float-through-generic-fn-value-reads-wrong-register.md)).
 5. **Struct-field-fat** -- `defstruct` fn-typed fields, normalized to the fat
    representation uniformly after the same bug was fixed there
    (`tests/fixtures/capturing-closure-struct-field/`).

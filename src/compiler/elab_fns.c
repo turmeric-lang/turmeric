@@ -9790,7 +9790,21 @@ static void elab_normalize_fn_tail_leaves(Elab *e, Expr **slot,
         bt.as.fn.boxed = true;
         Expr *shim = expr_new(e->arena, EX_FN_TO_FAT, bt, x->span);
         shim->as.fn_to_fat_.inner = x;
-        if (g_norm_leaf_static_box) {
+        /* The declared result is the slot this box fills, and its consumers
+         * cast slot 0 at that type.  In a generic's per-instantiation clone
+         * the type resolves to concrete parameters -- `(fn [float] (Box
+         * float))` -- and the emitter spells the box's adapter to match; with
+         * a type variable left in it the generic word shim is that adapter
+         * already. */
+        if (sink_fn_type && sink_fn_type->kind == TY_FN &&
+            sink_fn_type->as.fn.arity == x->type.as.fn.arity)
+            shim->as.fn_to_fat_.sink_fn_type = sink_fn_type;
+        /* ...and a generic's: its result reaches consumers that cannot
+         * tell a box made per call from a parameter's handle handed back
+         * (`same [A] [f : (fn [A] A)] : (fn [A] A)`), so none of them frees
+         * it. */
+        if (g_norm_leaf_static_box ||
+            fn_type_sig_mentions_tyvar(sink_fn_type)) {
             shim->as.fn_to_fat_.static_ok = true;
             shim->as.fn_to_fat_.opaque_static = true;
         }

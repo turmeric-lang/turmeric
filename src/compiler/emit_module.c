@@ -8445,12 +8445,15 @@ static void emit_abi_register_call(EmitCtx *ctx, const Expr *call,
      * spec of `__fn_N` interned under the outer spec's bindings -- so the
      * only thing missing is recognising it here.  Taken only for the two
      * annotated application gates; the float / unannotated paths keep
-     * their established shapes. */
+     * their established shapes.  The tail normalizer wraps the name in a
+     * bare-to-fat shim (a function result is a handle), so look through it. */
     Binding *lifted_ret = NULL;
     if (!inner_closure && !borrow_path && fd && fd->body && n_bindings > 0) {
         const Expr *rb = fd->body;
-        while (rb && (rb->kind == EX_ASCRIBE || rb->kind == EX_REINTERPRET))
+        while (rb && (rb->kind == EX_ASCRIBE || rb->kind == EX_REINTERPRET ||
+                      (rb->kind == EX_FN_TO_FAT && !rb->as.fn_to_fat_.inner_is_fat)))
             rb = rb->kind == EX_ASCRIBE ? rb->as.ascribe_.inner
+               : rb->kind == EX_FN_TO_FAT ? rb->as.fn_to_fat_.inner
                                         : rb->as.reinterpret_.expr;
         if (rb && rb->kind == EX_VAR && rb->as.var.binding &&
             rb->as.var.binding->is_lifted_lambda &&
