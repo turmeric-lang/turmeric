@@ -10266,6 +10266,26 @@ static void emit_abi_scan_expr(EmitCtx *ctx, const Expr *e,
                                     &e->as.dynvar_set_.entry->value_type,
                                     items, n_items);
             break;
+        /* float-through-generic-fn-value-reads-wrong-register: a function
+         * value handed to a fn-typed slot is wrapped in a boxing node, and
+         * the call under it was never registered.  `(app-f (twice half)
+         * 5.0)` then called the BASE `twice`, whose closure takes and
+         * returns words, where `(let [t (twice half)] (app-f t 5.0))` called
+         * the float clone. */
+        case EX_FN_TO_FAT:
+            emit_abi_scan_expr(ctx, e->as.fn_to_fat_.inner, items, n_items);
+            break;
+        case EX_POLY_TO_FAT:
+            emit_abi_scan_expr(ctx, e->as.poly_to_fat_.inner, items, n_items);
+            break;
+        case EX_POLY_WRAP:
+            emit_abi_scan_expr(ctx, e->as.poly_wrap_.inner, items, n_items);
+            break;
+        /* ...and the surplus arguments of a variadic call. */
+        case EX_CONS_LIST:
+            for (uint32_t i = 0; i < e->as.cons_list_.n; i++)
+                emit_abi_scan_expr(ctx, e->as.cons_list_.items[i], items, n_items);
+            break;
         default:
             break;
     }

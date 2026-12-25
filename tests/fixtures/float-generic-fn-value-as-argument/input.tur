@@ -1,0 +1,42 @@
+;; float-generic-fn-value-as-argument -- a generic call that returns a
+;; closure gets its float instantiation in argument position too.
+;;
+;; Regression for float-through-generic-fn-value-reads-wrong-register,
+;; shape 1.  `(twice half)` returns a closure over `(fn [A] A)` at A :=
+;; float.  Bound by a `let` or called directly, the call went to `twice`'s
+;; float clone, whose closure takes and returns `double`.  Written as an
+;; ARGUMENT it went to the base `twice`, whose closure takes and returns
+;; words, and the consumer called that through a `double` signature:
+;;
+;;   (app-f (twice half) 5.0)      ; printed 0
+;;
+;; The pass that registers a call for its clone did not look inside the
+;; node that boxes a function value for a fn-typed slot.
+
+(defn half [b : float] : float (/ b 2.0))
+(defn twice [A] [f : (fn [A] A)] : (fn [A] A)
+  (fn [x : A] : A (f (f x))))
+(defn compose [A B C] [f : (fn [B] C) g : (fn [A] B)] : (fn [A] C)
+  (fn [x : A] : C (f (g x))))
+(defn gid [A] [x : A] : A x)
+
+;; A concrete consumer and a generic one.
+(defn app-f [f : (fn [float] float) x : float] : float (f x))
+(defn app1 [A B] [f : (fn [A] B) x : A] : B (f x))
+
+(defstruct Hold [f : (fn [float] float)])
+
+(defn main [] : int
+  (println (app-f (twice half) 5.0))            ; 1.25
+  (println (app-f (twice (twice half)) 16.0))   ; 1
+  (println (app1 (twice half) 5.0))             ; 1.25
+  (println (app1 (compose half half) 9.0))      ; 2.25
+  (println ((.f (Hold (twice half))) 5.0))      ; 1.25
+  ;; These held: the same call bound first, called directly, and its
+  ;; result passed on.
+  (let [t (twice half)]
+    (println (t 5.0))                           ; 1.25
+    (println (app-f t 5.0)))                    ; 1.25
+  (println ((twice half) 5.0))                  ; 1.25
+  (println (gid ((twice half) 5.0)))            ; 1.25
+  0)

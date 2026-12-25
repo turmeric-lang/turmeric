@@ -7,12 +7,24 @@ path and `tur jit`; `tur --interpret` prints the right values. Found
 and on `main` before it. Every repro is right at `int` and at `cstr`: a
 word and a float differ only in which register carries them.
 
+**Shape 1 is FIXED (2026-12-25); shapes 2 and 3 are open.**
+
 Three shapes, three mechanisms. They share one cause: the code that builds a
 closure and the code that calls it each pick "typed" (`double` in xmm0) or
 "erased" (the bits in a general register) from what they can see, and nothing
 makes them agree.
 
-## 1. A generic call in argument position uses the base function
+## 1. A generic call in argument position uses the base function -- FIXED
+
+> **Fixed 2026-12-25.** The pass that registers a call for its
+> per-instantiation clone (`emit_abi_scan_expr`,
+> `src/compiler/emit_module.c`) had no case for the nodes that box a
+> function value for a fn-typed slot (`EX_FN_TO_FAT`, `EX_POLY_TO_FAT`,
+> `EX_POLY_WRAP`) nor for a variadic call's surplus arguments
+> (`EX_CONS_LIST`), so a call under one was never registered and went to
+> the base function. It descends into all four now. Pinned by
+> `tests/fixtures/float-generic-fn-value-as-argument/`; no existing
+> fixture's emitted C changed.
 
 ```turmeric
 (defn half [b : float] : float (/ b 2.0))
@@ -96,9 +108,7 @@ result is left as a word because "a box built erased returns its bits".
 
 ## Fix directions
 
-- **1**: resolve the instantiation of a generic call whose RESULT is a
-  function value the same way in argument position as in call-head
-  position, where it already picks the float clone.
+- **1**: done, above.
 - **2**: clone the closures nested inside a returned closure with it, or
   keep the whole chain erased and have the caller read words (the declared
   result of the head is still `A` there, which is what
