@@ -2194,6 +2194,8 @@ bool elab_check_linear_phantom_slot(const Type *t, Span span, const char *what);
  * such a defer consumes. */
 Expr *elab_body_stmt(Elab *e, Form *stmt);
 bool  elab_spend_deferred_linear(Binding *b, bool report);
+bool  elab_closure_borrows_live(const Binding *b, Span span);
+bool  elab_deferred_borrow_stays(const Binding *b, const Expr *tail);
 bool elab_fresh_linear_unowned(Elab *e, const Expr *x);
 void elab_note_discarded_linear(Elab *e, Expr *const *items, uint32_t n);
 uint32_t linear_state_snapshot_bindings(const Scope *scope,

@@ -38,7 +38,7 @@ directory is worse for triage than no index.
 
 | Report | Severity | One line |
 | --- | --- | --- |
-| [linear-value-borrowed-by-closure-outlives-its-consume](linear-value-borrowed-by-closure-outlives-its-consume.md) | medium (use-after-free, no diagnostic) | A lambda that only borrows a `^linear` value captures it without consuming it, and nothing ties the closure to the value: `(let [k (fn [] (h-peek h))] (h-free h) k)` compiles and reads freed memory. A partial application through a `^borrow` slot is tracked (TUR-E0150); a lambda is not |
+| [linear-value-borrowed-by-closure-outlives-its-consume](linear-value-borrowed-by-closure-outlives-its-consume.md) | medium (use-after-free, no diagnostic) | **Narrowed 2026-12-25:** a let-bound lambda that only borrows a `^linear` value is tied to it -- a use of the local after the value is consumed is TUR-E0101, through an alias, a capturing lambda or an `if` of lambdas too. Open: a borrowing lambda that something else keeps (a struct field, a function's result, a callee that stores it) is not followed, and can still run after the consume. |
 
 ## Found freeing a `^mut` container-sum local (filed 2026-12-16)
 

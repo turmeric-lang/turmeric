@@ -1,0 +1,23 @@
+;; linear-value-borrowed-by-closure-outlives-its-consume: a let-bound lambda
+;; that only borrows a linear value is called after the value is consumed.
+(defopaque ^linear H :int)
+(defn h-new [n : int] : H
+  ```c
+  #include <stdlib.h>
+  int64_t *p = malloc(sizeof *p); *p = n; return (intptr_t)p;
+  ```)
+(defn h-free [h : H] : void
+  ```c
+  #include <stdlib.h>
+  free((void *)(intptr_t)h);
+  ```)
+(defn h-peek [^borrow h : H] : int
+  ```c
+  return *(int64_t *)(intptr_t)h;
+  ```)
+(defn main [] : int
+  (let [h (h-new 3)
+        k (fn [] : int (h-peek h))]
+    (h-free h)
+    (println (k))
+    0))

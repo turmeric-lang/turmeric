@@ -1,0 +1,24 @@
+;; linear-value-borrowed-by-closure-outlives-its-consume: the report's repro.
+;; The lambda borrows h, h is freed, and the lambda is the function's result.
+(defopaque ^linear H :int)
+(defn h-new [n : int] : H
+  ```c
+  #include <stdlib.h>
+  int64_t *p = malloc(sizeof *p); *p = n; return (intptr_t)p;
+  ```)
+(defn h-free [h : H] : void
+  ```c
+  #include <stdlib.h>
+  free((void *)(intptr_t)h);
+  ```)
+(defn h-peek [^borrow h : H] : int
+  ```c
+  return *(int64_t *)(intptr_t)h;
+  ```)
+(defn mk [h : H] : (fn [] int)
+  (let [k (fn [] : int (h-peek h))]
+    (h-free h)
+    k))
+(defn main [] : int
+  (println ((mk (h-new 3))))
+  0)

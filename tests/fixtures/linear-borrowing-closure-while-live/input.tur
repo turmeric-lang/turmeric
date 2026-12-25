@@ -1,0 +1,83 @@
+;; linear-value-borrowed-by-closure-outlives-its-consume: a lambda that only
+;; borrows a linear value may run for as long as the value is live -- called,
+;; handed to a function, captured by another lambda, in a loop, under a defer
+;; -- and the value is consumed afterwards.  Leak-checked: every handle is
+;; freed exactly once.
+(defopaque ^linear H :int)
+(defn h-new [n : int] : H
+  ```c
+  #include <stdlib.h>
+  int64_t *p = malloc(sizeof *p); *p = n; return (intptr_t)p;
+  ```)
+(defn h-free [h : H] : void
+  ```c
+  #include <stdlib.h>
+  free((void *)(intptr_t)h);
+  ```)
+(defn h-peek [^borrow h : H] : int
+  ```c
+  return *(int64_t *)(intptr_t)h;
+  ```)
+(defn call0 [f : (fn [] int)] : int (f))
+
+;; called, then the value is consumed
+(defn called [n : int] : int
+  (let [h (h-new n)
+        k (fn [] : int (h-peek h))
+        r (+ (k) (k))]
+    (h-free h)
+    r))
+
+;; handed to a function, and captured by another lambda
+(defn passed [n : int] : int
+  (let [h (h-new n)
+        k (fn [] : int (h-peek h))
+        j (fn [] : int (+ 100 (k)))
+        r (+ (call0 k) (call0 j))]
+    (h-free h)
+    r))
+
+;; in a loop
+(defn looped [n : int] : int
+  (let [h      (h-new n)
+        k      (fn [a : int] : int (+ a (h-peek h)))
+        ^mut i   0
+        ^mut acc 0]
+    (while (< i 3)
+      (set! acc (k acc))
+      (set! i (+ i 1)))
+    (h-free h)
+    acc))
+
+;; under a defer: the free runs after the last call
+(defn deferred [n : int] : int
+  (let [h (h-new n)
+        k (fn [] : int (h-peek h))]
+    (defer (h-free h))
+    (if (> (k) 2)
+      (* 2 (k))
+      (k))))
+
+;; bound in an inner scope that ends before the consume
+(defn inner [n : int] : int
+  (let [h (h-new n)
+        r (let [k (fn [] : int (h-peek h))] (k))]
+    (h-free h)
+    r))
+
+;; a ^borrow parameter is lent on freely
+(defn through [^borrow h : H] : int
+  (let [k (fn [] : int (h-peek h))]
+    (+ (k) (k))))
+
+(defn main [] : int
+  (println (called 3))
+  (println (passed 4))
+  (println (looped 5))
+  (println (deferred 6))
+  (println (deferred 1))
+  (println (inner 7))
+  (let [h (h-new 8)]
+    (println (through h))
+    (h-free h))
+  0)

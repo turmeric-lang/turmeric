@@ -6,6 +6,7 @@
 
 /* emit_core.c: is `b` used as a value, not only called, within `e`? */
 bool closure_binding_escapes(const Expr *e, const Binding *b);
+static void tail_lin_borrows(const Expr *x, Binding **out, uint8_t *n, int depth);
 /* emit_core.c: does `e` contain an inline-C block anywhere? */
 bool expr_subtree_has_inline_c(const Expr *e);
 /* emit_core.c: may a copy of the closure-owning struct `h` outlive `scope`? */
@@ -7426,6 +7427,22 @@ Expr *elab_let(Elab *e, const Form *call) {
          * `(defn ^borrow f ...)` view is a borrow, as a `^borrow` parameter is
          * -- lent freely, never consumed (TUR-E0109), never owed a consume. */
         if (elab_expr_is_borrowed_view(init)) b->is_borrow = true;
+        /* linear-value-borrowed-by-closure-outlives-its-consume: a local
+         * holding a lambda that lends ^linear captures is good only while they
+         * are, which each use of the local checks.  Another name for such a
+         * local lends what it does, and so does an `if` / `match` / `do` that
+         * yields one. */
+        {
+            Binding *lb[16];
+            uint8_t nlb = 0;
+            tail_lin_borrows(init, lb, &nlb, 0);
+            if (nlb) {
+                b->lin_borrows = (Binding **)arena_alloc(e->arena,
+                                                         nlb * sizeof(Binding *));
+                memcpy(b->lin_borrows, lb, nlb * sizeof(Binding *));
+                b->n_lin_borrows = nlb;
+            }
+        }
         if (pending_pap_n) {
             if (n_pap_recs < 8) {
                 pap_recs[n_pap_recs].idx = n_binds;
@@ -7566,6 +7583,10 @@ Expr *elab_let(Elab *e, const Form *call) {
                  * statement-level `defer` consumes is spent here, where the
                  * defer runs.  One the body consumed as well is consumed
                  * twice. */
+                for (uint32_t k = 0; rc == 0 && k < n_binds; k++)
+                    if (!elab_deferred_borrow_stays(binds[k].binding,
+                                                    items[body_count - 1]))
+                        rc = -1;
                 for (uint32_t k = 0; k < n_binds; k++)
                     if (!elab_spend_deferred_linear(binds[k].binding, rc == 0))
                         rc = -1;
@@ -11757,6 +11778,104 @@ bool elab_spend_deferred_linear(Binding *b, bool report) {
         "linear value '%s' is consumed by this defer, which runs at scope "
         "exit, and is consumed before that as well",
         b->name->name);
+    return false;
+}
+
+/* linear-value-borrowed-by-closure-outlives-its-consume: `b` holds a lambda
+ * that lends ^linear captures (Binding.lin_borrows), and is named
+ * here -- called, or used as a value.  The closure reads each of them when it
+ * runs, so one consumed by now is a use after the consume.  Returns false
+ * after reporting. */
+bool elab_closure_borrows_live(const Binding *b, Span span) {
+    if (!b) return true;
+    for (uint8_t k = 0; k < b->n_lin_borrows; k++) {
+        const Binding *lb = b->lin_borrows[k];
+        if (!lb) continue;
+        if (!lb->is_moved && !lb->is_linear_consumed) continue;
+        diag_emit_with_code(DIAG_ERROR, span,
+            TUR_E0101_LINEAR_USE_AFTER_CONSUME,
+            "closure '%s' borrows the linear value '%s', which is consumed "
+            "before this use",
+            b->name ? b->name->name : "?",
+            lb->name ? lb->name->name : "?");
+        return false;
+    }
+    return true;
+}
+
+/* The ^linear bindings the closure `x` evaluates to may lend: those of a
+ * lambda (Closure.lin_borrows) or of a local holding one, through the tail
+ * positions of an `if`, `match`, `do` or `let`.  Appends to `out` (16 at
+ * most), skipping repeats. */
+static void tail_lin_borrows(const Expr *x, Binding **out, uint8_t *n, int depth) {
+    if (!x || depth > 64) return;
+    Binding **src = NULL;
+    uint8_t nsrc = 0;
+    switch (x->kind) {
+        case EX_ASCRIBE:
+            tail_lin_borrows(x->as.ascribe_.inner, out, n, depth + 1);
+            return;
+        case EX_FN_TO_FAT:
+            tail_lin_borrows(x->as.fn_to_fat_.inner, out, n, depth + 1);
+            return;
+        case EX_DO:
+            if (x->as.do_.n)
+                tail_lin_borrows(x->as.do_.items[x->as.do_.n - 1], out, n, depth + 1);
+            return;
+        case EX_LET:
+        case EX_LETREC:
+            tail_lin_borrows(x->as.let_.body, out, n, depth + 1);
+            return;
+        case EX_IF:
+            tail_lin_borrows(x->as.if_.then_, out, n, depth + 1);
+            tail_lin_borrows(x->as.if_.else_or_null, out, n, depth + 1);
+            return;
+        case EX_MATCH:
+            for (uint32_t i = 0; i < x->as.match_.n_arms; i++)
+                tail_lin_borrows(x->as.match_.arms[i].body, out, n, depth + 1);
+            return;
+        case EX_VAR:
+            if (x->as.var.binding) {
+                src  = x->as.var.binding->lin_borrows;
+                nsrc = x->as.var.binding->n_lin_borrows;
+            }
+            break;
+        case EX_CLOSURE:
+            if (x->as.closure_.closure) {
+                src  = x->as.closure_.closure->lin_borrows;
+                nsrc = x->as.closure_.closure->n_lin_borrows;
+            }
+            break;
+        default:
+            return;
+    }
+    for (uint8_t k = 0; k < nsrc; k++) {
+        bool seen = !src[k];
+        for (uint8_t q = 0; !seen && q < *n; q++) seen = out[q] == src[k];
+        if (!seen && *n < 16) out[(*n)++] = src[k];
+    }
+}
+
+/* ...and the scope's own value: may `tail` evaluate to a lambda that lends
+ * `b`?  Asked where a statement-level `defer` consumes `b` at the exit of the
+ * scope `tail` is the value of -- the closure leaves, `b` does not. */
+static bool tail_closure_lends(const Expr *tail, const Binding *b) {
+    Binding *lb[16];
+    uint8_t nlb = 0;
+    tail_lin_borrows(tail, lb, &nlb, 0);
+    for (uint8_t k = 0; k < nlb; k++)
+        if (lb[k] == b) return true;
+    return false;
+}
+
+bool elab_deferred_borrow_stays(const Binding *b, const Expr *tail) {
+    if (!b || !b->is_linear_deferred || !tail_closure_lends(tail, b))
+        return true;
+    diag_emit_with_code(DIAG_ERROR, tail->span,
+        TUR_E0105_BORROW_ESCAPES_SCOPE,
+        "this closure borrows the linear value '%s', which a defer consumes "
+        "when this scope exits, so the closure would run after the consume",
+        b->name ? b->name->name : "?");
     return false;
 }
 
