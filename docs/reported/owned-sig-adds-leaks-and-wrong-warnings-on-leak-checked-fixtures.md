@@ -43,7 +43,12 @@ leaks is the base compiler's.)
 **Defect 1: no fixture of the gate leaks with the flag only now** (tenth
 round below). **It is not closed.** Shapes that are not the gate's
 fixtures still leak with the flag and nothing said, each as much with no
-flag; the probes pin them: `n617`, `n623`, `n624`, `n634`, `n637`. And
+flag; the probes pin them: `n617`, `n623`, `n624`, `n637`, `n644`
+(`n634` and `n542` were the base compiler's leak and are clean since
+2026-12-25: the box an `Option` keeps a struct in, in a function that
+performs, when the constructor's argument holds a call; what is left of
+that box is
+[sum-payload-box-leaks-when-captured-nested-or-held](sum-payload-box-leaks-when-captured-nested-or-held.md)). And
 the count "with no warning" in the table goes by file, so a leak in a
 file that has an unrelated warning is counted as warned: the last
 fixture fixed was one.
@@ -297,7 +302,8 @@ each the same or worse with no flag** (the probes pin them; none is one
 of the gate's fixtures): a `^mut` local of such a `defdata` (`n623`);
 such a value inside another (`n624`); the 16-byte box of an `Option` of
 a struct that holds a lambda, in a program that has an effect handler
-(`n634`). And one more wrong warning: a factory's result live across a
+(`n634`; fixed in the base compiler 2026-12-25, see defect 1 above).
+And one more wrong warning: a factory's result live across a
 `perform` that a handler resumes twice gets TUR-W0727 and is freed
 (`n632`).
 

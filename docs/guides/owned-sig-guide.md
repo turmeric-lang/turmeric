@@ -408,8 +408,12 @@ ends in `panic`, a lambda moved into a local struct, an element of a
 container whose element type holds a lambda, a `^mut` local that
 holds a lambda and is assigned in a handler clause's body, and a
 one-constructor `defdata` with unnamed fields that is a `^mut` local or
-sits inside another value, and a struct with a function field beside a
-`defdata` of lambdas when a lambda captures it or it is a `^mut` local.
+sits inside another value, a struct with a function field beside a
+`defdata` of lambdas when a lambda captures it or it is a `^mut` local,
+the box an `Option` keeps a struct in when the `Option` is captured by a
+lambda, nested in another, or a struct's field
+([report](../reported/sum-payload-box-leaks-when-captured-nested-or-held.md)),
+and the closures a chained call on a curried function makes.
 The count of leaks "with no warning" goes by file: a program that leaks
 and has any ownership warning in it counts as warned, whichever local
 the warning is for.
@@ -426,9 +430,9 @@ LeakSanitizer:
 | Programs | Result |
 | --- | --- |
 | the suite's 333 `owned-*` programs | 212 run clean, 17 leak with a warning, 104 are refused, 0 read freed memory or free twice |
-| 674 programs written to attack the rules | all 674 do what their header says (clean, refused, or a named leak) |
-| the other 4,964 fixtures, with the flag forced on | 4,854 pass, 93 are refused, 11 differ only in the C snapshot, 6 fail (below) |
-| 547 of those that the suite holds leak-free, run for leaks | 499 clean (33 of them with a warning of a leak that does not happen), 13 leak (all 13 leak with no flag too; 11 with no warning), 35 refused, 0 memory errors. With no flag: 526 clean, 21 leak |
+| 678 programs written to attack the rules | all 678 do what their header says (clean, refused, or a named leak) |
+| the other 4,965 fixtures, with the flag forced on | 4,855 pass, 93 are refused, 11 differ only in the C snapshot, 6 fail (below) |
+| 548 of those that the suite holds leak-free, run for leaks | 500 clean (33 of them with a warning of a leak that does not happen), 13 leak (all 13 leak with no flag too; 11 with no warning), 35 refused, 0 memory errors. With no flag: 527 clean, 21 leak |
 | 2,052 generated matrix programs | 961 clean, 673 leak, 406 refused, 12 memory errors, which are the base compiler's (the same with no flag) |
 
 Of the 6 that fail, five break under AddressSanitizer with or without the

@@ -32,8 +32,10 @@ It is a check by function, not by value, so it errs both ways:
     called from a warned function is tied whatever it allocated;
   - a warning for a global is printed where the global is assigned, and the
     value that leaks was allocated wherever it was made.  Such a warning
-    (TUR-W0725, or any whose text names a global) ties every allocation of
-    its program; `--strict` turns that off.
+    (TUR-W0725, TUR-W0721, or any whose text names a global) ties every allocation of
+    its program; `--strict` turns that off;
+  - a warning for a parameter is in the function, and the value that leaks
+    was allocated by a caller: it reads as untied.
 
 So UNTIED is a list to read, not a verdict.  Exit status is always 0.
 """
@@ -130,7 +132,7 @@ def main():
                 continue
             path, line, code, msg = m.group(1), int(m.group(2)), m.group(3), m.group(4)
             top = enclosing(path, line, cache)
-            if code == 'TUR-W0725' or 'global' in msg:
+            if code in ('TUR-W0725', 'TUR-W0721') or 'global' in msg:
                 any_global = True
             if top is None:
                 continue
