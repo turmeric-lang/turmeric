@@ -89,6 +89,15 @@ The existing fixtures (`instance-closure-return-capture-int` and its
 neighbours) apply the result through an inline-C helper, which reads the
 closure layout itself.
 
+## Tried 2026-12-25
+
+Lifting the two `__inst_` tests in `elab_fns.c` changes nothing: all four
+programs above behave as before. An instance method is not built by that
+path. `elab_typeclasses.c` assembles the impl's function type itself (the
+"Closure-returning instance methods" block, near line 4995, which attaches
+the declared result unmarked), so the normalization has to be done there,
+on the impl's elaborated body.
+
 ## Fix directions
 
 - Give instance methods the stage 2 treatment: normalize the tail leaves of
