@@ -1,0 +1,1 @@
+a lambda that leaves its function owns the function parameter it captured and frees it; a path that makes no lambda frees the parameter
