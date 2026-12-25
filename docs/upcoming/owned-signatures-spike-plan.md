@@ -5644,7 +5644,7 @@ function that cannot free the argument it does not return) and
    every early return out of a function it rewrote). One is reported and
    open: a let-bound sum's payload box is never freed in a function that
    performs
-   ([cps-let-bound-sum-payload-box-never-freed](../reported/cps-let-bound-sum-payload-box-never-freed.md)).
+   ([cps-let-bound-sum-payload-box-never-freed](../archive/cps-let-bound-sum-payload-box-never-freed.md); its repro is clean since, found so 2026-12-25).
    (Done, run 28: a named lambda handed to a function that spawns it, the
    leak run 27 found, is freed by the base compiler's settled-spawn rule;
    see "The rules".)

@@ -1,5 +1,14 @@
 # A let-bound sum's payload box is never freed in a function that performs
 
+**RESOLVED, found so 2026-12-25.** The repro below runs clean under
+AddressSanitizer with and without `--enable=owned-sig`, under a handler
+that resumes once and one that resumes twice. Which change fixed it was
+not traced: it was clean before the 2026-12-25 fix for a constructor
+whose argument holds a call
+(`tests/fixtures/cps-sum-box-under-hoisted-ctor-arg-freed`), so it was
+an earlier one. The shapes of this box that still leak are open in
+[sum-payload-box-leaks-when-captured-nested-or-held](../reported/sum-payload-box-leaks-when-captured-nested-or-held.md).
+
 Severity: low (leak, 16 bytes per call for a two-word struct; never a
 use-after-free). No flag needed. Found 2026-12-18 while attacking
 `--enable=owned-sig`; the flag changes nothing here.
