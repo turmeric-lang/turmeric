@@ -322,8 +322,11 @@ with none, and nothing says so.
 ## Fix directions
 
 - For defect 1: frees the pass does not have, for the shapes the probes
-  pin; and a check that ties a warning to the local that leaks, so that
-  the "no warning" count cannot be met by an unrelated warning.
+  pin. The check that ties a warning to the function the leak came
+  through exists since 2026-12-25 (`tools/spike/owned-leak-sites.py`,
+  on a `SCORE_STACKS=1` run): of the gate's 13 leaking fixtures it names
+  one, `async-captured-spawn-box-kept`, which leaks with no flag too. It
+  is not in the standing checks yet.
 - For defect 2: ask the base compiler's own "does this local get a free"
   (the marks it sets on the binding and its init) before saying "so it
   leaks", or drop "so it leaks" from the three wordings where the pass

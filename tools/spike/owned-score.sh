@@ -38,6 +38,10 @@
 # under a flag is a leak the flag adds, and SILENT one it adds with nothing
 # said.  Each is built with its own flags and the flags given here.
 #
+# SCORE_STACKS=1 builds for whole allocation stacks; see
+# tools/spike/owned-leak-sites.py, which checks that a leak's warning is
+# for a function the leaked allocation came through.
+#
 # Prints one line per fixture and a summary.  Exit status is always 0: this is
 # a measurement, not a gate.
 set -uo pipefail
@@ -58,6 +62,15 @@ export TUR_NO_GLOBAL_SPICES=1
 export TUR_RUNTIME="${TUR_RUNTIME:-source}"
 _build_dir="$(dirname "$TUR")"
 export SCORE_CC_FLAGS="-O1 -g -std=c99 -Wall -Wfloat-conversion -fno-strict-aliasing -fsanitize=address -L${_build_dir}/src"
+# SCORE_STACKS=1: whole allocation stacks in the leak reports, for
+# owned-leak-sites.py -- no inlining, no sibling calls, frame pointers, and
+# the slow unwinder.  Not the gate's build any more, so use it on the
+# programs a plain run scored LEAK (SCORE_FILTER), not for the score itself.
+export SCORE_ASAN_EXTRA=""
+if [ -n "${SCORE_STACKS:-}" ]; then
+    SCORE_CC_FLAGS="$SCORE_CC_FLAGS -fno-inline -fno-optimize-sibling-calls -fno-omit-frame-pointer"
+    SCORE_ASAN_EXTRA=":fast_unwind_on_malloc=0:malloc_context_size=60"
+fi
 
 score_one() {
     local dir="$1" name input exe flags rc summary
@@ -90,7 +103,7 @@ score_one() {
             "$WORK/$name.build"; then
         echo "CCWARN $name"
     fi
-    ASAN_OPTIONS="detect_leaks=1:exitcode=23" LSAN_OPTIONS="use_stacks=0:use_registers=0" \
+    ASAN_OPTIONS="detect_leaks=1:exitcode=23$SCORE_ASAN_EXTRA" LSAN_OPTIONS="use_stacks=0:use_registers=0" \
         timeout 60 "$exe" > "$WORK/$name.out" 2> "$WORK/$name.err"
     rc=$?
     if [ "$rc" -eq 23 ]; then
