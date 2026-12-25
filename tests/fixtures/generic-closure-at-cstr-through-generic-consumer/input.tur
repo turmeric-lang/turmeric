@@ -1,0 +1,48 @@
+;; generic-closure-at-cstr-through-generic-consumer -- a closure a generic
+;; returns at A := cstr, called by a generic consumer's clone.
+;;
+;; The answers are right: a `cstr` is a word.  The CALL is not type-exact.
+;; A returned closure is cloned per instantiation only when the variable
+;; binds a float, so at cstr the base lambda runs and returns `int64_t`,
+;; while the consumer's clone calls it through `const char *(*)(void *,
+;; int64_t)`.  That is a -fsanitize=function trap (and a call_indirect trap
+;; on WebAssembly), which is what `known.fnsan` records:
+;; docs/reported/generic-returned-closure-at-cstr-not-type-exact.md.
+;;
+;; When the trap is fixed, tests/run-fnsan.sh fails this fixture with
+;; "delete the marker"; the fixture then stays as the regression test.
+
+(load "stdlib/cstr.tur")
+
+(defn konst1 [A] [x : A] : (fn [int] A)
+  (fn [a : int] : A x))
+(defn konst2 [A] [x : A] : (fn [int] (fn [int] A))
+  (fn [a : int] : (fn [int] A)
+    (fn [b : int] : A x)))
+(defn mk-cap [A] [x : A] : (fn [A] A) (fn [y : A] : A x))
+(defn mk-id [A] [x : A] : (fn [int] (fn [A] A))
+  (fn [a : int] : (fn [A] A)
+    (fn [y : A] : A y)))
+
+(defn gapp1 [A] [f : (fn [int] A)] : A (f 1))
+(defn gappc [A] [f : (fn [A] A) v : A] : A (f v))
+(defn gapp2 [A] [f : (fn [int] (fn [int] A))] : A ((f 1) 2))
+(defn gapp-v [A] [f : (fn [int] (fn [A] A)) v : A] : A ((f 1) v))
+
+(defn gret [A] [f : (fn [int] (fn [int] A))] : (fn [int] A) (f 5))
+
+;; Self-checking, with no expected.stdout: a trapped program prints
+;; nothing, and tests/run.sh would report that as a stdout mismatch before
+;; it looked at the exit status tests/run-fnsan.sh needs to see.  The exit
+;; status is the number of wrong answers.
+(defn miss [got : cstr want : cstr] : int
+  (if (cstr-eq? got want) 0 1))
+
+(defn main [] : int
+  (let [h (gret (konst2 "k"))]
+    (+ (miss (gapp1 (konst1 "s")) "s")
+      (miss (gappc (mk-cap "k") "j") "k")
+      (miss (gapp2 (konst2 "t")) "t")
+      (miss (((konst2 "u") 1) 2) "u")
+      (miss (gapp-v (mk-id "z") "w") "w")
+      (miss (h 0) "k"))))

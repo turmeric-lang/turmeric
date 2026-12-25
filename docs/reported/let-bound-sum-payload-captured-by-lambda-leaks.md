@@ -121,10 +121,10 @@ performing-callee masks do. `sum-payload-captured-by-lambda-chain-freed`
 gained `c-perf-direct`, one-shot and `^multishot` (leak-checked, both flag
 arms; 32 B in 2 allocations before, 0 now).
 
-The one-lambda form, a lambda that captures `o` and performs, does not
-compile on the CPS backend at all ("this effect operation has no lowering
-here"): a generic sum capture is refused
-([cps-performing-lambda-capturing-generic-sum-refused](cps-performing-lambda-capturing-generic-sum-refused.md)).
+The one-lambda form, a lambda that captures `o` and performs, did not
+compile on the CPS backend at all until 2026-12-25
+([cps-performing-lambda-capturing-generic-sum-refused](../archive/cps-performing-lambda-capturing-generic-sum-refused.md)).
+It compiles now and leaks the box: item 2 below.
 
 ## Still leaking
 
@@ -132,6 +132,15 @@ here"): a generic sum capture is refused
    scope and matched there. Its result is an alias of the box, and the walk
    refuses a pointer result outright rather than following where the call's
    value goes.
+
+2. The one-lambda form of the 2026-12-13 fix above, since it compiles
+   (2026-12-25): `(let [o (Some (Pt k 2)) g (fn [] : int (+ (perform (Ask))
+   (match o (Some p) (+ (.x p) (.y p)) (None) -1)))] (g))` leaks the 16 B
+   box. LSan reports one fewer than the calls made (nothing for one call, 16
+   B in one allocation for two, 32 B in two for three), so a single call
+   reads as clean. `opt-pt` in
+   `tests/fixtures/cps-performing-lambda-captures-generic-sum-kept` runs it
+   twice.
 
 ## Fix directions
 

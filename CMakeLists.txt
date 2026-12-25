@@ -1679,6 +1679,16 @@ add_test(
   WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
 )
 set_tests_properties(tur_sanitize_programs PROPERTIES TIMEOUT 720)
+# param-or-field-named-far-or-near-fails-on-windows: a parameter, local,
+# field or capture named after a lowercase Windows macro compiles with those
+# macros defined (simulated, so every host checks it), single file and
+# separately compiled.
+add_test(
+  NAME tur_platform_macro_params
+  COMMAND bash tests/check-platform-macro-params.sh
+  WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+)
+set_tests_properties(tur_platform_macro_params PROPERTIES TIMEOUT 720)
 # cloudflare-guide-service-captures-into-fiber-new: the Cloudflare guide's
 # service.tur (both copies) builds without the prune's full-unit retry, and
 # answers three concurrent connections on a loopback port.

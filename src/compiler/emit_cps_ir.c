@@ -4023,6 +4023,28 @@ static bool fn_carrier_param_ok(const FnDef *fd, const Binding *p) {
 static bool threadable_has(const Binding *b);
 static bool direct_only_has(const Binding *b);
 
+/* cps-performing-fn-returning-fn-value-refused: a function VALUE as the
+ * result.  A boxed `(fn [A...] R)` is one pointer word -- the headered env of
+ * a lambda, or the box of a named function -- which the direct emitter
+ * returns as `void *` and slot_ok_t already carries across a join.
+ *
+ * Read off the binding's own result type, the one the forward declaration is
+ * spelled from (emit_module.c): fd->return_type is the annotation, which does
+ * not carry the `boxed` bit.  That leaves out, as the direct emitter spells
+ * them, a body that yields only thin function pointers (a `tur_fnptr_*`
+ * typedef, emit_fn_return_typedef), a curried result (the int64 carrier), a
+ * bare C function pointer `(c-fn ...)` and an instance method's carrier. */
+static const Type *fn_value_ret(const FnDef *fd) {
+    if (!fd || !fd->binding || fd->binding->type.kind != TY_FN) return NULL;
+    const Type *rft = fd->binding->type.as.fn.result_full_type;
+    if (!rft || rft->kind != TY_FN || !rft->as.fn.boxed || rft->as.fn.cfnptr)
+        return NULL;
+    if (fd->n_dict_clone || emit_inst_fn_return_carrier(fd, rft)) return NULL;
+    if (!fn_single_concrete_sig(fd) || type_has_unresolved_tyvar(rft))
+        return NULL;
+    return rft;
+}
+
 static bool fn_sig_ok(const FnDef *fd) {
     /* Return crosses the slot (Tier A/B scalar or Tier C boxed aggregate).  A
      * nil/void return is admitted too: the body still delivers a unit (0) to the
@@ -4044,7 +4066,7 @@ static bool fn_sig_ok(const FnDef *fd) {
     bool erased_dc = fd->n_dict_clone && fn_erased_base(fd);
     if (rt->kind != TY_NIL && !(erased_dc && rt->kind == TY_TYVAR)
         && !sig_slot_ok(rt, rt->kind) && !slot_box_ty(rt)
-        && !fn_carrier_ret_ok(fd, rt)) return false;
+        && !fn_carrier_ret_ok(fd, rt) && !fn_value_ret(fd)) return false;
     /* fn-value-fat-normalization (effect-row increment): a CAPTURING lambda is
      * CPS-admitted ONLY when it is in the threadable set -- i.e. it flows into
      * an effectful fn slot and needs a registered __cps twin for the E2a fat
@@ -4090,6 +4112,15 @@ static bool fn_sig_ok(const FnDef *fd) {
                     if (type_has_unresolved_tyvar(&cap->type)) return false;
                     if (cap->type.kind == TY_ADT && cap->type.as.adt_.def
                         && cap->type.as.adt_.def->n_type_params > 0) return false;
+                    break;
+                case TY_APP:
+                    /* cps-performing-lambda-capturing-generic-sum-refused: a
+                     * CONCRETE application -- `(Option int)`, `(Option Pt)`
+                     * -- has no type variable, so it has the one env layout a
+                     * concrete struct has.  One that carries a type variable
+                     * is a monomorph clone's, and stays out. */
+                    if (!type_app_is_concrete_adt((Type *)&cap->type)
+                        || type_has_unresolved_tyvar(&cap->type)) return false;
                     break;
                 case TY_TYVAR:
                     /* await-parks-only-to-the-nearest-c-frame: a lambda
@@ -17731,6 +17762,11 @@ static bool emit_cps_ir_try_fn_impl(EmitCtx *ctx, Buf *file, const Expr *e) {
      * definition and forward declaration do (emit_fns.c / emit_module.c,
      * MB2.5: keep in lockstep). */
     if (fd->n_dict_clone && !void_ret) rety = "int64_t";
+    /* cps-performing-fn-returning-fn-value-refused: a function-value result
+     * is `void *`, as the forward declaration spells it (fn_value_ret).  `rt`
+     * is the annotation, which reads as the int64 carrier here. */
+    bool fn_value_result = !mono_ret && !void_ret && fn_value_ret(fd);
+    if (fn_value_result) rety = "void *";
     /* Linkage must mirror the direct emitter's `needs_static` (emit_fns.c) and
      * the forward decl (emit_fn_forward_decls): in separate compilation an
      * exported (or retain_c_linkage) non-stdlib defn keeps external linkage so
@@ -17811,7 +17847,9 @@ static bool emit_cps_ir_try_fn_impl(EmitCtx *ctx, Buf *file, const Expr *e) {
                                  "    (void)__dk_enter0(%s__cps, &__ret, sizeof __ret);\n"
                                  "    return __ret;\n}\n", rety, cn);
             } else {
-                char *ld = slot_load(ctx, rt->kind, rt, "__r", false);
+                char *ld = fn_value_result
+                    ? strdup("(void *)(intptr_t)(__r)")
+                    : slot_load(ctx, rt->kind, rt, "__r", false);
                 buf_printf(file, "    int64_t __r = __dk_enter0(%s__cps, NULL, 0);\n"
                                  "    return %s;\n}\n", cn, ld);
                 free(ld);
@@ -17887,6 +17925,8 @@ static bool emit_cps_ir_try_fn_impl(EmitCtx *ctx, Buf *file, const Expr *e) {
             && (rrt->kind == TY_FLOAT || rrt->kind == TY_FLOAT64 || rrt->kind == TY_FLOAT32);
         if (dc_float)
             buf_printf(file, "    %s __ret = __r;\n", rety);
+        else if (fn_value_result)
+            buf_printf(file, "    %s __ret = (void *)(intptr_t)(__r);\n", rety);
         else if (slot_box_ty(rrt))
             buf_printf(file, "    %s __ret = __r ? %s : (%s){0};\n", rety, ld, rety);
         else

@@ -1,0 +1,137 @@
+;; handle-yielding-curried-fn-value-called-as-code: a function that returns a
+;; function that returns a function.  Its value is a closure handle at every
+;; level, and each call below reaches it with no line back to the lambda that
+;; made it: through a `handle`, a join of two producers, a parameter, a
+;; struct field, a sum payload, a vector element, a global.  Each of these
+;; called the handle, or the handle the first call returned, as a bare code
+;; pointer: SIGSEGV.
+(defeffect Ask [] : int)
+
+(defn inc [x : int] : int (+ x 1))
+
+(defn curried [k : int] : (fn [int] (fn [int] int))
+  (fn [a : int] : (fn [int] int)
+    (fn [b : int] : int (+ a b k))))
+
+(defn other [k : int] : (fn [int] (fn [int] int))
+  (fn [a : int] : (fn [int] int)
+    (fn [b : int] : int (- (+ a b) k))))
+
+;; The inner function is a named one, and the lambda declares no result.
+(defn thin [] : (fn [int] (fn [int] int))
+  (fn [a : int] inc))
+
+;; The value is a named function that returns a closure.  `((named) 1)` was
+;; typed `int`, so the chain below was "not callable" at compile time.
+(defn adder [a : int] : (fn [int] int)
+  (fn [b : int] : int (+ a b)))
+
+(defn named [] : (fn [int] (fn [int] int)) adder)
+
+(defn c3 [k : int] : (fn [int] (fn [int] (fn [int] int)))
+  (fn [a : int] : (fn [int] (fn [int] int))
+    (fn [b : int] : (fn [int] int)
+      (fn [c : int] : int (+ k a b c)))))
+
+(defn cf [k : float] : (fn [float] (fn [float] float))
+  (fn [a : float] : (fn [float] float)
+    (fn [b : float] : float (+ a (+ b k)))))
+
+(defn app [f : (fn [int] (fn [int] int)) x : int] : int ((f x) 3))
+
+(defn app3 [f : (fn [int] (fn [int] (fn [int] int)))] : int
+  (((f 1) 2) 3))
+
+(defn appf [f : (fn [float] (fn [float] float)) x : float] : float
+  ((f x) 0.25))
+
+(defn gapp [A] [f : (fn [int] A) x : int] : A (f x))
+
+;; Producers that hand on another producer's value.
+(defn rec [n : int] : (fn [int] (fn [int] int))
+  (if (= n 0) (curried 1) (rec (- n 1))))
+
+(defn pick [c : bool] : (fn [int] (fn [int] int))
+  (if c (curried 1) (thin)))
+
+(defn flip [f : (fn [int] (fn [int] int))] : (fn [int] (fn [int] int))
+  (fn [b : int] : (fn [int] int)
+    (fn [a : int] : int ((f a) b))))
+
+(defn fold [f : (fn [int] (fn [int] int)) n : int acc : int] : int
+  (if (= n 0) acc (fold f (- n 1) ((f acc) n))))
+
+(defstruct Box [f : (fn [int] (fn [int] int)) n : int])
+
+(defdata Op (Bin (fn [int] (fn [int] int))) (Un (fn [int] int)))
+
+(defn run-op [o : Op] : int
+  (match o
+    (Bin f) (let [g (f 2)] (g 3))
+    (Un g)  (g 3)))
+
+(defn total [v : (Vec (fn [int] (fn [int] int)))] : int
+  (+ (((vec-get v 0) 2) 3)
+    (let [f (vec-get v 1)
+          g (f 2)]
+      (g 3))))
+
+(def held (curried 1))
+
+(defn main [] : int
+  ;; The report's repro: bound from a `handle` whose clause is unreachable.
+  (let [f (handle (curried 1) (Ask [] k) (resume k 10))
+        g (f 2)]
+    (println (g 3)))
+  (println (((handle (curried 1) (Ask [] k) (resume k 10)) 2) 3))
+  ;; A join of two producers.
+  (let [f (if (> 2 1) (curried 1) (other 1))
+        g (f 2)]
+    (println (g 3)))
+  (let [f (match (Some 1) (Some x) (other x) (None) (curried 1))
+        g (f 2)]
+    (println (g 3)))
+  ;; Through a parameter.
+  (println (app (curried 1) 2))
+  (println (app (thin) 2))
+  (println (app (fn [a : int] : (fn [int] int) inc) 5))
+  (println (app (flip (other 1)) 2))
+  (println (app (pick false) 2))
+  (println (app (rec 2) 2))
+  (println (fold (curried 0) 100 0))
+  (println (((named) 1) 41))
+  (println (app (named) 5))
+  (println (app adder 5))
+  ;; Three levels, and floats.
+  (println (app3 (c3 10)))
+  (let [f (if (> 2 1) (c3 10) (c3 20))
+        g (f 1)
+        h (g 2)]
+    (println (h 3)))
+  (println (appf (cf 7.1) 1.5))
+  (let [f (if (> 2 1) (cf 7.1) (cf 1.5))
+        g (f 1.5)]
+    (println (g 0.25)))
+  ;; A type variable instantiated at a function.
+  (let [g (gapp curried 1)
+        h (g 2)]
+    (println (h 3)))
+  ;; Stored, then read back.
+  (let [b (Box (curried 1) 7)
+        f (.f b)
+        g (f (.n b))]
+    (println (g 3)))
+  (let [b (Box (other 1) 7)]
+    (println (((.f b) 2) 3)))
+  (println (run-op (Bin (curried 1))))
+  (println (run-op (Un ((other 1) 2))))
+  (println (total (vec-of (curried 1) (other 1))))
+  (match (Some (curried 1))
+    (Some f) (println ((f 2) 3))
+    (None)   (println -1))
+  (println ((held 2) 3))
+  ;; A local a `set!` retargets.
+  (let [^mut f (curried 1)]
+    (set! f (other 1))
+    (println ((f 2) 3)))
+  0)

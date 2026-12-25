@@ -183,6 +183,10 @@
 ;;; struct or other aggregate is still copied when `defer` runs. A defer that
 ;;; panics while one is already unwinding aborts the program.
 ;;;
+;;; A `defer` that is a statement of the `let` or function body binding a
+;;; `^linear` value consumes that value at scope exit, so it can be borrowed
+;;; until then: `(let [h (open)] (defer (close h)) (read h))`.
+;;;
 ;;; Parameters:
 ;;;   body -- the forms to run at scope exit
 ;;;

@@ -12,12 +12,14 @@ the real headers. Checked on Linux by compiling its emitted C with `-Dfar=
 -Dhyper=__int64`: no errors, against 572 with the guard taken back out for
 `far` and `near`.
 
-**A parameter or struct field of these names is still open:**
-[param-or-field-named-far-or-near-fails-on-windows](../reported/param-or-field-named-far-or-near-fails-on-windows.md).
+**A parameter or struct field of these names was left open, and is resolved
+since 2026-12-25:**
+[param-or-field-named-far-or-near-fails-on-windows](param-or-field-named-far-or-near-fails-on-windows.md).
 The first cut of this fix guarded those too, as the C keywords are, and was
 taken back: an inline-C body may name its parameter (`(float)far -
 (float)near` in turmeric-spices' `opengl/math`), and renaming it underneath
-would have broken Linux and macOS, where that compiles today.
+would have broken Linux and macOS, where that compiles today. They keep
+their spelling, and the unit `#undef`s the macro instead.
 
 **Not done: the second fix direction.** `tests/run.sh` printing `tur build
 timed out (>10s)` for this failure was not looked into; it needs an

@@ -203,6 +203,12 @@ defmodule list-utils
 
 - **Same module**: all bindings (public and private) are visible.
 - **Other module, qualified or `:refer`'d**: only exported names are visible.
+  A plain name reaches another module's export only through `:refer`: after
+  `(import math :as m)` or `(import math :refer [abs])`, a bare `sqrt` is
+  TUR-E0003, and the note names the two spellings that work (`m/sqrt`, or
+  `sqrt` added to the `:refer` list). Before 2026-12-24 any loaded module's
+  export answered a bare name. Names a macro or a typeclass default method of
+  another module expands to are that module's business, not the importer's.
 - **Top level, outside any `defmodule`**: a module defined in the program is
   reachable by its qualified names -- `(geom/vec/dot 3 4)` -- with no import,
   and only its exported names are visible there too. (Before 2026-10-07 a

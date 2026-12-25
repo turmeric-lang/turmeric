@@ -147,6 +147,10 @@ extern bool g_sessions_enabled;
 void        cstr_codegen_reset(void);
 const char *cstr_codegen_register(const char *text, size_t len);
 void        cstr_codegen_splice(Buf *out, size_t at);
+/* param-or-field-named-far-or-near-fails-on-windows: `#undef` each Windows
+ * lowercase macro name the unit uses as an identifier, at offset `at` (after
+ * the unit's includes).  Run last, on the finished text. */
+void        platform_macro_undef_splice(Buf *out, size_t at);
 struct Symbol;
 void        sym_codegen_reset(void);
 const char *sym_codegen_register(const struct Symbol *sym);

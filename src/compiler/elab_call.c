@@ -8352,6 +8352,20 @@ static Expr *elab_call_inner(Elab *e, Form *call) {
                         if (have[pi] && targs[pi].kind != TY_TYVAR &&
                             targs[pi].kind != TY_UNKNOWN)
                             any_concrete = true;
+                    /* generic-ctor-literal-match-binder-typed-int: a parameter
+                     * a field fixed to the ENCLOSING signature's own type
+                     * variable -- `(Ok x)` with `x : A` inside `(defn g [A]
+                     * ...)` -- is as fixed as a concrete one; each clone knows
+                     * what `A` is.  Left on the bare ADT, a `match` on the
+                     * literal had no application to read `A` from and typed
+                     * the `(Ok v)` binder as the field's kind, `int`. */
+                    if (!all_bound && !any_concrete && !e->in_construct_template)
+                        for (uint8_t pi = 0; pi < ntp; pi++)
+                            if (have[pi] && targs[pi].kind == TY_TYVAR &&
+                                !targs[pi].as.tyvar_.open_slot &&
+                                targs[pi].as.tyvar_.name &&
+                                ng_tyvar_in_sig(e, targs[pi].as.tyvar_.name))
+                                any_concrete = true;
                     if (!all_bound && any_concrete) {
                         bool dyn = lang_span_is_dynamic(call->span);
                         for (uint8_t pi = 0; pi < ntp; pi++) {
@@ -9165,6 +9179,8 @@ static Expr *elab_partial_apply(Elab *e, const Form *call, Binding *fn_binding,
     struct Closure *pap_closure = (struct Closure *)arena_alloc(e->arena, sizeof(struct Closure));
     pap_closure->fn = pap_fd;
     pap_closure->owned_capture_mask = 0;   /* arena mem is not zeroed */
+    pap_closure->lin_borrows = NULL;
+    pap_closure->n_lin_borrows = 0;
     pap_closure->consumes_capture = false;
     pap_closure->emit_state = (struct ClosureEmitState *)arena_alloc(e->arena, sizeof(struct ClosureEmitState));
     pap_closure->emit_state->spawn_shared = false;
@@ -14894,6 +14910,18 @@ static Expr *elab_call_fn_inner(Elab *e, const Form *call, Binding *fn_binding) 
                     inst.substruct = vb->type.substruct;
                     vb->type = inst;
                     args[i]->type = inst;
+                    /* linear-value-pushed-into-inferred-vec-is-not-checked:
+                     * the `let` checked `(vec-new)` while its element was
+                     * still open; the push that fixes it to a linear type is
+                     * where a phantom slot first holds one (TUR-E0110). */
+                    {
+                        char what[160];
+                        snprintf(what, sizeof what, "'%s'",
+                                 vb->name ? vb->name->name : "?");
+                        if (!elab_check_linear_phantom_slot(&inst, args[i]->span,
+                                                            what))
+                            return NULL;
+                    }
                     if (inst_open) continue;
                     /* let-bound-nullary-generic-retyped-invalid-c: the binder's
                      * initializer, a generic call still open in the same
@@ -15877,6 +15905,10 @@ static Expr *elab_call_fn_inner(Elab *e, const Form *call, Binding *fn_binding) 
  * there. */
 static bool call_consume_linear_callable(Binding *fn_binding, const Form *call) {
     if (!fn_binding) return true;
+    /* linear-value-borrowed-by-closure-outlives-its-consume */
+    if (fn_binding->n_lin_borrows &&
+            !elab_closure_borrows_live(fn_binding, call->span))
+        return false;
     if (fn_binding->is_continuation || fn_binding->type.kind == TY_CONT) return true;
     if (fn_binding->is_unique) {
         /* The unique half: a second invocation is a second use of a
@@ -16243,6 +16275,8 @@ static bool convert_mapper_to_dict_closure(Elab *e, Expr *pw, FnDef *M,
     struct Closure *clo = (struct Closure *)arena_alloc(e->arena, sizeof(struct Closure));
     clo->fn = M;
     clo->fat_captures_borrowed = false;   /* arena mem is not zeroed */
+    clo->lin_borrows = NULL;
+    clo->n_lin_borrows = 0;
     clo->emit_state = (struct ClosureEmitState *)arena_alloc(e->arena, sizeof(struct ClosureEmitState));
     clo->emit_state->spawn_shared = false;
     clo->emit_state->alloc_emitted = false;

@@ -450,6 +450,19 @@ struct Binding {
     bool          is_linear;
     /* LT1: whether the linear value has been consumed (moved/used) */
     bool          is_linear_consumed;
+    /* defer-of-linear-consume-counts-at-registration: a `(defer ...)` that is
+     * a statement of the `let` binding this value consumes it.  That consume
+     * happens at scope exit, so the value can be borrowed until then; the
+     * `let` spends it when its body is done (elab_let), and a second consume
+     * in between is TUR-E0101. */
+    bool          is_linear_deferred;
+    Span          linear_defer_span;
+    /* linear-value-borrowed-by-closure-outlives-its-consume: this local holds
+     * a lambda that captures these ^linear bindings without consuming them
+     * (Closure.lin_borrows).  The closure reads them when it runs, so a use
+     * of this local after one of them is consumed is refused (TUR-E0101). */
+    struct Binding **lin_borrows;
+    uint8_t          n_lin_borrows;
     /* Theme 1 (ref<T> deref/auto-drop): true when this ref binding is a
      * non-owning view obtained from `ref/from-rc` -- it shares the rc's
      * payload and must NOT auto-drop.  Such a ref relies on deref being a
@@ -2271,6 +2284,12 @@ struct Closure {
      * Both arrays are NULL when no capture implements Drop (the common case). */
     struct TypeClassInstance **capture_drop_insts;
     struct TypeClassInstance **capture_clone_insts;
+    /* linear-value-borrowed-by-closure-outlives-its-consume: the ^linear
+     * captures the body leaves unconsumed -- it only lends them to `^borrow`
+     * parameters -- and those of the borrowing closures it captures.  NULL
+     * when there are none (the common case). */
+    Binding      **lin_borrows;
+    uint8_t        n_lin_borrows;
     /* cps-native-handle-in-reset (Reduction B): set when this closure is the
      * RECEIVER of a cross-function `shift` desugared onto __Shift -- i.e. the
      * single argument of `(perform (__Shift recv))`.  Such a receiver is invoked
@@ -2452,6 +2471,10 @@ typedef struct {
 
 typedef struct DefModule {
     const Symbol *name;          /* module name, e.g. "geom/vector" */
+    /* module-imports-share-one-namespace: the file its `(defmodule ...)`
+     * form is written in.  A name in another file (a macro template, a
+     * spliced default method, a `load`ed file) is not this module's text. */
+    uint16_t      file_id;
     const char *docstring;       /* optional docstring (or NULL) */
     const Symbol **exports;           /* exported symbols */
     uint32_t n_exports;

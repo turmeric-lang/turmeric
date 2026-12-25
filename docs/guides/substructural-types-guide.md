@@ -345,6 +345,46 @@ Rules:
 - `^borrow` is a no-op for non-linear arguments, so the same accessor works
   whether or not the handle's type is under a linear discipline.
 
+### Releasing a linear handle at scope exit: `defer`
+
+A `defer` written as a statement of the `let` (or function body) that binds a
+linear handle consumes it when that scope ends, not where the `defer` is
+written. The handle can be borrowed for the rest of the body, and it is
+released on every way out, an early `return` included:
+
+```turmeric
+(let [m (mutex-new)]
+  (defer (mutex-free m))   ;; the single consumption, at scope exit
+  (mutex-lock m)           ;; borrows -- still fine
+  (mutex-unlock m))
+```
+
+Consuming the handle again before the scope ends, in the body or in a second
+`defer`, is `TUR-E0101`. A `defer` in an inner scope, or under an `if`, still
+counts where it is written: it fires when that inner scope ends, or only on
+some paths.
+
+### A lambda that borrows a linear handle
+
+A lambda whose body only lends a linear handle to `^borrow` parameters
+captures the handle without consuming it. The local it is bound to may be
+used for as long as the handle is live:
+
+```turmeric
+(let [m   (mutex-new)
+      try (fn [] : bool (mutex-try-lock m))]   ;; borrows m
+  (println (try))
+  (mutex-free m)
+  (try))         ;; TUR-E0101: 'try' borrows 'm', consumed before this use
+```
+
+The same holds through another name for the local, through a lambda that
+captures it, and for an `if` that yields one of two such lambdas. A lambda
+that consumes the handle instead owns it, and is itself linear. The check
+follows locals only: a borrowing lambda stored in a struct, or handed to a
+callee that keeps it, is not followed
+([linear-value-borrowed-by-closure-outlives-its-consume](https://github.com/turmeric-lang/turmeric/blob/main/docs/reported/linear-value-borrowed-by-closure-outlives-its-consume.md)).
+
 ### Borrowed views: `(defn ^borrow ...)`
 
 A typed wrapper that keeps its handle as a raw word has to re-wrap it to the

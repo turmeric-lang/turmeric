@@ -6515,6 +6515,14 @@ static bool abi_fn_type_mentions_float_tyvar(const Type *t,
     return false;
 }
 
+static bool abi_fn_type_mentions_float_tyvar_deep(const Type *t,
+        const AbiTypeBinding *bindings, uint8_t n_bindings, uint32_t depth) {
+    if (!t || t->kind != TY_FN || depth > 8) return false;
+    if (abi_fn_type_mentions_float_tyvar(t, bindings, n_bindings)) return true;
+    return abi_fn_type_mentions_float_tyvar_deep(t->as.fn.result_full_type,
+                                                 bindings, n_bindings, depth + 1);
+}
+
 static bool emit_inner_closure_needs_float_spec(Binding *inner,
         const AbiTypeBinding *bindings, uint8_t n_bindings) {
     if (!inner || inner->type.kind != TY_FN) return false;
@@ -6522,6 +6530,11 @@ static bool emit_inner_closure_needs_float_spec(Binding *inner,
         return true;
     if (abi_type_binds_to_byval_aggregate(inner->type.as.fn.result_full_type,
                                           bindings, n_bindings))
+        return true;
+    /* The closure this one RETURNS, to any depth: `(fn [a : int] (fn [b :
+     * int] : A x))` at A = float. */
+    if (abi_fn_type_mentions_float_tyvar_deep(inner->type.as.fn.result_full_type,
+                                              bindings, n_bindings, 0))
         return true;
     for (uint32_t i = 0; i < inner->type.as.fn.arity; i++) {
         const Type *at = inner->type.as.fn.arg_full_types
@@ -7186,6 +7199,73 @@ static void emit_abi_link_nested_passed_closures(
             emit_abi_link_nested_passed_closures(ctx, x_idx, xfd->body,
                                                  items, n_items, depth + 1);
         }
+    }
+}
+
+/* float-through-generic-fn-value-reads-wrong-register (shape 2): a returned-
+ * closure clone whose own body RETURNS a closure -- `(fn [a : int] (fn [b :
+ * int] : A x))`.  The outer spec clones one level; the closure that level
+ * returns was built from the base, which hands a float back as its bits.
+ * Clone it under the same bindings and link it to the clone that builds it,
+ * to any depth. */
+static void emit_abi_link_returned_closure_chain(
+        EmitCtx *ctx, uint32_t clone_idx, Binding *clone_binding,
+        const Expr **items, uint32_t n_items, uint32_t depth) {
+    if (!clone_binding || depth > 8) return;
+    Binding *xclo = clone_binding->returns_closure_fn_binding;
+    if (!xclo || xclo == clone_binding || xclo->type.kind != TY_FN) return;
+    AbiTypeBinding cb[ABI_TYPE_BINDINGS_MAX];
+    uint8_t ncb = ctx->abi_specializations[clone_idx].n_bindings;
+    if (ncb == 0 || ncb > ABI_TYPE_BINDINGS_MAX) return;
+    memcpy(cb, ctx->abi_specializations[clone_idx].bindings,
+           ncb * sizeof(AbiTypeBinding));
+    if (!emit_inner_closure_needs_float_spec(xclo, cb, ncb)) return;
+    if (emit_inner_closure_spec_for_binding(
+            ctx, &ctx->abi_specializations[clone_idx], xclo))
+        return;                                         /* already linked */
+    const Expr *xexpr = emit_abi_find_fn_expr(items, n_items, xclo);
+    if (!xexpr || xexpr->kind != EX_FN_DEF || !xexpr->as.fn_def_.fn) return;
+    FnDef *xfd = xexpr->as.fn_def_.fn;
+    if (xfd->n_params > MAX_FN_ARITY) return;
+    Type xargs[MAX_FN_ARITY];
+    uint32_t xn = xfd->n_params;
+    bool x_has_env = xfd->closure != NULL;
+    for (uint8_t i = 0; i < xn; i++) {
+        if (i == 0 && x_has_env) { xargs[i] = xfd->param_types[0]; continue; }
+        const Type *aft = (xclo->type.as.fn.arg_full_types &&
+                           i < xclo->type.as.fn.arity)
+            ? xclo->type.as.fn.arg_full_types[i] : NULL;
+        xargs[i] = emit_abi_instantiate_type(
+            aft ? aft : &xfd->param_types[i], cb, ncb, ctx->type_arena);
+    }
+    Type xres = xclo->type.as.fn.result_full_type
+        ? emit_abi_instantiate_type(xclo->type.as.fn.result_full_type,
+                                    cb, ncb, ctx->type_arena)
+        : emit_type_from_kind(xclo->type.as.fn.result_kind);
+    uint32_t x_before = ctx->n_abi_specializations;
+    EmitAbiSpecialization *xspec = emit_abi_intern_spec(
+        ctx, xclo, xexpr, xfd, cb, ncb, xargs, (uint8_t)xn, xres, NULL, false);
+    bool x_is_new = ctx->n_abi_specializations != x_before;
+    emit_assign_inner_env_override(ctx, xfd, xres, xspec);
+    uint32_t x_idx = (uint32_t)(xspec - ctx->abi_specializations);
+    EmitAbiSpecialization *osp = &ctx->abi_specializations[clone_idx];
+    if (osp->inner_closure_spec_idx < 0)
+        osp->inner_closure_spec_idx = (int32_t)x_idx;
+    else if (osp->n_extra_inner_closure_spec_idx < TUR_EXTRA_INNER_CLOSURE_MAX)
+        osp->extra_inner_closure_spec_idx[
+            osp->n_extra_inner_closure_spec_idx++] = (int32_t)x_idx;
+    if (x_is_new && xfd->body) {
+        const EmitAbiSpecialization *saved_c = ctx->current_abi_specialization;
+        bool saved_in = saved_c >= ctx->abi_specializations &&
+                        saved_c < ctx->abi_specializations + ctx->n_abi_specializations;
+        uint32_t saved_ci = saved_in
+            ? (uint32_t)(saved_c - ctx->abi_specializations) : 0;
+        ctx->current_abi_specialization = &ctx->abi_specializations[x_idx];
+        emit_abi_scan_expr(ctx, xfd->body, items, n_items);
+        ctx->current_abi_specialization = saved_in
+            ? &ctx->abi_specializations[saved_ci] : saved_c;
+        emit_abi_link_returned_closure_chain(ctx, x_idx, xclo, items, n_items,
+                                             depth + 1);
     }
 }
 
@@ -8612,12 +8692,15 @@ static void emit_abi_register_call(EmitCtx *ctx, const Expr *call,
      * spec of `__fn_N` interned under the outer spec's bindings -- so the
      * only thing missing is recognising it here.  Taken only for the two
      * annotated application gates; the float / unannotated paths keep
-     * their established shapes. */
+     * their established shapes.  The tail normalizer wraps the name in a
+     * bare-to-fat shim (a function result is a handle), so look through it. */
     Binding *lifted_ret = NULL;
     if (!inner_closure && !borrow_path && fd && fd->body && n_bindings > 0) {
         const Expr *rb = fd->body;
-        while (rb && (rb->kind == EX_ASCRIBE || rb->kind == EX_REINTERPRET))
+        while (rb && (rb->kind == EX_ASCRIBE || rb->kind == EX_REINTERPRET ||
+                      (rb->kind == EX_FN_TO_FAT && !rb->as.fn_to_fat_.inner_is_fat)))
             rb = rb->kind == EX_ASCRIBE ? rb->as.ascribe_.inner
+               : rb->kind == EX_FN_TO_FAT ? rb->as.fn_to_fat_.inner
                                         : rb->as.reinterpret_.expr;
         if (rb && rb->kind == EX_VAR && rb->as.var.binding &&
             rb->as.var.binding->is_lifted_lambda &&
@@ -9458,6 +9541,10 @@ static void emit_abi_register_call(EmitCtx *ctx, const Expr *call,
                     emit_abi_link_nested_passed_closures(ctx, inner_idx,
                                                          inner_fd->body,
                                                          items, n_items, 0);
+                if (inner_float)
+                    emit_abi_link_returned_closure_chain(ctx, inner_idx,
+                                                         inner_closure,
+                                                         items, n_items, 0);
             }
         }
     }
@@ -9738,7 +9825,21 @@ static bool emit_abi_scan_one_fn_value(EmitCtx *ctx, Binding *vb,
         if (!abi_changes && !instance_changes && vb->is_lifted_lambda && vfd->body &&
             emit_subtree_dispatches_on_spec_tyvar(vfd->body, NULL, bindings, n_bindings))
             lambda_dispatch = true;
-        if (!abi_changes && !instance_changes && !lambda_dispatch) return false;
+        /* float-through-generic-fn-value-reads-wrong-register: a lifted
+         * lambda that RETURNS a function over a float-bound variable --
+         * `(fn [a : int] : (fn [A A] A) (fn [y : A z : A] : A z))`.  Its own
+         * signature is the same at every `A`, but the lambda it returns is
+         * boxed inside its body, and only a clone's body boxes the float
+         * one. */
+        bool nested_float = false;
+        if (!abi_changes && !instance_changes && !lambda_dispatch &&
+            vb->is_lifted_lambda &&
+            abi_fn_type_mentions_float_tyvar_deep(
+                vb->type.as.fn.result_full_type, bindings, n_bindings, 0))
+            nested_float = true;
+        if (!abi_changes && !instance_changes && !lambda_dispatch &&
+            !nested_float)
+            return false;
 
         /* Per-instantiation monomorphization: skip inline-C bodies without
          * `__TUR_TY_<NAME>__` markers unless a slot escapes the carrier ABI
@@ -9767,7 +9868,8 @@ static bool emit_abi_scan_one_fn_value(EmitCtx *ctx, Binding *vb,
             v_args, v_nargs, v_result, NULL,
             /* instance-only clones share a signature, so they must be kept
              * apart by their type BINDINGS or they dedup into one body. */
-            !abi_changes && (instance_changes || lambda_dispatch));
+            !abi_changes && (instance_changes || lambda_dispatch ||
+                             nested_float));
         /* Newly created: recurse into the clone body so nested fn-values
          * specialize too.  (Already-interned specs were scanned when created.) */
         if (ctx->n_abi_specializations != before) {
@@ -9776,6 +9878,11 @@ static bool emit_abi_scan_one_fn_value(EmitCtx *ctx, Binding *vb,
             ctx->current_abi_specialization = &ctx->abi_specializations[before];
             emit_abi_scan_expr(ctx, vfd->body, items, n_items);
             ctx->current_abi_specialization = saved;
+            /* ...and a CAPTURING lambda the clone returns is built from its
+             * own clone, linked here as a returned closure's is. */
+            if (nested_float)
+                emit_abi_link_returned_closure_chain(ctx, before, vb, items,
+                                                     n_items, 0);
         }
         return child != NULL;
     }
@@ -10429,6 +10536,56 @@ static void emit_abi_scan_expr(EmitCtx *ctx, const Expr *e,
             emit_abi_scan_slot_init(ctx, e->as.dynvar_set_.value,
                                     &e->as.dynvar_set_.entry->value_type,
                                     items, n_items);
+            break;
+        /* float-through-generic-fn-value-reads-wrong-register: a function
+         * value handed to a fn-typed slot is wrapped in a boxing node, and
+         * the call under it was never registered.  `(app-f (twice half)
+         * 5.0)` then called the BASE `twice`, whose closure takes and
+         * returns words, where `(let [t (twice half)] (app-f t 5.0))` called
+         * the float clone. */
+        case EX_FN_TO_FAT: {
+            /* A lambda that captures nothing is lifted to a global and the
+             * body just names it.  Inside a clone, the box built here is
+             * spelled at the instantiation (its sink_fn_type resolves
+             * through the spec), so the lambda under it must be the
+             * instantiation's too: a `double (double, double)` entry over
+             * the base `int64_t (int64_t, int64_t)` reads `z` from the
+             * register `y` was passed in.  Clone it under the active
+             * bindings, which are its own -- a lifted lambda shares the
+             * enclosing generic's variables -- and atom_var names the
+             * clone. */
+            const Expr *in = e->as.fn_to_fat_.inner;
+            const EmitAbiSpecialization *cs = ctx->current_abi_specialization;
+            bool cs_in = cs >= ctx->abi_specializations &&
+                         cs < ctx->abi_specializations + ctx->n_abi_specializations;
+            if (cs_in && cs->n_bindings > 0 &&
+                cs->n_bindings <= ABI_TYPE_BINDINGS_MAX &&
+                !e->as.fn_to_fat_.inner_is_fat &&
+                in && in->kind == EX_VAR && in->as.var.binding &&
+                in->as.var.binding->is_lifted_lambda) {
+                uint32_t cs_idx = (uint32_t)(cs - ctx->abi_specializations);
+                AbiTypeBinding cb[ABI_TYPE_BINDINGS_MAX];
+                uint8_t ncb = cs->n_bindings;
+                memcpy(cb, cs->bindings, ncb * sizeof(AbiTypeBinding));
+                (void)emit_abi_scan_one_fn_value(ctx, in->as.var.binding,
+                                                 cb, ncb, items, n_items);
+                /* Interning may have moved the array. */
+                ctx->current_abi_specialization =
+                    &ctx->abi_specializations[cs_idx];
+            }
+            emit_abi_scan_expr(ctx, in, items, n_items);
+            break;
+        }
+        case EX_POLY_TO_FAT:
+            emit_abi_scan_expr(ctx, e->as.poly_to_fat_.inner, items, n_items);
+            break;
+        case EX_POLY_WRAP:
+            emit_abi_scan_expr(ctx, e->as.poly_wrap_.inner, items, n_items);
+            break;
+        /* ...and the surplus arguments of a variadic call. */
+        case EX_CONS_LIST:
+            for (uint32_t i = 0; i < e->as.cons_list_.n; i++)
+                emit_abi_scan_expr(ctx, e->as.cons_list_.items[i], items, n_items);
             break;
         default:
             break;
@@ -24958,6 +25115,7 @@ static int emit_program_inner(Buf *out, const Expr *program) {
     if (g_emit_ffi_export_shims) emit_ffi_export_shims(&ctx, out, program);
 
     cstr_codegen_splice(out, cstr_band_at);
+    platform_macro_undef_splice(out, cstr_band_at);
 
     buf_free(&file);
     buf_free(&body);
@@ -27112,6 +27270,7 @@ static int emit_implementation_inner(Buf *out, const char *module_name, const Ex
     static_init_emit(out, false);
 
     cstr_codegen_splice(out, cstr_band_at);
+    platform_macro_undef_splice(out, cstr_band_at);
 
     buf_free(&file);
     buf_free(&body);
@@ -27288,7 +27447,25 @@ int emit_header(Buf *out, const char *module_name, const Expr *program,
                 const ForcedAbiSpec *forced, uint32_t n_forced) {
     EmitModArgs a = { out, module_name, program, separate_compilation,
                       forced, n_forced, NULL, NULL };
-    return tur_run_on_big_stack(emit_header_job, &a);
+    size_t start = out->len;
+    int rc = tur_run_on_big_stack(emit_header_job, &a);
+    /* param-or-field-named-far-or-near-fails-on-windows: a module's header
+     * carries its exported structs' fields and its prototypes' parameter
+     * names, and is read by every importer before that importer's own
+     * `#undef`s.  After the fixed includes, the first of which (the shared
+     * runtime header) is what brings the Windows headers in.  A header for a
+     * C consumer (`tur emit-h`, not separate compilation) is left alone: the
+     * consumer's macros are its own. */
+    if (rc == 0 && separate_compilation && out->len > start) {
+        static const char last_inc[] = "#include <string.h>\n";
+        buf_putc(out, '\0');
+        const char *hit = strstr(out->data + start, last_inc);
+        buf_truncate(out, out->len - 1);
+        if (hit)
+            platform_macro_undef_splice(
+                out, (size_t)(hit - out->data) + sizeof(last_inc) - 1);
+    }
+    return rc;
 }
 
 static int emit_implementation_job(void *p) {

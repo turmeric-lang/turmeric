@@ -1,0 +1,17 @@
+;; module-imports-share-one-namespace: lib/one and lib/two both export
+;; `twice` (different arities) and `same` (one signature).  Each alias reaches
+;; its own module's.  lib/two's defn used to take lib/one's exported binding
+;; for its own forward declaration and rewrite its signature in place, so
+;; `o/twice` had lib/two's arity and `(o/twice 5)` was a partial application.
+(defmodule prog
+  (import lib/one :as o :refer [other])
+  (import lib/two :as t)
+  (defn main [] : int
+    (println (o/twice 5))                ;; 10
+    (println (t/twice 5 1))              ;; 12
+    (println (lib/one/twice 6))          ;; 12
+    (println (lib/two/twice 6 1))        ;; 14
+    (println (o/same 1))                 ;; 1001
+    (println (t/same 1))                 ;; 2001
+    (println (other 1))                  ;; 101
+    0))

@@ -1,0 +1,1 @@
+A ^multishot resume through a lambda call is outside the interpreter multi-shot path.

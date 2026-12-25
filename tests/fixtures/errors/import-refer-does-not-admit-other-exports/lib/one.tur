@@ -1,0 +1,5 @@
+(defmodule lib/one
+  (export twice same other)
+  (defn twice [x : int] : int (* 2 x))
+  (defn same [x : int] : int (+ 1000 x))
+  (defn other [x : int] : int (+ 100 x)))

@@ -980,6 +980,9 @@ static Expr *elab_form_impl(Elab *e, Form *f) {
                 if (!elab_once_fn_value_ok(e, f, ot, b->name->name, f->span))
                     return NULL;
             }
+            /* linear-value-borrowed-by-closure-outlives-its-consume */
+            if (b->n_lin_borrows && !elab_closure_borrows_live(b, f->span))
+                return NULL;
             /* LT1: Check for use-after-consume of a linear binding */
             if (b->is_linear) {
                 if (b->is_linear_consumed) {
@@ -3510,7 +3513,7 @@ void elab_pre_declare_toplevel_defn(Elab *ep, Arena *arena, Form *f) {
                              * correctly) and either reuse it as a forward decl or
                              * emit the shadow diagnostic. */
                             Binding *prev_g = scope_lookup_visible(ep, &ep->global, name_f->as.sym);
-                            if (!prev_g || binding_private_elsewhere(ep, prev_g)) {
+                            if (!prev_g || binding_owned_elsewhere(ep, prev_g)) {
                                 Binding *b = binding_new(ep, name_f->as.sym, fn_type, false, true, f->span);
                                 scope_add(&ep->global, b);
                             }

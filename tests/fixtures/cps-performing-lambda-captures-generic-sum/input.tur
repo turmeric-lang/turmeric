@@ -1,0 +1,54 @@
+;; cps-performing-lambda-capturing-generic-sum-refused: a lambda that performs
+;; and captures a value of a generic sum.  `(Option int)` has no type
+;; variable, so the lambda's env has one layout, as it has for a concrete
+;; struct.  Refused before: "this effect operation has no lowering here".
+;;
+;; Leak-checked: none of these captures carries a boxed payload.
+(defeffect Ask [] : int)
+
+(defn call0 [f : (fn [] int)] : int (f))
+
+(defn opt-int [k : int] : int
+  (let [o (Some k)
+        g (fn [] : int (+ (perform (Ask)) (match o (Some v) v (None) -1)))]
+    (g)))
+
+(defn opt-none [k : int] : int
+  (let [o (:: (None) (Option int))
+        g (fn [] : int (+ (perform (Ask)) (match o (Some v) v (None) -1)))]
+    (+ k (g))))
+
+(defn opt-float [k : float] : float
+  (let [o (Some k)
+        g (fn [] : float
+            (if (> (perform (Ask)) 5)
+              (match o (Some v) (* v 2.0) (None) 0.5)
+              0.25))]
+    (g)))
+
+(defn res [k : int] : int
+  (let [r (:: (Ok k) (Result int cstr))
+        g (fn [] : int (+ (perform (Ask)) (match r (Ok v) v (Err e) -1)))]
+    (g)))
+
+;; The lambda written at the call, and handed to a callee.
+(defn handed [k : int] : int
+  (let [o (Some k)]
+    (call0
+      (fn [] : int (+ (perform (Ask)) (match o (Some v) v (None) -1))))))
+
+;; Called twice.
+(defn twice [k : int] : int
+  (let [o (Some k)
+        g (fn [] : int (+ (perform (Ask)) (match o (Some v) v (None) -1)))]
+    (+ (g) (g))))
+
+(defn main [] : int
+  (println (handle (opt-int 3) (Ask [] r) (resume r 100)))
+  (println (handle (opt-none 3) (Ask [] r) (resume r 100)))
+  (println (handle (opt-float 7.1) (Ask [] r) (resume r 100)))
+  (println (handle (opt-float 7.1) (Ask [] r) (resume r 1)))
+  (println (handle (res 3) (Ask [] r) (resume r 100)))
+  (println (handle (handed 3) (Ask [] r) (resume r 100)))
+  (println (handle (twice 3) (Ask [] r) (resume r 100)))
+  0)

@@ -2214,6 +2214,8 @@ bool         type_is_transparent_int_newtype(Type t);
  * invoke dispatch -- do not fork this logic. */
 bool         fn_param_type_is_fat_normalized(const Type *t);
 bool         fn_result_type_is_fat_normalized(const Type *t);
+void         fn_type_mark_nested_results_boxed(Type *t);
+bool         fn_type_sig_mentions_tyvar(const Type *t);
 /* Phase HRT0: compute the rank of a type (0 = monotype, 1 = rank-1, ≥2 = higher-ranked) */
 int          type_rank(const Type *t);
 

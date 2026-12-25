@@ -1,0 +1,32 @@
+;; generic-ctor-literal-match-binder-typed-int: a constructor literal over the
+;; enclosing function's own type parameter -- `(Ok x)` with `x : A` -- that
+;; leaves another parameter open is `(Result A E)`, so a `match` on it binds
+;; `v : A`.  It was the bare `Result`, and `v` was typed `int` (TUR-E0001).
+(defdata Ei [A B] (Lf A) (Rt B))
+(defstruct Pt [x : float y : float])
+(defn g [A] [x : A d : A] : A
+  (match (Ok x) (Ok v) v (Err e) d))
+(defn ge [A] [x : A d : A] : A
+  (match (Err x) (Ok v) d (Err e) e))
+(defn gl [A] [x : A d : A] : A
+  (let [r (Ok x)]
+    (match r (Ok v) v (Err e) d)))
+(defn u [A] [x : A d : A] : A
+  (match (Lf x) (Lf v) v (Rt w) d))
+(defn ur [A] [x : A d : A] : A
+  (match (Rt x) (Lf v) d (Rt w) w))
+(defn two [A B] [x : A y : B] : B
+  (match (Ok x) (Ok v) y (Err e) y))
+(defn main [] : int
+  (println (g 3 0))
+  (println (g 7.1 0.5))
+  (println (g "s" "d"))
+  (println (ge 7.25 0.5))
+  (println (gl 3.5 0.5))
+  (println (gl "ls" "d"))
+  (println (u 9.75 0.5))
+  (println (ur 4 1))
+  (println (ur 4.5 1.5))
+  (println (.y (g (Pt 1.5 2.5) (Pt 0.5 0.25))))
+  (println (two 1.5 "b"))
+  0)

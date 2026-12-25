@@ -127,9 +127,9 @@ static int r7rs_ns_ureal(const char *s, size_t n, size_t *p, int radix, r7rs_ns_
             }
         }
         if (dec) {
-            char small[64], *buf = small;
+            char stack[64], *buf = stack;
             size_t len = q - d0;
-            if (len + 1 > sizeof small) { buf = (char *)malloc(len + 1); if (!buf) return 0; }
+            if (len + 1 > sizeof stack) { buf = (char *)malloc(len + 1); if (!buf) return 0; }
             for (size_t k = 0; k < len; k++) {
                 char c = s[d0 + k];
                 buf[k] = (char)(strchr("sSfFdDlL", c) && c ? 'e' : c);
@@ -137,7 +137,7 @@ static int r7rs_ns_ureal(const char *s, size_t n, size_t *p, int radix, r7rs_ns_
             buf[len] = 0;
             x->exact = 0; x->f = strtod(buf, NULL);
             x->dec = 1; x->s = s; x->ns = d0; x->ne = q;
-            if (buf != small) free(buf);
+            if (buf != stack) free(buf);
             *p = q;
             return 1;
         }

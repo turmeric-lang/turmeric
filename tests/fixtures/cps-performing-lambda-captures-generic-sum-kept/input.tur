@@ -1,0 +1,50 @@
+;; cps-performing-lambda-capturing-generic-sum-refused: the shapes of
+;; cps-performing-lambda-captures-generic-sum that are not leak-checked, or
+;; that the interpreter does not run.
+;;
+;;  - `opt-pt` captures a sum whose payload is boxed, and the 16-byte box is
+;;    leaked (let-bound-sum-payload-captured-by-lambda-leaks).
+;;  - `tree` captures a heap sum, whose nodes nothing frees on either backend.
+;;  - a `^multishot` resume through a lambda call is outside the
+;;    interpreter's multi-shot path, hence requires.compiled.
+(defeffect Ask [] : int)
+
+(defstruct Pt [x : int y : int])
+(defdata Tree [a] (Leaf a) (Node (Tree a) (Tree a)))
+
+(defn tsum [t : (Tree int)] : int
+  (match t
+    (Leaf v) v
+    (Node l r) (+ (tsum l) (tsum r))))
+
+(defn opt-int [k : int] : int
+  (let [o (Some k)
+        g (fn [] : int (+ (perform (Ask)) (match o (Some v) v (None) -1)))]
+    (g)))
+
+(defn opt-pt [k : int] : int
+  (let [o (Some (Pt k 2))
+        g (fn [] : int
+            (+ (perform (Ask))
+              (match o (Some p) (+ (.x p) (.y p)) (None) -1)))]
+    (g)))
+
+(defn tree [k : int] : int
+  (let [t (Node (Leaf k) (Node (Leaf 1) (Leaf 2)))
+        g (fn [] : int (+ (perform (Ask)) (tsum t)))]
+    (g)))
+
+(defn main [] : int
+  (println (handle (opt-pt 3) (Ask [] r) (resume r 100)))
+  (println (handle (tree 3) (Ask [] r) (resume r 100)))
+  ;; Resumed twice: the lambda runs twice over the one env.
+  (println
+    (handle (opt-int 3)
+      (Ask [] ^multishot r) (+ (resume r 100) (resume r 200))))
+  (println
+    (handle (opt-pt 3)
+      (Ask [] ^multishot r) (+ (resume r 100) (resume r 200))))
+  (println
+    (handle (tree 3)
+      (Ask [] ^multishot r) (+ (resume r 100) (resume r 200))))
+  0)

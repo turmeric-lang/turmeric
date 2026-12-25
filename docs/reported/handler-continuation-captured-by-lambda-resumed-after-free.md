@@ -57,3 +57,29 @@ chain past `__dk_entry_leave`.
 
 Pin it with a fixture that resumes through the stored lambda after the
 `handle` returns, on both `run.sh` and `run-turi.sh`.
+
+## Looked at 2026-12-25 (not fixed)
+
+Still reproduces (ASan: `heap-use-after-free` in `__dk_resume_word`, the
+chain freed by `__dk_entry_leave`). What the two routes emit:
+
+- **`(set! saved r)`** stores a COPY of the chain and keeps the list alive
+  for it (`emit_letraw`, `src/compiler/emit_cps_ir.c`, the B7 block):
+  `saved = __dk_reap_keep(dk_copy_range(r, NULL)); __dk_kslot_note(&saved);`.
+  The note is what parks the reap list at an outermost exit while the
+  global holds a continuation.
+- **The lambda's env fill** stores the case's own chain word, `env->r = r`,
+  with no copy, no registration and no note.
+
+Doing the same three steps at the env fill needs a slot the runtime can
+follow. A global's address is good for the whole process. An env's is good
+until the closure is dropped, so the note would have to be withdrawn by the
+env's drop glue, and every way an env is freed would have to go through
+that glue. That was not checked.
+
+The other route is to pin the list (`tur_dk_pinned`, as call/cc does) when
+such a lambda may outlive the entry. A lambda that does not must stay
+unpinned: a multi-shot handler that hands `(fn [x] (resume k x))` to `map`
+is the ordinary use, and pinning it would leak every entry's registrations.
+Telling the two apart is the question "does this callee keep its function
+argument", which the ownership-signature work is building.

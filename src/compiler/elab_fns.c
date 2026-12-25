@@ -9683,6 +9683,14 @@ static void elab_box_thin_fn_tail_leaves(Elab *e, Expr **slot,
     }
 }
 
+/* Set while an instance method's result is normalized
+ * (elab_fn_result_normalize_body): a thin leaf takes the static box.  No
+ * caller of a method owns its result -- a dictionary call cannot know which
+ * instance ran -- so a box made per call would never be freed.  The static
+ * box's keep glue makes a drop of it a no-op, and the emitter falls back to
+ * the heap box for anything that is not a function symbol. */
+static bool g_norm_leaf_static_box = false;
+
 /* fn-value-fat-normalization stage 2: normalize EVERY tail leaf of a defn
  * whose declared result is a concrete effect-free fn type
  * (fn_param_type_is_fat_normalized) onto the fat handle: a thin bare-fn leaf
@@ -9782,6 +9790,24 @@ static void elab_normalize_fn_tail_leaves(Elab *e, Expr **slot,
         bt.as.fn.boxed = true;
         Expr *shim = expr_new(e->arena, EX_FN_TO_FAT, bt, x->span);
         shim->as.fn_to_fat_.inner = x;
+        /* The declared result is the slot this box fills, and its consumers
+         * cast slot 0 at that type.  In a generic's per-instantiation clone
+         * the type resolves to concrete parameters -- `(fn [float] (Box
+         * float))` -- and the emitter spells the box's adapter to match; with
+         * a type variable left in it the generic word shim is that adapter
+         * already. */
+        if (sink_fn_type && sink_fn_type->kind == TY_FN &&
+            sink_fn_type->as.fn.arity == x->type.as.fn.arity)
+            shim->as.fn_to_fat_.sink_fn_type = sink_fn_type;
+        /* ...and a generic's: its result reaches consumers that cannot
+         * tell a box made per call from a parameter's handle handed back
+         * (`same [A] [f : (fn [A] A)] : (fn [A] A)`), so none of them frees
+         * it. */
+        if (g_norm_leaf_static_box ||
+            fn_type_sig_mentions_tyvar(sink_fn_type)) {
+            shim->as.fn_to_fat_.static_ok = true;
+            shim->as.fn_to_fat_.opaque_static = true;
+        }
         *slot = shim;
     }
 }
@@ -9813,6 +9839,24 @@ static unsigned fn_ret_leaf_walk(Elab *e, Expr *body, int mode, Type *rft) {
     FnRetLeafUd u = { e, mode, 0, rft };
     if (body) (void)fn_ret_leaf_visit(body, &u);
     return u.acc;
+}
+
+/* typeclass-method-fn-result-has-no-one-representation: stage 2 for a body
+ * built outside elab_defn -- an instance method's.  `rft` is the declared
+ * result on the function's own type; true when it was normalized. */
+bool elab_fn_result_normalize_body(Elab *e, Expr **body, Type *rft) {
+    if (!body || !*body || !rft || rft->kind != TY_FN || rft->as.fn.boxed ||
+        rft->as.fn.result_kind == TY_UNKNOWN ||
+        repr_of(rft, REPR_POS_RESULT) != REPR_FAT_HANDLE)
+        return false;
+    bool saved = g_norm_leaf_static_box;
+    g_norm_leaf_static_box = true;
+    elab_normalize_fn_tail_leaves(e, body, rft, NULL);
+    (void)fn_ret_leaf_walk(e, *body, 2, rft);
+    g_norm_leaf_static_box = saved;
+    rft->as.fn.boxed = true;
+    fn_type_mark_nested_results_boxed(rft);
+    return true;
 }
 
 /* fn-value-through-if-or-match-loses-its-representation, the returned join:
@@ -10397,7 +10441,42 @@ static bool fn_body_ret_fn_visit(const Expr *c, void *ud) {
     }
     return cps_visit_children(c, fn_body_ret_fn_visit, ud);
 }
+/* chained-call-on-fn-returning-a-named-fn-typed-int: a tail leaf that NAMES
+ * a function which returns a closure -- `(defn mk [] : (fn [int] (fn [int]
+ * int)) adder)`.  expr_closure_fn_binding answers such a name with the
+ * closure a CALL of it returns, which is what a call head wants; as a
+ * function's tail value it is one level off.  `mk` returns `adder`, not the
+ * lambda `adder` returns, and stamping that lambda made `((mk) 1)` a call of
+ * its code: typed `int`, so `(((mk) 1) 41)` was "not callable". */
+static bool fn_tail_names_closure_returning_fn(const Expr *x) {
+    if (!x) return false;
+    switch (x->kind) {
+        case EX_REINTERPRET:
+            return fn_tail_names_closure_returning_fn(x->as.reinterpret_.expr);
+        case EX_ASCRIBE:
+            return fn_tail_names_closure_returning_fn(x->as.ascribe_.inner);
+        case EX_VAR:
+            return x->as.var.binding &&
+                   !x->as.var.binding->closure_fn_binding &&
+                   x->as.var.binding->returns_closure_fn_binding;
+        case EX_LET:
+        case EX_LETREC:
+            return fn_tail_names_closure_returning_fn(x->as.let_.body);
+        case EX_DO:
+            for (int i = (int)x->as.do_.n - 1; i >= 0; i--) {
+                if (x->as.do_.items[i]->kind == EX_DEFER) continue;
+                return fn_tail_names_closure_returning_fn(x->as.do_.items[i]);
+            }
+            return false;
+        case EX_IF:
+            return fn_tail_names_closure_returning_fn(x->as.if_.then_) ||
+                   fn_tail_names_closure_returning_fn(x->as.if_.else_or_null);
+        default:
+            return false;
+    }
+}
 static Binding *fn_body_closure_fn_binding(const Expr *body) {
+    if (fn_tail_names_closure_returning_fn(body)) return NULL;
     Binding *b = expr_closure_fn_binding(body);
     if (!b || !body) return b;
     FnBodyRetUd u = { b, false };
@@ -12023,7 +12102,9 @@ Expr *elab_defn(Elab *e, const Form *call) {
         !scope_lookup_visible(e, e->scope, name_f->as.sym))
         elab_pre_declare_toplevel_defn(e, e->arena, (Form *)call);
     Binding *existing = scope_lookup_visible(e, e->scope, name_f->as.sym);
-    if (existing && binding_private_elsewhere(e, existing)) existing = NULL;
+    /* module-imports-share-one-namespace: nor is another module's EXPORTED
+     * defn -- the same rewrite, reached by every importer of that module. */
+    if (existing && binding_owned_elsewhere(e, existing)) existing = NULL;
     /* bare-fat-result-monomorphization: a specialized clone re-elaborates the
      * same `(defn ...)` Form under a mangled name, so the original (lazy)
      * binding is still in scope under the source name.  Do not treat it as a
@@ -14276,12 +14357,12 @@ Expr *elab_defn(Elab *e, const Form *call) {
              * pre-marked bit as "already done"). */
             if (rft && rft->kind == TY_FN && !rft->as.fn.boxed &&
                 !result_fat &&
-                rft->as.fn.result_kind != TY_FN &&
                 rft->as.fn.result_kind != TY_UNKNOWN &&
                 fn_result_type_is_fat_normalized(rft) &&
                 !(existing->name && existing->name->name &&
                   strncmp(existing->name->name, "__inst_", 7) == 0)) {
                 rft->as.fn.boxed = true;
+                fn_type_mark_nested_results_boxed(rft);
                 premarked_self_fat_result = true;
             }
         }
@@ -14715,7 +14796,7 @@ Expr *elab_defn(Elab *e, const Form *call) {
         } else {
             Expr **items = (Expr **)arena_alloc(e->arena, n_body * sizeof(Expr *));
             for (uint32_t i = 0; i < n_body; i++) {
-                items[i] = elab_form(e, call->as.list.items[body_start + i]);
+                items[i] = elab_body_stmt(e, call->as.list.items[body_start + i]);
                 if (!items[i]) {
                     if (needs_lazy_probe) { lazy_defer = true; break; }
                     if (fn_declared_unsafe) e->unsafe_depth--;
@@ -14738,6 +14819,13 @@ Expr *elab_defn(Elab *e, const Form *call) {
                     scope_free(&inner);
                     return NULL;
                 }
+            }
+            /* defer-of-linear-consume-counts-at-registration: a parameter a
+             * statement-level `defer` consumes is spent at function exit. */
+            for (uint32_t i = 0; i < n_params; i++) {
+                if (!lazy_defer)
+                    (void)elab_deferred_borrow_stays(params[i], items[n_body - 1]);
+                (void)elab_spend_deferred_linear(params[i], !lazy_defer);
             }
             if (lazy_defer) {
                 body = e_nil(e, call->span);
@@ -16517,21 +16605,23 @@ Expr *elab_defn(Elab *e, const Form *call) {
      * (__inst_) keep their dict-driven carrier path (emit_inst_fn_return_carrier),
      * and ^fat returns are already shimmed into a fat box at the call site.
      *
-     * Scope this narrowly to the exact mis-lowered shape: type_c_name(TY_FN)
-     * only picks the *result* type's C name when the result kind is a concrete
-     * leaf (not TY_FN/TY_UNKNOWN).  A curried/nested closure return
-     * (result_kind == TY_FN or TY_UNKNOWN) is already carried as int64_t there,
-     * so it is correct as-is and must not be re-spelled to void*. */
+     * A result of unknown kind (result_kind == TY_UNKNOWN) is left out: it
+     * already lowers to the int64_t carrier.  A CURRIED result (result_kind
+     * == TY_FN) used to be left out on the same reasoning, and is not any
+     * more: its C spelling was fine, but its TYPE then did not say the value
+     * is a closure handle, and a consumer with no closure_fn_binding called
+     * it as a bare code pointer
+     * (handle-yielding-curried-fn-value-called-as-code). */
     if (b->returns_boxed_closure &&
         fn_type.as.fn.result_full_type &&
         fn_type.as.fn.result_full_type->kind == TY_FN &&
         !fn_type.as.fn.result_full_type->as.fn.boxed &&
-        fn_type.as.fn.result_full_type->as.fn.result_kind != TY_FN &&
         fn_type.as.fn.result_full_type->as.fn.result_kind != TY_UNKNOWN &&
         !fn_type.as.fn.result_fat &&
         !(b->name && b->name->name &&
           strncmp(b->name->name, "__inst_", 7) == 0)) {
         fn_type.as.fn.result_full_type->as.fn.boxed = true;
+        fn_type_mark_nested_results_boxed(fn_type.as.fn.result_full_type);
     }
     /* Phase M6: Store ^:export-as C name on the binding */
     b->c_export_name = c_export_name;
@@ -16576,9 +16666,11 @@ Expr *elab_defn(Elab *e, const Form *call) {
      * leaves are normalized (thin shimmed, carrier param boxed via
      * poly-to-fat, fat passed through) and the result is marked boxed so
      * every consumer rides the existing boxed-result plumbing.  Same
-     * narrowed claim as stage 1 (the shared predicate); the nested-result
-     * (result_kind == TY_FN/TY_UNKNOWN) and ^fat-result carve-outs mirror
-     * the returns_boxed_closure block above. */
+     * narrowed claim as stage 1 (the shared predicate); the unknown-result
+     * (result_kind == TY_UNKNOWN) and ^fat-result carve-outs mirror the
+     * returns_boxed_closure block above.  A curried result is normalized
+     * like any other since handle-yielding-curried-fn-value-called-as-code,
+     * and the function results nested in it are marked with it. */
     {
         Type *rft = fn_type.as.fn.result_full_type;
         /* `premarked_self_fat_result` means the RR1 recursion block already
@@ -16589,7 +16681,6 @@ Expr *elab_defn(Elab *e, const Form *call) {
         if (body && rft && rft->kind == TY_FN &&
             (premarked_self_fat_result || !rft->as.fn.boxed) &&
             !fn_type.as.fn.result_fat &&
-            rft->as.fn.result_kind != TY_FN &&
             rft->as.fn.result_kind != TY_UNKNOWN &&
             fn_result_type_is_fat_normalized(rft) &&
             !(b->name && b->name->name &&
@@ -16597,6 +16688,7 @@ Expr *elab_defn(Elab *e, const Form *call) {
             elab_normalize_fn_tail_leaves(e, &body, rft, NULL);
             (void)fn_ret_leaf_walk(e, body, 2, rft);
             rft->as.fn.boxed = true;
+            fn_type_mark_nested_results_boxed(rft);
             tail_normalized = true;
         }
     }
@@ -17586,7 +17678,7 @@ static Expr *elab_fn_impl(Elab *e, const Form *call) {
         } else {
             Expr **items = (Expr **)arena_alloc(e->arena, n_body * sizeof(Expr *));
             for (uint32_t i = 0; i < n_body; i++) {
-                items[i] = elab_form(e, call->as.list.items[body_start + i]);
+                items[i] = elab_body_stmt(e, call->as.list.items[body_start + i]);
                 if (!items[i]) {
                     if (fn_declared_unsafe) e->unsafe_depth--;
                     e->fn_body_depth--;
@@ -17598,6 +17690,10 @@ static Expr *elab_fn_impl(Elab *e, const Form *call) {
                     scope_free(&inner);
                     return NULL;
                 }
+            }
+            for (uint32_t i = 0; i < n_params; i++) {
+                (void)elab_deferred_borrow_stays(params[i], items[n_body - 1]);
+                (void)elab_spend_deferred_linear(params[i], true);
             }
             elab_note_discarded_linear(e, items, n_body - 1);
             body = expr_new(e->arena, EX_DO, items[n_body - 1]->type, call->span);
@@ -17721,6 +17817,34 @@ static Expr *elab_fn_impl(Elab *e, const Form *call) {
                  (cb->is_moved && !lin_snap[si].was_moved)))
                 capture_consumes_unique = true;
             break;
+        }
+    }
+
+    /* linear-value-borrowed-by-closure-outlives-its-consume: the captures the
+     * body only LENDS -- a ^linear binding it captured and left unconsumed,
+     * which is what a `^borrow` argument slot does to it.  The closure reads
+     * such a capture whenever it runs, so it is good only while the capture
+     * is: `elab_let` ties a local holding this lambda to them.  A borrowing
+     * closure this one captures lends its own borrows on.
+     *
+     * ^linear only.  An ^affine capture is not lent: capturing it is its one
+     * use, the env owns it from then on and releases it, and a later use of
+     * the binding is already TUR-E0150.  A `^borrow` parameter is left out
+     * too: this function never consumes it, and how long the caller's value
+     * lasts is the caller's to say. */
+    Binding *lin_borrows[16];
+    uint8_t n_lin_borrows = 0;
+    for (uint32_t ci = 0; ci < n_captures; ci++) {
+        Binding *cb = captures[ci];
+        if (!cb || cb->is_continuation || cb->is_borrow) continue;
+        bool lent = cb->is_linear && !cb->is_linear_consumed && !cb->is_moved;
+        for (uint32_t k = 0; k <= cb->n_lin_borrows; k++) {
+            Binding *lb = k < cb->n_lin_borrows ? cb->lin_borrows[k]
+                                                : (lent ? cb : NULL);
+            bool seen = !lb;
+            for (uint8_t q = 0; !seen && q < n_lin_borrows; q++)
+                seen = lin_borrows[q] == lb;
+            if (!seen && n_lin_borrows < 16) lin_borrows[n_lin_borrows++] = lb;
         }
     }
 
@@ -18002,12 +18126,12 @@ static Expr *elab_fn_impl(Elab *e, const Form *call) {
         Type *rft = fn_type.as.fn.result_full_type;
         if (body && rft && rft->kind == TY_FN && !rft->as.fn.boxed &&
             !fn_type.as.fn.result_fat &&
-            rft->as.fn.result_kind != TY_FN &&
             rft->as.fn.result_kind != TY_UNKNOWN &&
             fn_result_type_is_fat_normalized(rft)) {
             elab_normalize_fn_tail_leaves(e, &body, rft, NULL);
             (void)fn_ret_leaf_walk(e, body, 2, rft);
             rft->as.fn.boxed = true;
+            fn_type_mark_nested_results_boxed(rft);
         }
     }
     /* let-bound-sf-loses-outer-arg-type: see the defn path -- record whether the
@@ -18034,10 +18158,10 @@ static Expr *elab_fn_impl(Elab *e, const Form *call) {
         fn_type.as.fn.result_full_type &&
         fn_type.as.fn.result_full_type->kind == TY_FN &&
         !fn_type.as.fn.result_full_type->as.fn.boxed &&
-        fn_type.as.fn.result_full_type->as.fn.result_kind != TY_FN &&
         fn_type.as.fn.result_full_type->as.fn.result_kind != TY_UNKNOWN &&
         !fn_type.as.fn.result_fat) {
         fn_type.as.fn.result_full_type->as.fn.boxed = true;
+        fn_type_mark_nested_results_boxed(fn_type.as.fn.result_full_type);
     }
 
     /* Build FnDef */
@@ -18195,6 +18319,14 @@ static Expr *elab_fn_impl(Elab *e, const Form *call) {
         memcpy(arena_captures, captures, n_captures * sizeof(Binding *));
         closure->captures = arena_captures;
         closure->n_captures = n_captures;
+        closure->lin_borrows = NULL;
+        closure->n_lin_borrows = n_lin_borrows;
+        if (n_lin_borrows) {
+            closure->lin_borrows = (Binding **)arena_alloc(
+                e->arena, n_lin_borrows * sizeof(Binding *));
+            memcpy(closure->lin_borrows, lin_borrows,
+                   n_lin_borrows * sizeof(Binding *));
+        }
         closure->env_name = env_name_sym;
         closure->is_shift_receiver = false;   /* arena mem is not zeroed */
         closure->is_effect_payload = false;
