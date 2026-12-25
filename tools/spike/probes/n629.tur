@@ -1,0 +1,24 @@
+;; expect: leak
+;; warns: TUR-W0731
+;; prints: 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 1455
+;; Two lambdas capture the struct, or the function reads it after the lambda
+;; is made: no one lambda is its only holder.
+(defn mk0 [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+(defstruct Only [g : (fn [int] int)])
+(defn b1-both [o : Only] : (Vec (fn [int] int))
+  (vec-of (fn [x : int] : int ((. o g) x)) (fn [x : int] : int (+ 1 ((. o g) x)))))
+(defn b1 [i : int] : int
+  (let [v (b1-both (Only (mk0 i)))]
+    (+ ((vec-get v 0) 1) ((vec-get v 1) 1))))
+(defn b2-after [o : Only] : (fn [int] int)
+  (let [f (fn [x : int] : int ((. o g) x))]
+    (println ((. o g) 1))
+    f))
+(defn b2 [i : int] : int
+  (let [f (b2-after (Only (mk0 i)))]
+    (f 2)))
+(defn run [i : int n : int acc : int] : int
+  (if (= i n) acc (run (+ i 1) n (+ acc (+ (b1 i) (b2 i))))))
+(defn main [] : int
+  (println (run 0 30 0))
+  0)

@@ -36739,6 +36739,10 @@ static bool osig_sfield_boxed(const Type *t, const AdtDef *def, const Type *ft) 
  * free goes through.  Off everywhere else -- a local holding a lambda is
  * the base compiler's to free. */
 void osig_set_fn_leaf(bool on) { g_osig_fn_leaf = on; }
+/* TUR_OSIG_NO_POSITIONAL=1: a by-value product whose owning fields have no
+ * names has no free (the behaviour before step 8's eleventh part). */
+static bool g_osig_positional = true;
+void osig_set_positional(bool on) { g_osig_positional = on; }
 static int osig_sclass(const Type *t, int depth) {
     if (!t || depth > 6) return -1;
     if (ov_scalar_kind(t->kind)) return 0;
@@ -36782,7 +36786,9 @@ static int osig_sclass(const Type *t, int depth) {
                 return -1;
             }
             int fc = osig_sclass(ft, depth + 1);
-            if (fc < 0 || (fc > 0 && !f->name)) return -1;
+            /* (an owning field with no name -- a `defdata` of one
+             * constructor -- is reached by a `match`: osig_sfree) */
+            if (fc < 0 || (fc > 0 && !f->name && !(g_osig_positional && c->name))) return -1;
             any |= fc > 0;
         }
         return any ? 1 : 0;
@@ -36868,6 +36874,36 @@ static Form *osig_sfree(Elab *e, const Type *t, const char *nm, bool top, Span s
     if (sd) {
         /* (do (let [F (. nm f)] FREE(F)) ... 0) */
         const CtorDef *c = sd->ctors[0];
+        bool positional = false;
+        for (uint32_t fi = 0; fi < c->n_fields; fi++) {
+            const CtorField *f = &c->fields[fi];
+            Type nt;
+            const Type *fty = osig_field_node_type(f, &nt) ? &nt : f->full_type;
+            if (fty && !f->name && osig_sclass(fty, 1) == 1) positional = true;
+        }
+        if (positional) {
+            /* fields with no names, a `defdata` of one constructor:
+             * (match nm (C _ b1 ..) (do FREE(b1) .. 0)) */
+            Form **pat = (Form **)arena_alloc(a, (c->n_fields + 1) * sizeof(Form *));
+            Form **pb = (Form **)arena_alloc(a, (c->n_fields + 2) * sizeof(Form *));
+            uint32_t np = 0;
+            pb[np++] = osig_sym(e, "do", sp);
+            pat[0] = osig_sym(e, c->name, sp);
+            for (uint32_t fi = 0; fi < c->n_fields; fi++) {
+                const CtorField *f = &c->fields[fi];
+                Type nt;
+                const Type *fty = osig_field_node_type(f, &nt) ? &nt : f->full_type;
+                pat[fi + 1] = osig_sym(e, "_", sp);
+                if (!fty || osig_sclass(fty, 1) != 1) continue;
+                const char *bn = osig_fresh(e, "sb");
+                pat[fi + 1] = osig_sym(e, bn, sp);
+                pb[np++] = osig_sfree(e, fty, bn, false, sp);
+            }
+            pb[np++] = form_int(a, sp, 0);
+            Form *m_i[4] = { osig_sym(e, "match", sp), osig_sym(e, nm, sp),
+                             form_list(a, sp, pat, c->n_fields + 1), form_list(a, sp, pb, np) };
+            return form_list(a, sp, m_i, 4);
+        }
         Form **body = (Form **)arena_alloc(a, (c->n_fields + 2) * sizeof(Form *));
         uint32_t nb = 0;
         body[nb++] = osig_sym(e, "do", sp);
@@ -37165,6 +37201,51 @@ bool osig_env_take_fn(Elab *e, const Expr *lam, Binding *v) {
     c->owned_capture_mask |= 1u << at;
     v->owned_by_capture = true;
     v->owned_env_poly_fn = v->is_poly_fn;   /* (a handle: the emitter's TY_FN release) */
+    return true;
+}
+
+/* The lambda `lam`'s captured data takes the by-value struct `v`, all of
+ * whose owned parts are function fields held as boxed handles: its drop
+ * glue releases each of them (emit_owned_capture_release's struct arm,
+ * which the base compiler uses for a struct local a lambda is the only
+ * holder of).  Who else can reach `v` is the caller's to have settled.
+ * False: a field owns something that arm does not release, or the env
+ * cannot own a capture. */
+bool osig_env_take_fnstruct(Elab *e, const Expr *lam, Binding *v) {
+    (void)e;
+    if (!lam || lam->kind != EX_CLOSURE || !v || g_interpret_mode) return false;
+    struct Closure *c = lam->as.closure_.closure;
+    if (!c || !c->fn || !c->fn->body) return false;
+    if (v->is_mut || v->is_mut_cell || v->is_global || v->is_borrow || v->owned_by_capture ||
+        v->is_moved || v->own_moved || v->type.kind != TY_ADT)
+        return false;
+    const AdtDef *def = v->type.as.adt_.def;
+    if (!def || def->is_heap || def->is_opaque || def->is_copy || def->is_self_recursive ||
+        def->n_type_params != 0 || def->n_ctors != 1 || !def->ctors[0])
+        return false;
+    const CtorDef *ct = def->ctors[0];
+    bool any = false;
+    for (uint32_t fi = 0; fi < ct->n_fields; fi++) {
+        const CtorField *f = &ct->fields[fi];
+        if (f->drop_inner_def || f->erased_adt) return false;
+        if (f->kind == TY_FN && f->full_type && f->full_type->kind == TY_FN) {
+            /* (an unboxed one is a plain code pointer: nothing to free) */
+            if (f->full_type->as.fn.boxed && !f->full_type->as.fn.cfnptr) any = true;
+            continue;
+        }
+        if (!f->full_type) {
+            if (ov_scalar_kind(f->kind)) continue;
+            return false;
+        }
+        if (!ov_scalar_kind(f->full_type->kind) && !ov_owns_nothing(*f->full_type, 0)) return false;
+    }
+    if (!any) return false;
+    uint32_t at = UINT32_MAX;
+    for (uint32_t i = 0; i < c->n_captures; i++)
+        if (c->captures[i] == v) at = i;
+    if (at >= 32 || !closure_container_capture_can_be_owned(lam, v)) return false;
+    c->owned_capture_mask |= 1u << at;
+    v->owned_by_capture = true;
     return true;
 }
 

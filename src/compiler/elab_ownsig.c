@@ -2662,6 +2662,11 @@ static bool fat_sole_reader(Os *os, const Expr *lam, const Binding *c0) {
 }
 
 static bool cap_any(const Os *os, const Binding *b);
+/* TUR_OSIG_NO_TAKE_FNSTRUCT=1: a leaving lambda does not take over a struct
+ * parameter of function fields it captured (the behaviour before step 8's
+ * eleventh part). */
+static bool g_take_fn_structs = true;
+static bool local_fn_leaf(Os *os, const Type *t);
 static bool env_takes(Os *os, const Expr *lam, Binding *b) {
     if (os->dry || !os->cur || os->cur->opaque || !os->cur->fd || !os->cur->fd->body) return false;
     /* (a plain function-typed parameter this function took over -- `(defn
@@ -2696,7 +2701,21 @@ static bool env_takes(Os *os, const Expr *lam, Binding *b) {
                     b->name ? b->name->name : "?", (unsigned)lam->span.line);
         return ok;
     }
-    return osig_env_take(os->e, lam, b);
+    if (osig_env_take(os->e, lam, b)) return true;
+    /* (a by-value struct this function took over, whose owned parts are
+     * function fields: `(defn wrap [o : Only] (fn [x] ((. o g) x)))`.  The
+     * lambda's captured data releases each field.  Under the same limits
+     * as a bare function parameter: not in a lambda or a method, not in a
+     * function that performs.) */
+    if (g_take_fn_structs && cur_param(os, b) && !os->cur->is_closure && !os->cur->is_method &&
+        user_fn(os) && !os->performs && !os->cur->performs && local_fn_leaf(os, &b->type) &&
+        osig_env_take_fnstruct(os->e, lam, b)) {
+        if (g_trace)
+            fprintf(stderr, "osig: lambda-takes-fn-struct '%s' (line %u)\n",
+                    b->name ? b->name->name : "?", (unsigned)lam->span.line);
+        return true;
+    }
+    return false;
 }
 
 /* Is this let-bound lambda still where it was bound? */
@@ -8448,6 +8467,8 @@ void elab_ownsig_program(Elab *e, Expr **items, uint32_t n_items) {
     g_count_fns = getenv("TUR_OSIG_NO_COUNT") == NULL;
     g_take_fn_params = getenv("TUR_OSIG_NO_TAKE_FN") == NULL;
     g_free_replaced_fn = getenv("TUR_OSIG_NO_SET_FREE") == NULL;
+    osig_set_positional(getenv("TUR_OSIG_NO_POSITIONAL") == NULL);
+    g_take_fn_structs = getenv("TUR_OSIG_NO_TAKE_FNSTRUCT") == NULL;
     g_n_fns = 0;
     gu_reset();
     g_unk_sets = g_unk_reads = false;

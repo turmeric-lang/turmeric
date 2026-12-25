@@ -1,0 +1,46 @@
+;; expect: clean
+;; warns: none
+;; prints: 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 5040
+;; The same: a lambda that stays in the function, a struct read before the
+;; lambda is made, two struct parameters, a result never called, a result
+;; in a `^mut` local that is assigned, and a factory called under a handler
+;; that resumes twice.
+(defn mk0 [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+(defstruct Only [g : (fn [int] int)])
+(defstruct Two [g : (fn [int] int) n : int])
+(defn wrap [o : Only] : (fn [int] int) (fn [x : int] : int ((. o g) x)))
+(defeffect Ask [n : int] : int)
+(defn b1-loc [o : Only] : int
+  (let [f (fn [x : int] : int ((. o g) x))]
+    (+ (f 1) (f 2))))
+(defn b1 [i : int] : int (b1-loc (Only (mk0 i))))
+(defn b2-pre [o : Only] : (fn [int] int)
+  (println ((. o g) 0))
+  (fn [x : int] : int ((. o g) x)))
+(defn b2 [i : int] : int
+  ((b2-pre (Only (mk0 i))) 2))
+(defn b3-pair2 [a : Only b : Two] : (fn [int] int)
+  (fn [x : int] : int (+ ((. a g) x) ((. b g) (. b n)))))
+(defn b3 [i : int] : int
+  ((b3-pair2 (Only (mk0 i)) (Two (mk0 1) 2)) 3))
+(defn b4 [i : int] : int
+  (let [f (wrap (Only (mk0 i)))]
+    i))
+(defn b5 [i : int] : int
+  (let [^mut f (wrap (Only (mk0 i)))]
+    (set! f (wrap (Only (mk0 (+ i 1)))))
+    (f 2)))
+(defn b6-inner [i : int] : int
+  (let [f (wrap (Only (mk0 i)))]
+    (f 2)))
+(defn b6-work [i : int] : int
+  (let [j (perform (Ask i))]
+    (+ (b6-inner j) (b6-inner i))))
+(defn b6 [i : int] : int
+  (handle (b6-work i)
+    (Ask [n] ^multishot k) (+ (resume k n) (resume k (+ n 1)))))
+(defn run [i : int n : int acc : int] : int
+  (if (= i n) acc (run (+ i 1) n (+ acc (+ (b1 i) (b2 i) (b3 i) (b4 i) (b5 i) (b6 i))))))
+(defn main [] : int
+  (println (run 0 30 0))
+  0)

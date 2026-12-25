@@ -1,0 +1,22 @@
+;; expect: leak
+;; warns: TUR-W0731
+;; prints: 1170
+;; The struct holds a container, or another struct, beside the lambda.
+(defn mk0 [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+(defstruct Only [g : (fn [int] int)])
+(defstruct FV [g : (fn [int] int) v : (Vec int)])
+(defstruct In [o : Only n : int])
+(defn b1-wrapfv [o : FV] : (fn [int] int) (fn [x : int] : int (+ ((. o g) x) (vec-len (. o v)))))
+(defn b1 [i : int] : int
+  (let [f (b1-wrapfv (FV (mk0 i) (vec-of 1 2)))]
+    (f 2)))
+(defn b2-wrapin [q : In] : (fn [int] int)
+  (fn [x : int] : int (+ (. q n) ((. (. q o) g) x))))
+(defn b2 [i : int] : int
+  (let [f (b2-wrapin (In (Only (mk0 i)) 4))]
+    (f 2)))
+(defn run [i : int n : int acc : int] : int
+  (if (= i n) acc (run (+ i 1) n (+ acc (+ (b1 i) (b2 i))))))
+(defn main [] : int
+  (println (run 0 30 0))
+  0)

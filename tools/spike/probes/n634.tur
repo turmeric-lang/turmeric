@@ -1,0 +1,27 @@
+;; expect: leak
+;; warns: none
+;; prints: 1395
+;; OPEN: an `Option` of a struct that holds a lambda, in a program that has
+;; an effect handler: the lambda is freed, the 16-byte box the `Option`
+;; keeps the struct in is not, and nothing says so.  Without the handler
+;; the function is emitted by the other backend, which frees the box.
+(defn mk0 [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+(defstruct Hold [n : int h : (fn [int] int)])
+(defn useh [p : Hold] : int ((. p h) (. p n)))
+(defeffect Ask [n : int] : int)
+(defn work [i : int] : int
+  (let [j (perform (Ask i))]
+    (+ j i)))
+(defn twice [i : int] : int
+  (handle (work i)
+    (Ask [n] k) (resume k n)))
+(defn body [i : int] : int
+  (let [o (Some (Hold 3 (mk0 i)))]
+    (match o
+      (Some p) (useh p)
+      (None)   0)))
+(defn run [i : int n : int acc : int] : int
+  (if (= i n) acc (run (+ i 1) n (+ acc (+ (twice i) (body i))))))
+(defn main [] : int
+  (println (run 0 30 0))
+  0)

@@ -2653,6 +2653,8 @@ void elab_ownsig_program(Elab *e, Expr **items, uint32_t n_items);
 void elab_ownsig_finish(Elab *e);
 bool osig_type_droppable(Elab *e, const Type *t);
 void osig_set_fn_leaf(bool on);
+void osig_set_positional(bool on);
+bool osig_env_take_fnstruct(Elab *e, const Expr *lam, Binding *v);
 bool osig_type_droppable_fn(Elab *e, const Type *t);   /* owned-sig: a lambda is a part of a global's replaced value */
 bool osig_type_owns(Elab *e, const Type *t);
 int64_t osig_cell_desc(const Type *t);

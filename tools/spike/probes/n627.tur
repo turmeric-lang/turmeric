@@ -1,0 +1,49 @@
+;; expect: clean
+;; warns: none
+;; prints: 6525
+;; The same where the field is a lambda written in place (these three leaked
+;; with the flag only before), with unnamed fields, with the caller's
+;; function parameter in the field, and with the result in a struct and an
+;; `Option`.
+(defn mk0 [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+(defstruct Only [g : (fn [int] int)])
+(defstruct Two [g : (fn [int] int) n : int])
+(defdata Hold (Hd int (fn [int] int)))
+(defn wrap [o : Only] : (fn [int] int) (fn [x : int] : int ((. o g) x)))
+(defn wrap2 [o : Two] : (fn [int] int) (fn [x : int] : int (+ ((. o g) x) (. o n))))
+(defn apply1 [f : (fn [int] int) x : int] : int (f x))
+(defn useo [o : Only] : int ((. o g) 1))
+(defn b1 [i : int] : int
+  (let [o (Only (fn [x : int] : int (+ x i)))
+        f (wrap o)]
+    (apply1 f 10)))
+(defn b2 [i : int] : int
+  (let [o (Only (fn [x : int] : int (+ x i)))]
+    ((wrap o) 20)))
+(defn b3 [i : int] : int
+  (let [o (Two (fn [x : int] : int (* x i)) 5)
+        f (wrap2 o)]
+    (+ (f 1) (f 2))))
+(defn b4-wraph [p : Hold] : (fn [int] int)
+  (fn [x : int] : int (match p (Hd n h) (+ n (h x)))))
+(defn b4 [i : int] : int
+  (let [f (b4-wraph (Hd 3 (mk0 i)))]
+    (+ (f 1) (f 2))))
+(defn b5-mid [f : (fn [int] int)] : int
+  (let [h (wrap (Only f))]
+    (h 5)))
+(defn b5 [i : int] : int
+  (let [cl (mk0 i)]
+    (+ (b5-mid cl) (cl 1))))
+(defn b6 [i : int] : int
+  (let [o2 (Only (wrap (Only (mk0 i))))
+        op (Some (wrap (Only (mk0 (+ i 1)))))]
+    (+ (useo o2)
+       (match op
+         (Some f) (f 1)
+         (None)   0))))
+(defn run [i : int n : int acc : int] : int
+  (if (= i n) acc (run (+ i 1) n (+ acc (+ (b1 i) (b2 i) (b3 i) (b4 i) (b5 i) (b6 i))))))
+(defn main [] : int
+  (println (run 0 30 0))
+  0)
