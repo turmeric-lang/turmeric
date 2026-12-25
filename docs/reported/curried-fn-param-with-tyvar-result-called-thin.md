@@ -58,12 +58,37 @@ A producer with such a result is not normalized either, so the value really
 can be thin: `(fn [a : int] : (fn [A] A) (fn [x : A] : A x))` returns a
 captureless lambda's code pointer. The type cannot say which it is.
 
+## Tried 2026-12-25: normalize a type-variable result too
+
+With `fn_result_type_is_fat_normalized` answering as the parameter predicate
+does (no type-variable exclusion), the repro and every probe around it print
+what the interpreter prints: `gapp2` on `(curried 1)` and on a generic
+`konst2`, the `let`-bound form, three chained calls on the generic producer.
+`bash tests/run.sh` then passes 5,291 of 5,292, and the one failure is the
+obstacle:
+
+- `generic-returned-lambda-heap-app`. `(defn mk-f [A] [x : A] : (fn [A] (Box
+  A)) (fn [y : A] : (Box A) ..))` returns a captureless lambda, which the
+  tail normalizer now wraps in a fat shim (`EX_FN_TO_FAT`). The per-spec
+  clone of that lambda is found only when the body IS the lifted lambda
+  (`lifted_ret`, `emit_abi_register_call`, `src/compiler/emit_module.c`), so
+  the shim called the base `__fn_N`: "base constructor 'ctor_Box_Box' of a
+  parametric type has no definition".
+- Letting that recognizer look through the shim finds the clone, and the
+  float instantiation then prints `1.18576e-322` for `7.1`: the shim is the
+  word shim (`__tur_fatshim1`), which hands the clone's `double` parameter
+  the argument's bits.
+
+So the change needs a shim typed per instantiation for a captureless lambda a
+generic returns, or a clone that keeps the word ABI behind the shim. Neither
+was attempted; the experiment was reverted.
+
 ## Fix directions
 
 - Normalize a type-variable function RESULT as the parameter position already
   is: the producer boxes its tail leaves, the annotation marks the nested
-  result. The double-boxing the comment warns about has to be settled first,
-  at the poly call that boxes the returned closure.
+  result. What stands in the way is measured above: the shim a generic's
+  captureless returned lambda gets. No double-boxing showed in the suite.
 - Short of that, refuse the call: a `(f 1)` whose result type is a function
   with a type variable and no `boxed` mark, called again, could be a compile
   error that names the workaround (a concrete inner result, or a type
