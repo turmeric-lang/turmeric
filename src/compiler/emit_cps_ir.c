@@ -9979,8 +9979,9 @@ static void emit_e2a_fat_dispatch(CE *ce, const char *callee, const char *who,
          * drop glue, always.  Only the former has the direct entry in slot 1. */
         ce_line(ce, "  void *__e2ah = ((void **)__e2ab)[-1];");
         /* (owned-sig: or the header a counted malloc'd one carries --
-         * ensure_osig_pin) */
-        if (g_opt_owned_sig && ensure_osig_pin(ce->ctx))
+         * ensure_osig_pin; only in a program the pass counted or marked
+         * something in) */
+        if (g_opt_owned_sig && elab_ownsig_pin_used() && ensure_osig_pin(ce->ctx))
             ce_line(ce, "  if (__e2ah == (void *)__tur_fatbox_keep || __e2ah == NULL || "
                         "__e2ah == (void *)__tur_osig_counted_fat) {");
         else

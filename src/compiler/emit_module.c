@@ -1982,7 +1982,15 @@ bool ensure_fatbox_keep(EmitCtx *ctx) {
  * instead, a second address for the same code, so the fat-callee probe
  * still knows the box for what it is.  A static or stack box and a pinned
  * one are left alone.  A count that is too high is a leak; the pass's
- * one-owner rule is what keeps it from being too low. */
+ * one-owner rule is what keeps it from being too low.
+ *
+ * All of this is `static`, so a program linked from several object files
+ * has a table in each.  That is sound: a second file's retain finds the
+ * first file's header, takes it for the box's own, and counts on top of
+ * it; its last drop puts the first file's header back and calls it.  What
+ * is lost across files is the fat-callee probe's knowledge of the box (it
+ * compares the header with its own file's `__tur_osig_counted_fat`), as it
+ * already is for `__tur_fatbox_keep`: the probe then takes its fallback. */
 bool ensure_osig_pin(EmitCtx *ctx) {
     if (!ctx || !ctx->thunk_typedefs) return false;
     if (ctx->osig_pin_emitted) return true;
@@ -2093,9 +2101,13 @@ bool ensure_osig_pin(EmitCtx *ctx) {
         "    void (**__hdr)(void *) = ((void (**)(void *))__h) - 1;\n"
         "    if (*__hdr == __tur_fatbox_keep || *__hdr == __tur_osig_pinned) return;\n"
         "    __tur_osig_rc_enter();\n"
-        "    if (*__hdr == __tur_osig_counted || *__hdr == __tur_osig_counted_fat) {\n"
-        "        __tur_osig_rc_ent *__p = __tur_osig_rc_find(__h);\n"
-        "        if (__p) __p->n++;\n"
+        /* (found whatever the header is now: another object file of the
+         * program may have counted the box on top of this count, with its
+         * own copy of this table.  The counts are a stack and add up: one
+         * more here is one more drop before the box is freed) */
+        "    __tur_osig_rc_ent *__p = __tur_osig_rc_find(__h);\n"
+        "    if (__p) {\n"
+        "        __p->n++;\n"
         "    } else if (__tur_osig_rc_add(__h, *__hdr)) {\n"
         "        *__hdr = *__hdr ? __tur_osig_counted : __tur_osig_counted_fat;\n"
         "    } else {\n"
