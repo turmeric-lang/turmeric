@@ -2738,9 +2738,8 @@ static const Expr *g_pend_ret_at[16];
 static uint32_t g_n_pend_ret;
 static void uncount(Os *os, Binding *b, Span sp) {
     if (!b || !b->osig_counted) return;
-    b->osig_counted = false;
-    if (g_trace) fprintf(stderr, "osig: uncount '%s' (line %u)\n", b->name ? b->name->name : "?", (unsigned)sp.line);
     (void)share_fn(os, b, sp);
+    b->osig_counted = false;
 }
 static void retain_pend(Os *os, Binding *b, Span sp, const Expr *at) {
     if (g_n_pend_ret == 16) { uncount(os, b, sp); return; }
@@ -2774,6 +2773,9 @@ static OVal finish(Os *os, Expr **slot, OVal v, SCtx ctx) {
         v.whole = false;
         v.field = 0;
         if (ctx == SX_USE || ctx == SX_ARG || ctx == SX_DISCARD) return v;
+        /* (a view of a counted lambda that leaves, or is kept: the name's
+         * release would end the lambda under it.  Marked instead) */
+        if (v.k == OM_VIEW && v.root) uncount(os, v.root, sp);
         if (ctx == SX_RET) {
             Binding *br = v.root;
             if (br && br->osig_param_idx) { os->ret_deep |= v.deep; ret_note(os, R_VIEW, 1u << (br->osig_param_idx - 1)); }
@@ -2789,6 +2791,8 @@ static OVal finish(Os *os, Expr **slot, OVal v, SCtx ctx) {
     if (ctx == SX_USE || ctx == SX_ARG || ctx == SX_DISCARD) return v;
     if (ctx == SX_GIVE || ctx == SX_HAND) {
         g_give_span = sp;
+        /* (a counted lambda handed to code the pass has not read) */
+        if (v.k == OM_VIEW && v.root) uncount(os, v.root, sp);
         /* A parameter handed to code the pass has not read: that code may
          * keep it.  The function does not need to own it for that -- nothing
          * here would free it -- so its summary says "may be kept": the
@@ -2826,6 +2830,8 @@ static OVal finish(Os *os, Expr **slot, OVal v, SCtx ctx) {
     }
     /* A VIEW, where an owner is wanted. */
     Binding *r = v.root;
+    /* (anything but the whole of a counted lambda: as above) */
+    if (r && r->osig_counted && !(v.whole && r->osig_role == ROLE_OWNER)) uncount(os, r, sp);
     if (v.whole && r && r->osig_role == ROLE_OWNER) {
         /* the whole of a local owner: it moves */
         if (r->osig_captured || cap_any(os, r))
@@ -3420,6 +3426,13 @@ static bool share_fn(Os *os, const Binding *cb, Span sp) {
     if (b->is_mut) return false;
     if (!fat_param && (b->is_param || !b->osig_let_bound)) return false;
     b->osig_shared = true;
+    /* (a counted name that reaches one of this function's callers is in a
+     * shape the count does not cover -- a view of it outlives a move, a
+     * path joins one that moved it: marked instead, as before the count) */
+    if (b->osig_counted) {
+        b->osig_counted = false;
+        if (g_trace) fprintf(stderr, "osig: uncount '%s' (line %u)\n", b->name ? b->name->name : "?", (unsigned)sp.line);
+    }
     if (!g_final || os->dry || diag_file_is_stdlib(sp.file_id)) return true;
     for (uint32_t i = 0; i < g_n_shared_warned; i++) if (g_shared_warned[i] == b) return true;
     if (g_n_shared_warned == g_cap_shared_warned) {
@@ -3536,6 +3549,14 @@ static OVal walk_var(Os *os, Expr **slot, SCtx ctx) {
     /* (a lambda read as a plain value anywhere but a call's head or an
      * argument: this pass does not say its scope frees it) */
     if (fn_bind(b) && ctx == SX_USE && !g_head_walk) b->osig_plain = true;
+    /* (the count covers a call's head, a second name, an argument, a store
+     * and the name leaving as a value of function type.  Read any other
+     * way -- as a plain value, as the value of a function whose type the
+     * pass does not track, handed to code it has not read -- the name is
+     * marked instead, as it was before the count: its release at the end
+     * of the scope would end the lambda under whoever read it) */
+    if (b->osig_counted && !g_head_walk && ctx != SX_ARG && ctx != SX_STORE && ctx != SX_RET)
+        uncount(os, b, x->span);
     if (b->osig_role == ROLE_OWNER) {
         if (b->osig_moved != MV_NO) {
             if (g_call_head && ctx == SX_USE && held_live(os, b)) {
@@ -6261,6 +6282,11 @@ typedef struct { Expr **slot; uint32_t *st; bool dead; OVal v; } OArm;
 static void join_arms(Os *os, OArm *arms, uint32_t k, uint32_t n, Span sp) {
     uint32_t alive = 0;
     for (uint32_t a = 0; a < k; a++) if (!arms[a].dead) alive++;
+    /* (an arm whose value views a counted lambda: where that value goes is
+     * not followed past the join, and a store no longer shows as a move
+     * another arm made.  Marked instead) */
+    for (uint32_t a = 0; a < k; a++)
+        if (!arms[a].dead && arms[a].v.k == OM_VIEW && arms[a].v.root) uncount(os, arms[a].v.root, sp);
     for (uint32_t i = 0; i < n && i < os->n_live && alive; i++) {
         Binding *b = os->live[i];
         uint32_t u = 0;
@@ -7916,6 +7942,9 @@ static void analyze_fn(Os *os, OsFn *f, bool apply) {
     OVal bv = walk(os, &fd->body, tr_ret ? SX_RET : SX_DISCARD);
     for (uint32_t i = pend0; i < g_n_pend_ret; i++) uncount(os, g_pend_ret[i], g_pend_ret_sp[i]);
     g_n_pend_ret = pend0;
+    /* (the function's value views a counted lambda and its type is not one
+     * the pass tracks: nothing said the view leaves) */
+    if (!tr_ret && bv.k == OM_VIEW && bv.root) uncount(os, bv.root, fd->body->span);
     if (!tr_ret && bv.k == OM_OWNED && tracked(os, &fd->body->type)) {
         OTemp t = temp_open(os, &fd->body);
         temp_close(os, &fd->body, t);

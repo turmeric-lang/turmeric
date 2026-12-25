@@ -1,0 +1,42 @@
+;; expect: leak
+;; warns: TUR-W0726
+;; prints: -1
+;; A `^fat` parameter that a self tail call takes and that also leaves as
+;; the value of a function whose type (ptr<void>) the pass does not track.
+;; The count covers a call, an argument, a store and a function-typed
+;; value; this one is marked never freed instead (a use-after-free when
+;; it was counted: the eighth part's fourth fix).  From the fixture
+;; vec-captureless-fat-closure-readback.
+
+(defn apply-sf
+  [^fat sf  :(fn [ptr<void>] #fx{} ptr<void>)
+   ^fat sig :(fn [float]     #fx{} float)] :ptr<void>
+  (sf sig))
+
+(defn chain-loop
+  [effects : (Vec ptr<void>)
+   ^fat sig :(fn [float] #fx{} float)
+   i :int n :int] :ptr<void>
+  (if (>= i n)
+    sig
+    (chain-loop effects (apply-sf (:: (vec-get effects i) :ptr<void>) sig) (+ i 1) n)))
+
+(defn effects-chain
+  [effects : (Vec ptr<void>) ^fat input :(fn [float] #fx{} float)] :ptr<void>
+  (chain-loop effects input 0 (vec-len effects)))
+
+(defn gain [g :float]
+  (let [gv g]
+    (fn [^fat sig : (fn [float] #fx{} float)] :ptr<void>
+      (fn [t :float] :float (* gv (sig t))))))
+
+(defn invert []
+  (fn [^fat sig : (fn [float] #fx{} float)] :ptr<void>
+    (fn [t :float] :float (- 0.0 (sig t)))))
+
+(defn main [] : int
+  (let [v (:: (vec-of (gain 2.0) (invert)) (Vec ptr<void>))
+        base (fn [t : float] : float t)
+        ^fat out :(fn [float] #fx{} float) (effects-chain v base)]
+    (println (out 0.5)))
+  0)

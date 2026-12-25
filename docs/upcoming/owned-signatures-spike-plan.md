@@ -1,9 +1,11 @@
 # Spike: container ownership from per-function summaries
 
 > **Status:** In progress, last measured 2026-12-25 (**step 8, third to
-> seventh parts: the flag made 29 of the leak gate's 526 leak-free
-> fixtures leak, 10 with no warning; it is 9 and 0 now, and 35 that do
-> not leak are warned that they do. Open and next**; the one program that
+> eighth parts: the flag made 29 of the leak gate's 526 leak-free
+> fixtures leak, 10 with no warning; it is 6 and 0 now, and 32 that do
+> not leak are warned that they do. The eighth part counts the holders
+> of a lambda that has more than one, at run time, where it was marked
+> never-freed. Open and next**; the one program that
 > failed to build with the flag is refused; the 18 open
 > `owned-containers` reports are measured under this flag and none is
 > closed by it. Step 8 begun: a self
@@ -4600,6 +4602,121 @@ leak-free with a warning that they leak.
 | `tests/run-flags.sh` | 232 passed, 0 failed |
 | `owned-fuzz.py --n 300 --seed 93` (a seed nothing had run) | 39 the base compiler rejects, 38 clean, 1 clean with a warning, 78 leak with a warning, 143 refused, 1 leaks with nothing said and leaks as much with no flag; 0 use of freed memory, 0 wrong answer |
 
+### Step 8, eighth part (2026-12-25): the holders of a lambda that has more than one are counted
+
+`(let [g (fn ..) a (hold g 1)] (set! kept g) (g 1))`. One lambda, three
+holders at once: a struct a callee made, a global, and the name. Until
+now the pass marked such a lambda never-freed where it is bound and
+warned (TUR-W0726). No rule about scopes frees it, because no one holder
+outlives the others on every run. So the holders are counted.
+
+**Rule.** A let-bound lambda, or a `^fat` parameter the function owns,
+that an earlier walk found to have two holders is *counted* on the last
+walk (`osig_counted`). Each time the name is stored (handed to a
+constructor, a function that keeps it, a `set!`), a retain is written in
+front of the expression that does the store, and the name is not moved:
+it keeps its own hold and lets it go where its scope ends. Every holder
+already drops a function value through the one-word header in front of
+its box. The first retain puts the count and the box's header in a table
+and replaces the header; each drop takes one off; the last one puts the
+header back and runs the drop the box always had.
+
+**This is a run-time mechanism, and it is new for this pass.** The table
+(`ensure_osig_pin` in `emit_module.c`: a hash table keyed by the box's
+address, one lock) is emitted only into a program in which the pass
+counted or marked something. A lambda with one holder pays nothing. A
+counted one pays a table lookup under the lock for each extra holder
+taken and each holder dropped. The alternative is what was there: never
+free it and say so. `TUR_OSIG_NO_COUNT=1` in the compiler's environment
+turns the counting off and gives the old behaviour, for comparison.
+
+**Where the pass cannot say when a holder takes the lambda, it does not
+count** (`uncount`): the lambda is marked never-freed and warned, as
+before, which makes any retain already written do nothing.
+
+| Shape | Why not counted |
+| --- | --- |
+| `(hold (if c g j) 2)` | the store happens on one path only, and the retain would be written in front of the whole `if` |
+| another lambda captures `g` | that lambda's body stores `g` without the count |
+| `g` is live across a `perform`, in a program where a handler may resume twice | the release at the end of the scope would run once per resume |
+| a tail call is handed `g` both to keep and to read | the release cannot go after the call (the loop would grow the stack) and cannot be dropped against the retain (the next turn may let its hold go and read on) |
+| a lambda's own `^fat` parameter; a name first found shared on the last walk; a `^mut` name | as before |
+
+A tail call handed `g` only to keep is the one place a retain is taken
+back: `(do (retain g) (loop .. g ..))` followed by `g`'s release is the
+call alone, the callee taking the name's hold. That is done only when
+every retain in front of the call is for an argument of that call, by
+the identity of the expression (`rwrap_cancels`).
+
+**5 fixtures of the leak gate are clean:** `closure-struct-partly-owned`,
+`fn-value-join-box-reclaimed`, `fnfield-struct-binder-borrowed-closure`
+(3 of the 9 that leaked with the flag only), and `closure-move-refused`,
+`closure-moved-to-its-destination-kept`, which leak with no flag too.
+
+**One reads worse and is not:** `closure-struct-partly-owned-kept` leaked
+with TUR-W0726 and leaks 48 B now with no warning (72 B with no flag).
+The 48 B are two lambdas a `set!` of a struct field replaced, which the
+base compiler does not free and the fixture's `known-leak` marker
+records; the warning it lost was about other lambdas, which are freed
+now. The score counts it: 11 leaks with nothing said, 10 before, all 11
+leaking with no flag as well.
+
+**Probes.** 36 probes expected the mark. 26 are clean with no warning
+now. The other 10 carry TUR-W0731, and 5 of them still leak (`n171`,
+`n184`, `n195`, `n197`, `n198`): the lambda is freed, and what a lambda
+with more than one holder captured is still given up (open, below). New: `n592` (ten shapes, clean, no warning: two structs and the
+name; a global; a struct per turn of a loop; a struct that outlives the
+name; one arm of an `if`; a `^fat` parameter stored twice and handed to
+a self tail call; a `match` that takes the lambda out of one holder;
+1,500 counted lambdas alive at once) and `n593` (the five shapes of the
+table above: leak, TUR-W0726, no memory error). `n591`, the seventh
+part's attack, is clean with no warning. Fixture
+`owned-sig-lambda-holders-counted`.
+
+**Three things were wrong on the way, each found before this was
+measured as a whole.** The retain in front of a tail call was first
+taken back whenever the name's release came next, which is wrong when
+the call also reads the name (the fourth row of the table; no program
+in the tree has it, `n593` does now). The table was a list scanned on
+every retain and drop. And it was written into every program that calls
+a function value in a function that performs.
+
+**Still open.**
+
+- 6 fixtures leak with the flag only, each with a warning:
+  `closure-arg-captured-by-factory-result-freed`,
+  `closure-combinator-env-released`,
+  `fn-param-boxed-into-local-holder-freed`,
+  `fnfield-struct-captured-by-factory-result-freed`,
+  `struct-closure-field-handed-out-freed` (TUR-W0731: a plain function
+  parameter, a `{code, data}` pair with no header to count through,
+  captured by a lambda that outlives the call) and
+  `struct-field-closure-sum-freed` (TUR-W0727: a struct with a
+  sum-of-lambda field).
+- What a counted lambda captured (a container, another lambda) is given
+  up (TUR-W0731), as it was when the lambda was marked. The lambda's own
+  drop could free it if it were moved into the lambda.
+- A program linked from several object files has one table in each.
+  The counts stay right (a second file counts on top of the first's
+  header and hands back to it). What is lost across files is the
+  effect backend's knowledge that a counted box of a plain function is
+  one, as it already is for a static box; the call then takes that
+  backend's fallback. Not tested: every program in the tree that the
+  pass counts in is one C file.
+- 32 fixtures run leak-free with a warning that they leak (35 before).
+
+| The leak gate's fixtures (547) | Clean | Leak | of which no warning | Refused | Memory error |
+| --- | --- | --- | --- | --- | --- |
+| no flag | 526 | 21 | | 0 | 0 |
+| the flag, seventh part | 488 | 24 | 10 | 35 | 0 |
+| the flag, now | **493** | **19** | **11** | 35 | 0 |
+
+Of the 526 clean with no flag: 490 clean, 30 refused, **6 leak, each
+with a warning** (9 after the seventh part, 29 as found). 32 run
+leak-free with a warning that they leak.
+
+@@CHECKS@@
+
 ### Roadmap
 
 Four stages. Each has a bar, so that "releasable" means something that can
@@ -4619,7 +4736,7 @@ warning. Never a wrong answer and never a silent leak of the pass's own.
 | no wrong answer | none of the pass's known since run 59: 420 probes compare their output with the flag-off build's, the suite has no new wrong answer, 20,100 generated programs have none of the pass's. Fifteen of those programs print a wrong answer or crash with the flag on because the base compiler does (four open reports). Not proved: what is order-free is decided by form |
 | no use of freed memory | **the generator's bar is met, once** (run 63): 0 in 8,100 generated programs on one build, 6,000 of them from 20 seeds nothing had run before; 0 in 333 owned programs and 576 probes; in the suite under ASan, of 3 reports at run 63, 2 are not the pass's and 1 was the flag's (`inline-c-tur-ret-heap-result`, inline C that returns a map it still holds: right with no flag; this row said "not the pass's" until step 7), **closed by hole 35**: the fixture passes with the flag forced on. The generator and the matrices write no inline C, so their counts say nothing about it; 0 that the flag causes in the 2,052 programs of run 62's matrices. It is not proved: each of the first two runs of 6,000 found one (holes 32 and 34, closed), hole 34 was only half closed until run 62, and every change to the pass since has needed the run again |
 | a program that builds without the flag builds with it, or is refused | **met for every shape known, not proven** (step 8, third part): the one shape that failed with the effect backend's error is a refusal with a rewrite. 0 build failures in the 4,950 ordinary fixtures, the 547 of the leak gate, the 333 owned programs and 8,400 generated programs. The pass cannot ask the effect backend in advance, so another free that takes a function out of what that backend lowers would fail the same way |
-| every leak of the pass's own warns | **met on the leak gate's fixtures, not proven** (step 8, third to seventh parts): of 526 fixtures the gate holds leak-free, 9 leak with the flag, each with a warning (29, 10 of them with none, when first measured). The other way round is not met: 35 that do not leak are warned that they do ([report](../reported/owned-sig-adds-leaks-and-wrong-warnings-on-leak-checked-fixtures.md)). Before that measurement this row read: **met for the owned programs, not met for function values** (run 64): 0 of the 17 leaking owned programs has no warning (2 before), and the score now counts it (SILENT). In run 62's matrices 228 of the 673 leaking programs have no warning (655 before); 223 of those leak no more than the flag-off build, 5 are the pass's own (a function-typed parameter a lambda that left had captured). Named and open: the five classes under "Run 64", `n529`, `n542`. A new warning can be wrong: none is on 961 clean matrix programs, 208 clean owned programs and the probes; four were on the way there, one of which only the generator caught ("Run 64") |
+| every leak of the pass's own warns | **met on the leak gate's fixtures, not proven** (step 8, third to eighth parts): of 526 fixtures the gate holds leak-free, 6 leak with the flag, each with a warning (29, 10 of them with none, when first measured). The other way round is not met: 32 that do not leak are warned that they do ([report](../reported/owned-sig-adds-leaks-and-wrong-warnings-on-leak-checked-fixtures.md)). Before that measurement this row read: **met for the owned programs, not met for function values** (run 64): 0 of the 17 leaking owned programs has no warning (2 before), and the score now counts it (SILENT). In run 62's matrices 228 of the 673 leaking programs have no warning (655 before); 223 of those leak no more than the flag-off build, 5 are the pass's own (a function-typed parameter a lambda that left had captured). Named and open: the five classes under "Run 64", `n529`, `n542`. A new warning can be wrong: none is on 961 clean matrix programs, 208 clean owned programs and the probes; four were on the way there, one of which only the generator caught ("Run 64") |
 | a refusal says what to change | **met for the common reasons, in part for the rest** (step 7): all 48 messages print a help line and name a `tur explain TUR-E0724 <topic>` entry; 26 messages, which are 764 of the 851 refusals in the known refused programs, have a refused program and a rewrite that is tested clean; 22 share their topic's entry with no pair of their own, 8 of them with no program known that triggers them. Hole 35 added two messages, each with a tested pair, and step 8's first part one, which took over the `tail` pair: 51 messages, 28 with a pair of their own |
 | compile time is bounded | **met for every shape found, not proven** (step 6): the three nestings of finding 4 take under 0.5 s at depth 16; one shape constructed to defeat the fix doubles per level (2.5 s at depth 12), and nothing in the fixtures, probes or matrices has it |
 | what is not checked is written for users | **met** (step 7): `docs/guides/owned-sig-guide.md`, "What it does not check" and "How far to trust it" |
@@ -4708,13 +4825,15 @@ R1. Parity work (items 2 to 6) waits for the decision in step 5.
    warned (fourth and fifth parts), and a struct of lambdas kept across
    a `perform` under a handler that resumes twice is freed again (sixth
    part), and a lambda called by name while the struct that took it
-   still holds it is no second holder (seventh part). So the order from
-   here is: **count the holders of a function value that has more than
-   one** (5 of the 9 fixtures that still leak with the flag only, and
-   every TUR-W0726), then the rest of function types (item 4): a
-   parameter a lambda that outlives the call captured, and the 35
-   wrong warnings, 14 of them a TUR-W0727, most on a lambda local the
-   base compiler frees;
+   still holds it is no second holder (seventh part), and the holders
+   of a lambda that has more than one are counted (**done 2026-12-25,
+   "Step 8, eighth part"**: 3 of the 9 fixtures that leaked with the
+   flag only are clean; the shapes it cannot count keep the mark and
+   TUR-W0726). So the order from here is: **the rest of function types
+   (item 4)**: a plain function parameter a lambda that outlives the
+   call captured (5 of the 6 fixtures that still leak with the flag
+   only), what a counted lambda captured, and the 32 wrong warnings, 14
+   of them a TUR-W0727, most on a lambda local the base compiler frees;
    then the library's getters (item 5), nested places (item 6), the drop
    flag, and the ports (item 7).
 
