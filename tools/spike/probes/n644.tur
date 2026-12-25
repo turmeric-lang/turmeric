@@ -1,0 +1,66 @@
+;; expect: leak
+;; warns: none
+;; prints: 5237
+;; OPEN: the same box where nothing frees it and nothing says so, each the
+;; same with no flag: the `Option` handed back, handed back from one arm of
+;; an `if`, captured by a lambda that stays, inside another `Some`, held in
+;; a struct's field.
+(defstruct Pt [x : int y : int])
+(defstruct HV [n : int v : (Vec int)])
+(defstruct Hold [n : int h : (fn [int] int)])
+(defn mk0 [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+(defn idf [i : int] : int (+ i 0))
+(defeffect Ask [n : int] : int)
+(defn work [i : int] : int
+  (let [j (perform (Ask i))]
+    (+ j i)))
+(defn pts [o : (Option Pt)] : int
+  (match o
+    (Some p) (+ (. p x) (. p y))
+    (None)   0))
+(defn b1-mk [i : int] : (Option Pt)
+  (let [o (Some (Pt 3 (idf i)))]
+    (do (work i) o)))
+(defn b1-c [i : int] : int (pts (b1-mk i)))
+(defn b1 [i : int] : int
+  (handle (b1-c i)
+    (Ask [n] k) (resume k n)))
+(defn b2-c [i : int] : int
+  (let [o (Some (Pt 3 (idf i)))
+        f (fn [z : int] : int (+ z (pts o)))]
+    (+ (work i) (f 1))))
+(defn b2 [i : int] : int
+  (handle (b2-c i)
+    (Ask [n] k) (resume k n)))
+(defn b3-c [i : int] : int
+  (let [o (Some (Some (Pt 3 (idf i))))]
+    (+ (work i) (match o (Some q) (pts q) (None) 0))))
+(defn b3 [i : int] : int
+  (handle (b3-c i)
+    (Ask [n] k) (resume k n)))
+(defn b4-mk [i : int] : (Option Pt)
+  (let [o (Some (Pt 3 (idf i)))]
+    (if (> (work i) 20) o (None))))
+(defn b4-c [i : int] : int (pts (b4-mk i)))
+(defn b4 [i : int] : int
+  (handle (b4-c i)
+    (Ask [n] k) (resume k n)))
+(defstruct W [o : (Option Pt) n : int])
+(defn b5-c [i : int] : int
+  (let [w (W (Some (Pt 3 (idf i))) 2)]
+    (+ (work i) (+ (pts (. w o)) (. w n)))))
+(defn b5 [i : int] : int
+  (handle (b5-c i)
+    (Ask [n] k) (resume k n)))
+(defn run [i : int n : int acc : int] : int
+  (if (= i n)
+    acc
+    (run (+ i 1) n
+      (+ acc (b1 i)
+         (b2 i)
+         (b3 i)
+         (b4 i)
+         (b5 i)))))
+(defn main [] : int
+  (println (run 0 30 0))
+  0)

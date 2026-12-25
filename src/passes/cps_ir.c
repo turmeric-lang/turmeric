@@ -1805,7 +1805,19 @@ static CTerm *cps_bind_let_init(CpsB *b, const Expr *let, uint32_t idx, CVar bx,
      * (delegate_call_atomized): a raw let of a COPY of the call, its closure
      * argument atomized, binding the same binder. */
     const Expr *pinit = ascribe_peel(init);
-    bool init_ctor = pinit && pinit->kind == EX_CALL && pinit->as.call_.ctor;
+    /* (tests/fixtures/cps-sum-box-under-hoisted-ctor-arg-freed) a constructor one of whose
+     * arguments holds a call, `(Some (Pt 3 (f i)))`, reaches here under the
+     * control hoist's `let`s -- `(let [__ctlhoist_N (f i)] (Some (Pt 3
+     * __ctlhoist_N)))` -- so the init was no call, the term that binds the
+     * local was never named, and the box `Some` keeps the struct in had no
+     * owner in a function this backend lowers.  The call under those `let`s
+     * is the one that binds the local (the binder's id says so below).
+     * TUR_NO_HOISTED_SUM_LET=1 switches this off, to measure it. */
+    const Expr *pcall = pinit;
+    for (int d = 0; pcall && pcall->kind == EX_LET && d < 8; d++)
+        pcall = ascribe_peel(pcall->as.let_.body);
+    if (!pcall || pcall->kind != EX_CALL || getenv("TUR_NO_HOISTED_SUM_LET")) pcall = pinit;
+    bool init_ctor = pcall && pcall->kind == EX_CALL && pcall->as.call_.ctor;
     /* (sum-local-of-closure-struct-leaks: `(match (mk k) ..)`, whose
      * scrutinee the elaborator binds -- `(let [__sc_N (mk k)] (match __sc_N
      * ..))` -- binds the local from the `match` under that `let`) */
@@ -1823,7 +1835,8 @@ static CTerm *cps_bind_let_init(CpsB *b, const Expr *let, uint32_t idx, CVar bx,
             u->as.await.sum_let_idx = idx;
             break;
         }
-        if (u->kind == CT_LETCALL && u->as.letcall.call_expr == init &&
+        if (u->kind == CT_LETCALL &&
+            (u->as.letcall.call_expr == init || u->as.letcall.call_expr == pcall) &&
             u->as.letcall.x.id == bx.id) {
             u->as.letcall.sum_let = let;
             u->as.letcall.sum_let_idx = idx;
@@ -1834,8 +1847,8 @@ static CTerm *cps_bind_let_init(CpsB *b, const Expr *let, uint32_t idx, CVar bx,
          * let of the call itself) */
         if (u->kind == CT_LETRAW && u->as.letraw.x.id == bx.id && u->as.letraw.e &&
             u->as.letraw.e->kind == EX_CALL &&
-            (init_ctor ? u->as.letraw.e->as.call_.ctor == pinit->as.call_.ctor
-                       : u->as.letraw.e == pinit)) {
+            (init_ctor ? u->as.letraw.e->as.call_.ctor == pcall->as.call_.ctor
+                       : (u->as.letraw.e == pinit || u->as.letraw.e == pcall))) {
             u->as.letraw.sum_let = let;
             u->as.letraw.sum_let_idx = idx;
             break;

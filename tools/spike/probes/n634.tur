@@ -1,10 +1,11 @@
-;; expect: leak
+;; expect: clean
 ;; warns: none
 ;; prints: 1395
-;; OPEN: an `Option` of a struct that holds a lambda, in a program that has
-;; an effect handler: the lambda is freed, the 16-byte box the `Option`
-;; keeps the struct in is not, and nothing says so.  Without the handler
-;; the function is emitted by the other backend, which frees the box.
+;; An `Option` of a struct that holds a lambda, in a program that has an
+;; effect handler.  The lambda was freed and the 16-byte box the `Option`
+;; keeps the struct in was not (open until step 8's thirteenth part): the
+;; constructor's argument holds a call, which is hoisted into a `let`
+;; around it, and the base compiler named no owner for the box then.
 (defn mk0 [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
 (defstruct Hold [n : int h : (fn [int] int)])
 (defn useh [p : Hold] : int ((. p h) (. p n)))
