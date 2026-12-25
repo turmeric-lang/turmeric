@@ -28,10 +28,11 @@ SCORE_SET=leak-check bash tools/spike/owned-score.sh --enable=owned-sig
 | `--enable=owned-sig`, after the fifth round of fixes below | 488 | 24 | 10 | 35 | 0 |
 | `--enable=owned-sig`, after the sixth round of fixes below | 493 | 19 | 11 | 35 | 0 |
 | `--enable=owned-sig`, after the eighth round of fixes below | 496 | 16 | 11 | 35 | 0 |
-| `--enable=owned-sig`, after all the fixes below (current) | 498 | 14 | 11 | 35 | 0 |
+| `--enable=owned-sig`, after the ninth round of fixes below | 498 | 14 | 11 | 35 | 0 |
+| `--enable=owned-sig`, after all the fixes below (current) | 499 | 13 | 11 | 35 | 0 |
 
-Of the 526 that are clean with no flag, now: 495 are clean with the
-flag, 30 are refused, and **1 leaks, with a warning** (29, 10 of
+Of the 526 that are clean with no flag, now: 496 are clean with the
+flag, 30 are refused, and **none leaks** (29, 10 of
 them with none, when filed; the lists below are as first written, and
 the "Fixed" sections at the end say which names have left them). Two
 defects. (The 11th leak with no warning is
@@ -39,14 +40,15 @@ defects. (The 11th leak with no warning is
 lost a TUR-W0726 about lambdas that are freed now, and what it still
 leaks is the base compiler's.)
 
-**Still open, defect 1: 1 fixture leaks with the flag only**, with a
-warning:
+**Defect 1: no fixture of the gate leaks with the flag only now** (tenth
+round below). **It is not closed.** Shapes that are not the gate's
+fixtures still leak with the flag and nothing said, each as much with no
+flag; the probes pin them: `n617`, `n623`, `n624`, `n634`, `n637`. And
+the count "with no warning" in the table goes by file, so a leak in a
+file that has an unrelated warning is counted as warned: the last
+fixture fixed was one.
 
-- `struct-field-closure-sum-freed` (152 B, TUR-W0727): a struct with a
-  sum-of-lambda field, live across a `perform` a handler may resume
-  twice.
-
-**Still open, defect 2: 32 fixtures run leak-free and are warned that
+**Still open, defect 2: 33 fixtures run leak-free and are warned that
 they leak.** The count was 19 while the score counted TUR-W0731 only;
 TUR-W0726 and TUR-W0727 say "is never freed" too (14 of the 32 carry
 TUR-W0727, most of them on a lambda local, which the pass leaves to the
@@ -299,11 +301,29 @@ a struct that holds a lambda, in a program that has an effect handler
 `perform` that a handler resumes twice gets TUR-W0727 and is freed
 (`n632`).
 
+## Fixed 2026-12-25 (tenth round): a struct's boxed sum of lambdas, which the pass had stopped the base compiler freeing
+
+Step 8's twelfth part of the plan. `struct-field-closure-sum-freed` is
+clean. **This report described it wrongly**: not "a struct live across a
+`perform`, with TUR-W0727" but three functions with no effect and no
+warning, `(let [w (M (fn ..) (B (fn ..)) 3)] ..)` over `(defstruct M [f
+: (fn [int] int) b : Box n : int])`. The warning was for another
+function of the file. The pass freed `f`, built no free for the boxed
+sum `b`, and marked the local in a way that switched off the base
+compiler's free of `b`. The mark is not set for such a struct now.
+
+The gate: 499 clean, 13 leak (all 13 with no flag too), 35 refused, 33
+warned though clean (this fixture is one more: its TUR-W0727 is wrong).
+
+**Still open from that shape** (probe `n637`): where the base compiler
+frees nothing of such a struct, the boxed sum leaks with the flag as
+with none, and nothing says so.
+
 ## Fix directions
 
-- For defect 1: the one left needs a free the pass does not have, for a
-  struct with a lambda field that is live across a `perform` a handler
-  may resume twice.
+- For defect 1: frees the pass does not have, for the shapes the probes
+  pin; and a check that ties a warning to the local that leaks, so that
+  the "no warning" count cannot be met by an unrelated warning.
 - For defect 2: ask the base compiler's own "does this local get a free"
   (the marks it sets on the binding and its init) before saying "so it
   leaks", or drop "so it leaks" from the three wordings where the pass

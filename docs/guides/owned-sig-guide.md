@@ -395,8 +395,8 @@ the list to read before trusting an accepted program.
 
 **It can make a program leak that does not leak without it, and it can
 warn of a leak that does not happen.** Of 526 ordinary programs the
-suite holds leak-free, 1 leaks with the flag on, with a warning (a
-struct with a lambda field, live across a `perform`). Another 32
+suite holds leak-free, none leaks with the flag on today (29 did when
+this was first measured). Another 33
 run leak-free and still build with a warning that says "never freed":
 the pass warns of what it does not free itself and does not know what
 the compiler still frees
@@ -408,7 +408,11 @@ ends in `panic`, a lambda moved into a local struct, an element of a
 container whose element type holds a lambda, a `^mut` local that
 holds a lambda and is assigned in a handler clause's body, and a
 one-constructor `defdata` with unnamed fields that is a `^mut` local or
-sits inside another value.
+sits inside another value, and a struct with a function field beside a
+`defdata` of lambdas when a lambda captures it or it is a `^mut` local.
+The count of leaks "with no warning" goes by file: a program that leaks
+and has any ownership warning in it counts as warned, whichever local
+the warning is for.
 
 Compile time: three nested shapes that used to multiply the checker's work
 are bounded; one constructed shape still doubles per level of nesting
@@ -422,9 +426,9 @@ LeakSanitizer:
 | Programs | Result |
 | --- | --- |
 | the suite's 333 `owned-*` programs | 212 run clean, 17 leak with a warning, 104 are refused, 0 read freed memory or free twice |
-| 666 programs written to attack the rules | all 666 do what their header says (clean, refused, or a named leak) |
-| the other 4,963 fixtures, with the flag forced on | 4,853 pass, 93 are refused, 11 differ only in the C snapshot, 6 fail (below) |
-| 547 of those that the suite holds leak-free, run for leaks | 498 clean (32 of them with a warning of a leak that does not happen), 14 leak (11 with no warning, which leak with no flag too), 35 refused, 0 memory errors. With no flag: 526 clean, 21 leak |
+| 674 programs written to attack the rules | all 674 do what their header says (clean, refused, or a named leak) |
+| the other 4,964 fixtures, with the flag forced on | 4,854 pass, 93 are refused, 11 differ only in the C snapshot, 6 fail (below) |
+| 547 of those that the suite holds leak-free, run for leaks | 499 clean (33 of them with a warning of a leak that does not happen), 13 leak (all 13 leak with no flag too; 11 with no warning), 35 refused, 0 memory errors. With no flag: 526 clean, 21 leak |
 | 2,052 generated matrix programs | 961 clean, 673 leak, 406 refused, 12 memory errors, which are the base compiler's (the same with no flag) |
 
 Of the 6 that fail, five break under AddressSanitizer with or without the
