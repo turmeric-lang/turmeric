@@ -1997,6 +1997,10 @@ bool ensure_osig_pin(EmitCtx *ctx) {
     if (!ensure_fatbox_keep(ctx)) return false;
     ctx->osig_pin_emitted = true;
     buf_puts(ctx->thunk_typedefs,
+        /* a plain function-typed parameter its function took over and no
+         * path kept: the {env, fn} pair's env is a closure box, or NULL for
+         * a named function (osig_build_polyfn_drop) */
+        "#define TUR_OSIG_POLYFN_DROP(f) ((f).env ? tur_closure_drop((void *)(f).env) : (void)0)\n"
         "/* owned-sig: a function value with more than one holder is never freed. */\n"
         "static void __tur_osig_pinned(void *__e) { (void)__e; }\n"
         /* ...or counted, where the pass can say where each holder takes it

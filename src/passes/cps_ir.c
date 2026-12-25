@@ -1392,6 +1392,9 @@ static bool cps_closure_env_freeable(const Expr *let, uint32_t idx) {
     if (init->as.closure_.closure->is_effect_payload) return false; /* reaped at handler case */
     if (b->fnfield_moved_into) return false;   /* closure-stored-beyond-its-let-has-no-owner: the struct frees it */
     if (b->owned_by_capture) return false;     /* ...or the capturing lambda's env does */
+    /* owned-sig: the lambda was moved into another owner, which frees it
+     * (the direct emitter's let_binding_env_freeable asks the same). */
+    if (g_opt_owned_sig && b->osig_fn_fate == 2) return false;
     if (b->type.kind != TY_FN) return false;
     switch (b->type.as.fn.result_kind) {
         case TY_INT: case TY_FLOAT: case TY_FLOAT32: case TY_FLOAT64:
@@ -1757,8 +1760,15 @@ static CTerm *cps_bind_let_init(CpsB *b, const Expr *let, uint32_t idx, CVar bx,
     if (let->kind == EX_LET && let->as.let_.bindings[idx].binding &&
         emit_let_binding_ccont_owned(let, idx))
         rest = ccont_reap_after(b, let, idx, rest);
-    if (cps_closure_env_freeable(let, idx) || cps_fresh_call_env_freeable(b, let, idx)
-        || cps_local_closure_env_freeable(let, idx) || cps_fn_join_box_freeable(let, idx)) {
+    /* owned-sig: a function value its pass moved into another owner (a
+     * callee that takes its parameter over, a struct, a global) is that
+     * owner's to free -- the direct emitter's let_binding_env_freeable asks
+     * the same of every kind of init. */
+    bool osig_moved = g_opt_owned_sig && let->as.let_.bindings[idx].binding &&
+                      let->as.let_.bindings[idx].binding->osig_fn_fate == 2;
+    if (!osig_moved &&
+        (cps_closure_env_freeable(let, idx) || cps_fresh_call_env_freeable(b, let, idx)
+         || cps_local_closure_env_freeable(let, idx) || cps_fn_join_box_freeable(let, idx))) {
         CTerm *t = build_letraw(b, init, bx, rest);
         t->as.letraw.reap_env = true;
         t->as.letraw.reap_at_backedge = cps_closure_only_invoked(let, idx);
@@ -3244,13 +3254,22 @@ static const Binding *cps_ir_rank2_handed_on(const Expr *call, uint32_t i) {
     if (!callee_param_is_rank2(call, i)) return NULL;
     return rank2_param_of(a->as.poly_wrap_.inner);
 }
+/* owned-sig: the argument is handed to a parameter the callee takes over
+ * (poly_wrap_.own_slot, set by the pass at the call): the callee, or the
+ * lambda it made, frees it. */
+static bool osig_arg_taken(const Expr *a) {
+    if (!g_opt_owned_sig) return false;
+    a = ascribe_peel(a);
+    return a && a->kind == EX_POLY_WRAP && a->as.poly_wrap_.own_slot;
+}
 static CAtom atomize_call_arg(CpsB *b, Expr *call, uint32_t i, Pending *p) {
     if (cps_ir_rank2_handed_on(call, i))
         return atom_of(ascribe_peel(call->as.call_.args[i]->as.poly_wrap_.inner));
     uint32_t before = p->n;
     CAtom a = atomize_operand(b, call->as.call_.args, call->as.call_.n_args, i, p);
     if (p->n == before + 1)
-        p->items[before].reap_ok = call_slot_nonretaining(call, i);
+        p->items[before].reap_ok = call_slot_nonretaining(call, i) &&
+                                   !osig_arg_taken(call->as.call_.args[i]);
     return a;
 }
 

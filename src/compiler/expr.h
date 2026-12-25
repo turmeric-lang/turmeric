@@ -573,6 +573,11 @@ struct Binding {
      * owned_by_capture): the env's drop glue frees it through
      * `owned_env_dropw` (stdlib tur-owned-drop-word) by `owned_env_desc`. */
     bool          owned_env_container;
+    /* owned-sig: a plain function-typed parameter (the by-value {env, fn}
+     * pair) its function took over, captured by the one lambda that can
+     * still reach it: that lambda's captured data drops the pair's env
+     * (osig_env_take_fn; emit_owned_capture_release). */
+    bool          owned_env_poly_fn;
     int64_t       owned_env_desc;
     const struct Binding *owned_env_dropw;
     /* owned-container-in-mut-cell-never-dropped: this `^mut` cell (is_mut_cell)

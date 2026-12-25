@@ -1071,6 +1071,26 @@ static bool fn_join_free(Os *os, const Binding *b) {
            !b->is_param && b->osig_let_bound && !b->is_mut && !b->osig_shared && user_fn(os) &&
            !os->performs && !(os->cur && os->cur->performs);
 }
+/* TUR_OSIG_NO_TAKE_FN=1: a lambda does not take over a plain function
+ * parameter it captured, and a path that keeps none does not free it (the
+ * behaviour before step 8's ninth part). */
+static bool g_take_fn_params = true;
+static bool cur_param(const Os *os, const Binding *b);
+/* A plain function-typed parameter (the by-value {env, fn} pair) that the
+ * function being walked took over.  Not in a lambda or a method, which are
+ * called through a type that cannot say "takes over"; not in a function
+ * that performs. */
+static bool plain_fn_owned(const Os *os, const Binding *b) {
+    if (!g_take_fn_params || !b || !b->is_param || b->is_fat || b->is_mut || b->is_borrow ||
+        b->is_global || borrowy(&b->type) || b->osig_role != ROLE_OWNER)
+        return false;
+    /* (the pair, or the one handle a function type that is not all words
+     * travels as -- `(fn [D] bool)` over a struct: a box with a header, a
+     * constant one for a named function) */
+    if (!b->is_poly_fn && !(b->type.kind == TY_FN && !b->type.as.fn.cfnptr)) return false;
+    return os->cur && !os->cur->is_closure && !os->cur->is_method && !os->cur->opaque &&
+           cur_param(os, b) && !os->performs && !os->cur->performs;
+}
 static Expr *mk_drop_x(Os *os, Binding *b, Span sp) {
     Elab *e = os->e;
     if (lambda_struct_in_effect_fn(os, &b->type)) {
@@ -1121,6 +1141,28 @@ static Expr *mk_drop_x(Os *os, Binding *b, Span sp) {
         /* (read into a local first: such a global is a pointer in C, not
          * the carrier word the drop's cast starts from) */
         return mk_let1(e, tn, mk_var(e, b, sp), cd, sp);
+    }
+    if (fn_bind(b) && plain_fn_owned(os, b)) {
+        /* a plain function-typed parameter this function took over, on a
+         * path that handed it to nobody: the caller gave it up, so nothing
+         * else frees it.  (Not where a `perform` may be resumed twice: the
+         * free would run once per resume.) */
+        Expr *pd = NULL;
+        if (b->is_poly_fn) pd = osig_build_polyfn_drop(e, b, sp);
+        else {
+            Type bt = b->type;
+            bt.as.fn.boxed = true;   /* (a handle, not a bare code pointer) */
+            Binding *tn = mk_local(e, "d", bt, sp);
+            scope_add(e->scope, tn);
+            Expr *cd = osig_build_closure_drop(e, tn, sp);
+            if (cd) pd = mk_let1(e, tn, mk_var(e, b, sp), cd, sp);
+        }
+        if (!pd) { os->n_leak_nodrop++; return NULL; }
+        os->n_drops++;
+        if (g_trace && !os->dry)
+            fprintf(stderr, "osig: fn-param-freed '%s' (line %u)\n", b->name ? b->name->name : "?",
+                    (unsigned)sp.line);
+        return pd;
     }
     if (fn_bind(b)) {
         /* a lambda nothing took: the base compiler frees one it can see
@@ -2369,6 +2411,7 @@ static bool etk_ref_visit(const Expr *x, void *ud) {
     ETkRef *r = (ETkRef *)ud;
     if (!x || r->hit) return false;
     if (x->kind == EX_VAR && etk_names(x->as.var.binding, r->b)) { r->hit = true; return false; }
+    if (x->kind == EX_CALL && etk_names(x->as.call_.fn_binding, r->b)) { r->hit = true; return false; }
     if (x->kind == EX_CLOSURE) {
         if (etk_closure_reaches(x->as.closure_.closure, r->b)) r->hit = true;
         return false;
@@ -2405,6 +2448,17 @@ static void etk_walk(ETk *u, const Expr *x) {
     switch (x->kind) {
     case EX_VAR:
         if (u->past && etk_names(x->as.var.binding, u->b)) u->bad = true;
+        return;
+    case EX_CALL:
+        /* (a function value called by its name is named in the call, not
+         * in an operand) */
+        if (u->past && etk_names(x->as.call_.fn_binding, u->b)) { u->bad = true; return; }
+        if (!u->past && etk_contains(x, u->lam)) {
+            ETkSib sb = { u, false };
+            cps_visit_children(x, etk_sib_visit, &sb);
+            if (sb.sibling || etk_names(x->as.call_.fn_binding, u->b)) { u->bad = true; return; }
+        }
+        cps_visit_children(x, etk_visit, u);
         return;
     case EX_CLOSURE:
         if (u->past && etk_closure_reaches(x->as.closure_.closure, u->b)) u->bad = true;
@@ -2554,12 +2608,19 @@ static bool fat_sole_reader(Os *os, const Expr *lam, const Binding *c0) {
 static bool cap_any(const Os *os, const Binding *b);
 static bool env_takes(Os *os, const Expr *lam, Binding *b) {
     if (os->dry || !os->cur || os->cur->opaque || !os->cur->fd || !os->cur->fd->body) return false;
+    /* (a plain function-typed parameter this function took over -- `(defn
+     * mk [f] (fn [x] (f x)))`: the {env, fn} pair, whose env the caller
+     * boxed for a parameter that is taken over (hole 21).  The lambda's
+     * captured data drops that env.  Not in a lambda or a method, which
+     * are called through a type that cannot say "takes over") */
+    bool pfn = b && fn_bind(b) && plain_fn_owned(os, b);
     if (!b || b->is_global || b->osig_param_idx || b->osig_role != ROLE_OWNER || b->osig_captured ||
-        b->osig_moved != MV_NO || b->osig_fmoved || b->osig_shell || fn_bind(b) || cap_any(os, b))
+        b->osig_moved != MV_NO || b->osig_fmoved || b->osig_shell || (fn_bind(b) && !pfn) ||
+        cap_any(os, b))
         return false;
     /* (a container of a type parameter's values: one descriptor would have
      * to fit every type it is used at) */
-    if (!elab_type_is_ground(&b->type)) return false;
+    if (!pfn && !elab_type_is_ground(&b->type)) return false;
     /* (a parameter this function owns is bound before the body: the lambda
      * is made once per call when no loop or `defer` is around it) */
     ETk u = { lam, b, 0, cur_param(os, b) ? 0 : -1, false, false, false };
@@ -2572,6 +2633,13 @@ static bool env_takes(Os *os, const Expr *lam, Binding *b) {
     ETkRef in = { b, false };
     etk_inner_visit(lc->fn->body, &in);
     if (in.hit) return false;
+    if (pfn) {
+        bool ok = osig_env_take_fn(os->e, lam, b);
+        if (g_trace && ok)
+            fprintf(stderr, "osig: lambda-takes-fn-param '%s' (line %u)\n",
+                    b->name ? b->name->name : "?", (unsigned)lam->span.line);
+        return ok;
+    }
     return osig_env_take(os->e, lam, b);
 }
 
@@ -7326,6 +7394,11 @@ static OVal walk_kind(Os *os, Expr **slot, SCtx ctx) {
             }
             /* (a lambda is code this pass reads: what it captured is not
              * freed here, and that is all) */
+            if (g_trace && !os->dry && g_final && fn_bind(b))
+                fprintf(stderr, "osig: lambda-gives-up-fn '%s' param=%d fat=%d poly=%d kind=%d boxed=%d role=%d pidx=%u (line %u)\n",
+                        b->name ? b->name->name : "?", (int)b->is_param, (int)b->is_fat, (int)b->is_poly_fn,
+                        (int)b->type.kind, b->type.kind == TY_FN ? (int)b->type.as.fn.boxed : -1,
+                        (int)b->osig_role, (unsigned)b->osig_param_idx, (unsigned)x->span.line);
             OVal cv = { OM_VIEW, b, true, NULL, 0, false, false, NULL };
             g_give_span = x->span;
             g_gu_why = GU_LAMBDA;
@@ -8276,6 +8349,7 @@ void elab_ownsig_program(Elab *e, Expr **items, uint32_t n_items) {
     experiment_warn_if_used("owned-sig");
     g_trace = getenv("TUR_OSIG_TRACE") != NULL;
     g_count_fns = getenv("TUR_OSIG_NO_COUNT") == NULL;
+    g_take_fn_params = getenv("TUR_OSIG_NO_TAKE_FN") == NULL;
     g_n_fns = 0;
     gu_reset();
     g_unk_sets = g_unk_reads = false;

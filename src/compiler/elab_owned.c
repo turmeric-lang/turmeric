@@ -37143,6 +37143,31 @@ bool osig_env_take(Elab *e, const Expr *lam, Binding *v) {
     return ok;
 }
 
+/* The lambda `lam`'s captured data takes the plain function-typed parameter
+ * `v`, which this function took over: its drop glue drops the pair's env.
+ * Who else can reach `v` is the caller's to have settled.  False: the env
+ * cannot own a capture (inline C touches it, the lambda's value may view
+ * what it captured). */
+bool osig_env_take_fn(Elab *e, const Expr *lam, Binding *v) {
+    (void)e;
+    if (!lam || lam->kind != EX_CLOSURE || !v || g_interpret_mode) return false;
+    struct Closure *c = lam->as.closure_.closure;
+    if (!c || !c->fn || !c->fn->body) return false;
+    if (!v->is_param || v->is_fat || v->is_mut || v->is_mut_cell || v->is_global ||
+        v->is_borrow || v->owned_by_capture)
+        return false;
+    /* (the {env, fn} pair, or a function type's one handle) */
+    if (!v->is_poly_fn && !(v->type.kind == TY_FN && !v->type.as.fn.cfnptr)) return false;
+    uint32_t at = UINT32_MAX;
+    for (uint32_t i = 0; i < c->n_captures; i++)
+        if (c->captures[i] == v) at = i;
+    if (at >= 32 || !closure_container_capture_can_be_owned(lam, v)) return false;
+    c->owned_capture_mask |= 1u << at;
+    v->owned_by_capture = true;
+    v->owned_env_poly_fn = v->is_poly_fn;   /* (a handle: the emitter's TY_FN release) */
+    return true;
+}
+
 /* Make the emitted program's own closure free (`tur_closure_drop`, in every
  * program's preamble) callable by name.  The declaration is elaborated for
  * its binding only: no prototype is emitted, the definition comes first. */
@@ -37209,6 +37234,27 @@ Expr *osig_build_closure_retain(Elab *e, Binding *v, Span span) {
     Expr *x = osig_build_closure_call(e, v, span, "tur_osig_closure_retain");
     if (x) g_osig_pin_used = true;
     return x;
+}
+/* The free of the plain function-typed parameter `v`, which its function
+ * took over: `TUR_OSIG_POLYFN_DROP(v)`, a macro of the block ensure_osig_pin
+ * writes (the parameter is a by-value {env, fn} pair in C, which no cast in
+ * the language reads the env out of). */
+static const BuiltinSpec g_osig_polyfn_drop_spec = {
+    "TUR_OSIG_POLYFN_DROP", NULL, 1, 1, {.kind = TY_UNKNOWN}, {.kind = TY_NIL},
+    BS_FUNC_CALL, "TUR_OSIG_POLYFN_DROP", NULL
+};
+Expr *osig_build_polyfn_drop(Elab *e, Binding *v, Span span) {
+    if (!v || !v->is_param || !v->is_poly_fn || v->is_fat) return NULL;
+    Expr *var = expr_new(e->arena, EX_VAR, v->type, span);
+    var->as.var.binding = v;
+    Expr **args = (Expr **)arena_alloc(e->arena, sizeof(Expr *));
+    args[0] = var;
+    Expr *call = expr_new(e->arena, EX_BUILTIN, TYPE_NIL, span);
+    call->as.builtin.spec = &g_osig_polyfn_drop_spec;
+    call->as.builtin.args = args;
+    call->as.builtin.n = 1;
+    g_osig_pin_used = true;
+    return call;
 }
 /* (the literal a let binds beside the pin, so the pin can sit between two
  * of its bindings: `p (do (pin g) 0)`) */

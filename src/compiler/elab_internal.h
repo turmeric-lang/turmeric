@@ -2675,6 +2675,8 @@ bool osig_patch_elem_op(Elab *e, Expr *x);
 void osig_retarget(Expr *x, const Binding *from, Binding *to);
 void osig_closure_drop_setup(Elab *e);
 bool osig_env_take(Elab *e, const Expr *lam, Binding *v);
+bool osig_env_take_fn(Elab *e, const Expr *lam, Binding *v);
+Expr *osig_build_polyfn_drop(Elab *e, Binding *v, Span span);
 bool osig_type_boxes_payload(Elab *e, const Type *t);
 bool osig_type_reaches_container(Elab *e, const Type *t);
 Expr *osig_build_drop_replaced(Elab *e, Binding *v, uint32_t mask, Span span);

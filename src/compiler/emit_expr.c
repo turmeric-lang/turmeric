@@ -29984,7 +29984,12 @@ void emit_counted_cell_capture_release(Buf *out, const Binding *cap) {
 
 void emit_owned_capture_release(Buf *out, const Binding *cap) {
     char *cf = raw_name_for_binding(cap);
-    if (cap->owned_env_container) {
+    if (cap->owned_env_poly_fn) {
+        /* owned-sig: a {env, fn} pair the callee took over.  Its env is a
+         * closure box, or NULL for a named function (the caller boxes what
+         * it hands to a parameter that is taken over: poly_wrap_.own_slot). */
+        buf_printf(out, "    if (__e->%s.env) TUR_CLOSURE_DROP(__e->%s.env);\n", cf, cf);
+    } else if (cap->owned_env_container) {
         /* owned-containers-plan P5: a container local the env took from its
          * `let`, freed by its descriptor -- unless the program can resume a
          * continuation twice, where the CPS pass keeps owned drops off
