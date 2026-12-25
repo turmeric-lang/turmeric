@@ -34,11 +34,13 @@ sentence above does not cover them. If you touch this file, check
 `ls docs/reported/` against it -- an index that silently omits a quarter of the
 directory is worse for triage than no index.
 
-## Found narrowing linear-value-borrowed-by-closure-outlives-its-consume (filed 2026-12-25)
+## Found narrowing linear-value-borrowed-by-closure-outlives-its-consume and resolving cps-performing-fn-returning-fn-value-refused (filed 2026-12-25)
 
 | Report | Severity | One line |
 | --- | --- | --- |
 | [kept-partial-application-env-captured-by-lambda-leaks](kept-partial-application-env-captured-by-lambda-leaks.md) | low (24 B a call, CPS backend) | A let-bound partial application captured by a lambda that is handed on (`(let [k (add n)] (let [j (fn [x] (k x))] (call1 j 10)))`) leaks its env: `cps_closure_env_freeable` reads `k` as escaping, and a partial application is not given the `owned_by_capture` mark a lambda in its place gets. These programs did not compile before [pap-inlined-let-binding-captured-by-later-init-undeclared](../archive/pap-inlined-let-binding-captured-by-later-init-undeclared.md). |
+| [handle-yielding-curried-fn-value-called-as-code](handle-yielding-curried-fn-value-called-as-code.md) | medium (segfault at run time) | `(let [f (handle (curried 1) (Ask [] k) (resume k 10)) g (f 2)] (g 3))`, with `curried` returning `(fn [int] (fn [int] int))` and never performing, builds and dies with SIGSEGV: `(f 2)` casts the closure handle to a function pointer and enters its env as code. Fine without the `handle`, and for a result that is not curried. |
+| [cps-performing-fn-returning-curried-fn-refused](cps-performing-fn-returning-curried-fn-refused.md) | low (false refusal, compile error) | A function that performs and returns a curried function, `(fn [int] (fn [int] int))`, is still SIG-REJECTed: its C result is the `int64_t` carrier and its type is not `boxed`, the bit both `fn_value_ret` and `slot_ok_t` read. Left over from [cps-performing-fn-returning-fn-value-refused](../archive/cps-performing-fn-returning-fn-value-refused.md), which admitted the rest. |
 
 ## Found resolving defer-of-linear-consume-counts-at-registration (filed 2026-12-24)
 
@@ -3953,7 +3955,6 @@ any struct with an `Option` field triggered it.
 
 | Report | Severity | One line |
 | --- | --- | --- |
-| [cps-performing-fn-returning-fn-value-refused](cps-performing-fn-returning-fn-value-refused.md) | low (false refusal, compile error) | A function that performs and returns a function value -- a capturing lambda or a named function -- is SIG-REJECTed: `fn_sig_ok`'s result gate (`slot_ty`) has no `TY_FN`, though a plain `(fn [int] int)` is one `void *` word. Flag-independent; `tur --interpret` runs it. Also the missing fixture for a multi-shot resume handing one closure out twice |
 | [cps-performing-lambda-capturing-generic-sum-refused](cps-performing-lambda-capturing-generic-sum-refused.md) | low (false refusal, compile error) | A lambda that performs and captures a generic sum's value, `(Option int)` or `(Option Pt)`, is SIG-REJECTed by `fn_sig_ok`'s capture whitelist, though a concrete application has one env layout; an `int`, struct or non-generic `defdata` capture compiles. Workaround: bind what the lambda reads first |
 | [cps-join-of-capturing-lambdas-refused](cps-join-of-capturing-lambdas-refused.md) | low (false refusal, compile error) | In a performing function, an `if`/`match` whose arms are two capturing lambdas, or a payload binder beside a capturing lambda, evicts it (`BODY-UNSUPPORTED EX_CLOSURE`): `cps_fn_join_owned_confined` wants a box made at the join and refuses a binder arm, and a capturing lambda is not delegatable arm by arm. Workaround: bind each lambda to a `let` local first |
 | [recursive-field-binder-pushed-into-vec-emits-bad-c](recursive-field-binder-pushed-into-vec-emits-bad-c.md) | medium (cc error) | Pushing a match binder of a boxed recursive field (`(Cons x r)`, bound `const T *` by the SR4 borrow) into a `Vec` emits `*box = r;` -- a pointer assigned to a struct -- and then boxes the box again. `emit_carrier_bridge_escaping`'s heap-promote does not deref a pass-by-pointer binder. Flag-independent for an `int` head; `tur --interpret` runs it |

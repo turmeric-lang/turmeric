@@ -6389,6 +6389,22 @@ static CTerm *cps_tail(CpsB *b, Expr *e, CKont kont) {
         ac->as.appcont.kont = kont; ac->as.appcont.v = atom_cvar(x);
         return build_letraw(b, e, x, ac);
     }
+    /* cps-performing-fn-returning-fn-value-refused: a capturing lambda that
+     * is the function's RESULT.  Its env goes to the caller, as it does on the
+     * direct path, and whether the caller frees it is the caller's question
+     * (returns_fresh_closure) -- not this path's, which is what keeps a
+     * capturing closure from being a leaf anywhere else
+     * (is_delegatable_value).  Built the way cps_bind builds one, and never
+     * reaped: a handler that resumes twice may be handed the one env twice. */
+    if (kont.kind == KK_RET && e->kind == EX_CLOSURE && e->as.closure_.closure
+        && e->as.closure_.closure->n_captures > 0
+        && !e->as.closure_.closure->is_shift_receiver
+        && !e->as.closure_.closure->is_effect_payload) {
+        CVar x = fresh_cvar(b, &e->type);
+        CTerm *ac = new_term(b, CT_APPCONT);
+        ac->as.appcont.kont = kont; ac->as.appcont.v = atom_cvar(x);
+        return build_letraw(b, e, x, ac);
+    }
     /* A field read or a construction over a value that carries control
      * (get_field_hoisted / make_struct_hoisted): bind the operand(s) first,
      * then the delegated op's result, then deliver. */
