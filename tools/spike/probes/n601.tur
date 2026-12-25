@@ -1,0 +1,23 @@
+;; expect: clean
+;; warns: none
+;; prints: 1365
+;; A factory handed to one parameter that only calls it (the parameter's
+;; function hands it a lambda it makes), and a generic factory.
+;; (The two are in functions of their own: called in one function that is
+;; emitted in continuation style, the generic factory's lambda is never
+;; freed, flag or no flag, and the C has a warning. That is the base
+;; compiler's: docs/reported/cps-generic-fn-result-called-at-once-assigns-pointer-to-int.md.)
+(defn mk [f : (fn [int] int)] : (fn [int] int)
+  (fn [x : int] : int (f x)))
+(defn ap [m : (fn [(fn [int] int)] (fn [int] int)) i : int] : int
+  ((m (fn [x : int] : int (+ x i))) 1))
+(defn gn [A] [f : (fn [A] A)] : (fn [A] A) (fn [x : A] : A (f (f x))))
+(defn body [i : int] : int
+  (ap mk i))
+(defn body2 [i : int] : int
+  ((gn (fn [x : int] : int (+ x i))) 1))
+(defn run [i : int n : int acc : int] : int
+  (if (= i n) acc (run (+ i 1) n (+ acc (body i) (body2 i)))))
+(defn main [] : int
+  (println (run 0 30 0))
+  0)

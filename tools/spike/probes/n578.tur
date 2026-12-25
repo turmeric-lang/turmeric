@@ -1,5 +1,7 @@
-;; expect: leak
-;; warns: TUR-W0731
+;; expect: clean
+;; warns: none
+;; (the lambda that leaves owns the parameter since step 8's ninth part and
+;; frees it: n595.  Below is what was true before.)
 ;; prints: 21
 ;; A plain function parameter captured by a lambda the function hands out:
 ;; the function owns it (the caller boxes a bare function for that), and a

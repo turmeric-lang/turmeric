@@ -1,5 +1,7 @@
-;; expect: leak
+;; expect: clean
 ;; prints: 8 11 20
+;; (clean since step 8's ninth part: the composing lambda owns the two it
+;; captured, which are counted because the caller keeps them: n599.)
 ;; A closure taken out of a container: popped closure built by composing two lambdas the caller keeps using
 (defn comp2 [f : (fn [int] int) g : (fn [int] int)] : (fn [int] int)
   (fn [x : int] : int (g (f x))))

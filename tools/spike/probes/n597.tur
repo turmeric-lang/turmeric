@@ -1,0 +1,22 @@
+;; expect: clean
+;; warns: none
+;; prints: 1275
+;; A function that took a plain function parameter over frees it on a path
+;; that hands it to nobody: the arm that makes no lambda, the arm that calls
+;; it and does not store it. Both leaked with nothing said (the second one
+;; before this part too).
+(defn a2 [x : int] : int (* x 2))
+(def ^mut gf : (fn [int] int) (fn [x : int] : int x))
+(defn maybe [c : bool f : (fn [int] int)] : (fn [int] int)
+  (if c (fn [x : int] : int (f x)) a2))
+(defn stash [f : (fn [int] int) n : int] : int
+  (if (> n 27)
+    (do (set! gf f) 1)
+    (f n)))
+(defn body [i : int] : int
+  (+ ((maybe (> i 9) (fn [x : int] : int (+ x i))) 1) (stash (fn [x : int] : int (+ x i)) i) (gf 1)))
+(defn run [i : int n : int acc : int] : int
+  (if (= i n) acc (run (+ i 1) n (+ acc (body i)))))
+(defn main [] : int
+  (println (run 0 30 0))
+  0)

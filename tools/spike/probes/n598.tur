@@ -1,0 +1,25 @@
+;; expect: leak
+;; warns: TUR-W0731
+;; prints: 2360
+;; Not taken over, and said: two lambdas capture the parameter (one in each
+;; arm of an `if`, and two at once), a lambda bound to a name and called
+;; before it leaves, and the parameter called after the lambda was made.
+(defn either [f : (fn [int] int) c : bool] : (fn [int] int)
+  (if c (fn [x : int] : int (f x)) (fn [x : int] : int (+ 1 (f x)))))
+(defn both [f : (fn [int] int)] : (fn [int] int)
+  (let [a (fn [x : int] : int (f x))
+        b (fn [x : int] : int (+ 1 (f x)))]
+    (fn [x : int] : int (+ (a x) (b x)))))
+(defn used [f : (fn [int] int)] : (fn [int] int)
+  (let [g (fn [x : int] : int (f x))]
+    (if (> (g 1) 1000) g g)))
+(defn after [f : (fn [int] int)] : (fn [int] int)
+  (let [g (fn [x : int] : int (f x))]
+    (if (> (f 1) 1000) g g)))
+(defn body [i : int] : int
+  (+ ((either (fn [x : int] : int (+ x i)) (> i 4)) 1) ((both (fn [x : int] : int (+ x i))) 1) ((used (fn [x : int] : int (+ x i))) 1) ((after (fn [x : int] : int (+ x i))) 1)))
+(defn run [i : int n : int acc : int] : int
+  (if (= i n) acc (run (+ i 1) n (+ acc (body i)))))
+(defn main [] : int
+  (println (run 0 30 0))
+  0)

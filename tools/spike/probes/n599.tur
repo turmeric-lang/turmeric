@@ -1,0 +1,20 @@
+;; expect: clean
+;; warns: none
+;; prints: 2355
+;; The caller goes on using a lambda it handed to a factory, hands one to
+;; two parameters at once, and to two factories: the lambda has more than one
+;; holder, so they are counted (n592) and the factory's lambda is one of them.
+(defn mk [f : (fn [int] int)] : (fn [int] int)
+  (fn [x : int] : int (f x)))
+(defn two [f : (fn [int] int) g : (fn [int] int)] : (fn [int] int)
+  (fn [x : int] : int (g (f x))))
+(defn body [i : int] : int
+  (let [f (fn [x : int] : int (+ x i))
+        g (mk f)
+        h (mk f)]
+    (+ (g 1) (h 2) ((two f f) 1) (f 2))))
+(defn run [i : int n : int acc : int] : int
+  (if (= i n) acc (run (+ i 1) n (+ acc (body i)))))
+(defn main [] : int
+  (println (run 0 30 0))
+  0)

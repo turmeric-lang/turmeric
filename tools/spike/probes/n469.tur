@@ -1,5 +1,6 @@
 ;; expect: clean
-;; warns: TUR-W0731
+;; warns: none
+;; (TUR-W0731 was printed for `two`'s parameters until step 8's ninth part.)
 ;; (two holders, counted and freed by the last one: n592.  Marked never-freed
 ;; and warned TUR-W0726 before.)
 ;; prints: 15 15

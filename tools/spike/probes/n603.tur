@@ -1,0 +1,16 @@
+;; expect: refused
+;; One parameter is handed a factory that takes its argument over and a
+;; function that does not.
+(defn a2 [x : int] : int (* x 2))
+(defn mk [f : (fn [int] int)] : (fn [int] int)
+  (fn [x : int] : int (f x)))
+(defn nomk [f : (fn [int] int)] : (fn [int] int) (if (> (f 1) 1000) a2 a2))
+(defn ap [m : (fn [(fn [int] int)] (fn [int] int)) i : int] : int
+  ((m (fn [x : int] : int (+ x i))) 1))
+(defn body [i : int] : int
+  (+ (ap mk i) (ap nomk i)))
+(defn run [i : int n : int acc : int] : int
+  (if (= i n) acc (run (+ i 1) n (+ acc (body i)))))
+(defn main [] : int
+  (println (run 0 30 0))
+  0)
