@@ -115,6 +115,17 @@ int tur_name_collides_libc(const char *name, size_t len);
  * docs/archive/history/c-keyword-function-names-not-mangled.md. */
 int tur_name_is_c_keyword(const char *name, size_t len);
 
+/* param-or-field-named-far-or-near-fails-on-windows: the lowercase names the
+ * Windows headers define as object-like macros (`far`, `near`, `pascal`,
+ * `cdecl`, `interface`, `small`, `hyper`).  tur_platform_macro_index gives a
+ * name's index in that list, or -1; tur_platform_macro_name the reverse.
+ * tur_name_collides_libc already answers true for them (a bare global is
+ * prefixed); these two are for the unit-level `#undef` that covers a
+ * parameter, local, field or capture of one of those names. */
+#define TUR_PLATFORM_MACRO_COUNT 7
+int         tur_platform_macro_index(const char *name, size_t len);
+const char *tur_platform_macro_name(int index);
+
 /* Prefix applied to a source name whose C spelling would collide with something
  * the C side already owns -- a libc/POSIX symbol the system headers declare, or
  * a C reserved word.  A user name that literally starts with `tur_u_` cannot

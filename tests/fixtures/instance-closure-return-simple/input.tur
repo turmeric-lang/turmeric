@@ -8,8 +8,10 @@
 ;; handle and miscompiling.  Now the closure return is carried as the int64_t
 ;; fat-closure handle, matching the rest of the language.
 ;;
-;; The returned closure captures nothing, so it is a bare function pointer;
-;; apply it through a thin (captureless) cast.
+;; The result is a closure handle whatever the instance body is, as a defn's
+;; declared function result is, so it is called like any function value
+;; (typeclass-method-fn-result-has-no-one-representation).  This fixture
+;; used to read it through an inline-C cast to a bare function pointer.
 
 (defclass HasArr [a]
   (arr-of [self] : (fn [int] int)))
@@ -21,12 +23,8 @@
   (arr-of [self]
     (fn [x :int] :int (+ x 1))))
 
-;; Apply a captureless closure (a bare int64_t(*)(int64_t) function pointer).
-(defn call-thin [f x] :int
-  ```c return ((int64_t(*)(int64_t))(intptr_t)f)(x); ```)
-
 (defn main [] :int
   (let [w (:: (make-struct ArrW 0) (ArrW int))
         g (.arr-of w)]
-    (println (call-thin g 41)))   ;; 42
+    (println (g 41)))   ;; 42
   0)

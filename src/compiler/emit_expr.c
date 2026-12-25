@@ -13362,6 +13362,15 @@ static bool emit_call_is_folded_owned_intrinsic(const Expr *e) {
            strcmp(n, "sum-field-word") == 0;
 }
 
+/* A fn-typed slot whose RESULT is itself a function: every reader takes
+ * that result as a closure handle (`void *`), type variables in its
+ * signature or not, so it is never the erased word. */
+static bool fn_sink_result_is_handle(const Type *fn) {
+    return fn && fn->kind == TY_FN && fn->as.fn.result_full_type &&
+           fn->as.fn.result_full_type->kind == TY_FN &&
+           fn->as.fn.result_full_type->as.fn.result_kind != TY_UNKNOWN;
+}
+
 char *emit_value(EmitCtx *ctx, Buf *body, const Expr *e) {
     /* G3 general catch-unwind splitter: a registered hole emits its C temp name
      * verbatim (the suspended sub-expression's already-delivered value). */
@@ -18101,10 +18110,8 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                      * (*)(void *, int64_t, tur_adt_Point *)` while the box
                      * returns `tur_adt_Point *`.  Take the declared result too
                      * when it resolves to a pointer, and hand the call's word
-                     * back to the erased consumer.  A float result stays as it
-                     * was: a box built erased returns its bits in rax, and
-                     * reading xmm0 instead would turn a type mismatch into a
-                     * wrong answer. */
+                     * back to the erased consumer.  A float result is taken
+                     * below, and only inside a clone. */
                     /* generator-thunk-call-site-returns-void-ptr-not-carrier:
                      * NOT when the closure-head block above already read the
                      * thunk's own recorded return spelling.  There the `int` is
@@ -18125,6 +18132,55 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                         word_back = dl > 0 && drc[dl - 1] == '*' &&
                                     !emit_repr_type_mentions_tyvar(&decl_ptr_res) &&
                                     !type_is_b4box_closure_slot(decl_ptr_res);
+                    }
+                    /* curried-fn-param-with-tyvar-result-called-thin: the
+                     * mirror for a float.  A callee whose DECLARED result is
+                     * still a type variable here was built by code that did
+                     * not know the instantiation -- `((ident2 1) 3.5)` with
+                     * `ident2 [A] [a : int] : (fn [A] A)` -- so its box
+                     * takes and returns words, and the parameters below are
+                     * already cast that way.  The call's own type is the
+                     * float: read the word and take its bits. */
+                    /* float-through-generic-fn-value-reads-wrong-register:
+                     * inside a clone the declared result RESOLVES to the
+                     * float, and every closure that reaches here was built
+                     * at that instantiation (a returned closure's own
+                     * returned closure included), so it returns in xmm0. */
+                    if (!head_sig_known && !word_back &&
+                        ctx->current_abi_specialization &&
+                        disp_result.kind == TY_INT &&
+                        fn_binding->type.kind == TY_FN &&
+                        fn_binding->type.as.fn.result_full_type) {
+                        Type sres = emit_resolve_type(ctx,
+                            *fn_binding->type.as.fn.result_full_type);
+                        if (sres.kind == TY_FLOAT || sres.kind == TY_FLOAT64) {
+                            disp_result = sres;
+                            ret_c = type_c_name(disp_result);
+                        }
+                    }
+                    bool float_bits_back = false;
+                    const char *float_bits_c = NULL;
+                    /* A pointer result the same way (`((ident2 1) "q")`):
+                     * the bits are the pointer, but the box returns
+                     * `int64_t`, and calling it through `const char *(*)`
+                     * is a -fsanitize=function trap. */
+                    size_t fbb_len = ret_c ? strlen(ret_c) : 0;
+                    bool fbb_ptr = fbb_len > 0 && ret_c[fbb_len - 1] == '*' &&
+                                   disp_result.kind != TY_FN &&
+                                   !type_is_b4box_closure_slot(disp_result);
+                    if (!head_sig_known && !word_back &&
+                        fn_binding->type.kind == TY_FN &&
+                        (disp_result.kind == TY_FLOAT ||
+                         disp_result.kind == TY_FLOAT64 || fbb_ptr)) {
+                        const Type *drf = fn_binding->type.as.fn.result_full_type;
+                        Type dres = drf ? emit_resolve_type(ctx, *drf)
+                            : emit_type_from_kind(fn_binding->type.as.fn.result_kind);
+                        if (dres.kind == TY_TYVAR) {
+                            float_bits_back = true;
+                            float_bits_c = ret_c;
+                            disp_result = emit_type_from_kind(TY_INT);
+                            ret_c = type_c_name(disp_result);
+                        }
                     }
                     Type arg_types[MAX_FN_ARITY];
                     char **arg_strs = (n > 0)
@@ -18174,6 +18230,9 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                      * parameters were already cast at their declared types. */
                     Buf out; buf_init(&out);
                     if (word_back) buf_puts(&out, "(int64_t)(intptr_t)(");
+                    if (float_bits_back)
+                        buf_printf(&out, "((union { int64_t d; %s s; }){.d = (",
+                                   float_bits_c);
                     /* narrow-closure-result-read-through-int64-carrier: slot 0
                      * (and the typed-thunk typedef) return a narrow result
                      * widened; convert back to the declared type. */
@@ -18301,6 +18360,10 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                     if (narrow_back) buf_puts(&out, ")");
                     if (carrier_unbox) buf_puts(&out, ")");
                     if (word_back) buf_puts(&out, ")");
+                    if (float_bits_back) {
+                        buf_puts(&out, ")}).s");
+                        ret_c = float_bits_c;
+                    }
                     buf_putc(&out, '\0');
                     char *result = site_fn_value_call(ctx, e, strdup(out.data), ret_c);
                     buf_free(&out);
@@ -19975,8 +20038,9 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                                 ctx->fat_box_sink_type = rt;
                                 ctx->fat_box_sink_erased_mask = m;
                                 ctx->fat_box_sink_erased_res =
-                                    emit_repr_type_mentions_tyvar(rt->as.fn.result_full_type) ||
-                                    rt->as.fn.result_kind == TY_TYVAR;
+                                    !fn_sink_result_is_handle(rt) &&
+                                    (emit_repr_type_mentions_tyvar(rt->as.fn.result_full_type) ||
+                                     rt->as.fn.result_kind == TY_TYVAR);
                             }
                         } else if (!matched_spec || fn_binding->body_is_inline_c) {
                             uint64_t m = 0;
@@ -19990,8 +20054,9 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                             ctx->fat_box_sink_type = decl;
                             ctx->fat_box_sink_erased_mask = m;
                             ctx->fat_box_sink_erased_res =
-                                emit_repr_type_mentions_tyvar(decl->as.fn.result_full_type) ||
-                                decl->as.fn.result_kind == TY_TYVAR;
+                                !fn_sink_result_is_handle(decl) &&
+                                (emit_repr_type_mentions_tyvar(decl->as.fn.result_full_type) ||
+                                 decl->as.fn.result_kind == TY_TYVAR);
                         }
                     }
                 }
@@ -20828,6 +20893,24 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                                    pk == TY_UINT64 || pk == TY_PTR_VOID);
                         if (g_sr1_sum_byvalue && int_carrier_param &&
                             !matched_spec && emit_type_is_byvalue_sum(ctx, rarg)) {
+                            /* recursive-field-binder-pushed-into-vec-emits-
+                             * bad-c: the sum twin of the struct arm below.  A
+                             * by-value sum PARAMETER, and a match binder of a
+                             * boxed recursive field (the SR4 borrow), are both
+                             * `const T *`, so `raw` names the pointer: the
+                             * bridge's `*box = raw` assigned a pointer to a
+                             * struct, and the pass-by-ptr deref further down
+                             * then dereferenced the box word it got back and
+                             * boxed that again.  Hand the bridge the pointee
+                             * and say the word is already the carrier. */
+                            if (expr_is_pbp_param(ctx, emit_arg)) {
+                                Buf _db; buf_init(&_db);
+                                buf_printf(&_db, "(*(%s))", raw);
+                                free(raw);
+                                raw = strdup(_db.data);
+                                buf_free(&_db);
+                                pbp_carrier_cast = true;
+                            }
                             raw = emit_carrier_bridge_escaping(
                                       ctx, body, raw, CK_CONCRETE, CK_CARRIER, rarg);
                         } else if ((pk == TY_TYVAR || pk == TY_FORALL || pk == TY_EXISTS) &&
@@ -26485,12 +26568,28 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
              * shim at the FUNCTION's own types, else all words) would spell
              * slot 0 differently, store an adapter at the reader's spelling.
              * Scalar and pointer positions only; aggregates keep their shims. */
-            if (!typed_shim && ctx->fat_box_sink_type &&
-                ctx->fat_box_sink_type->kind == TY_FN &&
-                ctx->fat_box_sink_type->as.fn.arity == arity &&
+            /* ...and a function RESULT's box carries its reader on the node
+             * (sink_fn_type, set by the tail normalizer): the declared result
+             * type, read at the instantiation inside a clone.  A named
+             * generic returned from one -- `(defn mk-gid [A] [x : A] : (fn
+             * [A] A) gid)` -- is still the base `gid`, defined at words, so
+             * the typed shim at the resolved types called it through
+             * `const char *(*)(const char *)`: a -fsanitize=function trap,
+             * and at a float the wrong register. */
+            const Type *own_sink =
+                (!ctx->fat_box_sink_type && ctx->current_abi_specialization &&
+                 e->as.fn_to_fat_.sink_fn_type &&
+                 e->as.fn_to_fat_.sink_fn_type->kind == TY_FN)
+                    ? e->as.fn_to_fat_.sink_fn_type : NULL;
+            const Type *box_sink = own_sink ? own_sink : ctx->fat_box_sink_type;
+            uint64_t box_sink_mask = own_sink ? 0 : ctx->fat_box_sink_erased_mask;
+            bool box_sink_eres = own_sink ? false : ctx->fat_box_sink_erased_res;
+            if (!typed_shim && box_sink &&
+                box_sink->kind == TY_FN &&
+                box_sink->as.fn.arity == arity &&
                 !fnty.as.fn.is_variadic && !e->as.fn_to_fat_.erased_result &&
                 arity <= MAX_FN_ARITY && fnptr && emit_str_is_bare_ident(fnptr)) {
-                const Type *sk = ctx->fat_box_sink_type;
+                const Type *sk = box_sink;
                 const char *rrc = emit_sig_lookup_ret_ctype(fnptr);
                 const char *rpc[MAX_FN_ARITY], *apc[MAX_FN_ARITY], *dpc[MAX_FN_ARITY];
                 bool have = rrc && *rrc;
@@ -26504,7 +26603,7 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                     bool differs = false;
                     for (uint8_t i = 0; i < arity; i++) {
                         Type pt = emit_resolve_type(ctx, emit_fn_arg_type_from_type(*sk, i));
-                        apc[i] = (ctx->fat_box_sink_erased_mask & ARG_IDX_BIT(i))
+                        apc[i] = (box_sink_mask & ARG_IDX_BIT(i))
                                      ? "int64_t"
                                      : thunk_param_slot_c_name(pt);
                         dpc[i] = typed_ok ? thunk_param_slot_c_name(fnt_params[i]) : "int64_t";
@@ -26516,9 +26615,11 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                          * not at its declared pointer type. */
                         if (strcmp(rpc[i], dpc[i]) != 0) differs = true;
                     }
-                    const char *arc = ctx->fat_box_sink_erased_res
+                    const char *arc = box_sink_eres
                         ? "int64_t" : thunk_result_slot_c_spelling(type_c_name(srt));
                     const char *drc = typed_ok ? thunk_result_slot_c_name(fnt_result) : "int64_t";
+                    /* The default shim calls the function at drc as well. */
+                    if (own_sink && strcmp(rrc, drc) != 0) differs = true;
                     if (strcmp(arc, drc) != 0) differs = true;
                     if (differs)
                         typed_shim = ensure_call_adapter_ex(

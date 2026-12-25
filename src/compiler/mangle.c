@@ -235,6 +235,49 @@ static int sorted_strcmp(const void *key, const void *elem) {
     return strcmp((const char *)key, *(const char *const *)elem);
 }
 
+/* Object-like MACROS the Windows headers define in lowercase.  MinGW's
+ * <minwindef.h> has `#define far` and `#define near` (the 16-bit pointer
+ * qualifiers, now empty), so `static int64_t far(int64_t);` loses its name
+ * and reads as a declaration of `int64_t` -- a cc error on Windows only, for
+ * a program that builds everywhere else.  `pascal` (`__stdcall`) and `cdecl`
+ * are that header's too; `interface` (`struct`), `small` (`char`) and `hyper`
+ * (`__int64`) come from the COM/RPC ones (<combaseapi.h>, <rpcndr.h>), which
+ * an inline-C block reaches by including a Windows API header of its own.
+ *
+ * Hand-written, unlike the libc and libm lists: those are derived from a
+ * glibc host, which defines none of these.
+ *
+ * Two guards read this list, for the two kinds of position:
+ *   - a bare GLOBAL (function, def) gets the `tur_u_` prefix, as a libc name
+ *     does (tur_name_collides_libc);
+ *   - a PARAMETER, local, struct field or closure capture keeps its
+ *     spelling, because an inline-C body may name it -- `(float)far -
+ *     (float)near` is what a projection matrix's body says -- and renaming
+ *     it underneath that body would break the platforms that work.  The
+ *     unit `#undef`s the name instead, after its includes
+ *     (platform_macro_undef_splice, emit_core.c).
+ * Sorted for bsearch. */
+#define TUR_N_PLATFORM_MACROS TUR_PLATFORM_MACRO_COUNT
+static const char *const g_platform_macros[TUR_N_PLATFORM_MACROS] = {
+    "cdecl", "far", "hyper", "interface", "near", "pascal", "small",
+};
+
+int tur_platform_macro_index(const char *name, size_t len) {
+    if (!name || len < 3 || len > 9) return -1;
+    char buf[16];
+    memcpy(buf, name, len);
+    buf[len] = '\0';
+    const char *const *hit =
+        bsearch(buf, g_platform_macros, TUR_N_PLATFORM_MACROS,
+                sizeof(g_platform_macros[0]), sorted_strcmp);
+    return hit ? (int)(hit - g_platform_macros) : -1;
+}
+
+const char *tur_platform_macro_name(int index) {
+    return (index >= 0 && index < TUR_N_PLATFORM_MACROS)
+               ? g_platform_macros[index] : NULL;
+}
+
 int tur_name_collides_libc(const char *name, size_t len) {
     if (!name || len == 0) return 0;
     /* Callers pass a NUL-terminated Symbol whose text is exactly `len` bytes;
@@ -559,40 +602,18 @@ int tur_name_collides_libc(const char *name, size_t len) {
         "ynl",
     };
     /* Not functions, but names a header owns just as firmly: object-like
-     * MACROS the Windows headers define in lowercase.  MinGW's <minwindef.h>
-     * has `#define far` and `#define near` (the 16-bit pointer qualifiers, now
-     * empty), so `static int64_t far(int64_t);` loses its name and reads as a
-     * declaration of `int64_t` -- a cc error on Windows only, for a program
-     * that builds everywhere else.  `pascal` and `cdecl` are that header's
-     * too; `interface`, `small` and `hyper` come from the COM/RPC ones
-     * (<combaseapi.h>, <rpcndr.h>), which an inline-C block reaches by
-     * including a Windows API header of its own.
-     *
-     * Hand-written, unlike the two lists above: they are derived from a glibc
-     * host, which defines none of these.  Guarded on EVERY host all the same,
-     * so a symbol's C name does not depend on where the program was compiled.
-     *
-     * Here, with the names guarded only as a bare global, and NOT with the
-     * keywords, which are guarded as a parameter and a struct field too.  A
-     * macro does take the name out of those positions on Windows, but an
-     * inline-C body may name its parameter -- `(float)far - (float)near` is
-     * what a projection matrix's body says -- and that compiles today wherever
-     * the macro is absent.  Renaming the parameter underneath it would break
-     * the platforms that work to fix the one that does not; see
-     * docs/reported/param-or-field-named-far-or-near-fails-on-windows.md.
-     * Sorted for bsearch.  docs/archive/defn-named-far-or-near-fails-on-windows.md. */
-    static const char *const platform_macros[] = {
-        "cdecl", "far", "hyper", "interface", "near", "pascal", "small",
-    };
+     * MACROS the Windows headers define in lowercase (g_platform_macros,
+     * below).  Guarded on EVERY host, so a symbol's C name does not depend
+     * on where the program was compiled.
+     * docs/archive/defn-named-far-or-near-fails-on-windows.md. */
     return bsearch(name, libc_names,
                    sizeof(libc_names) / sizeof(libc_names[0]),
                    sizeof(libc_names[0]), sorted_strcmp) != NULL ||
            bsearch(name, libm_names,
                    sizeof(libm_names) / sizeof(libm_names[0]),
                    sizeof(libm_names[0]), sorted_strcmp) != NULL ||
-           bsearch(name, platform_macros,
-                   sizeof(platform_macros) / sizeof(platform_macros[0]),
-                   sizeof(platform_macros[0]), sorted_strcmp) != NULL;
+           bsearch(name, g_platform_macros, TUR_N_PLATFORM_MACROS,
+                   sizeof(g_platform_macros[0]), sorted_strcmp) != NULL;
 }
 
 int tur_name_is_c_keyword(const char *name, size_t len) {

@@ -571,12 +571,12 @@ def k_f32_to_i32(t):
            "union { %s s; tsf v; } ua = {a};" % cstruct(t),
            "union { %s s; tsi v; } ur;" % cstruct(i),
            "tsf x = ua.v;",
-           "tsi big = (tsi)(x >= 2147483648.0f), small = (tsi)(x < -2147483648.0f);",
-           "tsi bad = (tsi)(x != x) | big | small;",
+           "tsi big = (tsi)(x >= 2147483648.0f), low = (tsi)(x < -2147483648.0f);",
+           "tsi bad = (tsi)(x != x) | big | low;",
            "union { tsf f; tsi i; } c = {x};",
            "c.i &= ~bad;",
            "tsi r = __builtin_convertvector(c.f, tsi);",
-           "ur.v = (r & ~bad) | (big & 2147483647) | (small & (-2147483647 - 1));",
+           "ur.v = (r & ~bad) | (big & 2147483647) | (low & (-2147483647 - 1));",
            "return ur.s;"]
     lane = (["%s r;" % cstruct(i)]
             + ["r.l%d = %s;" % (k, F2I % {"x": "a.l%d" % k}) for k in range(4)]

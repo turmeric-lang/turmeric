@@ -1,0 +1,19 @@
+;; app/geom -- a struct whose fields, and functions whose parameters, are
+;; named after lowercase macros of the Windows headers.  This module's
+;; generated .h carries the struct, so it needs the `#undef`s as much as
+;; the .c does.
+
+(defmodule app/geom
+  (export Clip span c-span widen)
+
+  (defstruct Clip [near : float far : float])
+
+  (defn span [near : float far : float] : float (- far near))
+
+  (defn c-span [near : float far : float] : float
+    ```c
+    return (double)far - (double)near;
+    ```)
+
+  (defn widen [c : Clip small : float] : Clip
+    (Clip (- (.near c) small) (+ (.far c) small))))

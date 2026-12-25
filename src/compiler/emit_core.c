@@ -9262,6 +9262,82 @@ void cstr_codegen_splice(Buf *out, size_t at) {
     buf_free(&band);
 }
 
+/* param-or-field-named-far-or-near-fails-on-windows: MinGW's headers define
+ * `far`, `near`, `pascal`, `cdecl`, `interface`, `small` and `hyper` as
+ * object-like macros, so a parameter, local, struct field or closure capture
+ * of one of those names does not compile there -- `f(double near, double
+ * far)` reads `f(double , double )` with a body of `( - )`.  A bare global
+ * is prefixed (tur_name_collides_libc); these positions cannot be, because
+ * an inline-C body may name them.  So the unit takes the macro away instead:
+ * `#undef` for each of the names the unit uses as an identifier, written at
+ * `at` -- after the runtime preamble and the hoisted includes, which are the
+ * headers that use the words as qualifiers, and before the first definition.
+ *
+ * Found by reading the finished unit's text from `at` on, so it does not
+ * matter which emitter spelled the name (a parameter, a field, an env slot,
+ * a CPS frame member, a local an inline-C body declares for itself), and a
+ * unit that names none of them is byte-for-byte what it was.  Comments and
+ * string / character literals are skipped.  `#undef` of a name that is not a
+ * macro is a no-op, so the text is the same on every host.
+ *
+ * What it costs: an inline-C body later in the SAME unit can no longer use
+ * the word as the Windows qualifier (`char far *`), nor a Windows macro that
+ * expands to it (`DBTFAR`, and COM's DECLARE_INTERFACE for `interface`); and
+ * a Windows header a body includes below its first line, which is not
+ * hoisted, is read without the macro. */
+void platform_macro_undef_splice(Buf *out, size_t at) {
+    if (!out || at >= out->len) return;
+    bool used[TUR_PLATFORM_MACRO_COUNT] = { false };
+    bool any = false;
+    const char *p = out->data + at, *end = out->data + out->len;
+    while (p < end) {
+        char c = *p;
+        if (c == '/' && p + 1 < end && p[1] == '*') {
+            p += 2;
+            while (p + 1 < end && !(p[0] == '*' && p[1] == '/')) p++;
+            p = (p + 1 < end) ? p + 2 : end;
+        } else if (c == '/' && p + 1 < end && p[1] == '/') {
+            while (p < end && *p != '\n') p++;
+        } else if (c == '"' || c == '\'') {
+            /* Ends at the closing quote, or at the line's end if a comment
+             * the lexer does not know (an `#error` line) held a lone one. */
+            p++;
+            while (p < end && *p != c && *p != '\n') {
+                if (*p == '\\' && p + 1 < end) p++;
+                p++;
+            }
+            if (p < end) p++;
+        } else if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' ||
+                   (c >= '0' && c <= '9')) {
+            const char *b = p;
+            while (p < end &&
+                   ((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
+                    (*p >= '0' && *p <= '9') || *p == '_'))
+                p++;
+            int idx = tur_platform_macro_index(b, (size_t)(p - b));
+            if (idx >= 0) { used[idx] = true; any = true; }
+        } else {
+            p++;
+        }
+    }
+    if (!any) return;
+    Buf band; buf_init(&band);
+    buf_puts(&band,
+        "/* A macro in the Windows headers, a name in this unit. */\n");
+    for (int i = 0; i < TUR_PLATFORM_MACRO_COUNT; i++)
+        if (used[i]) buf_printf(&band, "#undef %s\n", tur_platform_macro_name(i));
+    buf_putc(&band, '\n');
+    size_t tail_len = out->len - at;
+    char *tail = (char *)malloc(tail_len + 1);
+    if (!tail) { fprintf(stderr, "tur: oom\n"); abort(); }
+    memcpy(tail, out->data + at, tail_len);
+    buf_truncate(out, at);
+    buf_write(out, band.data, band.len);
+    buf_write(out, tail, tail_len);
+    free(tail);
+    buf_free(&band);
+}
+
 char *atom_cstr(StrSlice s) {
     return strdup(cstr_codegen_register(s.p, s.len));
 }

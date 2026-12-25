@@ -1388,6 +1388,9 @@ static void ctor_field_set_compound(Elab *e, AdtDef *def, CtorDef *ctor,
         Type *bt = (Type *)arena_alloc(e->arena, sizeof(Type));
         *bt = *t;
         bt->as.fn.boxed = true;
+        /* curried-fn-value-called-thin-without-its-producer: the function a
+         * call through the field returns is a fat handle too. */
+        fn_type_mark_nested_results_boxed(bt);
         t = bt;
         /* closure-drop-glue S2 (Model U): the boxed fn-field owns a heap fat
          * handle (a shim box for a bare fn, or a capturing env), so the struct

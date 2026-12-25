@@ -169,12 +169,31 @@ mangling chokepoint:
 |---|---|---|
 | libc / POSIX symbols the system headers declare | `tur_name_collides_libc` | `static int64_t read(...)` -- "static declaration of 'read' follows non-static declaration" |
 | C reserved words, C89 through C23 | `tur_name_is_c_keyword` | `static int64_t double(int64_t);` -- a syntax error that derails the rest of the file |
-| Lowercase macros of the Windows headers: `far`, `near`, `pascal`, `cdecl`, `interface`, `small`, `hyper` | `tur_name_collides_libc` | `static int64_t far(int64_t);` -- `far` expands to nothing on MinGW, so this declares `int64_t`. Guarded on every host, so a C name does not depend on where the program was compiled. A bare global only, like the libc names: a parameter or field of these names is not guarded, because an inline-C body may name it |
+| Lowercase macros of the Windows headers: `far`, `near`, `pascal`, `cdecl`, `interface`, `small`, `hyper` | `tur_name_collides_libc` | `static int64_t far(int64_t);` -- `far` expands to nothing on MinGW, so this declares `int64_t`. Guarded on every host, so a C name does not depend on where the program was compiled. A bare global only, like the libc names: a parameter or field of these names is not prefixed, because an inline-C body may name it (see below) |
 
 The guard is applied by `raw_name_for_binding` (`emit_core.c`) and mirrored
 byte-for-byte by `elab_mangle_binding_name` (`elab_core.c`), so a definition,
 every call site, and an inline-C `__TUR_CNAME_` splice all resolve to the same
 C name.
+
+A parameter, local, struct field or closure capture named after one of the
+Windows macros keeps its spelling, and the unit takes the macro away instead.
+Once a unit is written, `platform_macro_undef_splice` (`emit_core.c`) reads
+its text and writes an `#undef` for each of the seven names it uses as an
+identifier, after the runtime preamble and the hoisted includes:
+
+```c
+/* A macro in the Windows headers, a name in this unit. */
+#undef far
+#undef near
+```
+
+A unit that names none of them is unchanged. A separately compiled module's
+header gets the same block after its fixed includes, since it carries the
+module's exported structs. The cost is on Windows only: later in that unit an
+inline-C body cannot use the word as the qualifier it once was (`char far
+*`), nor a Windows macro that expands to it, such as `DBTFAR` or, for
+`interface`, COM's `DECLARE_INTERFACE`.
 
 Where it applies differs slightly between the two:
 

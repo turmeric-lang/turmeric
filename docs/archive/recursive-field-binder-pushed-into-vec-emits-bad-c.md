@@ -2,6 +2,8 @@
 
 > Severity: medium (valid program, cc error; flag-independent)
 > Found: 2026-12-16, writing `owned-dsum-take-moves-binder-out`
+>
+> **Resolved 2026-12-25.** See "Fix" at the end.
 
 ## Summary
 
@@ -72,3 +74,35 @@ pointer. The second box seems to come from the type-variable argument of
 - Find which caller promotes twice, and pass the first box through.
 - Fixture: the repro above, with `requires.leak-check` off (the pushed
   element is owned by nobody).
+
+## Fix (2026-12-25)
+
+Both errors came from one arm. The argument walk of a call
+(`emit_value_dispatch`, `src/compiler/emit_expr.c`) boxes a by-value sum
+headed for an `int64_t` carrier slot in its SR1 arm, and that arm handed the
+escaping bridge `raw` as it stood. For a pass-by-pointer value `raw` is the
+pointer, so the bridge wrote `*box = r;`. The walk's later pass-by-pointer
+step then did what it does for every such argument, dereferenced `raw`,
+which by now was the box word, and the by-value-tail seam boxed the result
+again. That is the second box the report could not place.
+
+The struct arm a few lines below already had the answer
+(`vec-push-byvalue-struct-param-emits-unbridged-pointer`): hand the bridge
+the pointee, `(*(r))`, and mark the argument as already a carrier word so
+the later deref is skipped. The sum arm now does the same. One box, filled
+from the pointee:
+
+```c
+tur_adt_L *__t211 = (tur_adt_L *)malloc(sizeof(tur_adt_L));
+*__t211 = (*(r_12));
+vec_hypush_ex(..., (int64_t)(intptr_t)(__t211));
+```
+
+`tests/fixtures/recursive-field-binder-pushed-into-vec` pins the two repros
+and reads the elements back: a binder pushed into a local Vec, a sum
+parameter pushed into a `^mut` global (an `int` head and a `(Vec int)`
+head), and a binder pushed on one path of an `if`. Compiled, `tur jit` and
+`--interpret` print the same. Under ASan there are no errors, with
+`--enable=owned-containers` or without; the elements leak, as the report
+expected (528 bytes in 21 allocations for the fixture's program either
+way).

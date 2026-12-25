@@ -1,0 +1,68 @@
+;; A parameter, local, struct field or closure capture named after a lowercase
+;; macro of the Windows headers must still emit valid C.  MinGW's <minwindef.h>
+;; has `#define far` and `#define near` (empty), so `f(double near, double
+;; far)` read `f(double , double )` with a body of `( - )`, and a struct of
+;; two unnamed members -- a cc error on Windows only.  `pascal` and `cdecl`
+;; are the same header's; `interface`, `small` and `hyper` the COM/RPC ones'.
+;;
+;; These names keep their spelling (an inline-C body says `far`), so the unit
+;; `#undef`s the ones it uses, after its includes.  The top-level twin is
+;; `platform-macro-names`.  tests/check-platform-macro-params.sh compiles this
+;; file's C with the macros defined, on any host.
+;; Regression for
+;; docs/archive/param-or-field-named-far-or-near-fails-on-windows.md.
+
+(defeffect Ask [] : int)
+
+(defstruct Clip [near : float far : float])
+(defstruct ^heap Cam [small : int hyper : int])
+(defstruct Call [pascal : int cdecl : int interface : int])
+
+(defn span [near : float far : float] : float (- far near))
+
+;; An inline-C body names its parameters as written.
+(defn c-span [near : float far : float] : float
+  ```c
+  return (double)far - (double)near;
+  ```)
+
+;; It may also declare a local of its own.
+(defn c-mid [lo : float hi : float] : float
+  ```c
+  double near = (double)lo, far = (double)hi;
+  return (near + far) / 2.0;
+  ```)
+
+(defn depth [far : int] : int
+  (let [near  2
+        small (* near 3)]
+    (+ far small)))
+
+;; A capture: the closure's environment has a member of that name.
+(defn adder [far : int] : (fn [int] int)
+  (fn [near : int] : int (+ near far)))
+
+(defn conv [pascal : int cdecl : int interface : int] : int
+  (+ pascal (+ (* cdecl 10) (* interface 100))))
+
+;; Kept across a perform: a member of the function's frame.
+(defn scaled [far : int hyper : int] : int
+  (let [near (perform (Ask))]
+    (+ (* far near) hyper)))
+
+(defn widen [c : Clip small : float] : Clip
+  (Clip (- (.near c) small) (+ (.far c) small)))
+
+(defn main [] : int
+  (let [c    (widen (Clip 0.75 100.5) 0.25)
+        cam  (make-struct Cam :small 3 :hyper 4)
+        call (Call 1 2 3)]
+    (println (span (.near c) (.far c)))
+    (println (c-span 0.25 7.5))
+    (println (c-mid 1.5 4.0))
+    (println (depth 10))
+    (println ((adder 40) 2))
+    (println (+ (.small cam) (.hyper cam)))
+    (println (conv (.pascal call) (.cdecl call) (.interface call)))
+    (println (handle (scaled 4 2) (Ask [] k) (resume k 10)))
+    0))

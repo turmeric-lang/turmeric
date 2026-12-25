@@ -1,0 +1,3 @@
+docs/reported/generic-returned-closure-at-cstr-not-type-exact.md
+A closure a generic returns at A := cstr is the base lambda, which returns
+int64_t; a generic consumer's clone calls it through a const char * signature.

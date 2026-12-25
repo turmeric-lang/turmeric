@@ -1,8 +1,10 @@
 # A performing function that returns a curried function is refused
 
+> Status: resolved 2026-12-25, by the second fix direction below.
+
 **Severity: low (false refusal, compile error).** Compiled path;
 `tur --interpret` runs it. Filed 2026-12-25, left over from
-[cps-performing-fn-returning-fn-value-refused](../archive/cps-performing-fn-returning-fn-value-refused.md),
+[cps-performing-fn-returning-fn-value-refused](cps-performing-fn-returning-fn-value-refused.md),
 which admitted every other function-value result.
 
 ## Repro
@@ -55,3 +57,21 @@ handle in C, not `void *` (`type_c_name`, `src/compiler/types.c`, the
 Check the result against
 [handle-yielding-curried-fn-value-called-as-code](handle-yielding-curried-fn-value-called-as-code.md),
 which is the same type reaching a caller that does not know it is a closure.
+
+## Fix (2026-12-25)
+
+The second direction, made for
+[handle-yielding-curried-fn-value-called-as-code](handle-yielding-curried-fn-value-called-as-code.md):
+a curried function result is marked `boxed` like every other function result,
+so its C spelling is `void *` and `fn_value_ret` and `slot_ok_t` admit it with
+no change of their own. The repro prints `16`.
+
+`tests/fixtures/cps-performing-fn-returns-curried-fn` has it called in a
+chain, bound from a `handle`, handed to a curried parameter, with the
+`perform` before and after the closure is built, and under a `^multishot`
+handler that resumes twice; every line equals `tur --interpret` and
+`tur jit`. The closures are leaked, as every closure a performing function
+returns is
+([cps-performing-fn-returning-fn-value-refused](cps-performing-fn-returning-fn-value-refused.md),
+*Left over*).
+

@@ -1,0 +1,79 @@
+;; typeclass-method-fn-result -- a typeclass method declared to return a
+;; function returns a closure handle from every instance.
+;;
+;; Regression for typeclass-method-fn-result-has-no-one-representation.  An
+;; instance method returned a bare C function pointer when its body named a
+;; function and a closure handle when its body was a lambda, and the call
+;; was typed `(fn [] : ?)`: the direct call `((mk-one 1) 3)` was TUR-E0002,
+;; and a defn that returned the result, or an ascription to the function
+;; type, segfaulted.  The result is normalized now, as a defn's declared
+;; function result is, so the call carries the declared type.
+;;
+;; Three instances each give a different body shape: a named function, a
+;; lambda, and a join of the two.  Every result is read directly, through a
+;; constrained generic (the dictionary), through a defn that passes it on,
+;; as an argument, from a struct field, from a let, and from a Vec.
+
+(defn inc [b : int] : int (+ b 1))
+(defn halve [b : float] : float (/ b 2.0))
+(defstruct Pt [x : int y : int])
+(defclass Mk [T]
+  (mk-one [x : T] : (fn [int] int))
+  (mk-fl [x : T] : (fn [float] float))
+  (mk-cur [x : T] : (fn [int] (fn [int] int))))
+(definstance Mk [int]
+  (mk-one [x : int] : (fn [int] int) inc)
+  (mk-fl [x : int] : (fn [float] float) halve)
+  (mk-cur [x : int] : (fn [int] (fn [int] int))
+    (fn [a : int] : (fn [int] int) (fn [b : int] : int (+ a b x)))))
+(definstance Mk [bool]
+  (mk-one [x : bool] : (fn [int] int)
+    (fn [b : int] : int (if x (* b 10) b)))
+  (mk-fl [x : bool] : (fn [float] float)
+    (fn [b : float] : float (if x (* b 1.5) b)))
+  (mk-cur [x : bool] : (fn [int] (fn [int] int))
+    (fn [a : int] : (fn [int] int)
+      (if x (fn [b : int] : int (* a b)) inc))))
+(definstance Mk [Pt]
+  (mk-one [p : Pt] : (fn [int] int)
+    (if (> (.x p) 0) inc (fn [b : int] : int (+ b (.y p)))))
+  (mk-fl [p : Pt] : (fn [float] float) halve)
+  (mk-cur [p : Pt] : (fn [int] (fn [int] int))
+    (fn [a : int] : (fn [int] int) (fn [b : int] : int (+ a b (.x p))))))
+(defn gn [T] [(Mk T)] [x : T v : int] : int ((mk-one x) v))
+(defn gen-fl [T] [(Mk T)] [x : T v : float] : float ((mk-fl x) v))
+(defn gen-cur [T] [(Mk T)] [x : T] : int (((mk-cur x) 2) 3))
+(defn gen-ret [T] [(Mk T)] [x : T] : (fn [int] int) (mk-one x))
+(defn app [f : (fn [int] int) v : int] : int (f v))
+(defstruct Box [f : (fn [int] int)])
+(defn main [] : int
+  (println ((mk-one 1) 3))
+  (println ((mk-one true) 3))
+  (println ((mk-one (Pt 1 5)) 3))
+  (println ((mk-one (Pt 0 5)) 3))
+  (println ((mk-fl 1) 7.5))
+  (println ((mk-fl true) 7.5))
+  (println (((mk-cur 1) 2) 3))
+  (println (((mk-cur true) 2) 3))
+  (println (((mk-cur false) 2) 3))
+  (println (gn 1 3))
+  (println (gn true 3))
+  (println (gn (Pt 0 5) 3))
+  (println (gen-fl 1 7.5))
+  (println (gen-fl false 7.5))
+  (println (gen-cur 1))
+  (println (gen-cur true))
+  (println (gen-cur (Pt 4 0)))
+  (println ((gen-ret 1) 3))
+  (println ((gen-ret true) 3))
+  (println (app (mk-one 1) 3))
+  (println (app (mk-one true) 3))
+  (let [b  (Box (mk-one true))
+        f  (mk-one 1)
+        g  (mk-fl true)
+        fs [(mk-one 1) (mk-one true) (mk-one (Pt 0 2))]]
+    (println ((.f b) 4))
+    (println (f 9))
+    (println (g 2.5))
+    (println ((vec-get fs 2) 5)))
+  0)
