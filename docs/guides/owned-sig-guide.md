@@ -135,6 +135,30 @@ lambda is stored, another lambda captured it, it is handed on as a
 `ptr<void>` or to inline C), it is kept for the life of the program
 instead, with `TUR-W0726`.
 
+A function that is handed a function and returns a lambda built over it
+takes the function over, and the lambda it returns frees it:
+
+```turmeric
+(defn compose [f : (fn [int] int) g : (fn [int] int)] : (fn [int] int)
+  (fn [x : int] : int (g (f x))))
+
+(defn demo [k : int] : int
+  (let [h (compose (fn [x : int] : int (+ x k)) (fn [x : int] : int (* x k)))]
+    (h 1)))  ; `h` is freed here, and both lambdas with it
+
+(defn main [] : int
+  (println (demo 3))
+  (println (demo 4))
+  0)
+```
+
+Freeing what `compose` returns frees the lambdas passed for `f` and `g`.
+That holds when the returned lambda is the one thing that still uses the
+parameter. With two lambdas over one parameter, or a call of the
+parameter after the lambda is made, the parameter is not freed and
+`TUR-W0731` says so. A caller that goes on using a lambda it passed is
+fine: that lambda has two holders and is counted.
+
 ## When the compiler refuses: `TUR-E0724`
 
 ```text
@@ -364,8 +388,9 @@ the compiler still frees
 
 It also still leaks, with no warning, in shapes that are listed in the plan
 under "Known holes and limits": among them an owner live on a path that
-ends in `panic`, a lambda moved into a local struct, and an element of a
-container whose element type holds a lambda.
+ends in `panic`, a lambda moved into a local struct, an element of a
+container whose element type holds a lambda, and a `^mut` local that
+holds a lambda and is given another.
 
 Compile time: three nested shapes that used to multiply the checker's work
 are bounded; one constructed shape still doubles per level of nesting
@@ -379,9 +404,9 @@ LeakSanitizer:
 | Programs | Result |
 | --- | --- |
 | the suite's 333 `owned-*` programs | 212 run clean, 17 leak with a warning, 104 are refused, 0 read freed memory or free twice |
-| 626 programs written to attack the rules | all 626 do what their header says (clean, refused, or a named leak) |
-| the other 4,960 fixtures, with the flag forced on | 4,849 pass, 93 are refused, 11 differ only in the C snapshot, 7 fail (below; one of them only by running out its time on this run) |
-| 547 of those that the suite holds leak-free, run for leaks | 493 clean (32 of them with a warning of a leak that does not happen), 19 leak (11 with no warning, which leak with no flag too), 35 refused, 0 memory errors. With no flag: 526 clean, 21 leak |
+| 637 programs written to attack the rules | all 637 do what their header says (clean, refused, or a named leak) |
+| the other 4,961 fixtures, with the flag forced on | 4,849 pass, 93 are refused, 11 differ only in the C snapshot, 8 fail (below; two of them only by running out their time on this run) |
+| 547 of those that the suite holds leak-free, run for leaks | 496 clean (31 of them with a warning of a leak that does not happen), 16 leak (11 with no warning, which leak with no flag too), 35 refused, 0 memory errors. With no flag: 526 clean, 21 leak |
 | 2,052 generated matrix programs | 961 clean, 673 leak, 406 refused, 12 memory errors, which are the base compiler's (the same with no flag) |
 
 Of the 6 that fail, five break under AddressSanitizer with or without the
