@@ -1,0 +1,58 @@
+;; expect: leak
+;; warns: TUR-W0726
+;; prints: 8 7 11 14 7 7
+;; n592's count attacked where the pass cannot say when each holder takes
+;; the lambda. The store is one arm of an `if` that is itself the value
+;; stored; the lambda is captured by another lambda; the name is live
+;; across a `perform` a handler resumes twice (its release would run
+;; twice). The first two are not counted after all: marked
+;; never-freed where they are bound, as before the count, with TUR-W0726.
+;; The third is counted and never released. Each leaks; none is a memory
+;; error. Last, a self tail call handed the lambda twice, once to keep and
+;; once to read (as a `^fat` and as a plain parameter): the name's release
+;; cannot go after the call, and cannot be dropped against the retain,
+;; since the next turn may let its hold go and read on. Marked too.
+(defstruct Holder [run : (fn [int] int)  tag : int])
+(defeffect Pick [] : bool)
+(defn hold [^fat f : (fn [int] int) t : int] : Holder (Holder f t))
+(defn use [h : Holder] : int ((.run h) 1))
+(defn arm [k : int c : bool] : int
+  (let [g (fn [x : int] : int (+ x k))
+        j (fn [x : int] : int (* x k))
+        a (hold g 1)
+        b (hold (if c g j) 2)]
+    (+ (use a) (use b) (g 0))))
+(defn captured [k : int] : int
+  (let [g  (fn [x : int] : int (+ x k))
+        a  (hold g 1)
+        b  (hold g 2)
+        rd (fn [t : int] : int (+ t (g 0)))]
+    (+ (use a) (use b) (rd 0))))
+(defn twice [k : int] : int
+  (let [g (fn [x : int] : int (+ x k))
+        y (use (hold g 1))
+        p (perform (Pick))]
+    (if p (+ y (g 0)) (+ (use (hold g 2)) (g 0)))))
+(defstruct P [run : (fn [int] int)  alt : (fn [int] int)])
+(defn eat [^own h : Holder] : int ((.run h) 1))
+(defn both [n : int ^fat g : (fn [int] int) ^fat h : (fn [int] int) acc : int] : int
+  (if (= n 0)
+    (+ acc (eat (hold g 1)) (h 0))
+    (let [p (P g g)]
+      (both (- n 1) g g (+ acc ((.run p) 0))))))
+(defn lent [n : int ^fat g : (fn [int] int) h : (fn [int] int) acc : int] : int
+  (if (= n 0)
+    (+ acc (eat (hold g 1)) (h 0))
+    (let [p (P g g)]
+      (lent (- n 1) g g (+ acc ((.run p) 0))))))
+(defn main [] : int
+  (println (arm 2 true))
+  (println (arm 2 false))
+  (println (captured 3))
+  (println (handle (twice 3) (Pick [] ^multishot r) (+ (resume r true) (resume r false))))
+  (let [base 1
+        w    (fn [x : int] : int (+ x base))
+        v    (fn [x : int] : int (+ x base))]
+    (println (both 4 w v 0))
+    (println (lent 4 (fn [x : int] : int (+ x base)) (fn [x : int] : int (+ x base)) 0)))
+  0)

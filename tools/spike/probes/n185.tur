@@ -1,5 +1,7 @@
 ;; expect: clean
-;; warns: TUR-W0726
+;; warns: TUR-W0731
+;; (two holders, counted and freed by the last one: n592.  Marked never-freed
+;; and warned TUR-W0726 before.)
 ;; prints: 28 19
 ;; ...one holder in a global, the captured vector changed afterwards and read through both
 (defstruct H [run : (fn [int] int) n : int])

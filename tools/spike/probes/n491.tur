@@ -1,5 +1,7 @@
-;; expect: leak
-;; warns: TUR-W0726
+;; expect: clean
+;; warns: none
+;; (two holders, counted and freed by the last one: n592.  Marked never-freed
+;; and warned TUR-W0726 before.)
 ;; prints: 10 1 7 2 6
 ;; stored in a global on one branch, called after the branches join (review, run 59).
 (defn mk [k : int v : (Vec int)] : (fn [int] int) (fn [x : int] : int (+ x (+ k (vec-len v)))))

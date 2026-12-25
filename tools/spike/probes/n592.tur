@@ -1,0 +1,85 @@
+;; expect: clean
+;; warns: none
+;; prints: 8 8 23 8 7 12 12 10 6 7500
+;; A lambda with more than one holder at once: its holders are counted,
+;; and the last one to let go frees it. Two structs (one through a plain
+;; function parameter) and the name; a global and a struct, the global
+;; then given another lambda; a struct per turn of a loop; a struct that
+;; outlives the name; one arm of an `if`; a `^fat` parameter the function
+;; owns, stored twice and handed to a self tail call; a `match` that takes
+;; the lambda out of one holder while another still has it; 1,500 counted
+;; lambdas alive at once, half of them with a holder already gone (the
+;; count's table grows and empties).
+(defstruct Holder [run : (fn [int] int)  tag : int])
+(defstruct P [run : (fn [int] int)  alt : (fn [int] int)])
+(defdata Box (B (fn [int] int)) (E))
+(def ^mut kept : (fn [int] int) (fn [x : int] : int x))
+(defn hold [^fat f : (fn [int] int) t : int] : Holder (Holder f t))
+(defn hold-p [f : (fn [int] int) t : int] : Holder (Holder f t))
+(defn mk-box [^fat f : (fn [int] int)] : Box (B f))
+(defn keep! [^fat f : (fn [int] int)] : int (do (set! kept f) 0))
+(defn eat [^own h : Holder] : int ((.run h) 1))
+(defn use [h : Holder] : int ((.run h) 1))
+(defn two [k : int] : int
+  (let [g (fn [x : int] : int (+ x k))
+        a (hold g 1)
+        b (hold-p g 2)]
+    (+ (eat a) (eat b) (- 0 (g 1)) (g 1))))
+(defn global [k : int] : int
+  (let [g (fn [x : int] : int (+ x k))
+        a (hold g 1)
+        z (keep! g)]
+    (let [r (+ (kept 1) (use a) z)]
+      (set! kept (fn [x : int] : int x))
+      (+ r (- 0 (g 1)) (g 1)))))
+(defn looped [k : int n : int] : int
+  (let [g      (fn [x : int] : int (+ x k))
+        ^mut i 0
+        ^mut s 0]
+    (while (< i n)
+      (let [h (hold g i)]
+        (set! s (+ s (use h))))
+      (set! i (+ i 1)))
+    (+ s (g 0))))
+(defn outlives [k : int] : Holder
+  (let [g (fn [x : int] : int (+ x k))
+        a (hold g 1)
+        b (hold g 2)]
+    (println (+ (g 1) (use a)))
+    b))
+(defn one-arm [k : int c : bool] : int
+  (let [g (fn [x : int] : int (+ x k))
+        r (if c (eat (hold g 1)) 0)]
+    (+ r (g 1))))
+(defn turns [n : int ^fat g : (fn [int] int) acc : int] : int
+  (if (= n 0)
+    acc
+    (let [p (P g g)]
+      (turns (- n 1) g (+ acc ((.run p) 0) ((.alt p) 0))))))
+(defn taken [k : int] : int
+  (let [g (fn [x : int] : int (+ x k))
+        o (mk-box g)
+        a (hold g 1)]
+    (+ (match o (B f) (f 1) (E) 0) (use a) (- 0 (g 1)))))
+(defn deep [n : int k : int] : int
+  (if (= n 0)
+    0
+    (let [g (fn [x : int] : int (+ x k))
+          h (hold g n)
+          a (if (= (mod n 2) 0) (eat h) 0)
+          r (deep (- n 1) k)]
+      (+ r a (g 0)))))
+(defn main [] : int
+  (println (two 3))
+  (println (global 3))
+  (println (looped 3 5))
+  (let [h (outlives 3)]
+    (println (+ ((.run h) 2) (.tag h))))
+  (println (+ (one-arm 3 true) (one-arm 3 false)))
+  (let [base 1
+        w    (fn [x : int] : int (+ x base))]
+    (println (turns 6 w 0))
+    (println (w 9)))
+  (println (taken 5))
+  (println (deep 1500 3))
+  0)

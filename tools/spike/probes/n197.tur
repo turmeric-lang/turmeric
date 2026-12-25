@@ -1,5 +1,7 @@
 ;; expect: leak
-;; warns: TUR-W0726
+;; warns: TUR-W0731
+;; (the lambda's holders are counted, n592, and it is freed; the container
+;; it captured is still given up, which is the warning and the leak.)
 ;; prints: 8 0 1
 (defstruct H [f : (fn [int] int) n : int])
 (defn run-h [h : H] : int ((.f h) (.n h)))

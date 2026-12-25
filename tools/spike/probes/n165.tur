@@ -1,5 +1,7 @@
-;; expect: leak
-;; warns: TUR-W0726
+;; expect: clean
+;; warns: none
+;; (two holders, counted and freed by the last one: n592.  Marked never-freed
+;; and warned TUR-W0726 before.)
 ;; prints: 12 13 12 22 23 22
 ;; a lambda handed twice to a function whose result is dropped, then called: marked never-freed (no use after free), and it leaks
 (defstruct H [run : (fn [int] int) n : int])

@@ -1,5 +1,7 @@
 ;; expect: clean
-;; warns: TUR-W0726
+;; warns: TUR-W0731
+;; (two holders, counted and freed by the last one: n592.  Marked never-freed
+;; and warned TUR-W0726 before.)
 ;; prints: 10 18 19
 ;; ...the same with no use of the lambda after the loop: two turns are two holders
 (defstruct H [run : (fn [int] int) n : int])

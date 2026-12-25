@@ -1969,7 +1969,20 @@ bool ensure_fatbox_keep(EmitCtx *ctx) {
  *     keep glue, which is what a static box of the same shape carries;
  *   - the keep glue (a static or stack box): unchanged;
  *   - anything else (a closure env's drop glue, a re-pack box's): a no-op
- *     of its own, so the box still reads as "not a { shim, orig } box". */
+ *     of its own, so the box still reads as "not a { shim, orig } box".
+ *
+ * `tur_osig_closure_retain(h)` is the other answer to "more than one
+ * holder": it counts them.  The pass calls it where a holder takes a lambda
+ * whose name keeps its own hold (elab_ownsig.c, "a lambda whose holders are
+ * counted").  The first call puts the count (2) and the box's header in a
+ * side table and replaces the header with `__tur_osig_counted`; every drop
+ * of the handle then goes through that, which takes one off the count and,
+ * at zero, puts the header back and runs the drop the box always had.  A
+ * malloc'd { shim, orig } box (header NULL) gets `__tur_osig_counted_fat`
+ * instead, a second address for the same code, so the fat-callee probe
+ * still knows the box for what it is.  A static or stack box and a pinned
+ * one are left alone.  A count that is too high is a leak; the pass's
+ * one-owner rule is what keeps it from being too low. */
 bool ensure_osig_pin(EmitCtx *ctx) {
     if (!ctx || !ctx->thunk_typedefs) return false;
     if (ctx->osig_pin_emitted) return true;
@@ -1978,12 +1991,117 @@ bool ensure_osig_pin(EmitCtx *ctx) {
     buf_puts(ctx->thunk_typedefs,
         "/* owned-sig: a function value with more than one holder is never freed. */\n"
         "static void __tur_osig_pinned(void *__e) { (void)__e; }\n"
+        /* ...or counted, where the pass can say where each holder takes it
+         * (tur_osig_closure_retain, below). */
+        "typedef struct { void *h; void (*orig)(void *); long n; } __tur_osig_rc_ent;\n"
+        /* (open addressing, linear probing, a power-of-two size kept at
+         * most half full; a removal shifts the run behind it back) */
+        "static __tur_osig_rc_ent *__tur_osig_rc_tab;\n"
+        "static size_t __tur_osig_rc_len, __tur_osig_rc_cap;\n"
+        /* (a lock: a lambda can be dropped on another thread) */
+        "static int __tur_osig_rc_lock;\n"
+        "static void __tur_osig_rc_enter(void) {\n"
+        "    for (;;) {\n"
+        "        int __z = 0;\n"
+        "        if (TUR_ATOMIC_CAS_INT(&__tur_osig_rc_lock, &__z, 1, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;\n"
+        "    }\n"
+        "}\n"
+        "static void __tur_osig_rc_leave(void) {\n"
+        "    int __o = 1;\n"
+        "    (void)TUR_ATOMIC_CAS_INT(&__tur_osig_rc_lock, &__o, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED);\n"
+        "}\n"
+        "static size_t __tur_osig_rc_home(const void *__h) {\n"
+        "    uint64_t __x = (uint64_t)(uintptr_t)__h;\n"
+        "    __x ^= __x >> 33; __x *= UINT64_C(0xff51afd7ed558ccd); __x ^= __x >> 33;\n"
+        "    return (size_t)__x & (__tur_osig_rc_cap - 1);\n"
+        "}\n"
+        "static __tur_osig_rc_ent *__tur_osig_rc_find(const void *__h) {\n"
+        "    if (!__tur_osig_rc_cap) return NULL;\n"
+        "    for (size_t __i = __tur_osig_rc_home(__h);; __i = (__i + 1) & (__tur_osig_rc_cap - 1)) {\n"
+        "        if (!__tur_osig_rc_tab[__i].h) return NULL;\n"
+        "        if (__tur_osig_rc_tab[__i].h == __h) return &__tur_osig_rc_tab[__i];\n"
+        "    }\n"
+        "}\n"
+        "static void __tur_osig_rc_put(__tur_osig_rc_ent __e) {\n"
+        "    size_t __i = __tur_osig_rc_home(__e.h);\n"
+        "    while (__tur_osig_rc_tab[__i].h) __i = (__i + 1) & (__tur_osig_rc_cap - 1);\n"
+        "    __tur_osig_rc_tab[__i] = __e;\n"
+        "}\n"
+        /* (0: no memory for the table -- the caller marks the lambda
+         * never-freed instead) */
+        "static int __tur_osig_rc_add(void *__h, void (*__orig)(void *)) {\n"
+        "    if ((__tur_osig_rc_len + 1) * 2 > __tur_osig_rc_cap) {\n"
+        "        size_t __oc = __tur_osig_rc_cap, __nc = __oc ? __oc * 2 : 16;\n"
+        "        __tur_osig_rc_ent *__ot = __tur_osig_rc_tab;\n"
+        "        __tur_osig_rc_ent *__nt = (__tur_osig_rc_ent *)calloc(__nc, sizeof *__nt);\n"
+        "        if (!__nt) return 0;\n"
+        "        __tur_osig_rc_tab = __nt;\n"
+        "        __tur_osig_rc_cap = __nc;\n"
+        "        for (size_t __i = 0; __i < __oc; __i++)\n"
+        "            if (__ot[__i].h) __tur_osig_rc_put(__ot[__i]);\n"
+        "        free(__ot);\n"
+        "    }\n"
+        "    __tur_osig_rc_ent __e = { __h, __orig, 2 };\n"
+        "    __tur_osig_rc_put(__e);\n"
+        "    __tur_osig_rc_len++;\n"
+        "    return 1;\n"
+        "}\n"
+        );
+    buf_puts(ctx->thunk_typedefs,
+        "static void __tur_osig_rc_del(__tur_osig_rc_ent *__p) {\n"
+        "    size_t __m = __tur_osig_rc_cap - 1, __i = (size_t)(__p - __tur_osig_rc_tab), __j = __i;\n"
+        "    for (;;) {\n"
+        "        __j = (__j + 1) & __m;\n"
+        "        if (!__tur_osig_rc_tab[__j].h) break;\n"
+        "        size_t __k = __tur_osig_rc_home(__tur_osig_rc_tab[__j].h);\n"
+        "        if (__i <= __j ? (__i < __k && __k <= __j) : (__i < __k || __k <= __j)) continue;\n"
+        "        __tur_osig_rc_tab[__i] = __tur_osig_rc_tab[__j];\n"
+        "        __i = __j;\n"
+        "    }\n"
+        "    __tur_osig_rc_tab[__i].h = NULL;\n"
+        "    __tur_osig_rc_len--;\n"
+        "}\n"
+        "static void __tur_osig_counted(void *__h) {\n"
+        "    void (*__orig)(void *) = NULL;\n"
+        "    int __last = 0;\n"
+        "    __tur_osig_rc_enter();\n"
+        "    __tur_osig_rc_ent *__p = __tur_osig_rc_find(__h);\n"
+        "    if (__p && --__p->n == 0) {\n"
+        "        __orig = __p->orig;\n"
+        "        __tur_osig_rc_del(__p);\n"
+        "        __last = 1;\n"
+        "    }\n"
+        "    __tur_osig_rc_leave();\n"
+        "    if (!__last) return;\n"
+        "    void (**__hdr)(void *) = ((void (**)(void *))__h) - 1;\n"
+        "    *__hdr = __orig;\n"
+        "    if (__orig) __orig(__h); else free((void *)__hdr);\n"
+        "}\n"
+        "static void __tur_osig_counted_fat(void *__h) { __tur_osig_counted(__h); }\n"
         "static void tur_osig_closure_pin(void *__h) __attribute__((unused));\n"
         "static void tur_osig_closure_pin(void *__h) {\n"
         "    if (!__h) return;\n"
         "    void (**__hdr)(void *) = ((void (**)(void *))__h) - 1;\n"
-        "    if (*__hdr == NULL) *__hdr = __tur_fatbox_keep;\n"
+        "    if (*__hdr == NULL || *__hdr == __tur_osig_counted_fat) *__hdr = __tur_fatbox_keep;\n"
         "    else if (*__hdr != __tur_fatbox_keep) *__hdr = __tur_osig_pinned;\n"
+        "}\n"
+        );
+    buf_puts(ctx->thunk_typedefs,
+        "static void tur_osig_closure_retain(void *__h) __attribute__((unused));\n"
+        "static void tur_osig_closure_retain(void *__h) {\n"
+        "    if (!__h) return;\n"
+        "    void (**__hdr)(void *) = ((void (**)(void *))__h) - 1;\n"
+        "    if (*__hdr == __tur_fatbox_keep || *__hdr == __tur_osig_pinned) return;\n"
+        "    __tur_osig_rc_enter();\n"
+        "    if (*__hdr == __tur_osig_counted || *__hdr == __tur_osig_counted_fat) {\n"
+        "        __tur_osig_rc_ent *__p = __tur_osig_rc_find(__h);\n"
+        "        if (__p) __p->n++;\n"
+        "    } else if (__tur_osig_rc_add(__h, *__hdr)) {\n"
+        "        *__hdr = *__hdr ? __tur_osig_counted : __tur_osig_counted_fat;\n"
+        "    } else {\n"
+        "        *__hdr = *__hdr ? __tur_osig_pinned : __tur_fatbox_keep;\n"
+        "    }\n"
+        "    __tur_osig_rc_leave();\n"
         "}\n");
     return true;
 }

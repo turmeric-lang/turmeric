@@ -2662,6 +2662,7 @@ Expr *osig_build_drop_fields(Elab *e, Binding *v, uint32_t mask, Span span);
 Expr *osig_build_node_release(Elab *e, Binding *v, Span span);
 Expr *osig_build_closure_drop(Elab *e, Binding *v, Span span);
 Expr *osig_build_closure_pin(Elab *e, Binding *v, Span span);
+Expr *osig_build_closure_retain(Elab *e, Binding *v, Span span);
 Expr *osig_build_zero(Elab *e, Span span);
 void osig_mark_own_slot(Expr *a);
 uint32_t osig_struct_owned_fields(Elab *e, const Type *t);

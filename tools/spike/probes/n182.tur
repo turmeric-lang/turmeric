@@ -1,5 +1,7 @@
 ;; expect: clean
-;; warns: TUR-W0726
+;; warns: TUR-W0731
+;; (two holders, counted and freed by the last one: n592.  Marked never-freed
+;; and warned TUR-W0726 before.)
 ;; prints: 23 18 19
 ;; a use after free in the first form of the two-holders rule: a lambda that captures a local vector, handed on in a loop into a global, called after the function returned (the loop restored the lambda to 'not moved', so its scope freed the vector)
 (defstruct H [run : (fn [int] int) n : int])

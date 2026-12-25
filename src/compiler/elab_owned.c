@@ -37167,6 +37167,7 @@ void osig_closure_drop_setup(Elab *e) {
     osig_extern_void_ptr(e, "tur_closure_drop");
     /* (defined by the emitter when a program uses it: ensure_osig_pin) */
     osig_extern_void_ptr(e, "tur_osig_closure_pin");
+    osig_extern_void_ptr(e, "tur_osig_closure_retain");
     g_osig_pin_used = false;
 }
 
@@ -37199,6 +37200,13 @@ Expr *osig_build_closure_drop(Elab *e, Binding *v, Span span) {
 bool elab_ownsig_pin_used(void) { return g_osig_pin_used; }
 Expr *osig_build_closure_pin(Elab *e, Binding *v, Span span) {
     Expr *x = osig_build_closure_call(e, v, span, "tur_osig_closure_pin");
+    if (x) g_osig_pin_used = true;
+    return x;
+}
+/* One more holder of the function value `v` (ensure_osig_pin has the
+ * count's rule): `(tur_osig_closure_retain (:: v ptr))`. */
+Expr *osig_build_closure_retain(Elab *e, Binding *v, Span span) {
+    Expr *x = osig_build_closure_call(e, v, span, "tur_osig_closure_retain");
     if (x) g_osig_pin_used = true;
     return x;
 }

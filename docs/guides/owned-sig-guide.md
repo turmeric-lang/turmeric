@@ -274,7 +274,7 @@ per name.
 | Code | What is kept, and why |
 | --- | --- |
 | `TUR-W0725` | the value a `set!` of a `^mut` global replaces, when a copy of it or a call through it may still be in use |
-| `TUR-W0726` | a function value handed to something that keeps it and then used again: it has two holders and nothing counts them |
+| `TUR-W0726` | a function value handed to something that keeps it and then used again, where the checker cannot count its holders (an `if` picks it, another lambda captured it, it is live across a `perform` a handler may resume twice). Elsewhere the holders are counted and the last one frees it |
 | `TUR-W0727` | a value live across a `perform`, in a program where a handler may resume a continuation twice |
 | `TUR-W0730` | a value live across a `perform`, in a program where a handler may return without resuming |
 | `TUR-W0728` | the last value of a `^thread-local` global when its thread ends, for the types no free is built for |

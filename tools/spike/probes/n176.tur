@@ -1,5 +1,7 @@
-;; expect: leak
-;; warns: TUR-W0726
+;; expect: clean
+;; warns: none
+;; (two holders, counted and freed by the last one: n592.  Marked never-freed
+;; and warned TUR-W0726 before.)
 ;; prints: 12 36 13 22 66 23
 ;; ...lent to a recursive function between two hand-overs
 (defstruct H [run : (fn [int] int) n : int])

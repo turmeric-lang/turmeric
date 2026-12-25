@@ -1,12 +1,14 @@
-;; expect: leak
-;; warns: TUR-W0726
+;; expect: clean
+;; warns: none
 ;; prints: 4 8 8 8 12 4 4
 ;; n590's rule attacked: the local that took the lambda is gone by the time
 ;; the lambda is called by name -- freed by a callee on one path, freed by
 ;; a callee earlier in the same call's arguments, freed before a later
 ;; binding, freed in one arm of an `if`, or out of scope. Each is two
-;; holders again: the lambda is marked never-freed and TUR-W0726 says so.
-;; No memory error is the point.
+;; holders, the struct and the name. They were marked never-freed and
+;; warned (TUR-W0726) until the holders were counted (n592): the name
+;; keeps its own hold to the end of its scope, so the call is safe and
+;; nothing leaks. No memory error is the point.
 (defstruct Holder [run : (fn [int] int)  tag : int])
 (defn eat [^own h : Holder] : int ((.run h) 1))
 (defn use [h : Holder] : int ((.run h) 1))

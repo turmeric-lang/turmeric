@@ -1334,6 +1334,8 @@ struct Binding {
     bool                osig_captured;
     bool                osig_ppin;       /* ...by a `perform` under a handler that may resume
                                           * twice (pin_live), and for no other reason before */
+    bool                osig_counted;    /* owned-sig: a lambda with more than one holder whose
+                                          * holders are counted, not marked never-freed */
     struct Binding     *osig_holder;     /* owned-sig: the struct or sum local whose
                                           * constructor took this lambda local (held_live) */
     bool                osig_given;      /* handed to code the pass has not read, or aliased by a

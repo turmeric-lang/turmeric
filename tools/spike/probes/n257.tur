@@ -1,5 +1,7 @@
 ;; expect: clean
-;; warns: TUR-W0726
+;; warns: none
+;; (two holders, counted and freed by the last one: n592.  Marked never-freed
+;; and warned TUR-W0726 before.)
 ;; prints: 3 12
 ;; A closure taken out of a container: popped closure passed to a function that keeps it in a global vector
 (def keep : (Vec (fn [int] int)) (vec-new))

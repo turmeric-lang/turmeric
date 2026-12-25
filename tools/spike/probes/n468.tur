@@ -1,5 +1,7 @@
-;; expect: leak
-;; warns: TUR-W0726
+;; expect: clean
+;; warns: TUR-W0731
+;; (two holders, counted and freed by the last one: n592.  Marked never-freed
+;; and warned TUR-W0726 before.)
 ;; prints: 15 15
 ;; a lambda that keeps two the caller still calls: freeing it must
 ;; not free those (they are marked, and leak).

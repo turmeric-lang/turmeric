@@ -1094,7 +1094,7 @@ static Expr *mk_drop_x(Os *os, Binding *b, Span sp) {
         os->n_drops++;
         return rel;
     }
-    if (fn_bind(b) && (b->osig_fn_fate == 3 || fn_join_free(os, b))) {
+    if (fn_bind(b) && (b->osig_fn_fate == 3 || fn_join_free(os, b) || b->osig_counted)) {
         /* a lambda a `match` took out of a node (match_arms): the base
          * compiler frees nothing a node holds, so this pass frees it */
         Type bt = b->type;
@@ -1473,6 +1473,80 @@ static void fn_tails_place(Os *os, Expr **slot, Binding **bs, uint32_t n) {
  * Where the value is a tail call to this function that reads none of them,
  * they are freed BEFORE it (its arguments first), so the call stays a tail
  * call -- a loop written as recursion must not grow the stack. */
+/* (the `do`s retain_wrap wrote, and the name each retains) */
+typedef struct { const Expr *x; Binding *b; const Expr *at; } RWrap;
+static RWrap *g_rwrap;
+static uint32_t g_n_rwrap, g_cap_rwrap;
+static void rwrap_add(const Expr *x, Binding *b, const Expr *at) {
+    if (g_n_rwrap == g_cap_rwrap) {
+        g_cap_rwrap = g_cap_rwrap ? g_cap_rwrap * 2 : 16;
+        g_rwrap = (RWrap *)realloc(g_rwrap, g_cap_rwrap * sizeof *g_rwrap);
+    }
+    g_rwrap[g_n_rwrap].x = x;
+    g_rwrap[g_n_rwrap].at = at;
+    g_rwrap[g_n_rwrap++].b = b;
+}
+static Binding *rwrap_find(const Expr *x) {
+    for (uint32_t i = 0; i < g_n_rwrap; i++) if (g_rwrap[i].x == x) return g_rwrap[i].b;
+    return NULL;
+}
+static const Expr *rwrap_at(const Expr *x) {
+    for (uint32_t i = 0; i < g_n_rwrap; i++) if (g_rwrap[i].x == x) return g_rwrap[i].at;
+    return NULL;
+}
+static void rwrap_forget(const Expr *x) {
+    for (uint32_t i = 0; i < g_n_rwrap; i++) if (g_rwrap[i].x == x) g_rwrap[i].x = NULL;
+}
+static void uncount(Os *os, Binding *b, Span sp);
+/* `x` is `(do (retain rb) ..)` and ends in a tail call: is every retain of
+ * `rb` on the way to that call for an argument of it (the very expression
+ * the store queued, retain_pend), and does no other argument that can
+ * still view `rb` when the callee runs name it?  (A plain value is
+ * computed before the call.)  The way to the call goes through what
+ * tail_args_bind and an inner scope's frees put around it: `(let [a0 ..]
+ * (do (free p) (f a0 rb ..)))`. */
+static bool rwrap_cancels(Os *os, const Expr *x, Binding *rb) {
+    const Expr *at[8];
+    uint32_t w = 0, hit = 0;
+    for (int d = 0; x && d < 32; d++) {
+        if (x->kind == EX_DO && rwrap_find(x) == rb) {
+            if (w == 8) return false;
+            at[w++] = rwrap_at(x);
+            x = x->as.do_.items[1];
+        } else if (x->kind == EX_DO) {
+            uint32_t k = x->as.do_.n;
+            while (k > 0 && x->as.do_.items[k - 1] && x->as.do_.items[k - 1]->kind == EX_DEFER) k--;
+            if (!k) return false;
+            x = x->as.do_.items[k - 1];
+        } else if (x->kind == EX_LET) {
+            for (uint32_t i = 0; i < x->as.let_.n; i++) {
+                const Expr *in = x->as.let_.bindings[i].init;
+                if (!in || (!fnish(in) && !tracked(os, &in->type))) continue;
+                ORef r = { rb, false };
+                refs_visit(in, &r);
+                if (r.hit) return false;
+            }
+            x = x->as.let_.body;
+        } else if (x->kind == EX_ASCRIBE) {
+            x = x->as.ascribe_.inner;
+        } else {
+            break;
+        }
+    }
+    if (!x || x->kind != EX_CALL || !is_self_tail(os, x)) return false;
+    for (uint32_t a = 0; a < x->as.call_.n_args; a++) {
+        const Expr *arg = x->as.call_.args[a];
+        if (!arg) continue;
+        bool mine = false;
+        for (uint32_t i = 0; i < w; i++) if (at[i] == arg) mine = true;
+        if (mine) { hit++; continue; }
+        if (!fnish(arg) && !tracked(os, &arg->type)) continue;
+        ORef r = { rb, false };
+        refs_visit(arg, &r);
+        if (r.hit) return false;
+    }
+    return hit == w;
+}
 static void place_drops(Os *os, Expr **slot, Binding **bs, uint32_t n) {
     Elab *e = os->e;
     Expr *x = *slot;
@@ -1494,6 +1568,35 @@ static void place_drops(Os *os, Expr **slot, Binding **bs, uint32_t n) {
         case EX_LET: case EX_LETREC: place_drops(os, &x->as.let_.body, bs, n); return;
         case EX_ASCRIBE: place_drops(os, &x->as.ascribe_.inner, bs, n); return;
         case EX_DO: {
+            /* `(do (retain g) CALL)` (retain_wrap) with `g`'s release due
+             * after CALL, a tail call: the two cancel.  The store in CALL
+             * takes the name's own hold, as a move would, and nothing is
+             * left to do after the call.  Only where CALL names `g` for
+             * its stores and for nothing else (rwrap_cancels): a callee
+             * handed `g` a second time, to read, may let its hold go
+             * and read on. */
+            Binding *rb = rwrap_find(x);
+            for (uint32_t i = 0; rb && i < n; i++) {
+                if (bs[i] != rb) continue;
+                Binding **b2 = (Binding **)malloc((n ? n : 1) * sizeof *b2);
+                uint32_t w = 0;
+                for (uint32_t j = 0; j < n; j++) if (j != i) b2[w++] = bs[j];
+                if (rwrap_cancels(os, x, rb)) {
+                    *slot = x->as.do_.items[1];
+                    rwrap_forget(x);
+                    if (g_trace) fprintf(stderr, "osig: retain of '%s' cancelled by its release (line %u)\n",
+                                         rb->name ? rb->name->name : "?", (unsigned)x->span.line);
+                } else {
+                    /* (the call reads the name some other way as well, and
+                     * a release after it would end the loop: not counted
+                     * after all -- marked where it is bound, which makes
+                     * this retain and every other do nothing) */
+                    uncount(os, rb, x->span);
+                }
+                place_drops(os, slot, b2, w);
+                free(b2);
+                return;
+            }
             uint32_t k = x->as.do_.n;
             while (k > 0 && x->as.do_.items[k - 1] && x->as.do_.items[k - 1]->kind == EX_DEFER) k--;
             if (k) { place_drops(os, &x->as.do_.items[k - 1], bs, n); return; }
@@ -2587,6 +2690,79 @@ static bool take_nested(Os *os, Expr **slot, OVal v) {
     return true;
 }
 
+/* ---- a lambda whose holders are counted --------------------------------
+ *
+ * A let-bound lambda with more than one holder (share_fn) is marked
+ * never-freed where it is bound, and leaks.  Where the pass knows of every
+ * holder it counts them instead (emit_module.c, ensure_osig_pin):
+ *
+ *   - the name keeps one hold for its whole scope, released where the scope
+ *     ends (mk_drop_x), whatever was stored in between;
+ *   - each store of the name into something that owns it takes one more
+ *     (`(do (tur_osig_closure_retain g) g)`, written here), and that owner's
+ *     drop gives it back through the lambda's header, as any drop of a
+ *     function value does;
+ *   - the name leaving as its scope's or function's value takes its own
+ *     hold with it: no retain, and no release at the scope's end.
+ *
+ * So the name never reads as moved after a store, and every later use is an
+ * ordinary one: no mark, no TUR-W0726.  What it captured is still given up
+ * as for any lambda that left its scope (fn_confined reads osig_shared).
+ * A name given to code the pass has not read, captured by a lambda that
+ * may leave, or live across a multi-shot `perform` is never released, as
+ * before: its count stays up and it leaks, which is the safe side.
+ *
+ * Decided where the lambda is bound, on the last walk, for a name an
+ * earlier walk found shared (walk_let), and for a `^fat` parameter the
+ * function owns (analyze_fn).  One first found shared on the last walk is
+ * marked never-freed as before.
+ *
+ * Where the retain is written.  Not around the variable: a `do` whose value
+ * is a `^fat` parameter is typed as the handle while the parameter travels
+ * as a word, and the effect backend assigns one to the other with no cast.
+ * So the store queues the name (retain_pend) and the nearest expression
+ * around it that is not the value itself takes the retains in front
+ * (walk): the constructor, the call, the `set!`.  That expression runs the
+ * store exactly once each time it runs.  A branch does not -- `(P x (if c
+ * g k))` stores `g` on one path -- so a name still queued where an `if`,
+ * a `match` or any form this list does not name ends is not counted after
+ * all (uncount): it is marked never-freed where it is bound, as before,
+ * which makes the retains already written do nothing.  So is a counted
+ * name a lambda captures: that lambda's own stores of it were walked
+ * without the count. */
+static Expr *mk_do(Elab *e, Expr **items, uint32_t n, Type t, Span sp);
+static bool share_fn(Os *os, const Binding *cb, Span sp);
+static Binding *g_pend_ret[16];
+static Span g_pend_ret_sp[16];
+static const Expr *g_pend_ret_at[16];
+static uint32_t g_n_pend_ret;
+static void uncount(Os *os, Binding *b, Span sp) {
+    if (!b || !b->osig_counted) return;
+    b->osig_counted = false;
+    if (g_trace) fprintf(stderr, "osig: uncount '%s' (line %u)\n", b->name ? b->name->name : "?", (unsigned)sp.line);
+    (void)share_fn(os, b, sp);
+}
+static void retain_pend(Os *os, Binding *b, Span sp, const Expr *at) {
+    if (g_n_pend_ret == 16) { uncount(os, b, sp); return; }
+    g_pend_ret_sp[g_n_pend_ret] = sp;
+    g_pend_ret_at[g_n_pend_ret] = at;
+    g_pend_ret[g_n_pend_ret++] = b;
+}
+static bool retain_wrap(Os *os, Expr **slot, Binding *b, const Expr *at) {
+    Elab *e = os->e;
+    Span sp = (*slot)->span;
+    Binding *tn = mk_local(e, "d", b->type, sp);
+    scope_add(e->scope, tn);
+    Expr *rt = osig_build_closure_retain(e, tn, sp);
+    if (!rt) return false;
+    osig_retarget(rt, tn, b);
+    Expr *items[2] = { rt, *slot };
+    *slot = mk_do(e, items, 2, (*slot)->type, sp);
+    rwrap_add(*slot, b, at);
+    if (g_trace) fprintf(stderr, "osig: retain '%s' (line %u)\n", b->name ? b->name->name : "?", (unsigned)sp.line);
+    return true;
+}
+
 static OVal finish(Os *os, Expr **slot, OVal v, SCtx ctx) {
     Span sp = (*slot)->span;
     const Type *ty = &(*slot)->type;
@@ -2659,6 +2835,11 @@ static OVal finish(Os *os, Expr **slot, OVal v, SCtx ctx) {
         if (!os->dry && !fn_bind(r)) taken_add(r);
         frees_fns_mark(os, r);
         if (ctx == SX_RET) ret_note(os, R_OWNED, 0);
+        if (r->osig_counted && ctx == SX_STORE) {
+            /* (one more holder; the name keeps its own) */
+            if (!os->dry) retain_pend(os, r, sp, *slot);
+            r->osig_moved = MV_NO;
+        }
         return OV_OWNED;
     }
     if (v.field && r && r->osig_role == ROLE_OWNER && !r->osig_captured && !cap_any(os, r) &&
@@ -3177,6 +3358,7 @@ static bool discard_here(Os *os, Expr **slot, OVal d) {
  * walk_let notes the holder (the lambda locals its binding's constructor
  * moved); a holder left over from another walk is not in `os->live`. */
 static bool g_call_head;   /* the variable being walked is the head of a call */
+static bool g_count_fns = true;   /* (TUR_OSIG_NO_COUNT=1 turns the count off: the mark, as before) */
 static bool held_live(Os *os, const Binding *b) {
     Binding *h = b->osig_holder;
     if (!h || b->is_mut || b->is_param || !b->osig_let_bound) return false;
@@ -3249,7 +3431,7 @@ static bool share_fn(Os *os, const Binding *cb, Span sp) {
     const char *nm = b->name ? b->name->name : "?";
     diag_emit_with_code(DIAG_WARNING, sp, TUR_W0726_LAMBDA_SHARED_KEPT,
                         "'%s' is used after it was handed to something that keeps it: the "
-                        "function value has two holders and nothing counts them, so it is "
+                        "function value has two holders that cannot be counted here, so it is "
                         "never freed and what it captured leaks (said once per name; `tur "
                         "explain TUR-W0726`)", nm);
     return true;
@@ -4519,6 +4701,10 @@ static void pin_live(Os *os, Span sp, const Symbol *eff, const Expr *call) {
     }
     for (uint32_t i = 0; i < os->n_live; i++)
         if (os->live[i]->osig_moved == MV_NO && !os->live[i]->osig_captured) {
+            /* (a counted lambda's release would run once per resume: not
+             * counted after all -- marked where it is bound, which a store
+             * after this `perform` is still allowed under) */
+            if (os->live[i]->osig_counted) { uncount(os, os->live[i], sp); continue; }
             why_unfreed(os, "live-across-perform", os->live[i], sp);
             {
                 Binding *pb = os->live[i];
@@ -5174,6 +5360,8 @@ void elab_ownsig_finish(Elab *e) {
     g_taken = NULL;
     g_n_taken = g_cap_taken = 0;
     free(g_pinheld); free(g_pdropped); free(g_ptaken);
+    free(g_rwrap); g_rwrap = NULL; g_n_rwrap = g_cap_rwrap = 0;
+    g_n_pend_ret = 0;
     g_pinheld = g_pdropped = g_ptaken = NULL;
     g_n_pinheld = g_cap_pinheld = g_n_pdropped = g_cap_pdropped = g_n_ptaken = g_cap_ptaken = 0;
 }
@@ -6011,6 +6199,15 @@ static OVal walk_let(Os *os, Expr **slot, SCtx ctx) {
             bind_role(os, lb->binding, v);
             g_bind_ctl_init = false;
             holder_note(lb->binding, hc, n_hc);
+            {
+                /* (a lambda an earlier walk found more than one holder of:
+                 * counted from here -- retain_wrap) */
+                Binding *cb = lb->binding;
+                cb->osig_counted = g_final && !os->dry && g_count_fns && cb->osig_shared &&
+                                   cb->osig_role == ROLE_OWNER && cb->type.kind == TY_FN &&
+                                   !cb->type.as.fn.cfnptr && cb->type.as.fn.boxed && !cb->is_poly_fn &&
+                                   !cb->is_mut && !cb->is_param && user_fn(os);
+            }
         }
         if (lam && lb->binding->osig_role != ROLE_OWNER) caps_settle(os, lb->binding, 0);
     }
@@ -6026,7 +6223,7 @@ static OVal walk_let(Os *os, Expr **slot, SCtx ctx) {
     uint32_t n_temps = n_extra;   /* (the marks go ahead of the temporaries bound at the same place) */
     for (uint32_t i = 0; !os->dry && i < l->as.let_.n; i++) {
         Binding *sb = l->as.let_.bindings[i].binding;
-        if (!sb || !sb->osig_shared) continue;
+        if (!sb || !sb->osig_shared || sb->osig_counted) continue;
         Expr *pin = mk_pin(os, sb, l->span);
         if (!pin) { refuse(os, l->span, "used after it was moved", sb, &sb->type); continue; }
         Binding *pb = mk_local(e, "p", pin->type, l->span);
@@ -6355,7 +6552,32 @@ static bool word_cast_of_fresh_call(Os *os, const Expr *c) {
                 ok ? "fresh, owned here" : "not known fresh");
     return ok;
 }
+static OVal walk_kind(Os *os, Expr **slot, SCtx ctx);
 static OVal walk(Os *os, Expr **slot, SCtx ctx) {
+    uint32_t n0 = g_n_pend_ret;
+    OVal v = walk_kind(os, slot, ctx);
+    if (g_n_pend_ret > n0 && *slot) {
+        /* the retains of the stores under this expression (retain_pend) */
+        switch ((*slot)->kind) {
+        case EX_VAR: case EX_ASCRIBE: case EX_FN_TO_FAT: case EX_POLY_TO_FAT: case EX_POLY_WRAP:
+            break;   /* (the value itself: the expression around it takes them) */
+        case EX_CALL: case EX_MAKE_STRUCT: case EX_DO: case EX_LET: case EX_SET: case EX_SET_FIELD:
+            for (uint32_t i = g_n_pend_ret; i-- > n0;) {
+                Binding *b = g_pend_ret[i];
+                if (b->osig_counted && !retain_wrap(os, slot, b, g_pend_ret_at[i]))
+                    uncount(os, b, g_pend_ret_sp[i]);
+            }
+            g_n_pend_ret = n0;
+            break;
+        default:
+            for (uint32_t i = n0; i < g_n_pend_ret; i++) uncount(os, g_pend_ret[i], g_pend_ret_sp[i]);
+            g_n_pend_ret = n0;
+            break;
+        }
+    }
+    return v;
+}
+static OVal walk_kind(Os *os, Expr **slot, SCtx ctx) {
     Expr *x = *slot;
     if (!x) return OV_NONE;
     switch (x->kind) {
@@ -6389,6 +6611,8 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
              * its callers took from it. */
             const struct Closure *cl = in->as.closure_.closure;
             bool tr_cap = false;
+            for (uint32_t k = 0; k < cl->n_captures; k++)
+                if (cl->captures[k] && cl->captures[k]->osig_counted) uncount(os, cl->captures[k], x->span);
             for (uint32_t k = 0; k < cl->n_captures; k++)
                 if (cl->captures[k] && !cl->captures[k]->is_global && tracked(os, &cl->captures[k]->type))
                     tr_cap = true;
@@ -6997,6 +7221,9 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx) {
          * which variable: each is taken to be), or that frees elements of
          * it: the variable's owner has to know */
         for (uint32_t i = 0; cl && i < cl->n_captures; i++) loop_val(cl->captures[i]);
+        /* (a counted lambda a lambda captures: not counted after all) */
+        for (uint32_t i = 0; cl && i < cl->n_captures; i++)
+            if (cl->captures[i] && cl->captures[i]->osig_counted) uncount(os, cl->captures[i], x->span);
         /* (a lambda that captures, inside the value of a store into a
          * global: whatever it captured -- a struct this pass does not
          * track included -- the global holds from here on: gu_flush) */
@@ -7660,11 +7887,17 @@ static void analyze_fn(Os *os, OsFn *f, bool apply) {
         p->osig_param_idx = 0;
         p->osig_role = ROLE_NONE;
         p->osig_volatile = false;
+        p->osig_counted = false;
         if (i >= 32) continue;
         if (!tracked(os, &p->type) && !fn_bind(p)) continue;
         if ((os->consumed & (1u << i)) && !(f->is_method && (p->is_borrow || borrowy(&p->type)))) {
             p->osig_role = ROLE_OWNER;
             live_push(os, p);
+            /* (a `^fat` parameter this function owns and an earlier walk
+             * found two holders of: counted, not marked -- retain_wrap) */
+            p->osig_counted = apply && g_final && !os->dry && g_count_fns && p->osig_shared && p->is_fat &&
+                              !p->is_poly_fn && !p->is_mut && !p->is_borrow && p->type.kind == TY_FN &&
+                              !p->type.as.fn.cfnptr && !f->is_closure && !f->is_method && user_fn(os);
         } else {
             p->osig_role = ROLE_VIEW; p->osig_vfield = 0;
             p->osig_param_idx = i + 1;
@@ -7679,7 +7912,10 @@ static void analyze_fn(Os *os, OsFn *f, bool apply) {
     RetLams rl = { { NULL }, 0, true };
     if (apply && fb && !keeps) ret_lambdas_collect(&rl, fd);
     uint32_t rl_ref0 = os->n_refused;
+    uint32_t pend0 = g_n_pend_ret;
     OVal bv = walk(os, &fd->body, tr_ret ? SX_RET : SX_DISCARD);
+    for (uint32_t i = pend0; i < g_n_pend_ret; i++) uncount(os, g_pend_ret[i], g_pend_ret_sp[i]);
+    g_n_pend_ret = pend0;
     if (!tr_ret && bv.k == OM_OWNED && tracked(os, &fd->body->type)) {
         OTemp t = temp_open(os, &fd->body);
         temp_close(os, &fd->body, t);
@@ -7702,7 +7938,7 @@ static void analyze_fn(Os *os, OsFn *f, bool apply) {
          * function starts, before anything can hand it on */
         for (uint32_t i = 0; !os->dry && i < fd->n_params; i++) {
             Binding *p = fd->params[i];
-            if (!p || !p->osig_shared || !p->is_param) continue;
+            if (!p || !p->osig_shared || !p->is_param || p->osig_counted) continue;
             Expr *pin = mk_pin(os, p, fd->body->span);
             if (!pin) continue;
             Expr *items[2] = { pin, fd->body };
@@ -8010,6 +8246,7 @@ void elab_ownsig_program(Elab *e, Expr **items, uint32_t n_items) {
     osig_closure_drop_setup(e);
     experiment_warn_if_used("owned-sig");
     g_trace = getenv("TUR_OSIG_TRACE") != NULL;
+    g_count_fns = getenv("TUR_OSIG_NO_COUNT") == NULL;
     g_n_fns = 0;
     gu_reset();
     g_unk_sets = g_unk_reads = false;

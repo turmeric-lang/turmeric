@@ -1,5 +1,7 @@
-;; expect: leak
-;; warns: TUR-W0726
+;; expect: clean
+;; warns: none
+;; (two holders, counted and freed by the last one: n592.  Marked never-freed
+;; and warned TUR-W0726 before.)
 ;; prints: 24 44
 ;; ...when the hand-over is in a later binding of the same let (the mark comes right after the lambda's own binding)
 (defstruct H [run : (fn [int] int) n : int])

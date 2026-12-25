@@ -9978,7 +9978,13 @@ static void emit_e2a_fat_dispatch(CE *ce, const char *callee, const char *who,
          * or NULL (a malloc'd one: it owns nothing); a closure env box's is its
          * drop glue, always.  Only the former has the direct entry in slot 1. */
         ce_line(ce, "  void *__e2ah = ((void **)__e2ab)[-1];");
-        ce_line(ce, "  if (__e2ah == (void *)__tur_fatbox_keep || __e2ah == NULL) {");
+        /* (owned-sig: or the header a counted malloc'd one carries --
+         * ensure_osig_pin) */
+        if (g_opt_owned_sig && ensure_osig_pin(ce->ctx))
+            ce_line(ce, "  if (__e2ah == (void *)__tur_fatbox_keep || __e2ah == NULL || "
+                        "__e2ah == (void *)__tur_osig_counted_fat) {");
+        else
+            ce_line(ce, "  if (__e2ah == (void *)__tur_fatbox_keep || __e2ah == NULL) {");
         ce_line(ce, "    __tur_cps_fn __e2as = __tur_cps_lookup(__e2ab[1]);");
         ce_line(ce, "    if (__e2as) return ((%s)__e2as)(%s%s%s); }", thin_cast, av, sep, thread);
         char *fb = e2a_fallback_stmt(ce, sig, args, n, "__e2ab", thread, call);
