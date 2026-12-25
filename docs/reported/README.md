@@ -34,6 +34,12 @@ sentence above does not cover them. If you touch this file, check
 `ls docs/reported/` against it -- an index that silently omits a quarter of the
 directory is worse for triage than no index.
 
+## Found resolving defer-of-linear-consume-counts-at-registration (filed 2026-12-24)
+
+| Report | Severity | One line |
+| --- | --- | --- |
+| [linear-value-borrowed-by-closure-outlives-its-consume](linear-value-borrowed-by-closure-outlives-its-consume.md) | medium (use-after-free, no diagnostic) | A lambda that only borrows a `^linear` value captures it without consuming it, and nothing ties the closure to the value: `(let [k (fn [] (h-peek h))] (h-free h) k)` compiles and reads freed memory. A partial application through a `^borrow` slot is tracked (TUR-E0150); a lambda is not |
+
 ## Found freeing a `^mut` container-sum local (filed 2026-12-16)
 
 | Report | Severity | One line |
@@ -57,16 +63,16 @@ directory is worse for triage than no index.
 
 | Report | Severity | One line |
 | --- | --- | --- |
-| [module-imports-share-one-namespace](module-imports-share-one-namespace.md) | high (a call silently reaches another module's same-named function) | Every import binds every export by its plain name and the last import wins: `:refer [other]` still lets `twice` through, and `alias/name` resolves to whatever `name` is bound to now, so `o/twice` can call `lib/two`'s. Two modules exporting one name cannot be used together; tur-manifold prefixes its 2D twins `section-` because of it |
-| [linear-value-pushed-into-inferred-vec-is-not-checked](linear-value-pushed-into-inferred-vec-is-not-checked.md) | medium (leak, no diagnostic) | `(let [v (vec-new)] (vec-push! v (h-new 1)) ...)` with a `^linear` `H` compiles and leaks; written `v : (Vec H)` it is TUR-E0110. The phantom-slot check runs at the `let`, before the push fixes the element type |
-| [defer-of-linear-consume-counts-at-registration](defer-of-linear-consume-counts-at-registration.md) | low (expressiveness) | `(defer (h-free h))` counts as consuming `h` where it is written, so using `h` afterwards is TUR-E0101; there is no way to say "release this linear handle at scope exit" |
+| ~~[module-imports-share-one-namespace](../archive/module-imports-share-one-namespace.md)~~ | high (a call silently reaches another module's same-named function) | **RESOLVED 2026-12-24** (archived): a module defining a name another module exports rewrote that export's signature in place, so `o/twice` met `lib/two`'s arity; an alias and a `:refer` now reach their own module's export. A plain name another module exports is TUR-E0003 unless this module refers it. Pinned by `module-same-name-exports-by-alias`, `-refer-one`, `errors/import-refer-does-not-admit-other-exports` and `errors/import-alias-does-not-admit-plain-name` |
+| ~~[linear-value-pushed-into-inferred-vec-is-not-checked](../archive/linear-value-pushed-into-inferred-vec-is-not-checked.md)~~ | medium (leak, no diagnostic) | **RESOLVED 2026-12-24** (archived): the push that fixes an inferred `(vec-new)`'s element to a `^linear` type is TUR-E0110, as a written `(Vec H)` is at its `let`. Pinned by `errors/linear-pushed-into-inferred-vec` |
+| ~~[defer-of-linear-consume-counts-at-registration](../archive/defer-of-linear-consume-counts-at-registration.md)~~ | low (expressiveness) | **RESOLVED 2026-12-24** (archived): a `defer` that is a statement of the `let` or function body binding a linear value consumes it at scope exit, so `(defer (h-free h))` then `(h-peek h)` compiles; a second consume is TUR-E0101. A `defer` in an inner scope or under an `if` still counts where it is written. Pinned by `defer-linear-consume-at-scope-exit` (leak-checked) and three `errors/defer-linear-*` fixtures |
 | ~~[fmt-rewrites-float-literals-in-exponent-form](../archive/fmt-rewrites-float-literals-in-exponent-form.md)~~ | low (cosmetic) | **RESOLVED 2026-12-15** (archived): `tur fmt` printed `60.0` as `6e+01` (shortest round-trip `%g`); a float literal the source spelled is now printed as spelled. Pinned by `fmt-stdin-float-spelling` in `tests/run-fmt.sh` |
 
 ## Found fixing sum-local-of-closure-struct-leaks (filed 2026-12-14)
 
 | Report | Severity | One line |
 | --- | --- | --- |
-| [generic-ctor-literal-match-binder-typed-int](generic-ctor-literal-match-binder-typed-int.md) | low-medium (false rejection) | In a generic function, `(match (Ok x) (Ok v) v (Err e) d)` with `x : A` types `v` as `int` and fails TUR-E0001; a constructor that leaves no parameter open, an ascribed scrutinee or a non-generic function is fine. Likely the open-slot demotion in `elab_match` firing on the known parameter's slot |
+| ~~[generic-ctor-literal-match-binder-typed-int](../archive/generic-ctor-literal-match-binder-typed-int.md)~~ | low-medium (false rejection) | **RESOLVED 2026-12-24** (archived): `(Ok x)` with `x : A` in a generic function is `(Result A E)` now, not the bare `Result`, so `(match (Ok x) (Ok v) v (Err e) d)` binds `v : A`. Pinned by `generic-ctor-literal-match-binder` |
 
 ## Found fixing closure-arg-to-self-handling-callee-kept (filed 2026-12-13)
 

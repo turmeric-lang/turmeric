@@ -1,0 +1,3 @@
+TUR-E0003
+'twice' is not in scope here: module 'lib/two' exports it, but this module does not refer it
+write t/twice, or add it to the import: (import lib/two :as t :refer [twice])

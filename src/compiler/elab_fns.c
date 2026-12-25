@@ -12023,7 +12023,9 @@ Expr *elab_defn(Elab *e, const Form *call) {
         !scope_lookup_visible(e, e->scope, name_f->as.sym))
         elab_pre_declare_toplevel_defn(e, e->arena, (Form *)call);
     Binding *existing = scope_lookup_visible(e, e->scope, name_f->as.sym);
-    if (existing && binding_private_elsewhere(e, existing)) existing = NULL;
+    /* module-imports-share-one-namespace: nor is another module's EXPORTED
+     * defn -- the same rewrite, reached by every importer of that module. */
+    if (existing && binding_owned_elsewhere(e, existing)) existing = NULL;
     /* bare-fat-result-monomorphization: a specialized clone re-elaborates the
      * same `(defn ...)` Form under a mangled name, so the original (lazy)
      * binding is still in scope under the source name.  Do not treat it as a
@@ -14703,7 +14705,7 @@ Expr *elab_defn(Elab *e, const Form *call) {
         } else {
             Expr **items = (Expr **)arena_alloc(e->arena, n_body * sizeof(Expr *));
             for (uint32_t i = 0; i < n_body; i++) {
-                items[i] = elab_form(e, call->as.list.items[body_start + i]);
+                items[i] = elab_body_stmt(e, call->as.list.items[body_start + i]);
                 if (!items[i]) {
                     if (needs_lazy_probe) { lazy_defer = true; break; }
                     if (fn_declared_unsafe) e->unsafe_depth--;
@@ -14727,6 +14729,10 @@ Expr *elab_defn(Elab *e, const Form *call) {
                     return NULL;
                 }
             }
+            /* defer-of-linear-consume-counts-at-registration: a parameter a
+             * statement-level `defer` consumes is spent at function exit. */
+            for (uint32_t i = 0; i < n_params; i++)
+                (void)elab_spend_deferred_linear(params[i], !lazy_defer);
             if (lazy_defer) {
                 body = e_nil(e, call->span);
             } else {
@@ -17573,7 +17579,7 @@ static Expr *elab_fn_impl(Elab *e, const Form *call) {
         } else {
             Expr **items = (Expr **)arena_alloc(e->arena, n_body * sizeof(Expr *));
             for (uint32_t i = 0; i < n_body; i++) {
-                items[i] = elab_form(e, call->as.list.items[body_start + i]);
+                items[i] = elab_body_stmt(e, call->as.list.items[body_start + i]);
                 if (!items[i]) {
                     if (fn_declared_unsafe) e->unsafe_depth--;
                     e->fn_body_depth--;
@@ -17586,6 +17592,8 @@ static Expr *elab_fn_impl(Elab *e, const Form *call) {
                     return NULL;
                 }
             }
+            for (uint32_t i = 0; i < n_params; i++)
+                (void)elab_spend_deferred_linear(params[i], true);
             elab_note_discarded_linear(e, items, n_body - 1);
             body = expr_new(e->arena, EX_DO, items[n_body - 1]->type, call->span);
             body->as.do_.items = items;

@@ -3508,7 +3508,7 @@ void elab_pre_declare_toplevel_defn(Elab *ep, Arena *arena, Form *f) {
                              * correctly) and either reuse it as a forward decl or
                              * emit the shadow diagnostic. */
                             Binding *prev_g = scope_lookup_visible(ep, &ep->global, name_f->as.sym);
-                            if (!prev_g || binding_private_elsewhere(ep, prev_g)) {
+                            if (!prev_g || binding_owned_elsewhere(ep, prev_g)) {
                                 Binding *b = binding_new(ep, name_f->as.sym, fn_type, false, true, f->span);
                                 scope_add(&ep->global, b);
                             }

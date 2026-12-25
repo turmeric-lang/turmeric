@@ -1,8 +1,12 @@
 # A match binder of a constructor literal over a type parameter is typed `int`
 
+> Status: resolved 2026-12-24. A constructor literal whose field fixes a
+> parameter to the enclosing signature's own type variable is typed as the
+> application, open in the parameters it leaves. See "Resolved" below.
+
 **Severity: low-medium (a false rejection, TUR-E0001).** Found 2026-12-14
 while writing probes for the unascribed-`Ok` scope drop
-([sum-local-of-closure-struct-leaks](sum-local-of-closure-struct-leaks.md)).
+([sum-local-of-closure-struct-leaks](../reported/sum-local-of-closure-struct-leaks.md)).
 Reproduces on the session baseline `84906ce4`, compiled and `--interpret`
 alike, flag-independent.
 
@@ -52,3 +56,24 @@ it is demoted too: the check runs before the variable is resolved.
   keeps `A`.
 - Pin `g` above, the `Err`-side twin and the two-parameter `defdata` in a
   fixture, on both engines.
+
+## Resolved (2026-12-24)
+
+The likely cause above was not the cause. The binder was never demoted by the
+`open_slot` test: the scrutinee had no application to read `A` from at all.
+`(Ok x)` with `x : A` fixes `A` to a type variable, and the constructor call
+(`src/compiler/elab_call.c`, the open-parameter typing under
+`fmap-over-underdetermined-constructor-is-a-defless-shell`) typed the literal
+as the application `(Result A E)` only when a field fixed a parameter to a
+CONCRETE type. With nothing concrete it fell back to the bare `Result`, and
+`elab_match` then typed the binder as the field's kind, `int`.
+
+A parameter fixed to the enclosing signature's own type variable now counts
+as fixed, as a concrete one does, so the literal is `(Result A E)` with `E`
+open, and the binder is `A`. A `^construct` template (stdlib `ok`, `some`)
+keeps the old typing; the emitter types its body from the spec's result.
+
+Pinned by `tests/fixtures/generic-ctor-literal-match-binder`: `g` above, the
+`Err`-side twin, the let-bound scrutinee, the two-parameter `defdata` from
+both sides, a by-value struct at `A`, and a second signature variable, at
+`int`, `float` and `cstr`, on both engines.

@@ -1,0 +1,7 @@
+;; module-imports-share-one-namespace: `(import lib/two :as t)` gives
+;; `t/twice`, not a bare `twice`.
+(defmodule prog
+  (import lib/two :as t)
+  (defn main [] : int
+    (println (twice 5 1))
+    0))

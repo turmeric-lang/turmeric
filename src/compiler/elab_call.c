@@ -8352,6 +8352,20 @@ static Expr *elab_call_inner(Elab *e, Form *call) {
                         if (have[pi] && targs[pi].kind != TY_TYVAR &&
                             targs[pi].kind != TY_UNKNOWN)
                             any_concrete = true;
+                    /* generic-ctor-literal-match-binder-typed-int: a parameter
+                     * a field fixed to the ENCLOSING signature's own type
+                     * variable -- `(Ok x)` with `x : A` inside `(defn g [A]
+                     * ...)` -- is as fixed as a concrete one; each clone knows
+                     * what `A` is.  Left on the bare ADT, a `match` on the
+                     * literal had no application to read `A` from and typed
+                     * the `(Ok v)` binder as the field's kind, `int`. */
+                    if (!all_bound && !any_concrete && !e->in_construct_template)
+                        for (uint8_t pi = 0; pi < ntp; pi++)
+                            if (have[pi] && targs[pi].kind == TY_TYVAR &&
+                                !targs[pi].as.tyvar_.open_slot &&
+                                targs[pi].as.tyvar_.name &&
+                                ng_tyvar_in_sig(e, targs[pi].as.tyvar_.name))
+                                any_concrete = true;
                     if (!all_bound && any_concrete) {
                         bool dyn = lang_span_is_dynamic(call->span);
                         for (uint8_t pi = 0; pi < ntp; pi++) {
@@ -14894,6 +14908,18 @@ static Expr *elab_call_fn_inner(Elab *e, const Form *call, Binding *fn_binding) 
                     inst.substruct = vb->type.substruct;
                     vb->type = inst;
                     args[i]->type = inst;
+                    /* linear-value-pushed-into-inferred-vec-is-not-checked:
+                     * the `let` checked `(vec-new)` while its element was
+                     * still open; the push that fixes it to a linear type is
+                     * where a phantom slot first holds one (TUR-E0110). */
+                    {
+                        char what[160];
+                        snprintf(what, sizeof what, "'%s'",
+                                 vb->name ? vb->name->name : "?");
+                        if (!elab_check_linear_phantom_slot(&inst, args[i]->span,
+                                                            what))
+                            return NULL;
+                    }
                     if (inst_open) continue;
                     /* let-bound-nullary-generic-retyped-invalid-c: the binder's
                      * initializer, a generic call still open in the same

@@ -345,6 +345,25 @@ Rules:
 - `^borrow` is a no-op for non-linear arguments, so the same accessor works
   whether or not the handle's type is under a linear discipline.
 
+### Releasing a linear handle at scope exit: `defer`
+
+A `defer` written as a statement of the `let` (or function body) that binds a
+linear handle consumes it when that scope ends, not where the `defer` is
+written. The handle can be borrowed for the rest of the body, and it is
+released on every way out, an early `return` included:
+
+```turmeric
+(let [m (mutex-new)]
+  (defer (mutex-free m))   ;; the single consumption, at scope exit
+  (mutex-lock m)           ;; borrows -- still fine
+  (mutex-unlock m))
+```
+
+Consuming the handle again before the scope ends, in the body or in a second
+`defer`, is `TUR-E0101`. A `defer` in an inner scope, or under an `if`, still
+counts where it is written: it fires when that inner scope ends, or only on
+some paths.
+
 ### Borrowed views: `(defn ^borrow ...)`
 
 A typed wrapper that keeps its handle as a raw word has to re-wrap it to the

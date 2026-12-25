@@ -450,6 +450,13 @@ struct Binding {
     bool          is_linear;
     /* LT1: whether the linear value has been consumed (moved/used) */
     bool          is_linear_consumed;
+    /* defer-of-linear-consume-counts-at-registration: a `(defer ...)` that is
+     * a statement of the `let` binding this value consumes it.  That consume
+     * happens at scope exit, so the value can be borrowed until then; the
+     * `let` spends it when its body is done (elab_let), and a second consume
+     * in between is TUR-E0101. */
+    bool          is_linear_deferred;
+    Span          linear_defer_span;
     /* Theme 1 (ref<T> deref/auto-drop): true when this ref binding is a
      * non-owning view obtained from `ref/from-rc` -- it shares the rc's
      * payload and must NOT auto-drop.  Such a ref relies on deref being a
@@ -2366,6 +2373,10 @@ typedef struct {
 
 typedef struct DefModule {
     const Symbol *name;          /* module name, e.g. "geom/vector" */
+    /* module-imports-share-one-namespace: the file its `(defmodule ...)`
+     * form is written in.  A name in another file (a macro template, a
+     * spliced default method, a `load`ed file) is not this module's text. */
+    uint16_t      file_id;
     const char *docstring;       /* optional docstring (or NULL) */
     const Symbol **exports;           /* exported symbols */
     uint32_t n_exports;
