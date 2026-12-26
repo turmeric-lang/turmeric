@@ -1,0 +1,21 @@
+;; expect: clean
+;; warns: none
+;; prints: 451
+;; A function that hands back one of two function parameters, `(if c f g)`: it
+;; takes both over, returns a box that frees the one it wraps, and frees the
+;; other on its path. Leaked 1,440 B with nothing said before step 8's twenty-
+;; first part (1,440 B with no flag).
+(defstruct TA [n : int])
+(defstruct TB [n : int])
+(def ^mut gf : (fn [int] int) (fn [x : int] : int x))
+(defn adder [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+(defn pick [c : bool f : (fn [int] int) g : (fn [int] int)] : (fn [int] int) (if c f g))
+(defn c [i : int] : int ((pick (> i 10) (adder i) (adder 1)) 2))
+(defn main [] : int
+  (let [^mut i   0
+        ^mut acc 0]
+    (while (< i 30)
+      (set! acc (+ acc (c i)))
+      (set! i (+ i 1)))
+    (println acc))
+  0)

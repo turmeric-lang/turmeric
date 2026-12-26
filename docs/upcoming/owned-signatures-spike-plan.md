@@ -1,7 +1,7 @@
 # Spike: container ownership from per-function summaries
 
 > **Status:** In progress, last measured 2026-12-26 (**step 8, third to
-> twentieth parts: the flag made 29 of the leak gate's 526 leak-free
+> twenty-first parts: the flag made 29 of the leak gate's 526 leak-free
 > fixtures leak, 10 with no warning; it is 0 now, and 33 that do
 > not leak are warned that they do. The last one was a leak with
 > nothing said, counted as warned because another function of its file
@@ -32,9 +32,13 @@
 > close two more uses of freed memory that shapes written by hand
 > found, a named lambda handed to a typeclass method that hands it
 > back and a parameter returned as a bare pointer, by giving the value
-> up: ten probes leak where they read freed memory, eight with nothing
+> up: ten probes leaked where they read freed memory, four with nothing
 > said, and one owned program that was clean leaks with a warning
-> (211 clean, 18 leak, 104 refused). Open and next**; the one program that
+> (211 clean, 18 leak, 104 refused); the twenty-first frees those four
+> and warns of the other four: a function, or a typeclass instance,
+> that returns its function parameter takes it over. **The twenty-first
+> part is measured by probes and hand-written shapes only so far; its
+> chain is running.** Open and next**; the one program that
 > failed to build with the flag is refused; the 18 open
 > `owned-containers` reports are measured under this flag and none is
 > closed by it. Step 8 begun: a self
@@ -5973,7 +5977,9 @@ plain struct type views its argument too, and that view is a copy.
 memory and is a leak now, the same bytes as with no flag or fewer:
 probes `n662` to `n665` (nineteenth) and `n666` to `n671`
 (twentieth). The two container probes are warned of; the eight
-function probes leak with nothing said. Beyond the holes:
+function probes leaked with nothing said as first pushed, and the four
+bare-pointer ones are warned of since ("said", below). Beyond the
+holes:
 
 - Four of the eight bare-pointer function shapes were clean before and
   leak now. In two the pointer does not outlive the lambda
@@ -6057,12 +6063,35 @@ it, or a parameter returned as a bare pointer and kept. The generator
 has the first now. It does not have the second (no `ptr<void>` at
 all), and a generator run that measures nothing now fails.
 
+**The bare-pointer give-ups are said** (the commit after, the same
+day). TUR-W0731 has a fifth reason, "the call here hands it back as a
+bare pointer, which the owned-sig pass does not follow", for a named
+local, for a parameter the function took over, and for an unnamed
+argument. `n666` to `n669` expect it now. Two limits, each measured:
+
+- **Only for a function written outside the library.** As first
+  built the warning was said for every such callee, and 62 ordinary
+  fixtures that do not leak got it: the library's `future-map` and
+  `session-spawn` return a handle whose runtime frees the lambda with
+  it. A library callee keeps the message it had (`map-hamt`: "handed
+  here where the pass frees nothing ... leaks unless the code it went
+  to frees it") or none.
+- **Not for a lambda that captures nothing.** It owns nothing, and
+  the warning was wrong in fixture `opaque-tyvar-through-wrapper-fn`,
+  which hands one to its own inline C and is clean.
+- **Not for the typeclass-method give-ups** (`n662` to `n665`): the
+  same give-up is clean in `n658` and `n660`, where the base compiler
+  frees the call's value. Those four are freed instead, by the
+  twenty-first part below.
+
+Measured with the twenty-first part, below.
+
 **Open after these parts**
 ([owned-sig-gives-up-what-is-handed-back-untyped](../reported/owned-sig-gives-up-what-is-handed-back-untyped.md)
-holds what these two parts leave). With nothing said: `n662` to `n669`
+holds what these two parts leave). With nothing said: `n662` to `n665`
 (given up, never freed, no warning; the same bytes as with no flag or
-fewer), with `n661`, `n659`, and the `gbody` half of `n657` from
-before. With a warning: `mut-container-sum-captured-by-lambda`, still
+fewer; **clean since the twenty-first part**), with `n661`, `n659`,
+and the `gbody` half of `n657` from before. With a warning: `mut-container-sum-captured-by-lambda`, still
 the one fixture that leaks more with the flag, and
 `owned-maps-local-dropped-kept` (above). Refused where it need
 not be: a function handed to a blind call in one arm of an `if` and
@@ -6073,6 +6102,81 @@ handed to a blind method; a bare pointer in the generator.
 Not measured: `tests/run-leak-check.sh` as a whole; a program built
 from more than one C file; `owned-leak-sites.py` on the probes and the
 generator's programs; the leak comparison on the probes.
+
+
+### Step 8, twenty-first part (2026-12-26): a function that returns its function parameter takes it over
+
+> **Measured so far by probes and hand-written shapes only.** The chain
+> (comparison over the corpus, score, leak gate, forced-on suite, leak
+> comparison, `tests/run.sh`, generator) is running on this compiler;
+> its numbers go here when it ends.
+
+The question this part answers: the nineteenth part made four probes
+leak with nothing said, and the reason given for saying nothing was
+that the same give-up is clean in other programs. That is a reason
+not to warn. It is not a reason to leak. The intended end state is
+track and free, and this part does it for the shape.
+
+**The cause was one bug in two places.** A function that returns its
+plain function-typed parameter does not return the caller's lambda. It
+returns a new box around the parameter's code and data:
+
+- `(defn idf [f : (fn [int] int)] : (fn [int] int) f)`. The pass
+  summarised it as "hands back parameter 1". A caller then let its
+  lambda go with the call's value, and whoever held that value freed
+  the box and never the lambda: 24 B a call, nothing said (`n673`,
+  `n672`, 720 B and 1,440 B before).
+- `(definstance Tag [TA] (tagf [w f] f))` emits the same C. An
+  instance with no annotations has no result type of its own, so the
+  pass noted nothing about its value, the call was "blind", and the
+  nineteenth part gave the argument up (`n662` to `n665`).
+
+**Three rules**, each with a switch:
+
+1. **An instance method is followed by the result type its class
+   declares**, when that is a ground type the pass tracks
+   (`TUR_OSIG_NO_METHOD_DECL_RET`). Its summary is then a function's.
+   A call through a dictionary whose every instance is followed that
+   way joins their own summaries, and is no longer blind.
+2. **A box around a parameter, as the function's value, takes the
+   parameter over** (`TUR_OSIG_NO_REBOX_OWNS`). The box frees the
+   lambda with itself, as the lambda a factory returns over a captured
+   parameter does since the ninth part. For an instance this is read
+   as `^own` on that parameter, which makes it the class's: every
+   call hands it over.
+3. **An instance frees a function parameter its class owns** when it
+   does not pass it on (`TUR_OSIG_NO_METHOD_FN_FREE`):
+   `(tagf [w f] (adder (f 4)))` beside `(tagf [w f] f)` (`n676`).
+   Without this the second rule moved the leak into the other
+   instance.
+
+**Measured so far.**
+
+- `n662` to `n665`: clean (720, 720, 696 and 720 B before; about
+  1,680 B with no flag). Ten new probes, `n672` to `n681`: seven
+  clean, each a leak before (five with nothing said, `n677` with a
+  warning), and three that still leak with nothing said, below.
+- 24 hand-written shapes around the method (the nineteenth part's
+  `f1` to `f16` and `g1` to `g8`): all run right under ASan and all
+  are clean.
+- 16 new ones around a plain function and a method of two function
+  parameters: none reads freed memory, none prints a wrong answer;
+  11 clean (9 of them leaked before), 2 refused as before, 3 leak as
+  before or less.
+
+**Open after this part**, all with nothing said, all the same bytes as
+before or fewer, in
+[owned-sig-gives-up-what-is-handed-back-untyped](../reported/owned-sig-gives-up-what-is-handed-back-untyped.md):
+
+- `n678`: the parameter returned through a local, `(let [h f] h)`.
+  The second rule reads the parameter itself.
+- `n679`: one named lambda handed twice to a function around the
+  method, once at each instance.
+- `n680`: the call's value thrown away, `(do (idf g) (g 1))`. The
+  unnamed box is not freed where a statement drops it.
+
+The bare-pointer leaks (`n666` to `n671`) are warned, not freed: that
+needs a `ptr<void>` followed as a view.
 
 
 ### Roadmap
@@ -6227,8 +6331,8 @@ R1. Parity work (items 2 to 6) waits for the decision in step 5.
    generator, which has none; then
    **the rest of function types (item 4)**: where the fifteenth part
    does not bind the argument (`n655`), `n657`'s second half and
-   `n659`, a lambda made inside another that leaves, the eight lambdas
-   given up with nothing said (`n662` to `n669`), and the unnamed
+   `n659`, a lambda made inside another that leaves, the four lambdas
+   given up with nothing said (`n662` to `n665`), and the unnamed
    temporary
    `owned-leak-sites.py` found in `owned-hkt-generic-calls-generic`
    (not re-checked since); the other

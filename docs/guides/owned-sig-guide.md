@@ -137,10 +137,15 @@ instead, with `TUR-W0726`.
 
 A value that leaves as a bare pointer is given up. A function that
 returns its parameter typed `ptr<void>`, the library's `map-hamt` among
-them, makes its caller keep the argument for the life of the program: a
-container with `TUR-W0731`, a lambda with no warning yet. A lambda
-handed to a typeclass method that may hand it back is kept the same
-way, also with no warning yet.
+them, makes its caller keep the argument for the life of the program,
+with `TUR-W0731`.
+
+A function that returns its function-typed parameter takes it over:
+`(defn idf [f : (fn [int] int)] : (fn [int] int) f)` returns a new box
+around the parameter, and that box frees the caller's lambda with
+itself. The same holds for a typeclass instance written `(tagf [w f]
+f)`; the parameter is then the class's, every call of the method hands
+it over, and an instance that does not return it frees it.
 
 A function that is handed a function and returns a lambda built over it
 takes the function over, and the lambda it returns frees it:
@@ -335,7 +340,7 @@ per name.
 | `TUR-W0730` | a value live across a `perform`, in a program where a handler may return without resuming |
 | `TUR-W0728` | the last value of a `^thread-local` global when its thread ends, for the types no free is built for |
 | `TUR-W0729` | a method's parameter whose type is a class type parameter, on a path that drops it |
-| `TUR-W0731` | a local the checker would have freed that is handed on, or whose type has no free |
+| `TUR-W0731` | a local the checker would have freed that is handed on, handed back as a bare pointer, or whose type has no free |
 | `TUR-W0732` | what a function written in inline C returns, when it holds a container and the function does not say whose it is (`^own` or `^borrow` before the return type) |
 | `TUR-W0721` | a `^mut` global in a program that can start threads: another thread may be using the old value |
 
@@ -477,9 +482,13 @@ were found the same day by shapes written by hand, where no fixture,
 probe or generated program had one: a named lambda handed to a
 typeclass method that hands it back (`n662` to `n665`), and a
 parameter a function returns typed as a bare `ptr<void>`, which the
-library's `map-hamt` does too (`n666` to `n671`). Both are closed by
-giving the value up, so each of those programs leaks where it read
-freed memory, eight of the ten with no warning.
+library's `map-hamt` does too (`n666` to `n671`). Both were closed by
+giving the value up, so each of those programs leaked where it read
+freed memory. The four through the method are freed since: an instance
+that returns its function parameter takes it over, as a plain function
+that does now does. The six through a bare pointer still leak, with
+`TUR-W0731`. Three more shapes of a function parameter handed back
+leak with no warning (`n678` to `n680`).
 [What it does not check](#what-it-does-not-check) names shapes nothing
 checks. The plan says what each number rests on and how to run it again.
 

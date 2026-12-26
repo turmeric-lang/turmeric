@@ -1,0 +1,22 @@
+;; expect: clean
+;; warns: none
+;; prints: 1017
+;; Two named lambdas handed to a typeclass method that hands one back, both
+;; read after the call. Leaked 2,400 B with nothing said before step 8's
+;; twenty-first part.
+(defstruct TA [n : int])
+(defstruct TB [n : int])
+(def ^mut gf : (fn [int] int) (fn [x : int] : int x))
+(defn adder [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+(defclass Sel [t] (sel [w : t f : (fn [int] int) g : (fn [int] int)] : (fn [int] int)))
+(definstance Sel [TA] (sel [w f g] (if (> (. w n) 0) f g)))
+(definstance Sel [TB] (sel [w f g] g))
+(defn c [i : int] : int (let [g (adder i) k (adder 2)] (+ ((sel (TA (- i 5)) g k) 1) (+ (g 1) (k 1)))))
+(defn main [] : int
+  (let [^mut i   0
+        ^mut acc 0]
+    (while (< i 30)
+      (set! acc (+ acc (c i)))
+      (set! i (+ i 1)))
+    (println acc))
+  0)

@@ -1140,6 +1140,7 @@ static bool mut_fn_local_free_ok(const Os *os, const Binding *b) {
  * function being walked took over.  Not in a lambda or a method, which are
  * called through a type that cannot say "takes over"; not in a function
  * that performs. */
+static uint32_t class_own(const TypeClass *tc, uint32_t midx);
 static bool plain_fn_owned(const Os *os, const Binding *b) {
     if (!g_take_fn_params || !b || !b->is_param || b->is_fat || b->is_mut || b->is_borrow ||
         b->is_global || borrowy(&b->type) || b->osig_role != ROLE_OWNER)
@@ -1148,7 +1149,22 @@ static bool plain_fn_owned(const Os *os, const Binding *b) {
      * travels as -- `(fn [D] bool)` over a struct: a box with a header, a
      * constant one for a named function) */
     if (!b->is_poly_fn && !(b->type.kind == TY_FN && !b->type.as.fn.cfnptr)) return false;
-    return os->cur && !os->cur->is_closure && !os->cur->is_method && !os->cur->opaque &&
+    /* (an instance method: only a parameter its class owns -- one some
+     * instance took over, so every call hands it over and each instance
+     * that does not pass it on has to free it: `(tagf [w f] (adder (f 4)))`
+     * beside `(tagf [w f] f)`.  Step 8, twenty-first part;
+     * TUR_OSIG_NO_METHOD_FN_FREE) */
+    if (os->cur && os->cur->is_method) {
+        static int off = -1;
+        if (off < 0) off = getenv("TUR_OSIG_NO_METHOD_FN_FREE") != NULL;
+        /* (an owner's osig_param_idx is 0: find it by position) */
+        uint32_t i = 0;
+        const FnDef *mfd = os->cur->fd;
+        for (uint32_t k = 0; mfd && k < mfd->n_params && k < 32; k++)
+            if (mfd->params[k] == b) i = k + 1;
+        if (off || !i || !(class_own(os->cur->tc, os->cur->midx) & (1u << (i - 1)))) return false;
+    }
+    return os->cur && !os->cur->is_closure && !os->cur->opaque &&
            cur_param(os, b) && !os->performs && !os->cur->performs;
 }
 static Expr *mk_drop_x(Os *os, Binding *b, Span sp) {
@@ -1248,6 +1264,16 @@ static Expr *mk_drop_x(Os *os, Binding *b, Span sp) {
     if (fn_bind(b)) {
         /* a lambda nothing took: the base compiler frees one it can see
          * never left its scope; this pass adds no free of its own */
+        if (g_trace && !os->dry && b->is_param)
+            fprintf(stderr, "osig: fn-param-unfreed '%s' take=%d fat=%d mut=%d borrow=%d role=%d poly=%d kind=%d "
+                            "cfn=%d method=%d closure=%d opaque=%d curp=%d perf=%d idx=%u own=%x\n",
+                    b->name ? b->name->name : "?", (int)g_take_fn_params, (int)b->is_fat, (int)b->is_mut,
+                    (int)b->is_borrow, (int)b->osig_role, (int)b->is_poly_fn, (int)b->type.kind,
+                    b->type.kind == TY_FN ? (int)b->type.as.fn.cfnptr : -1, os->cur ? (int)os->cur->is_method : -1,
+                    os->cur ? (int)os->cur->is_closure : -1, os->cur ? (int)os->cur->opaque : -1,
+                    (int)cur_param(os, b), (int)(os->performs || (os->cur && os->cur->performs)),
+                    (unsigned)b->osig_param_idx,
+                    os->cur && os->cur->is_method ? (unsigned)class_own(os->cur->tc, os->cur->midx) : 0u);
         why_unfreed(os, "lambda-left-to-base", b, sp);
         return NULL;
     }

@@ -1,0 +1,23 @@
+;; expect: clean
+;; warns: none
+;; prints: 496
+;; A typeclass method of two function parameters whose instance hands back one
+;; or the other. Both are the class's; the instance frees the one it does not
+;; return. Leaked 2,400 B with nothing said before step 8's twenty-first part
+;; (2,400 B with no flag).
+(defstruct TA [n : int])
+(defstruct TB [n : int])
+(def ^mut gf : (fn [int] int) (fn [x : int] : int x))
+(defn adder [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+(defclass Sel [t] (sel [w : t f : (fn [int] int) g : (fn [int] int)] : (fn [int] int)))
+(definstance Sel [TA] (sel [w f g] (if (> (. w n) 0) f g)))
+(definstance Sel [TB] (sel [w f g] g))
+(defn c [i : int] : int ((sel (TA i) (adder i) (adder 1)) 2))
+(defn main [] : int
+  (let [^mut i   0
+        ^mut acc 0]
+    (while (< i 30)
+      (set! acc (+ acc (c i)))
+      (set! i (+ i 1)))
+    (println acc))
+  0)

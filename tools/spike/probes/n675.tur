@@ -1,0 +1,23 @@
+;; expect: clean
+;; warns: none
+;; prints: 90
+;; The same class called at the instance that always hands back its second
+;; function parameter: it has to free the first, which the class owns because
+;; the other instance takes it over. Leaked 2,400 B with nothing said before
+;; step 8's twenty-first part.
+(defstruct TA [n : int])
+(defstruct TB [n : int])
+(def ^mut gf : (fn [int] int) (fn [x : int] : int x))
+(defn adder [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+(defclass Sel [t] (sel [w : t f : (fn [int] int) g : (fn [int] int)] : (fn [int] int)))
+(definstance Sel [TA] (sel [w f g] (if (> (. w n) 0) f g)))
+(definstance Sel [TB] (sel [w f g] g))
+(defn c [i : int] : int ((sel (TB i) (adder i) (adder 1)) 2))
+(defn main [] : int
+  (let [^mut i   0
+        ^mut acc 0]
+    (while (< i 30)
+      (set! acc (+ acc (c i)))
+      (set! i (+ i 1)))
+    (println acc))
+  0)
