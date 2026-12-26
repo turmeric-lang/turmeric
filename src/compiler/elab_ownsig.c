@@ -4266,6 +4266,8 @@ static bool eff_visit(const Expr *x, void *ud) {
 }
 static bool g_dj_reads;   /* dict_join: some instance may read a tracked global */
 static bool tv_word_kind(TypeKind k);
+static bool g_dj_blind;   /* an instance's result was never noted and may be an argument */
+static bool g_cs_blind;   /* ... of the call callee_summary was last asked about */
 static bool dict_join(Os *os, const Expr *c, uint8_t *ret, uint32_t *ret_params, bool *ret_g) {
     const Binding *fb = loop_fn(c->as.call_.fn_binding);   /* a representative instance's method */
 #define DJ_NO(why) do { if (g_trace && g_final) fprintf(stderr, "osig: dict-opaque %s: %s\n", fb && fb->name ? fb->name->name : "?", why); return false; } while (0)
@@ -4275,6 +4277,7 @@ static bool dict_join(Os *os, const Expr *c, uint8_t *ret, uint32_t *ret_params,
     if (!method_slot(os, fb, &tc, &midx)) DJ_NO("representative is no instance method");
     bool all_owned = true, any_g = false;
     g_dj_reads = false;
+    g_dj_blind = false;
     /* A call the compiler resolved to one instance (`(.eq? a b)` on two
      * vectors) runs that instance and no other: only its summary counts.
      * (`fb` is that instance's method; a call through a dictionary value
@@ -4319,13 +4322,14 @@ static bool dict_join(Os *os, const Expr *c, uint8_t *ret, uint32_t *ret_params,
         /* (a method whose own result type this pass does not follow, and
          * that is more than a number: `(arr [f] f)` of `Arrow [(->)]` is an
          * erased carrier there and a lambda at the call.  Nothing was noted,
-         * which is not "it makes a new value": its value may be an argument.
+         * which is not "it makes a new value": its value may be a function
+         * it was handed, and the call site must not free that one
+         * (g_cs_blind).  Calling the result a view of every argument was
+         * right and refused thirteen fixtures that hand such a method data.
          * Step 8, eighteenth part; TUR_OSIG_NO_BLIND_RESULT) */
-        static int no_blind = -1;
-        if (no_blind < 0) no_blind = getenv("TUR_OSIG_NO_BLIND_RESULT") != NULL;
-        if (!no_blind && f->ret == R_BOT && !f->tr_ret && !tv_word_kind(m->body->type.kind) &&
+        if (f->ret == R_BOT && !f->tr_ret && !tv_word_kind(m->body->type.kind) &&
             m->body->type.kind != TY_CSTR)
-            all_owned = false;
+            g_dj_blind = true;
         any_g = any_g || f->ret_g;
         g_dj_reads = g_dj_reads || f->g_reads;
     }
@@ -4446,12 +4450,13 @@ static bool callee_summary(Os *os, const Expr *c, uint32_t *consumed, uint8_t *r
     g_cs_null = false;
     g_cs_field = 0;
     g_cs_given = 0;
+    g_cs_blind = false;
     if (dyn_dict(c)) {
         bool rg;
         const TypeClass *tc = NULL;
         uint32_t midx = 0;
         uint32_t own = method_slot(os, fb, &tc, &midx) ? class_own(tc, midx) : 0;
-        if (dict_join(os, c, ret, ret_params, &rg)) { *consumed = own; return true; }
+        if (dict_join(os, c, ret, ret_params, &rg)) { *consumed = own; g_cs_blind = g_dj_blind; return true; }
         *ret = R_VIEW; *ret_params = 0;
         *opaque = true;   /* some instance is not summarised: nothing is known */
         *consumed = own;  /* (but what the method owns is still handed over) */
@@ -5189,6 +5194,7 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
     bool opaque;
     bool known = callee_summary(os, c, &consumed, &ret, &ret_params, &opaque);
     bool c_null = g_cs_null;
+    bool c_blind = known && g_cs_blind;
     uint32_t c_field = g_cs_field;
     uint32_t c_given = known ? g_cs_given : 0;
     bool viewed_whole = false;
@@ -5417,7 +5423,7 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
              * step 8, eighteenth part) */
             static int no_blind = -1;
             if (no_blind < 0) no_blind = getenv("TUR_OSIG_NO_BLIND_RESULT") != NULL;
-            if (!no_blind && ret == R_BOT && !tv_word_kind(c->type.kind) && c->type.kind != TY_CSTR)
+            if (!no_blind && (ret == R_BOT || c_blind) && !tv_word_kind(c->type.kind) && c->type.kind != TY_CSTR)
                 res_holds = true;
             /* A named function, or a lambda that captures nothing, on its
              * way into a `^fat` parameter is packed into a 24-byte box.  The
