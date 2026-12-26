@@ -1497,6 +1497,36 @@ bool closure_binding_only_invoked(const Expr *e, const Binding *b);
 /* closure-let-in-self-tail-loop-leaks: may a backedge free this binder (see
  * letraw.reap_at_backedge)?  Every use in the let -- body and sibling inits --
  * must be an invocation. */
+/* owned-sig: a lambda a call handed back, that the pass followed to this
+ * local and found still owned where its scope ends, with nothing having
+ * taken it (osig_fn_fate 1, osig_fn_vouched): this scope frees it, through
+ * its header, whatever made it.  The direct emitter reads the same two marks
+ * (let_binding_env_freeable); a function that calls a function value is
+ * lowered here, where they were read by nothing, so `(((curried 0) acc) n)`
+ * freed neither closure (curried-call-chain-intermediate-closures-leak).
+ * The base rules above ask for a callee stamped `returns_fresh_closure`,
+ * which a function whose lambda hands back a lambda is not, and which a
+ * call through a function value has no binding to carry.  Only a call that
+ * can be evaluated in place; the reap is the entry's exit, after every
+ * resume.  TUR_OSIG_NO_CPS_VOUCHED=1 turns it off. */
+static bool cps_osig_vouched_local(const Expr *let, uint32_t idx) {
+    if (!g_opt_owned_sig || let->kind != EX_LET) return false;
+    const Binding *bd = let->as.let_.bindings[idx].binding;
+    if (!bd || bd->osig_fn_fate != 1 || !bd->osig_fn_vouched || bd->is_mut || bd->is_mut_cell) return false;
+    if (bd->type.kind != TY_FN || !bd->type.as.fn.boxed || bd->type.as.fn.cfnptr) return false;
+    if (bd->fnfield_moved_into || bd->owned_by_capture) return false;
+    return getenv("TUR_OSIG_NO_CPS_VOUCHED") == NULL;
+}
+static bool cps_osig_vouched_env_freeable(CpsB *b, const Expr *let, uint32_t idx) {
+    if (!cps_osig_vouched_local(let, idx)) return false;
+    /* (the call, or the call under the `let`s that bind its own head:
+     * `(let [__call_head_N (curried 0)] (__call_head_N acc))`, whose inner
+     * local the direct emitter frees by the same marks) */
+    const Expr *init = ascribe_peel(let->as.let_.bindings[idx].init);
+    for (int d = 0; init && init->kind == EX_LET && d < 8; d++) init = ascribe_peel(init->as.let_.body);
+    if (!init || init->kind != EX_CALL || init->as.call_.ctor) return false;
+    return safe_to_delegate(b, let->as.let_.bindings[idx].init);
+}
 static bool cps_closure_only_invoked(const Expr *let, uint32_t idx) {
     const Binding *bd = let->as.let_.bindings[idx].binding;
     if (!bd || !closure_binding_only_invoked(let->as.let_.body, bd)) return false;
@@ -1770,7 +1800,8 @@ static CTerm *cps_bind_let_init(CpsB *b, const Expr *let, uint32_t idx, CVar bx,
                       let->as.let_.bindings[idx].binding->osig_fn_to_callee;
     if (!osig_moved &&
         (cps_closure_env_freeable(let, idx) || cps_fresh_call_env_freeable(b, let, idx)
-         || cps_local_closure_env_freeable(let, idx) || cps_fn_join_box_freeable(let, idx))) {
+         || cps_local_closure_env_freeable(let, idx) || cps_fn_join_box_freeable(let, idx)
+         || cps_osig_vouched_env_freeable(b, let, idx))) {
         CTerm *t = build_letraw(b, init, bx, rest);
         t->as.letraw.reap_env = true;
         t->as.letraw.reap_at_backedge = cps_closure_only_invoked(let, idx);
@@ -1886,9 +1917,12 @@ static CTerm *cps_bind_let_init(CpsB *b, const Expr *let, uint32_t idx, CVar bx,
                  * 1)`, or a `let` local -- which nothing freed.
                  * cps_fresh_call_env_freeable's question without its
                  * delegation test; the landing pad registers the env. */
-                if (pinit && pinit->kind == EX_CALL && pinit->as.call_.fn_binding &&
-                    pinit->as.call_.fn_binding->returns_fresh_closure &&
-                    !closure_let_binding_escapes_reaped(let, idx)) {
+                /* (owned-sig: or a lambda the pass vouches for, from a
+                 * callee lowered here -- cps_osig_vouched_local) */
+                if ((pinit && pinit->kind == EX_CALL && pinit->as.call_.fn_binding &&
+                     pinit->as.call_.fn_binding->returns_fresh_closure &&
+                     !closure_let_binding_escapes_reaped(let, idx)) ||
+                    cps_osig_vouched_local(let, idx)) {
                     u->as.letcont.reap_env = true;
                     u->as.letcont.reap_at_backedge = cps_closure_only_invoked(let, idx);
                 }

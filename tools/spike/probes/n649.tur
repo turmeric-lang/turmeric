@@ -1,0 +1,22 @@
+;; expect: leak
+;; warns: TUR-W0731
+;; prints: 525
+;; The chain where the outer lambda captured a lambda of its own (`h`): the
+;; two closures the chain makes are freed, `h` is not, and the warning in
+;; `cur2` says so.
+(defn adder [a : int] : (fn [int] int) (fn [b : int] : int (+ a b)))
+(defn curried [k : int] : (fn [int] (fn [int] int))
+  (fn [a : int] : (fn [int] int)
+    (fn [b : int] : int (+ a b k))))
+(defn cur2 [k : int] : (fn [int] (fn [int] int))
+  (let [h (adder k)]
+    (fn [a : int] : (fn [int] int)
+      (fn [b : int] : int (h (+ a b))))))
+
+(defn b1 [i : int n : int acc : int] : int
+  (if (= i n)
+    acc
+    (b1 (+ i 1) n (+ acc (((cur2 1) i) 2)))))
+(defn main [] : int
+  (println (+ (b1 0 30 0) 0))
+  0)

@@ -13219,6 +13219,23 @@ static void emit_lifted(CE *ce, const char *name, LHMode mode,
              * held across a multi-shot perform, which is the only way the
              * same one could arrive twice. */
             emit_binding_spine_reap(ce, &tmp, x_bind, xcty, xname);
+            /* owned-sig: a lambda a callee lowered here handed back, which
+             * the pass followed to this local and found still owned where
+             * its scope ends (osig_fn_fate 1, osig_fn_vouched): the scope
+             * frees it, as the direct emitter does by the same marks and as
+             * the landing pad of a local join does (letcont.reap_env).
+             * Once: a callee resumed twice after it made the lambda
+             * delivers the same one again.  TUR_OSIG_NO_CPS_VOUCHED=1 turns
+             * it off. */
+            if (g_opt_owned_sig && x_bind->osig_fn_fate == 1 && x_bind->osig_fn_vouched &&
+                !x_bind->is_mut && !x_bind->is_mut_cell && x_bind->type.kind == TY_FN &&
+                x_bind->type.as.fn.boxed && !x_bind->type.as.fn.cfnptr &&
+                !x_bind->fnfield_moved_into && !x_bind->owned_by_capture && xcty &&
+                (strcmp(xcty, "int64_t") == 0 || strchr(xcty, '*')) &&
+                !getenv("TUR_OSIG_NO_CPS_VOUCHED")) {
+                indent_buf(&tmp, 4);
+                buf_printf(&tmp, "__dk_reap_closure_once((tur_dkw)%s);\n", xname);
+            }
         }
         /* cps-let-bound-sum-payload-box-leaks: a `let` local bound to an
          * await arrives here; its boxed value-struct payload is the scope's
