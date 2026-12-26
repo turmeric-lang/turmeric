@@ -1934,6 +1934,14 @@ static CTerm *cps_bind_let_init(CpsB *b, const Expr *let, uint32_t idx, CVar bx,
             if (pjoin && (pjoin->kind == EX_IF || pjoin->kind == EX_MATCH)) {
                 u->as.letcont.sum_let = let;
                 u->as.letcont.sum_let_idx = idx;
+                /* (owned-sig: a lambda the pass vouches for, whichever arm
+                 * made it -- `(twice (if c (adder i) (adder 1)) 2)`, whose
+                 * argument its pass binds to a local.  The landing pad
+                 * registers it, as for a call's above.) */
+                if (cps_osig_vouched_local(let, idx)) {
+                    u->as.letcont.reap_env = true;
+                    u->as.letcont.reap_at_backedge = cps_closure_only_invoked(let, idx);
+                }
                 break;
             }
         }

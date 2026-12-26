@@ -1,8 +1,10 @@
-;; expect: leak
+;; expect: clean
 ;; warns: none
 ;; prints: 17 15 17 30
-;; the same with a closure a call made, and through a match; leaks what flag
-;; off leaks (56 B).
+;; the same with a closure a call made, and through a match.  It leaked what
+;; flag off leaks (56 B: the box the parameter's arm is packed into, and
+;; the closure of the other arm) until step 8's fifteenth part, when the
+;; continuation-style backend began to free a vouched local a join binds.
 (defn mk-add [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
 (defn p-mk [c : bool f : (fn [int] int)] : int ((if c f (mk-add 5)) 10))
 (defn m-adt [o : (Option int) f : (fn [int] int) k : int] : int

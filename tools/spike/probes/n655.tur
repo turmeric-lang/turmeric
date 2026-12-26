@@ -1,0 +1,46 @@
+;; expect: leak
+;; warns: none
+;; prints: 3000
+;; OPEN.  A lambda a call made, written as an argument, where the
+;; fifteenth part does not bind it; each leaks with nothing said, the same
+;; or more with no flag: the callee hands it back and the value is called
+;; (b1); the callee is a function value (b2); the callee is generic (b3);
+;; the function performs, so no free of its scope is vouched for (b4); the
+;; argument of a self tail call, whose parameter the loop then holds (b5).
+(defeffect Ask [n : int] : int)
+(defn adder [a : int] : (fn [int] int) (fn [b : int] : int (+ a b)))
+(defn curried [k : int] : (fn [int] (fn [int] int))
+  (fn [a : int] : (fn [int] int)
+    (fn [b : int] : int (+ a b k))))
+(defn twice [g : (fn [int] int) x : int] : int (g (g x)))
+(defn idf [f : (fn [int] int)] : (fn [int] int) f)
+(defn app-gen [A] [f : (fn [A] A) x : A] : A (f x))
+
+(defn b1 [i : int n : int acc : int] : int
+  (if (= i n) acc (b1 (+ i 1) n (+ acc ((idf (adder i)) 2)))))
+
+(defn b2-c [i : int] : int
+  (let [g (fn [f : (fn [int] int)] : int (f 1))]
+    (g (adder i))))
+(defn b2 [i : int n : int acc : int] : int
+  (if (= i n) acc (b2 (+ i 1) n (+ acc (b2-c i)))))
+
+(defn b3 [i : int n : int acc : int] : int
+  (if (= i n) acc (b3 (+ i 1) n (+ acc (app-gen ((curried 0) i) 2)))))
+
+(defn b4-c [i : int] : int
+  (let [a (perform (Ask i))]
+    (twice ((curried 0) a) 2)))
+(defn b4-h [i : int] : int (handle (b4-c i) (Ask [n] k) (resume k (+ n 1))))
+(defn b4 [i : int n : int acc : int] : int
+  (if (= i n) acc (b4 (+ i 1) n (+ acc (b4-h i)))))
+
+(defn b5-l [f : (fn [int] int) i : int n : int acc : int] : int
+  (if (= i n) acc (b5-l (adder i) (+ i 1) n (+ acc (f 1)))))
+(defn b5 [i : int n : int acc : int] : int
+  (if (= i n) acc (b5 (+ i 1) n (+ acc (b5-l (adder 0) 0 3 i)))))
+
+(defn main [] : int
+  (println
+    (+ (b5 0 30 0) (+ (b4 0 30 0) (+ (b3 0 30 0) (+ (b2 0 30 0) (b1 0 30 0))))))
+  0)

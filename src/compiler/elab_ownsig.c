@@ -3153,8 +3153,42 @@ static bool pure_path(const Expr *x, const Expr *target) {
     }
     return false;
 }
+/* A lambda a call made, written as an argument its callee only calls
+ * (step 8, fifteenth part): `(twice ((curried 0) i) 2)`.  The base compiler
+ * binds such an argument to a local of its own when the callee is stamped
+ * as returning a fresh closure and the parameter as not kept
+ * (hoist_fresh_closure); a call through a function value has no callee to
+ * carry a stamp, so nothing bound it and nothing freed it.  This pass knows
+ * both facts (the value is OWNED, the callee's summary says the parameter
+ * is only read), so it binds the lambda and the local's scope frees it, as
+ * for one the program named (fn_local_settle).  Set around the one
+ * temp_open that asks. */
+static bool g_fn_temp;
+static bool user_fn(const Os *os);
+static void fn_local_settle(Os *os, Binding *b);
+/* (the call, or the `let`s the elaborator binds its head's own call to:
+ * `(let [__call_head_N (curried 0)] (__call_head_N i))`; or an `if` whose
+ * two arms are each such a call) */
+static bool fn_arg_made_by_call(const Expr *x, int depth) {
+    for (int d = 0; x && x->kind == EX_LET && d < 8; d++) x = x->as.let_.body;
+    if (!x || x->type.kind != TY_FN || x->type.as.fn.cfnptr) return false;
+    if (x->kind == EX_IF)
+        return depth < 3 && x->as.if_.else_or_null && fn_arg_made_by_call(x->as.if_.then_, depth + 1) &&
+               fn_arg_made_by_call(x->as.if_.else_or_null, depth + 1);
+    return x->kind == EX_CALL && !x->as.call_.ctor && x->type.as.fn.boxed;
+}
+static bool fn_arg_temp_ok(const Os *os, const Expr *x) {
+    static int off = -1;
+    if (off < 0) off = getenv("TUR_OSIG_NO_FN_ARG_TEMP") != NULL;
+    if (off || !x || !user_fn(os)) return false;
+    /* (not in a function that performs: the scope's free is only vouched
+     * for where no continuation can run the scope's end twice) */
+    if (os->performs || (os->cur && os->cur->performs)) return false;
+    return fn_arg_made_by_call(x, 0);
+}
 /* Does temp_open bind a value of `x`'s type (on a walk that binds)? */
 static bool temp_binds(Os *os, const Expr *x) {
+    if (g_fn_temp) return true;
     /* (a function value is not hoisted: the base compiler frees a lambda
      * it can see never leaves its expression) */
     /* (nor a value of a type with no free -- `(ExprF B)`, `B` a type
@@ -3370,6 +3404,29 @@ static void order_before(Os *os, Expr **args, uint32_t i, uint32_t skip_m, Expr 
     if (ts != &args[i] && !pre.bad && !pre_find(&args[i], *ts, &pre)) pre.bad = true;
     spill_list(os, &pre, (*ts)->span, out, n, cap);
 }
+/* Would order_before bind what runs ahead of operand `i` without refusing?
+ * (For a temporary that is an improvement and not a need: where the order
+ * cannot be kept, the operand is left where it stands.) */
+static bool order_before_can(Expr **args, uint32_t i, uint32_t skip_m, uint32_t have, uint32_t cap) {
+    uint32_t need = 0;
+    Expr **at = NULL;
+    const Expr *why = NULL;
+    for (uint32_t j = 0; j < i; j++) {
+        if (!args[j] || (j < 32 && (skip_m & (1u << j)))) continue;
+        if (j >= OPRE_MAX) return false;
+        int k = spill_plan(&args[j], &at, &why);
+        if (k < 0) return false;
+        need += (uint32_t)k;
+    }
+    return have + need + 1 <= cap;
+}
+/* May the call's value view an operand after `i`? */
+static bool fn_arg_later_viewed(Os *os, const Expr *c, uint32_t i, uint32_t n, uint32_t ret_params) {
+    (void)os;
+    for (uint32_t j = i + 1; j < n && j < 32; j++)
+        if (c->as.call_.args[j] && (ret_params & (1u << j))) return true;
+    return n > 32;
+}
 static OTemp temp_open(Os *os, Expr **slot) {
     OTemp t;
     memset(&t, 0, sizeof t);
@@ -3440,6 +3497,8 @@ static void temp_close(Os *os, Expr **reader, OTemp t) {
             }
     Binding *bs[3];
     uint32_t nb = 0;
+    /* (a lambda bound as a call's argument: its scope frees it) */
+    if (fn_bind(t.b)) fn_local_settle(os, t.b);
     if (t.b->osig_moved == MV_NO) bs[nb++] = t.b;
     for (uint32_t c = 0; c < t.n_co; c++)
         if (t.co_b[c]->osig_moved == MV_NO) bs[nb++] = t.co_b[c];
@@ -5241,6 +5300,50 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
             g_c_disc = c_disc;
             garg_check(os, c_sets, fv, (*as)->span);
             fly_note(fly, &n_fly, fv, (*as)->span);
+            /* A lambda a call made, that this callee only calls and nobody
+             * else was handed: a hidden local, whose scope frees it (see
+             * fn_arg_temp_ok).  Not where binding it could refuse what is
+             * accepted today: an operand before it that cannot be bound in
+             * order, or a later one the call's value may view (that one is
+             * bound by whoever reads the value, ahead of this). */
+            /* (a function value on its way into a plain function-typed
+             * parameter is wrapped for it: the wrapper stays, what it
+             * wraps is bound -- as hoist_fresh_closure does) */
+            Expr **fs = as;
+            for (int d = 0; d < 8; d++) {
+                Expr *w = *fs;
+                if (w->kind == EX_POLY_WRAP && w->as.poly_wrap_.inner) fs = &w->as.poly_wrap_.inner;
+                else if (w->kind == EX_ASCRIBE && w->as.ascribe_.inner &&
+                         type_eq(w->type, w->as.ascribe_.inner->type)) fs = &w->as.ascribe_.inner;
+                else break;
+            }
+            if (g_trace && !os->dry && user_fn(os))
+                fprintf(stderr, "osig: fn-arg|%u|known %d takes %d opaque %d back %d pair %d given %d tail %d viewed %d k %d ok %d kind %d\n",
+                        (unsigned)(*as)->span.line, (int)known, (int)takes, (int)opaque, (int)back, (int)pair_hand,
+                        (int)((c_given & bit) != 0), (int)self_tail, (int)have_viewed, (int)fv.k,
+                        (int)fn_arg_temp_ok(os, *fs), (int)(*fs)->kind);
+            if (known && !takes && !opaque && !back && !pair_hand && !(c_given & bit) && !self_tail &&
+                !have_viewed && fv.k == OM_OWNED && n_temps < 24 && fn_arg_temp_ok(os, *fs) &&
+                !fn_arg_later_viewed(os, c, i, n, tr_res && ret != R_OWNED && ret != R_BOT ? ret_params : 0) &&
+                order_before_can(c->as.call_.args, i, late_m, n_temps, 63)) {
+                g_fn_temp = true;
+                /* (the wrapper computes nothing else: what runs before the
+                 * lambda is the operands before this one) */
+                order_before(os, c->as.call_.args, i, late_m, as, NULL, 0, temps, &n_temps, 63);
+                OTemp t = temp_open(os, fs);
+                g_fn_temp = false;
+                temps[n_temps++] = t;
+                /* (every arm is a call whose value is a handle, whatever
+                 * the join around them is typed: the local holds a handle,
+                 * and both backends ask that of a lambda they free) */
+                if (!os->dry && t.b && t.b != &g_dry_owner && t.b->type.kind == TY_FN) {
+                    t.b->type.as.fn.boxed = true;
+                    if ((*fs)->kind == EX_VAR && (*fs)->type.kind == TY_FN) (*fs)->type.as.fn.boxed = true;
+                }
+                if (g_trace && !os->dry)
+                    fprintf(stderr, "osig: fn-arg-bound|%s|%u\n", os->cur ? fn_name(os->cur->fd->binding) : "(top)",
+                            (unsigned)(*as)->span.line);
+            }
             continue;
         }
         if (!tracked(os, &(*as)->type) && !fn_pass) { (void)walk(os, as, SX_USE); continue; }
@@ -5996,6 +6099,38 @@ static void bind_role(Os *os, Binding *b, OVal v) {
     }
 }
 
+/* The scope of the function-valued local `b` ends: who frees its lambda.
+ * (scope_end, and temp_close for a lambda bound as a call's argument.) */
+static void fn_local_settle(Os *os, Binding *b) {
+    /* (a `^mut` local that holds a lambda: every free of it is
+     * this pass's, mk_drop_x; neither backend frees it) */
+    if (fn_bind(b) && mut_fn_local_free_ok(os, b)) {
+        b->osig_fn_fate = 2;
+        b->osig_fn_to_callee = true;
+        return;
+    }
+    if (!fn_bind(b) || b->osig_fn_fate == 2 || b->osig_fn_fate == 3) return;
+    /* (one with more than one holder is nobody's to free here: the
+     * base compiler's scope-end free does not go through the header
+     * the mark replaced) */
+    if (b->osig_shared) { b->osig_fn_fate = 2; return; }
+    bool owned_here = b->osig_role == ROLE_OWNER && b->osig_moved == MV_NO &&
+                      !b->osig_captured && b->type.kind == TY_FN && !b->is_poly_fn;
+    b->osig_fn_fate = (owned_here && !b->osig_plain) ? 1 : 0;
+    if (g_trace)
+        fprintf(stderr, "osig: fn-fate '%s' = %d (role %d moved %d captured %d plain %d kind %d poly %d)\n",
+                b->name ? b->name->name : "?", (int)b->osig_fn_fate, (int)b->osig_role,
+                (int)b->osig_moved, (int)b->osig_captured, (int)b->osig_plain,
+                (int)b->type.kind, (int)b->is_poly_fn);
+    /* The free goes through the lambda's header, which knows what
+     * its captured data needs released: right for any lambda whose
+     * one owner this is.  One that keeps a lambda its caller also
+     * holds found that lambda marked never-freed (share_fn, the
+     * parameter's pin), so releasing it does nothing. */
+    b->osig_fn_vouched = b->osig_fn_fate == 1 && !b->is_mut && user_fn(os) && !os->performs &&
+                         !(os->cur && os->cur->performs);
+}
+
 /* The scope of live[from..] ends after `*bodyp`: free what it still owns. */
 static void scope_end(Os *os, uint32_t from, Expr **bodyp, Span sp) {
     caps_settle(os, NULL, from);
@@ -6011,36 +6146,7 @@ static void scope_end(Os *os, uint32_t from, Expr **bodyp, Span sp) {
      * are); whether the lambda left its scope is this pass's answer, not a
      * second analysis that has to agree with it. */
     if (!os->dry)
-        for (uint32_t i = from; i < os->n_live; i++) {
-            Binding *b = os->live[i];
-            /* (a `^mut` local that holds a lambda: every free of it is
-             * this pass's, mk_drop_x; neither backend frees it) */
-            if (fn_bind(b) && mut_fn_local_free_ok(os, b)) {
-                b->osig_fn_fate = 2;
-                b->osig_fn_to_callee = true;
-                continue;
-            }
-            if (!fn_bind(b) || b->osig_fn_fate == 2 || b->osig_fn_fate == 3) continue;
-            /* (one with more than one holder is nobody's to free here: the
-             * base compiler's scope-end free does not go through the header
-             * the mark replaced) */
-            if (b->osig_shared) { b->osig_fn_fate = 2; continue; }
-            bool owned_here = b->osig_role == ROLE_OWNER && b->osig_moved == MV_NO &&
-                              !b->osig_captured && b->type.kind == TY_FN && !b->is_poly_fn;
-            b->osig_fn_fate = (owned_here && !b->osig_plain) ? 1 : 0;
-            if (g_trace)
-                fprintf(stderr, "osig: fn-fate '%s' = %d (role %d moved %d captured %d plain %d kind %d poly %d)\n",
-                        b->name ? b->name->name : "?", (int)b->osig_fn_fate, (int)b->osig_role,
-                        (int)b->osig_moved, (int)b->osig_captured, (int)b->osig_plain,
-                        (int)b->type.kind, (int)b->is_poly_fn);
-            /* The free goes through the lambda's header, which knows what
-             * its captured data needs released: right for any lambda whose
-             * one owner this is.  One that keeps a lambda its caller also
-             * holds found that lambda marked never-freed (share_fn, the
-             * parameter's pin), so releasing it does nothing. */
-            b->osig_fn_vouched = b->osig_fn_fate == 1 && !b->is_mut && user_fn(os) && !os->performs &&
-                                 !(os->cur && os->cur->performs);
-        }
+        for (uint32_t i = from; i < os->n_live; i++) fn_local_settle(os, os->live[i]);
     if (!os->dry && !os->dead) {
         Binding *bs[64];
         uint32_t nd = 0;

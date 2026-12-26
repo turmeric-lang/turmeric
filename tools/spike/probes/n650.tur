@@ -1,8 +1,10 @@
-;; expect: leak
+;; expect: clean
 ;; warns: none
 ;; prints: 930
-;; OPEN: a lambda a call made, written as an argument (never a local), is
-;; freed by nobody and nothing says so.  The same with no flag.
+;; A lambda a call made, written as an argument (never a local).  It was
+;; freed by nobody and nothing said so (928 B in 29, pinned open by this
+;; probe); since step 8's fifteenth part the pass binds it to a local whose
+;; scope frees it.  With no flag it leaks.
 (defn adder [a : int] : (fn [int] int) (fn [b : int] : int (+ a b)))
 (defn curried [k : int] : (fn [int] (fn [int] int))
   (fn [a : int] : (fn [int] int)
