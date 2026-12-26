@@ -1,0 +1,24 @@
+;; expect: leak
+;; warns: TUR-W0731
+;; prints: 3 4 9
+;; A function that hands back its function parameter on one path and the
+;; payload of another parameter on the other: its value stays a view, so the
+;; caller may lend the Option twice.  The box made around `d` on the None path
+;; has no owner and leaks, with the lambda handed there (120 B); TUR-W0731
+;; says so at that path.  Refused by the first form of the twenty-first part.
+(defn mk [k : int v : (Vec int)] : (fn [int] int) (fn [x : int] : int (+ x (+ k (vec-len v)))))
+(defn id1 [x : int] : int x)
+(defn first-or [o : (Option (fn [int] int)) d : (fn [int] int)] : (fn [int] int)
+  (match o
+    (Some f) f
+    (None)   d))
+(defn main [] : int
+  (let [o (some (mk 1 (vec-of 1)))
+        n (:: (none) (Option (fn [int] int)))]
+    (let [h (first-or o id1)]
+      (println (h 1)))
+    (let [h (first-or o (fn [x : int] : int (+ x 7)))]
+      (println (h 2)))
+    (let [h (first-or n (mk 5 (vec-of 1 2)))]
+      (println (h 2))))
+  0)

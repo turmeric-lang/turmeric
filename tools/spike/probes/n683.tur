@@ -1,0 +1,18 @@
+;; expect: leak
+;; warns: TUR-W0731
+;; prints: 6 8
+;; A function that hands back a global on one path and its function parameter
+;; on the other: its value stays a view.  The box around `d` and the lambdas
+;; handed there leak (80 B, as with the flag off); TUR-W0731 says so.  Refused
+;; by the first form of the twenty-first part ("owned on one path and a view
+;; on another").
+(def ^mut gf : (fn [int] int) (fn [x : int] : int (* x 2)))
+(defn or-global [c : bool d : (fn [int] int)] : (fn [int] int)
+  (if c gf d))
+(defn mk [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+(defn main [] : int
+  (let [a (or-global true (mk 1))]
+    (println (a 3)))
+  (let [b (or-global false (mk 5))]
+    (println (b 3)))
+  0)

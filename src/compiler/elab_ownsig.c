@@ -168,6 +168,13 @@ typedef struct {
     uint32_t inval;
     bool     inval_cap, g_disc, ret_deep, ret_null;
     uint32_t ret_fld;     /* the part every value noted so far is (0 before any) */
+    /* A box around a function parameter as the function's value (the
+     * rebox rule, EX_POLY_TO_FAT): taken over only once the body has been
+     * walked and no other path hands back a view (rebox_settle). */
+    struct { Binding *p; Span sp; const Type *ty; } rebox[8];
+    uint32_t n_rebox;
+    uint32_t n_view_notes; /* values noted as views of something (ret_note_f) */
+    uint32_t n_rebox_notes;/* ... of which a rebox arm's own */
     bool     ret_any;
     uint32_t g_touch;      /* calls so far that may read or assign a global */
     int      gen_parent;
@@ -1875,6 +1882,7 @@ static OVal walk(Os *os, Expr **slot, SCtx ctx);
 static void ret_note_f(Os *os, uint8_t k, uint32_t params, uint32_t fld);
 static void ret_note(Os *os, uint8_t k, uint32_t params) { ret_note_f(os, k, params, 0); }
 static void ret_note_f(Os *os, uint8_t k, uint32_t params, uint32_t fld) {
+    if (k == R_VIEW || k == R_PARAM) os->n_view_notes++;
     if (k != R_VIEW || !fld) fld = FLD_MIXED;
     if (!os->ret_any) os->ret_fld = fld;
     else if (os->ret_fld != fld) os->ret_fld = FLD_MIXED;
@@ -2445,6 +2453,35 @@ static void warn_arg_back(Os *os, Span sp) {
     gu_say(sp, "the value of this argument is never freed, so it leaks: the call hands it back as a "
                "bare pointer, which the owned-sig pass does not follow "
                "(said once per argument; `tur explain TUR-W0731`)");
+}
+/* The boxes around a function parameter that this function's value is on
+ * some path (the rebox rule).  When every other path hands back an owner, a
+ * parameter boxed the same way, or nothing yet, the function takes those
+ * parameters over and each box frees its data.  When another path hands
+ * back a view, the value stays a view, as it was before the twenty-first
+ * part: the caller keeps its lambda, and the box -- which nobody owns --
+ * is never freed.  That is said. */
+static void rebox_settle(Os *os, bool apply) {
+    if (!os->n_rebox) return;
+    if (os->n_view_notes <= os->n_rebox_notes) {
+        for (uint32_t i = 0; i < os->n_rebox; i++)
+            consume_param(os, os->rebox[i].p, os->rebox[i].sp, os->rebox[i].ty);
+        return;
+    }
+    if (g_trace)
+        fprintf(stderr, "osig: rebox-kept-view %s: %u view(s) beside %u boxed parameter(s)\n",
+                fn_name(os->cur->fd->binding), (unsigned)(os->n_view_notes - os->n_rebox_notes),
+                (unsigned)os->n_rebox_notes);
+    if (!apply) return;
+    for (uint32_t i = 0; i < os->n_rebox; i++) {
+        Span sp = os->rebox[i].sp;
+        const Binding *p = os->rebox[i].p;
+        if (gu_skips(os, sp) || !p->name) continue;
+        gu_say(sp, "the box this makes around '%s' is never freed, so a call that ends here leaks it: "
+                   "the function hands back a view on another path, so its value cannot be an owner "
+                   "(said once per place; `tur explain TUR-W0731`)",
+               p->name->name);
+    }
 }
 /* A `^mut` local that holds a function value is assigned in a function
  * that performs: neither this pass (mut_fn_local_shape) nor the base
@@ -8154,7 +8191,26 @@ static OVal walk_kind(Os *os, Expr **slot, SCtx ctx) {
         if (iv.k == OM_VIEW && x->kind == EX_POLY_TO_FAT && ctx == SX_RET && iv.root &&
             iv.root->osig_param_idx && !iv.temp && (*in)->kind == EX_VAR && (*in)->as.var.binding == iv.root &&
             !getenv("TUR_OSIG_NO_REBOX_OWNS")) {
-            consume_param(os, iv.root, x->span, &x->type);
+            /* (not yet, in a plain function: another path of it may hand
+             * back a view -- an element of another parameter, a global --
+             * and a function whose value is an owner on one path and a view
+             * on another has to own what it views, which refused
+             * `(match o (Some f) f (None) d)` called twice with one `o`
+             * (probe n488, fixture errors/owned-vec-read-returned).  Settled
+             * at the function's end: rebox_settle; TUR_OSIG_NO_REBOX_DEFER) */
+            Binding *rp = iv.root;
+            OsFn *cf = os->cur;
+            if (cf && !cf->is_method && !cf->is_closure && !(cf->fd->binding && cf->fd->binding->is_lifted_lambda) &&
+                !rp->is_borrow && !borrowy(&rp->type) && rp->type.kind != TY_TYVAR && os->n_rebox < 8 &&
+                !getenv("TUR_OSIG_NO_REBOX_DEFER")) {
+                os->rebox[os->n_rebox].p = rp;
+                os->rebox[os->n_rebox].sp = x->span;
+                os->rebox[os->n_rebox].ty = &x->type;
+                os->n_rebox++;
+                os->n_rebox_notes++;
+                return iv;
+            }
+            consume_param(os, rp, x->span, &x->type);
             return iv;
         }
         /* (a box around a parameter of this function, that the head of a
@@ -8573,6 +8629,7 @@ static void analyze_fn(Os *os, OsFn *f, bool apply) {
     os->frees = false;
     os->ret_fld = 0;
     os->ret_any = false;
+    os->n_rebox = os->n_view_notes = os->n_rebox_notes = 0;
     os->g_touch = 0;
     os->refusals = 0;
     os->n_live = 0;
@@ -8665,6 +8722,7 @@ static void analyze_fn(Os *os, OsFn *f, bool apply) {
                &fd->body->type);
     /* consumed parameters are this function's to free */
     scope_end(os, 0, &fd->body, fd->body->span);
+    rebox_settle(os, apply);
     eops_settle(os, apply);
     if (g_final && !os->dry) gu_flush((const void *)os->cur);
     if (apply) {

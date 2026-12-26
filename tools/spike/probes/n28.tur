@@ -1,7 +1,11 @@
-;; expect: refused
+;; expect: leak
+;; warns: TUR-W0731
+;; prints: 4
 ;; two lambdas that capture a local vector go through a function that hands
-;; one of them back, and the result is stored where it outlives the vector:
-;; which lambda the store takes cannot be said
+;; one of them back, and the result is stored where it outlives the vector.
+;; Refused before the twenty-first part (which lambda the store takes could
+;; not be said); the function now takes both over and frees the other.  The
+;; vector both captured leaks, 56 B, and TUR-W0731 names it.
 (defn pick [c : bool f : (fn [int] int) g : (fn [int] int)] : (fn [int] int)
   (if c f g))
 (defn fill [out : (Vec (fn [int] int))] : int

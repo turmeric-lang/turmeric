@@ -1,7 +1,8 @@
 ;; expect: clean
-;; warns: none
+;; warns: TUR-W0731
 ;; prints: 3 4
 ;; an Option of a lambda lent twice to a function that hands its payload back (review, run 59).
+;; The path that hands back `d` makes a box nobody owns (TUR-W0731); it does not run here.  n682 runs it.
 (defn mk [k : int v : (Vec int)] : (fn [int] int) (fn [x : int] : int (+ x (+ k (vec-len v)))))
 (defn id1 [x : int] : int x)
 (defn first-or [o : (Option (fn [int] int)) d : (fn [int] int)] : (fn [int] int) (match o (Some f) f (None) d))
