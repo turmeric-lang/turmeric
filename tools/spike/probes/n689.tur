@@ -1,0 +1,28 @@
+;; expect: leak
+;; warns: none
+;; prints: 435
+;; A dropped block whose value is a local function value, `(do (let [h (adder
+;; i)] h) i)`: 720 B with nothing said, with the flag or without.
+;; OPEN: the value is a local that moved out of its `let`, not a call.
+(defstruct TA [n : int])
+(def ^mut gf : (fn [int] int) (fn [x : int] : int x))
+(defeffect Ask [n : int] : int)
+(defn inc [x : int] : int (+ x 1))
+(defn adder [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+(defn lenf [v : (Vec int)] : (fn [int] int) (fn [x : int] : int (+ x (vec-len v))))
+(defn idf [f : (fn [int] int)] : (fn [int] int) f)
+(defn getg [] : (fn [int] int) gf)
+(defn pickf [] : (fn [int] int) inc)
+(defn curried [a : int b : int] : int (+ a b))
+(defn fatwrap [^fat f : (fn [int] int)] : (fn [int] int) (fn [x : int] : int (+ (f x) 1)))
+(defclass Tag [t] (tagf [w : t f : (fn [int] int)] : (fn [int] int)))
+(definstance Tag [TA] (tagf [w f] f))
+(defn c [i : int] : int (do (let [h (adder i)] h) i))
+(defn main [] : int
+  (let [^mut i   0
+        ^mut acc 0]
+    (while (< i 30)
+      (set! acc (+ acc (c i)))
+      (set! i (+ i 1)))
+    (println acc))
+  0)

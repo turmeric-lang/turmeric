@@ -3689,6 +3689,33 @@ static void temp_close_ordered(Os *os, Expr **reader, OTemp t, Expr **ts, bool n
  * nobody keeps is bound and freed at once, and so is the fresh value a
  * discarded view reads a part of.  Whether anything was bound. */
 static bool discard_here(Os *os, Expr **slot, OVal d) {
+    /* A function value a call made, dropped by a statement: `(do (adder i)
+     * i)`.  temp_binds leaves function values alone (the base compiler
+     * frees a lambda it can see never leaves its expression), and it sees
+     * no lambda in a call: 24 B each time, nothing said, with the flag or
+     * without (probe n680).  Bound and freed here, as one handed to a
+     * parameter its callee only reads is (fn_arg_temp_ok, the same
+     * limits).  Step 8, twenty-second part; TUR_OSIG_NO_FN_DISCARD_TEMP */
+    /* (through a `do` to its last form: the retain this pass writes before
+     * a call that takes a counted lambda -- `(do (idf g) (g 1))` -- is one) */
+    const Expr *made = *slot;
+    for (int dd = 0; made && made->kind == EX_DO && made->as.do_.n && dd < 3; dd++)
+        made = made->as.do_.items[made->as.do_.n - 1];
+    if (d.k == OM_OWNED && (*slot)->type.kind == TY_FN && tracked(os, &(*slot)->type) && made &&
+        fn_arg_temp_ok(os, made) && !getenv("TUR_OSIG_NO_FN_DISCARD_TEMP")) {
+        g_fn_temp = true;
+        OTemp t = temp_open(os, slot);
+        g_fn_temp = false;
+        if (!os->dry && t.b && t.b != &g_dry_owner && t.b->type.kind == TY_FN) {
+            t.b->type.as.fn.boxed = true;
+            if ((*slot)->kind == EX_VAR && (*slot)->type.kind == TY_FN) (*slot)->type.as.fn.boxed = true;
+            if (g_trace)
+                fprintf(stderr, "osig: fn-discard-bound|%s|%u\n", os->cur ? fn_name(os->cur->fd->binding) : "(top)",
+                        (unsigned)(*slot)->span.line);
+        }
+        temp_close(os, slot, t);
+        return true;
+    }
     if (d.k == OM_OWNED && tracked(os, &(*slot)->type)) {
         OTemp t = temp_open(os, slot);
         temp_close(os, slot, t);

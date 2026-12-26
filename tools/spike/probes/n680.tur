@@ -1,11 +1,10 @@
-;; expect: leak
+;; expect: clean
 ;; warns: none
 ;; prints: 465
 ;; The value of a function that hands its function parameter back, thrown away,
-;; and the lambda read afterwards: 960 B with nothing said (1,680 B before the
-;; twenty-first part and with no flag).
-;; OPEN: the unnamed box the call returns is not freed where a statement drops
-;; it.
+;; and the lambda read afterwards.  The unnamed box is bound and freed where
+;; the statement drops it (twenty-second part).  960 B with nothing said
+;; before; 1,680 B with no flag.
 (defstruct TA [n : int])
 (defstruct TB [n : int])
 (def ^mut gf : (fn [int] int) (fn [x : int] : int x))
