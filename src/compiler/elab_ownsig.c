@@ -4532,7 +4532,14 @@ static bool callee_summary(Os *os, const Expr *c, uint32_t *consumed, uint8_t *r
         g_cs_field = (f->ret == R_VIEW && f->ret_field != FLD_MIXED) ? f->ret_field : 0;
         *ret = f->ret;
         *ret_params = f->ret_params >> off;
-        if (f->blind || fn_ret_unfollowed(os, bfd)) g_cs_blind = true;
+        /* (an instance method a call resolved by name: its parameters and
+         * result are typed by the class, erased in its body, so nothing
+         * was noted about a function it hands back -- as dict_join says of
+         * one reached through a dictionary.  Not any function with a result
+         * the pass does not follow: a `(Future int)` or a file handle is
+         * not its argument, and giving the argument up there leaked a
+         * lambda a spawn had finished with -- probe n190) */
+        if (f->blind || (f->is_method && fn_ret_unfollowed(os, bfd))) g_cs_blind = true;
         if (*ret == R_PARAM && !*ret_params) *ret = R_VIEW;   /* (only its environment) */
         return true;
     }
