@@ -1,13 +1,11 @@
-;; expect: leak
+;; expect: clean
 ;; warns: none
 ;; prints: 495
-;; Was a use-after-free (step 8, nineteenth part); now a silent leak, 720 B
-;; (1,680 B with no flag).  A NAMED lambda handed to a typeclass method whose
-;; instance hands it back, and the result leaves the local's scope.  The
-;; eighteenth part kept an unnamed argument from being bound and freed; the
-;; named local was still freed where its scope ended, under the value `esc`
-;; returned.
-;; OPEN: the local is given up and nobody frees it, with nothing said.
+;; Was a use-after-free (step 8, nineteenth part), then a silent leak of 720 B,
+;; clean since the twenty-first part (1,680 B with no flag). A NAMED lambda
+;; handed to a typeclass method whose instance hands it back, and the result
+;; leaves the local's scope. The local moves into the call and the box the
+;; method returns frees it.
 (defstruct TA [n : int])
 (def ^mut gf : (fn [int] int) (fn [x : int] : int x))
 (defn adder [k : int] : (fn [int] int)

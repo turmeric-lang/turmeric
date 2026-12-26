@@ -1,10 +1,10 @@
-;; expect: leak
+;; expect: clean
 ;; warns: none
 ;; prints: 615
-;; Was a use-after-free (step 8, nineteenth part); now a silent leak, 720 B
-;; (as with no flag).  The result of a function around the method goes into a
-;; `^fat` parameter that a returned lambda keeps.
-;; OPEN: nobody frees the lambda `(adder i)` made, with nothing said.
+;; Was a use-after-free (step 8, nineteenth part), then a silent leak of 720 B,
+;; clean since the twenty-first part (720 B with no flag). The value of a
+;; function around a typeclass method that hands its argument back, handed on
+;; to a `^fat` parameter of a function that wraps it in a lambda.
 (defstruct TA [n : int])
 (def ^mut gf : (fn [int] int) (fn [x : int] : int x))
 (defn adder [k : int] : (fn [int] int)

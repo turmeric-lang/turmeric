@@ -1,13 +1,12 @@
 ;; expect: leak
-;; warns: none
+;; warns: TUR-W0731
 ;; prints: 495
-;; Was a use-after-free (step 8, twentieth part); now a silent leak, the same
-;; bytes as with no flag. A NAMED lambda handed to a function that returns its
-;; `^fat` parameter as a bare `ptr<void>`, and the pointer leaves the local's
-;; scope. The callee's summary said its value views the parameter, but the
-;; call's type is one the pass does not follow, so the local was freed where
-;; its scope ended, under the pointer `escp` returned.
-;; OPEN: the lambda is given up and nobody frees it, with nothing said.
+;; Was a use-after-free (step 8, twentieth part); now a leak the pass warns of,
+;; the same bytes as with no flag. A NAMED lambda handed to a function that
+;; returns its `^fat` parameter as a bare `ptr<void>`, and the pointer leaves
+;; the local's scope. The callee's summary said its value views the parameter,
+;; but the call's type is one the pass does not follow, so the local was freed
+;; where its scope ended, under the pointer `escp` returned.
 (def ^mut gp : ptr<void> (:: 0 ptr<void>))
 (defn adder [k : int] : (fn [int] int)
   (fn [x : int] : int (+ x k)))

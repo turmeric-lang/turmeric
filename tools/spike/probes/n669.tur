@@ -1,12 +1,11 @@
 ;; expect: leak
-;; warns: none
+;; warns: TUR-W0731
 ;; prints: 960
-;; Was clean with a dangling global (step 8, twentieth part); now a silent
-;; leak, the same bytes as with no flag. A named lambda whose bare pointer a
-;; global holds past the local's scope. Ran right before the twentieth part
-;; only because the free sat after the last use of the global in the same
-;; statement; the global dangled.
-;; OPEN: the lambda is given up and nobody frees it, with nothing said.
+;; Was clean with a dangling global (step 8, twentieth part); now a leak the
+;; pass warns of, the same bytes as with no flag. A named lambda whose bare
+;; pointer a global holds past the local's scope. Ran right before the
+;; twentieth part only because the free sat after the last use of the global in
+;; the same statement; the global dangled.
 (def ^mut gp : ptr<void> (:: 0 ptr<void>))
 (defn adder [k : int] : (fn [int] int)
   (fn [x : int] : int (+ x k)))

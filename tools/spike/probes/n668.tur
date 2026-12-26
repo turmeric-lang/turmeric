@@ -1,12 +1,11 @@
 ;; expect: leak
-;; warns: none
+;; warns: TUR-W0731
 ;; prints: 465
-;; Was a use-after-free (step 8, twentieth part); now a silent leak, the same
-;; bytes as with no flag. An UNNAMED lambda handed to a function that returns
-;; its `^fat` parameter as a bare `ptr<void>`, and the pointer is stored in a
-;; global. The lambda was bound to a hidden local and freed where the statement
-;; ended, under the global.
-;; OPEN: the lambda is given up and nobody frees it, with nothing said.
+;; Was a use-after-free (step 8, twentieth part); now a leak the pass warns of,
+;; the same bytes as with no flag. An UNNAMED lambda handed to a function that
+;; returns its `^fat` parameter as a bare `ptr<void>`, and the pointer is
+;; stored in a global. The lambda was bound to a hidden local and freed where
+;; the statement ended, under the global.
 (def ^mut gp : ptr<void> (:: 0 ptr<void>))
 (defn adder [k : int] : (fn [int] int)
   (fn [x : int] : int (+ x k)))

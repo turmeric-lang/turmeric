@@ -2196,7 +2196,7 @@ static void eops_settle(Os *os, bool apply) {
  * freed and what it captured is not (found writing probe n546: the capture
  * matrix calls each case once).  It is said as what it is: "leaks when
  * that global is assigned again". */
-enum { GU_HANDED = 1, GU_LAMBDA, GU_EITHER, GU_KEPT, GU_OWNED, GU_LEFT };
+enum { GU_HANDED = 1, GU_LAMBDA, GU_EITHER, GU_KEPT, GU_OWNED, GU_LEFT, GU_BACK };
 typedef struct {
     const Binding *b;
     Span sp;            /* where it was handed on */
@@ -2283,6 +2283,8 @@ static const char *gu_reason(int why) {
                  "captured that way"
            : why == GU_EITHER ? "the value here may be it or another value (two branches, or a call "
                                 "that hands back either argument), and neither is freed"
+           : why == GU_BACK ? "the call here hands it back as a bare pointer, which the owned-sig pass "
+                              "does not follow, so nothing frees it"
            : "it is stored or handed here where the owned-sig pass frees nothing (a type it has no "
              "free for, inline C, a function it has not read)";
 }
@@ -2402,6 +2404,22 @@ static void warn_arg_given_up(Os *os, Span sp) {
                "argument, so it leaks unless the call's value is kept by something that frees it "
                "(said once per argument; `tur explain TUR-W0731`)");
 }
+/* A fresh argument the callee hands back as a bare pointer (c_erased):
+ * nothing follows the pointer, so nothing frees the value. */
+static void warn_arg_back(Os *os, Span sp) {
+    if (gu_skips(os, sp)) return;
+    for (uint32_t i = 0; i < g_n_gu_args; i++)
+        if (g_gu_args[i].file_id == sp.file_id && g_gu_args[i].line == sp.line && g_gu_args[i].col_start == sp.col_start)
+            return;
+    if (g_n_gu_args == g_cap_gu_args) {
+        g_cap_gu_args = g_cap_gu_args ? g_cap_gu_args * 2 : 16;
+        g_gu_args = (Span *)realloc(g_gu_args, g_cap_gu_args * sizeof *g_gu_args);
+    }
+    g_gu_args[g_n_gu_args++] = sp;
+    gu_say(sp, "the value of this argument is never freed, so it leaks: the call hands it back as a "
+               "bare pointer, which the owned-sig pass does not follow "
+               "(said once per argument; `tur explain TUR-W0731`)");
+}
 /* A `^mut` local that holds a function value is assigned in a function
  * that performs: neither this pass (mut_fn_local_shape) nor the base
  * compiler frees the lambda it held. */
@@ -2436,7 +2454,7 @@ static void give_x(Os *os, OVal v, bool mark) {
                 if (u->why == GU_KEPT) g_gu_kept_fn = (const void *)os->cur;
                 if (!os->dry) u->real = true;
                 if (g_trace && !os->dry) {
-                    static const char *const nm[] = { "", "handed", "lambda", "either", "kept", "owned", "left" };
+                    static const char *const nm[] = { "", "handed", "lambda", "either", "kept", "owned", "left", "back" };
                     fprintf(stderr, "osig: gave %s '%s' line %u\n", nm[u->why],
                             v.root->name ? v.root->name->name : "?", (unsigned)g_give_span.line);
                 }
@@ -4273,8 +4291,21 @@ static bool holds_closure_erased(const Type *t);
 /* A function whose result this pass does not follow: its summary notes
  * nothing about the value, whatever the value is.  Read off the types, so
  * the answer is the same in every round. */
+/* An instance method written with no annotations has no result type of
+ * its own; the class's declaration says what its callers get.  Where that
+ * is a ground type this pass follows, the method's value is followed as
+ * that type (TUR_OSIG_NO_METHOD_DECL_RET). */
+static bool method_ret_tracked(Os *os, const OsFn *f) {
+    static int off = -1;
+    if (off < 0) off = getenv("TUR_OSIG_NO_METHOD_DECL_RET") != NULL;
+    if (off || !f || !f->is_method || !f->tc || f->midx >= f->tc->n_methods) return false;
+    const Type *t = &f->tc->methods[f->midx].return_type;
+    return elab_type_is_ground(t) && tracked(os, t);
+}
 static bool fn_ret_unfollowed(Os *os, const FnDef *fd) {
-    return fd && fd->body && !tracked(os, &fd->return_type) && !tracked(os, &fd->body->type);
+    if (!fd || !fd->body) return false;
+    if (method_ret_tracked(os, fn_find((FnDef *)fd))) return false;
+    return !tracked(os, &fd->return_type) && !tracked(os, &fd->body->type);
 }
 /* Can a value of the type be, or hold, a function value?  Not a number or a
  * string, and not a struct or sum with every field known and none a
@@ -4302,6 +4333,9 @@ static bool dict_join(Os *os, const Expr *c, uint8_t *ret, uint32_t *ret_params,
      * (`fb` is that instance's method; a call through a dictionary value
      * names a representative, and joins them all.) */
     const FnDef *only = NULL;
+    bool j_precise = true, j_owned = false, j_view = false;
+    uint32_t j_params = 0;
+    int j_ret = -1;
     if (call_dispatch_is_static(c))
         for (const TypeClassInstance *in = os->e->typeclass_env.instances; in && !only; in = in->next)
             if (in->typeclass == tc && midx < in->n_method_impls && in->method_impls[midx] &&
@@ -4321,6 +4355,7 @@ static bool dict_join(Os *os, const Expr *c, uint8_t *ret, uint32_t *ret_params,
         if (!m->body || m->body->kind == EX_INLINE_C || (m->binding && m->binding->body_is_inline_c)) {
             /* a leaf: keeps nothing; its value may view an argument */
             all_owned = false;
+            j_precise = false;
             continue;
         }
         if (f->g_sets || f->g_disc || f->performs || f->inval) DJ_NO("an instance method has effects");
@@ -4350,10 +4385,39 @@ static bool dict_join(Os *os, const Expr *c, uint8_t *ret, uint32_t *ret_params,
             g_dj_blind = true;
         any_g = any_g || f->ret_g;
         g_dj_reads = g_dj_reads || f->g_reads;
+        /* (the precise join: off for a leaf, above, and for an instance
+         * whose value is not followed) */
+        if (!method_ret_tracked(os, f) || fn_ret_unfollowed(os, m)) j_precise = false;
+        else if (f->ret == R_OWNED || f->ret == R_BOT) j_owned = true;
+        else {
+            uint32_t rp = f->ret_params >> call_off(c);
+            if (f->ret == R_MIXED) j_owned = true;
+            if (!j_view) j_ret = f->ret;
+            else if (j_ret != f->ret || j_params != rp) j_ret = R_VIEW;
+            j_view = true;
+            j_params |= rp;
+        }
     }
     *ret = all_owned ? R_OWNED : R_VIEW;
     *ret_params = all_owned ? 0 : ~0u;
     *ret_g = any_g;
+    /* Every instance's value is one this pass follows: the join of their
+     * own summaries, as for a function called by name -- which parameters
+     * the value may view, and not "any of them".  `(tagf [w f] f)`, the
+     * only instance, then hands its second argument back like `(defn idf
+     * [w f] f)` does, and the argument goes where the call's value goes:
+     * it is not given up (probes n662 to n665 leaked that way, with
+     * nothing said).  Step 8, twenty-first part;
+     * TUR_OSIG_NO_METHOD_DECL_RET */
+    if (g_trace && g_final)
+        fprintf(stderr, "osig: dict-join %s precise=%d owned=%d view=%d params=%x ret0=%d\n",
+                fb->name ? fb->name->name : "?", (int)j_precise, (int)j_owned, (int)j_view, (unsigned)j_params,
+                j_ret);
+    if (j_precise && j_view && !all_owned) {
+        *ret = j_owned ? R_MIXED : (j_ret == R_PARAM ? R_PARAM : R_VIEW);
+        *ret_params = j_params;
+        if (*ret == R_PARAM && !*ret_params) *ret = R_VIEW;
+    }
     return true;
 }
 static uint32_t g_cs_field;   /* ... and is exactly this part of the parameter it views */
@@ -5263,6 +5327,16 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
      * unseen -- see where a function argument is given up, below */
     bool c_erased = known && !tr_res && ret != R_OWNED && ret != R_BOT && !tv_word_kind(c->type.kind) &&
                     c->type.kind != TY_CSTR && !getenv("TUR_OSIG_NO_ERASED_VIEW");
+    /* (... by a function written outside the library: said as a leak.  A
+     * library function that returns a handle -- `future-map`,
+     * `session-spawn` -- hands the argument to a runtime that frees it
+     * with the handle, and saying "never freed" there was wrong in 62
+     * ordinary fixtures) */
+    bool c_erased_user = false;
+    if (c_erased && !c->as.call_.fn_expr) {
+        const Binding *eb = loop_fn(c->as.call_.fn_binding);
+        c_erased_user = eb && eb->is_global && !diag_file_is_stdlib(eb->span.file_id);
+    }
     bool leaf_pred = known && !opaque && leaf_predicate(c);
     Binding *aroot[32];
     memset(aroot, 0, sizeof aroot);
@@ -5420,8 +5494,18 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
             g_link_walk = (linked_m & bit) != 0;
             bool take0 = g_take_slot;
             g_take_slot = takes;
+            /* (given up because the callee hands it back as a bare pointer:
+             * said, as nothing else can free it -- probes n666 to n669) */
+            bool back_erased = !takes && !opaque && c_erased_user && (ret_params & bit);
+            int why0 = g_gu_why;
+            if (back_erased) g_gu_why = GU_BACK;
             OVal fv = walk(os, as, takes ? SX_STORE : (opaque || back) ? SX_GIVE
                                    : ((c_given & bit) || pair_hand) ? SX_HAND : SX_ARG);
+            g_gu_why = why0;
+            /* (not a function value that captures nothing: it owns nothing --
+             * fixture opaque-tyvar-through-wrapper-fn hands one to its own
+             * inline C and is clean) */
+            if (back_erased && fv.k == OM_OWNED && !fn_tails_const(*as, 0)) warn_arg_back(os, (*as)->span);
             g_take_slot = take0;
             g_link_walk = false;
             /* (the argument as it stands after the walk, which may have put
@@ -5569,7 +5653,12 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
          * programs emitted different C and 24 more were refused) */
         if (opaque || (c_given & bit) ||
             (c_erased && (ret_params & bit) && c->type.kind == TY_PTR_VOID)) {
+            int why0 = g_gu_why;
+            bool back_erased = !opaque && !(c_given & bit) && c_erased_user;
+            if (back_erased) g_gu_why = GU_BACK;
             OVal ov = walk(os, as, SX_HAND);
+            g_gu_why = why0;
+            if (back_erased && ov.k == OM_OWNED && !holds_nothing(*as)) warn_arg_back(os, (*as)->span);
             garg_check(os, c_sets, ov, (*as)->span);
             fly_note(fly, &n_fly, ov, (*as)->span);
             if ((c_inval & bit) && n_ival < 32 && elems_tracked(os, &(*as)->type)) ival[n_ival++] = ov;
@@ -8026,6 +8115,22 @@ static OVal walk_kind(Os *os, Expr **slot, SCtx ctx) {
                 x->as.poly_to_fat_.owns_env = true;
             return iv;
         }
+        /* A box around a parameter of this function, as the function's
+         * value: `(defn idf [f : (fn [int] int)] : (fn [int] int) f)`.  The
+         * box is new and the caller's lambda is not it, so a caller that
+         * let its lambda go with the call's value (fn_pass) freed the box
+         * and never the lambda: 24 B a call, nothing said, with a plain
+         * function and with a typeclass method alike (probes n662 to
+         * n665).  The function takes the parameter over instead, as one
+         * that returns a lambda written over it does (ninth part), and the
+         * box frees the data (owns_env, the next round).  Step 8,
+         * twenty-first part; TUR_OSIG_NO_REBOX_OWNS */
+        if (iv.k == OM_VIEW && x->kind == EX_POLY_TO_FAT && ctx == SX_RET && iv.root &&
+            iv.root->osig_param_idx && !iv.temp && (*in)->kind == EX_VAR && (*in)->as.var.binding == iv.root &&
+            !getenv("TUR_OSIG_NO_REBOX_OWNS")) {
+            consume_param(os, iv.root, x->span, &x->type);
+            return iv;
+        }
         /* (a box around a parameter of this function, that the head of a
          * call is: the box is the call's, and only frees itself -- its data
          * is the parameter's, which outlives the call; so the value is
@@ -8505,7 +8610,7 @@ static void analyze_fn(Os *os, OsFn *f, bool apply) {
         }
     }
     /* (FnDef.return_type can be a bare kind; the body's type is whole) */
-    bool tr_ret = tracked(os, &fd->return_type) || tracked(os, &fd->body->type);
+    bool tr_ret = tracked(os, &fd->return_type) || tracked(os, &fd->body->type) || method_ret_tracked(os, f);
     if (tr_ret && f->is_closure && lam_ret_word(fd)) tr_ret = false;
     f->tr_ret = tr_ret;
     /* (read before the walk rewrites the body, settled after it has said

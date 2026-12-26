@@ -1,12 +1,11 @@
-;; expect: leak
+;; expect: clean
 ;; warns: none
 ;; prints: 465
-;; Was a use-after-free (step 8, nineteenth part); now a silent leak, 696 B
-;; (1,624 B with no flag).  A function around the method stores the method's
-;; result in a global: the lambda the caller made was freed after the call
-;; and the global still held it.
-;; OPEN: every value the global held but the last is never freed, with
-;; nothing said.
+;; Was a use-after-free (step 8, nineteenth part), then a silent leak of 696 B,
+;; clean since the twenty-first part (1,624 B with no flag). A lambda handed to
+;; a function that stores a typeclass method's value in a global; the method's
+;; instance hands its argument back. The global owns the box, and the box the
+;; lambda.
 (defstruct TA [n : int])
 (def ^mut gf : (fn [int] int) (fn [x : int] : int x))
 (defn adder [k : int] : (fn [int] int)
