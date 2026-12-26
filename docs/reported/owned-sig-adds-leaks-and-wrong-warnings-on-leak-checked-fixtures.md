@@ -42,14 +42,37 @@ leaks is the base compiler's.)
 
 **Defect 1: no fixture of the gate leaks with the flag only now** (tenth
 round below). **It is not closed.** Shapes that are not the gate's
-fixtures still leak with the flag and nothing said, each as much with no
-flag; the probes pin them: `n617`, `n623`, `n624`, `n637`, `n644`,
-`n650` (a lambda a call made, written as an argument), `n651` (a
-lambda handed back by a performing function under a handler that
-resumes twice) and `n652` (a `^mut` local that holds a sum of two
-lambdas; generator seed 101). The closures a chained call on a curried
-function makes were one more and are freed since 2026-12-26
-(fourteenth part; `tests/fixtures/owned-sig-curried-call-chain`).
+fixtures still leak with the flag and nothing said, each but the last
+as much with no flag; the probes pin them: `n617`, `n623`, `n624`,
+`n637`, `n644`, `n651` (a lambda handed back by a performing function
+under a handler that resumes twice), `n652` (a `^mut` local that holds
+a sum of two lambdas; generator seed 101), `n655` (a lambda a call
+made, written as an argument, in the five positions the fifteenth part
+does not bind it) and `n657` (below). The closures a chained call on a
+curried function makes were one more and are freed since 2026-12-26
+(fourteenth part; `tests/fixtures/owned-sig-curried-call-chain`), and
+so is a lambda a call made, written as an argument of a callee that
+only calls it (`n650`; fifteenth part,
+`tests/fixtures/owned-sig-fn-arg-made-by-call`).
+
+**The flag adds a leak outside the gate, found 2026-12-26.** Two
+ordinary fixtures that do not carry `requires.leak-check` leak more
+with the flag than with none, with no warning:
+
+| Fixture | No flag | Flag, fourteenth part | Flag, sixteenth part |
+| --- | --- | --- | --- |
+| `self-recursive-goal-into-fat-sink` | 480 B | 888 B | 984 B |
+| `sx2-dfs-driver` | 352 B | 664 B | 792 B |
+
+One cause is known and pinned (`n657`: 4,320 B in 180 against 3,600 B
+in 150): a lambda written in place is packed into a 24 B box for a
+`^fat` parameter, and the callee lends the parameter to a lambda of its
+own. That lambda used to free the box, which was a use after free when
+the caller named the argument (sixteenth part); it borrows now, and
+nothing frees the box. What the earlier parts added to these two has
+not been read. The table at the top is the gate's 552 fixtures; no
+check compares leaked bytes with and without the flag over the rest of
+the suite, and that comparison is the next measurement.
 (`n634` and `n542` were the base compiler's leak and are clean since
 2026-12-25: the box an `Option` keeps a struct in, in a function that
 performs, when the constructor's argument holds a call; what is left of

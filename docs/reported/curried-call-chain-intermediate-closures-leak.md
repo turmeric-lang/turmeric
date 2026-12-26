@@ -85,7 +85,7 @@ Measured on the same day's tree
 | --- | --- | --- |
 | `(((curried 0) acc) n)` (the repro) | 5,600 B in 200 | clean |
 | `(let [f (curried 0) g (f acc)] (g n))` | 5,600 B in 200 | clean |
-| `(fold (curried 0) 100 0)`, the function reached through a parameter | 3,224 B in 101 | 24 B in 1 (the argument's own closure) |
+| `(fold (curried 0) 100 0)`, the function reached through a parameter | 3,224 B in 101 | clean since the fifteenth part, same day (24 B in 1 before it: the argument's own closure) |
 
 The ownership pass already marked both closures of the chain as owned
 by the local the elaborator binds them to. A function that calls a
@@ -99,7 +99,13 @@ What is left of this report:
 - **The default build.** Nothing above runs with no flag. The base
   compiler still has no fact that says the lambda a lambda hands back
   is fresh.
-- **With the flag, a lambda a call made that is written as an argument
-  and never bound to a local**: the 24 B above, and `(twice ((curried
-  0) i) 2)` (probe `tools/spike/probes/n650.tur`). Nothing warns of it.
+- With the flag, a lambda a call made that is written as an argument
+  and never bound to a local was left too: the 24 B above, and `(twice
+  ((curried 0) i) 2)` (probe `tools/spike/probes/n650.tur`). Both are
+  clean since "Step 8, fifteenth and sixteenth parts" of the plan
+  (fixture `tests/fixtures/owned-sig-fn-arg-made-by-call`). Where that
+  part does not bind the argument it still leaks with nothing said:
+  in a function that performs, as a self tail call's argument, to a
+  callee that is a function value or generic, to a callee that hands
+  it back (probe `n655`).
 

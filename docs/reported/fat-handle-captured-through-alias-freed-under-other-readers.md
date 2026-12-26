@@ -66,6 +66,15 @@ lambda as borrowing the handle unless it is the handle's only reader
 (`fat_sole_reader`, `src/compiler/elab_ownsig.c`). The first two are
 warned (TUR-W0731); the third is not.
 
+Until 2026-12-26 that rule left out a handle that is a parameter the
+function only borrows, so two more shapes of this defect read freed
+memory with the flag as they do with none: `(defn use [^fat f : (fn
+[int] int) a : int] : int (run (fn [] (f a))))` called as `(use (adder
+i) 4)`, and called twice on one named local. With the flag both are
+clean now and pinned (`tests/fixtures/owned-sig-fat-param-kept-or-lent`,
+probe `tools/spike/probes/n656.tur`); with no flag both still read
+freed memory, which is this report.
+
 ## Fix directions
 
 - Raise the use-after-consume error the comment relies on: a second

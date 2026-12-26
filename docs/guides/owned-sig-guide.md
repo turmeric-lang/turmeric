@@ -436,8 +436,8 @@ LeakSanitizer:
 | Programs | Result |
 | --- | --- |
 | the suite's 333 `owned-*` programs | 212 run clean, 17 leak with a warning, 104 are refused, 0 read freed memory or free twice |
-| 684 programs written to attack the rules | all 684 do what their header says (clean, refused, or a named leak) |
-| the other 4,996 fixtures, with the flag forced on | 4,883 pass, 96 are refused, 11 differ only in the C snapshot, 6 fail (below) |
+| 689 programs written to attack the rules | all 689 do what their header says (clean, refused, or a named leak) |
+| the other 4,997 fixtures, with the flag forced on | 4,884 pass, 96 are refused, 11 differ only in the C snapshot, 6 fail (below). This run compares output and memory errors, not leaks |
 | 552 of those that the suite holds leak-free, run for leaks | 504 clean (33 of them with a warning of a leak that does not happen), 13 leak (all 13 leak with no flag too; 11 with no warning), 35 refused, 0 memory errors. With no flag, on the 548 of them measured the day before: 527 clean, 21 leak |
 | 2,052 generated matrix programs | 961 clean, 673 leak, 406 refused, 12 memory errors, which are the base compiler's (the same with no flag) |
 
@@ -451,10 +451,26 @@ longer freed unless it says `^own`; see
 
 So no program is known today that is right without the flag and reads
 freed memory with it. That is a statement about the programs that were
-tried, not a proof: the generated programs contain no inline C at all,
-which is why they never found that one, and
+tried, not a proof, and it has been wrong twice. The generated programs
+contain no inline C at all, which is why they never found that one. And
+until 2026-12-26 two shapes did exactly that with nothing reporting it:
+a function that gives a `^fat` parameter a second name and returns a
+lambda that captured the name, and the library's `dfs-solve` handed a
+lambda written in place. No fixture, probe or generated program had
+either; a change pushed that day made five fixtures reach them, and the
+forced-on run above is what showed it. Both are fixed and pinned
+(`tests/fixtures/owned-sig-fat-param-kept-or-lent`).
 [What it does not check](#what-it-does-not-check) names shapes nothing
 checks. The plan says what each number rests on and how to run it again.
+
+The flag can also make a program leak more than it does without it. Two
+of the suite's fixtures do (`self-recursive-goal-into-fat-sink`, 984 B
+against 480 B; `sx2-dfs-driver`, 792 B against 352 B), with no warning:
+a lambda written in place and handed to a `^fat` parameter whose
+function lends it to a lambda of its own is one cause, 24 B a call.
+Leaked bytes with and without the flag have been compared on the 552
+leak-free fixtures and the 333 `owned-*` programs, not on the rest of
+the suite.
 
 ## See also
 
