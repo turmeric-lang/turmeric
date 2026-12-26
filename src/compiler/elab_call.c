@@ -1315,6 +1315,15 @@ static FnJoinRepr fn_join_leaf_repr(const Expr *x, const Type **sig) {
             : b->is_fat;
         if (fat || x->type.as.fn.boxed) return FNJ_FAT;
         if (b->is_param) return FNJ_NONE;   /* some other protocol: leave it */
+        /* An immutable local bound to a lambda that captures nothing, or to a
+         * defn by name, holds that function's bare code pointer
+         * (`int64_t (*f)(int64_t) = __fn_N`); widen_fn_alias is the mark.
+         * Left unclassified, a join of it with a fat arm -- a payload a
+         * pattern bound, say -- stayed thin, and its caller jumped into the
+         * other arm's box (fn-join-of-thin-fn-local-and-fat-arm-jumps-into-the-box). */
+        if (b->widen_fn_alias && !b->closure_fn_binding && !b->returns_closure_fn_binding &&
+            (b->widen_fn_alias->is_lifted_lambda || b->widen_fn_alias->source_fn_def))
+            return FNJ_THIN;
         if (b->closure_fn_binding || b->returns_closure_fn_binding)
             return FNJ_NONE;
         /* A named defn or a lifted lambda with no captures, or a local alias
