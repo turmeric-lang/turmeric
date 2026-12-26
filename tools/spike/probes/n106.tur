@@ -1,9 +1,11 @@
-;; expect: leak
+;; expect: clean
 ;; prints: 1 1
 ;; The same comparison on maps keyed by strings is no longer refused, and
-;; the maps are freed.  What leaks is the box the compiler makes for the
-;; value comparator it writes at such a call -- 24 bytes a comparison, with
-;; the flag off too (docs/reported/eq-synth-comparator-box-never-freed.md).
+;; the maps are freed.  What leaked until step 8's seventeenth part was the
+;; box the compiler makes for the value comparator it writes at such a call
+;; -- 24 bytes a comparison, and with the flag off it still does
+;; (docs/reported/eq-synth-comparator-box-never-freed.md).  The callee only
+;; reads the comparator, so with the flag the box is a constant now.
 (defn main [] : int
   (let [a (map-assoc (map-assoc (:: (map-new) (Map cstr int)) "name" 1) "age" 2)
         b (map-assoc (map-assoc (:: (map-new) (Map cstr int)) "name" 1) "age" 2)]
