@@ -1,11 +1,10 @@
-;; expect: leak
+;; expect: clean
 ;; warns: none
 ;; prints: 495
 ;; A function that hands its function parameter back through a local, `(let [h
-;; f] h)`: 720 B with nothing said, as before the twenty-first part (1,680 B
-;; with no flag).
-;; OPEN: the rule that lets a function take over a parameter it returns reads
-;; the parameter itself, not a local bound to it.
+;; f] h)`: the function takes the parameter over, as when it hands back the
+;; parameter itself (twenty-second part).  720 B with nothing said before;
+;; 1,680 B with no flag.
 (defstruct TA [n : int])
 (defstruct TB [n : int])
 (def ^mut gf : (fn [int] int) (fn [x : int] : int x))

@@ -8216,7 +8216,12 @@ static OVal walk_kind(Os *os, Expr **slot, SCtx ctx) {
          * box frees the data (owns_env, the next round).  Step 8,
          * twenty-first part; TUR_OSIG_NO_REBOX_OWNS */
         if (iv.k == OM_VIEW && x->kind == EX_POLY_TO_FAT && ctx == SX_RET && iv.root &&
-            iv.root->osig_param_idx && !iv.temp && (*in)->kind == EX_VAR && (*in)->as.var.binding == iv.root &&
+            iv.root->osig_param_idx && !iv.temp && (*in)->kind == EX_VAR &&
+            ((*in)->as.var.binding == iv.root ||
+             /* (or a local that is the parameter whole, `(let [h f] h)`:
+              * probe n678; TUR_OSIG_NO_REBOX_ALIAS) */
+             (iv.whole && !iv.field && (*in)->as.var.binding && !(*in)->as.var.binding->is_mut &&
+              !(*in)->as.var.binding->is_global && !getenv("TUR_OSIG_NO_REBOX_ALIAS"))) &&
             !getenv("TUR_OSIG_NO_REBOX_OWNS")) {
             /* (not yet, in a plain function: another path of it may hand
              * back a view -- an element of another parameter, a global --

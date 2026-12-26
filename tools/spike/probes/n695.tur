@@ -1,0 +1,20 @@
+;; expect: leak
+;; warns: none
+;; prints: 120
+;; A function parameter bound to a `^mut` local that is then assigned another
+;; parameter and handed back: 1,440 B with nothing said (2,400 B with no flag).
+;; OPEN: the rule reads a local that is the parameter whole, not a `^mut` one.
+(def ^mut gf : (fn [int] int) (fn [x : int] : int x))
+(defn inc [x : int] : int (+ x 1))
+(defn adder [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+(defn lenf [v : (Vec int)] : (fn [int] int) (fn [x : int] : int (+ x (vec-len v))))
+(defn lr [f : (fn [int] int) g : (fn [int] int)] : (fn [int] int) (let [^mut h f] (do (set! h g) h)))
+(defn c [i : int] : int ((lr (adder i) (adder 2)) 2))
+(defn main [] : int
+  (let [^mut i   0
+        ^mut acc 0]
+    (while (< i 30)
+      (set! acc (+ acc (c i)))
+      (set! i (+ i 1)))
+    (println acc))
+  0)
