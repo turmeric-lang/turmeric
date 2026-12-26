@@ -4,8 +4,14 @@
 ;; OPEN, and worse with the flag than with none: 2,880 B against 1,440 B,
 ;; nothing said.  `mw` gives its `^fat` parameter a second name and hands
 ;; back, typed as a bare pointer, a lambda whose inner lambda captured the
-;; name.  With the result typed `(fn [int] int)` and no second name the
-;; same program is clean (the seventeenth part's second fix).  Not traced.
+;; name.  Cause: `c` casts the pointer back to a function type, which the
+;; pass does not read, so `c` and `mw` are left to the base compiler -- and
+;; the base compiler frees `h` only where `mw`'s body is the lambda itself,
+;; not a `let` around it.  With no flag the inner lambda frees the handle
+;; it captured (unsound when the outer one is called twice); with the flag
+;; it borrows, and the outer lambda that should free it is never freed.
+;; Typed `(fn [int] int)` the same program is clean; without the second
+;; name it is clean with the flag and reads freed memory with none.
 (defn run [th : (fn [] int)] : int (th))
 (defn add1 [x : int] : int (+ x 1))
 (defn mw [^fat next : (fn [int] int)] : ptr<void> (let [_n next] (fn [c : int] : int (run (fn [] (_n c))))))

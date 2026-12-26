@@ -5768,7 +5768,14 @@ class and none for the worse:
 | the same as with none, now fewer | 13: `dict-classvar-float-param-value-converted` (288 B to 144 B), `option-niche-vec-closure-cmp` (387 to 339), and eleven `van-laarhoven-lens-*` (72 B less each, 24 B and 96 B for two) |
 
 Still more with the flag: `mut-container-sum-captured-by-lambda`,
-1,600 B against 1,472 B, with a warning; not read. The seventeenth
+1,600 B against 1,472 B, with a warning. Read after the chain: a
+captured `^mut` local of a `defdata` that holds a container (`(defdata
+Bx (B (Vec int)) (E))`). With the flag such a value is a heap box,
+with none it is a struct by value; the rule that lets a captured cell
+own its value takes a bare container only (`cell-declines o: its
+elements own`), so nothing frees the boxes: 16 B a value, 9 of them
+here. The container inside leaks both ways. The fix is that rule for a
+sum or struct that holds a container; not built. The seventeenth
 part's compiler had 8 more fixtures leaking less than with no flag
 (`hkt-closures`, `hkt-closure-capture`, `hkt-multi-capture-hkt`,
 `hkt-single-capture-hkt-regression`, `stdlib-arrow`,
@@ -5842,7 +5849,12 @@ cause).
 one known shape that leaks more with the flag than with none and says
 nothing (a function that gives its `^fat` parameter a second name and
 hands back, typed as a bare pointer, a lambda whose inner lambda
-captured the name: 2,880 B against 1,440 B; not traced); `n659` (a
+captured the name: 2,880 B against 1,440 B. The caller casts the
+pointer back to a function type, which the pass does not read, so
+caller and callee are left to the base compiler; the inner lambda
+borrows the handle with the flag, where with none it frees it, and the
+outer lambda that should free it is one the base compiler never
+frees); `n659` (a
 `^fat` parameter handed back as a bare pointer: 48 B, the same with no
 flag); the `gbody` half of `n657`. With a warning:
 `mut-container-sum-captured-by-lambda`; a lambda made inside another
@@ -5995,7 +6007,8 @@ R1. Parity work (items 2 to 6) waits for the decision in step 5.
    **what still leaks more with the flag than with none**: the
    returned lambda typed as a bare pointer (`n661`: 2,880 B against
    1,440 B, nothing said) and `mut-container-sum-captured-by-lambda` (128 B,
-   warned); **a typeclass method and a `^fat` parameter in the
+   warned: a captured `^mut` cell that holds a sum with a container
+   owns nothing yet); **a typeclass method and a `^fat` parameter in the
    generator**, which has neither and so could see neither hole of the
    fifteenth to seventeenth parts; then
    **the rest of function types (item 4)**: where the fifteenth part

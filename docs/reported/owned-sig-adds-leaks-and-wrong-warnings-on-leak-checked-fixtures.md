@@ -65,9 +65,13 @@ leaked bytes, flag on against flag off, over every ordinary fixture
 | `self-recursive-goal-into-fat-sink` | 480 B | 984 B | 480 B |
 | `sx2-dfs-driver` | 352 B | 792 B | 352 B |
 | `httpd-mw-recover` | 0 | 24 B | 0 |
-| `mut-container-sum-captured-by-lambda` | 1,472 B | 1,600 B | **1,600 B, with a warning; open, not read** |
+| `mut-container-sum-captured-by-lambda` | 1,472 B | 1,600 B | **1,600 B, with a warning; open** |
 
-The causes of the first three (plan, "Step 8, seventeenth and eighteenth
+The fourth: a captured `^mut` local of a `defdata` that holds a
+container is a heap box with the flag and a struct by value with none,
+and the rule that lets a captured cell own its value takes a bare
+container only, so the 16 B box of each value is freed by nobody. The
+causes of the first three (plan, "Step 8, seventeenth and eighteenth
 parts"): the box a function or a lambda that captures nothing is packed
 into for a `^fat` parameter the callee only reads (a constant now); a
 `^fat` handle captured by a lambda that leaves and by a lambda made
