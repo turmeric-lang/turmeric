@@ -1,0 +1,30 @@
+;; expect: leak
+;; warns: none
+;; prints: 495
+;; Was a use-after-free (step 8, nineteenth part); now a silent leak, 720 B
+;; (1,680 B with no flag).  `via` is a function around a typeclass method
+;; whose instance hands its function argument back.  The eighteenth part's
+;; rule knew that of a call of `tagf`, not of a call of `via`: `via`'s
+;; summary read "a new value", so the lambda `(adder i)` made was bound and
+;; freed after the call, and the call's value was that lambda.
+;; OPEN: the lambda is given up and nobody frees it, with nothing said.
+(defstruct TA [n : int])
+(def ^mut gf : (fn [int] int) (fn [x : int] : int x))
+(defn adder [k : int] : (fn [int] int)
+  (fn [x : int] : int (+ x k)))
+(defclass Tag [t]
+  (tagf [w : t f : (fn [int] int)] : (fn [int] int)))
+(definstance Tag [TA]
+  (tagf [w f] f))
+(defn via [T] [(Tag T)] [w : T f : (fn [int] int)] : (fn [int] int)
+  (tagf w f))
+(defn c [i : int] : int
+  ((via (TA 1) (adder i)) 2))
+(defn main [] : int
+  (let [^mut i   0
+        ^mut acc 0]
+    (while (< i 30)
+      (set! acc (+ acc (c i)))
+      (set! i (+ i 1)))
+    (println acc))
+  0)

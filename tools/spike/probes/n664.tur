@@ -1,0 +1,31 @@
+;; expect: leak
+;; warns: none
+;; prints: 465
+;; Was a use-after-free (step 8, nineteenth part); now a silent leak, 696 B
+;; (1,624 B with no flag).  A function around the method stores the method's
+;; result in a global: the lambda the caller made was freed after the call
+;; and the global still held it.
+;; OPEN: every value the global held but the last is never freed, with
+;; nothing said.
+(defstruct TA [n : int])
+(def ^mut gf : (fn [int] int) (fn [x : int] : int x))
+(defn adder [k : int] : (fn [int] int)
+  (fn [x : int] : int (+ x k)))
+(defclass Tag [t]
+  (tagf [w : t f : (fn [int] int)] : (fn [int] int)))
+(definstance Tag [TA]
+  (tagf [w f] f))
+(defn stash [T] [(Tag T)] [w : T f : (fn [int] int)] : int
+  (do
+    (set! gf (tagf w f))
+    0))
+(defn c [i : int] : int
+  (do (stash (TA 0) (adder i)) (gf 1)))
+(defn main [] : int
+  (let [^mut i   0
+        ^mut acc 0]
+    (while (< i 30)
+      (set! acc (+ acc (c i)))
+      (set! i (+ i 1)))
+    (println acc))
+  0)

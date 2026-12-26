@@ -129,6 +129,9 @@ typedef struct OsFn {
     bool     tails_bound; /* tail_args_bind has been over its body */
     uint32_t tail_owned;  /* the parameters it owns because a self tail call hands them
                            * a new value (said when one is then used after it moved) */
+    /* a call in its body may hand a function argument back with nothing
+     * noted (g_cs_blind), and its own result can hold one: so may it */
+    bool blind;
 } OsFn;
 
 /* A let-bound lambda `l` captured `b`: while the lambda stays where it was
@@ -4266,6 +4269,22 @@ static bool eff_visit(const Expr *x, void *ud) {
 }
 static bool g_dj_reads;   /* dict_join: some instance may read a tracked global */
 static bool tv_word_kind(TypeKind k);
+static bool holds_closure_erased(const Type *t);
+/* A function whose result this pass does not follow: its summary notes
+ * nothing about the value, whatever the value is.  Read off the types, so
+ * the answer is the same in every round. */
+static bool fn_ret_unfollowed(Os *os, const FnDef *fd) {
+    return fd && fd->body && !tracked(os, &fd->return_type) && !tracked(os, &fd->body->type);
+}
+/* Can a value of the type be, or hold, a function value?  Not a number or a
+ * string, and not a struct or sum with every field known and none a
+ * function. */
+static bool ty_can_hold_fn(const Type *t) {
+    if (!t || tv_word_kind(t->kind) || t->kind == TY_CSTR) return false;
+    if ((t->kind == TY_ADT || t->kind == TY_STRUCT) && elab_type_is_ground(t) && !holds_closure_erased(t))
+        return false;
+    return true;
+}
 static bool g_dj_blind;   /* an instance's result was never noted and may be an argument */
 static bool g_cs_blind;   /* ... of the call callee_summary was last asked about */
 static bool dict_join(Os *os, const Expr *c, uint8_t *ret, uint32_t *ret_params, bool *ret_g) {
@@ -4327,8 +4346,7 @@ static bool dict_join(Os *os, const Expr *c, uint8_t *ret, uint32_t *ret_params,
          * (g_cs_blind).  Calling the result a view of every argument was
          * right and refused thirteen fixtures that hand such a method data.
          * Step 8, eighteenth part; TUR_OSIG_NO_BLIND_RESULT) */
-        if (f->ret == R_BOT && !f->tr_ret && !tv_word_kind(m->body->type.kind) &&
-            m->body->type.kind != TY_CSTR)
+        if (fn_ret_unfollowed(os, m) && ty_can_hold_fn(&m->body->type))
             g_dj_blind = true;
         any_g = any_g || f->ret_g;
         g_dj_reads = g_dj_reads || f->g_reads;
@@ -4514,6 +4532,7 @@ static bool callee_summary(Os *os, const Expr *c, uint32_t *consumed, uint8_t *r
         g_cs_field = (f->ret == R_VIEW && f->ret_field != FLD_MIXED) ? f->ret_field : 0;
         *ret = f->ret;
         *ret_params = f->ret_params >> off;
+        if (f->blind || fn_ret_unfollowed(os, bfd)) g_cs_blind = true;
         if (*ret == R_PARAM && !*ret_params) *ret = R_VIEW;   /* (only its environment) */
         return true;
     }
@@ -5195,6 +5214,21 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
     bool known = callee_summary(os, c, &consumed, &ret, &ret_params, &opaque);
     bool c_null = g_cs_null;
     bool c_blind = known && g_cs_blind;
+    /* (a function around such a call is no better than the call: `(defn
+     * via [T] [(Tag T)] [w : T f] (tagf w f))` hands `f` back wherever an
+     * instance of `tagf` does.  Without this its summary read "a new
+     * value", and a caller freed the lambda it had handed over while the
+     * call's value still was that lambda -- step 8, nineteenth part) */
+    if (c_blind && os->cur && !os->cur->blind && os->cur->fd && os->cur->fd->body &&
+        !getenv("TUR_OSIG_NO_BLIND_WRAPPER") &&
+        !tv_word_kind(c->type.kind) && c->type.kind != TY_CSTR &&
+        !tv_word_kind(os->cur->fd->body->type.kind) && os->cur->fd->body->type.kind != TY_CSTR) {
+        if (g_trace)
+            fprintf(stderr, "osig: blind %s: a call in it may hand a function argument back (line %u)\n",
+                    fn_name(os->cur->fd->binding), (unsigned)c->span.line);
+        os->cur->blind = true;
+        g_changed = true;
+    }
     uint32_t c_field = g_cs_field;
     uint32_t c_given = known ? g_cs_given : 0;
     bool viewed_whole = false;
@@ -5323,6 +5357,15 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
              * captured must outlive this scope */
             bool back = known && tr_res && (ret_params & bit) && ret != R_OWNED && ret != R_BOT;
             if (!known && i < 32 && erased_fn_param(c, i)) back = true;
+            /* (and one handed to a callee whose result nothing was noted
+             * about, where the call's value can be or hold a function: a
+             * typeclass method `(tagf [w f] f)` hands `f` back packed in a
+             * new box over the caller's captured data.  The eighteenth part
+             * kept an unnamed argument from being bound and freed; a named
+             * local was still freed where its scope ended, under a value
+             * that had left it -- step 8, nineteenth part;
+             * TUR_OSIG_NO_BLIND_GIVE) */
+            if (known && c_blind && ty_can_hold_fn(&c->type) && !getenv("TUR_OSIG_NO_BLIND_GIVE")) back = true;
             /* A plain function-typed parameter (a {code, data} pair) handed to a
              * callee nobody here has read: a lambda may keep it (keep_fat_param),
              * through a box minted over the pair that its mark does not reach

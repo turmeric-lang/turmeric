@@ -1,0 +1,31 @@
+;; expect: leak
+;; warns: none
+;; prints: 495
+;; Was a use-after-free (step 8, nineteenth part); now a silent leak, 720 B
+;; (1,680 B with no flag).  A NAMED lambda handed to a typeclass method whose
+;; instance hands it back, and the result leaves the local's scope.  The
+;; eighteenth part kept an unnamed argument from being bound and freed; the
+;; named local was still freed where its scope ended, under the value `esc`
+;; returned.
+;; OPEN: the local is given up and nobody frees it, with nothing said.
+(defstruct TA [n : int])
+(def ^mut gf : (fn [int] int) (fn [x : int] : int x))
+(defn adder [k : int] : (fn [int] int)
+  (fn [x : int] : int (+ x k)))
+(defclass Tag [t]
+  (tagf [w : t f : (fn [int] int)] : (fn [int] int)))
+(definstance Tag [TA]
+  (tagf [w f] f))
+(defn esc [i : int] : (fn [int] int)
+  (let [g (adder i)]
+    (tagf (TA 0) g)))
+(defn c [i : int] : int
+  ((esc i) 2))
+(defn main [] : int
+  (let [^mut i   0
+        ^mut acc 0]
+    (while (< i 30)
+      (set! acc (+ acc (c i)))
+      (set! i (+ i 1)))
+    (println acc))
+  0)
