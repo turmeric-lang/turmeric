@@ -147,6 +147,12 @@ itself. The same holds for a typeclass instance written `(tagf [w f]
 f)`; the parameter is then the class's, every call of the method hands
 it over, and an instance that does not return it frees it.
 
+Not when another path of the function hands back a view: `(match o
+(Some f) f (None) d)` returns the payload of `o` or the parameter `d`.
+Its value is a view, so a caller may lend one `o` to it twice. The box
+it makes around `d` then has no owner and leaks, and `TUR-W0731` says
+so at that path.
+
 A function that is handed a function and returns a lambda built over it
 takes the function over, and the lambda it returns frees it:
 
@@ -488,7 +494,9 @@ freed memory. The four through the method are freed since: an instance
 that returns its function parameter takes it over, as a plain function
 that does now does. The six through a bare pointer still leak, with
 `TUR-W0731`. Three more shapes of a function parameter handed back
-leak with no warning (`n678` to `n680`).
+leak with no warning (`n678` to `n680`), and one leaks with a warning:
+a function that hands the parameter back on one path and a view on
+another (`n682`, `n683`).
 [What it does not check](#what-it-does-not-check) names shapes nothing
 checks. The plan says what each number rests on and how to run it again.
 

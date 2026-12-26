@@ -10,8 +10,8 @@
 > typeclass-method shape below is tracked and freed (probes `n662` to
 > `n665` are clean), with the same shape through a plain function.
 > Still open: the bare-pointer rows, the three silent leaks `n678` to
-> `n680`, the refused `if`. That fix is measured by probes and
-> hand-written shapes only so far.
+> `n680`, the mixed shape (`n682`, `n683`: warned), the refused `if`.
+> Measured by two chains; the numbers are in the plan's section.
 
 **Severity: low** (a leak under an experimental flag, never a memory
 error; never more bytes than with no flag).
@@ -44,6 +44,7 @@ What is left open:
 | a function parameter handed back through a local, `(let [h f] h)` | probe `n678` | leaks 720 B, **no warning** (1,680 B with no flag) |
 | one named lambda handed twice to a function around a typeclass method, once at each instance | probe `n679` | leaks 1,680 B, **no warning** (2,400 B with no flag) |
 | the value of a function that hands its parameter back, thrown away | probe `n680` | leaks 960 B, **no warning** (1,680 B with no flag) |
+| a function that hands back its function parameter on one path and a view on another (a payload, an element, a global) | probes `n682`, `n683`; `n488` | leaks 120 B and 80 B, TUR-W0731 at the path that hands the parameter back (the same bytes with nothing said before the fix; refused by its first form). The warning names the box; a fresh lambda handed there leaks with it |
 | a lambda handed to a function that returns it as `ptr<void>` | probes `n666` to `n669` | leaks, TUR-W0731 (since the commit after the fix); two more shapes where the pointer does not outlive the lambda leak too, and were clean before |
 | a container handed to a function that returns it as `ptr<void>` | probes `n670`, `n671` | leaks, TUR-W0731 |
 | a map whose trie is read through `map-hamt` inside the map's scope | fixture `owned-maps-local-dropped-kept` | **was clean**, leaks 128 B with TUR-W0731 (1,952 B with no flag); the owned score is 211 clean of 333, from 212 |
@@ -54,7 +55,7 @@ Run them:
 ```sh
 PROBES='n66[2-9]' bash tools/spike/owned-probes.sh
 PROBES='n67[0-9]' bash tools/spike/owned-probes.sh
-PROBES='n68[01]' bash tools/spike/owned-probes.sh
+PROBES='n68[0-3]' bash tools/spike/owned-probes.sh
 bash tools/spike/owned-score.sh --enable=owned-sig
 ```
 
@@ -77,6 +78,10 @@ follows.
 - `n679`: the second hand-over of a local that the first call took.
 - `n680`: free the unnamed box a call returns where a statement drops
   it.
+- `n682`, `n683`: a function's value that says at run time whether
+  it is an owner (the drop flag), so the box made on one path can be
+  freed by the caller. Until then the value is a view and the box
+  leaks with a warning.
 - A bare pointer followed as a view of the argument it came from, at
   least while it is a local of the same scope: that takes
   `owned-maps-local-dropped-kept` back to clean and lets the two

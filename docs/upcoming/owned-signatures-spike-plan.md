@@ -36,9 +36,10 @@
 > said, and one owned program that was clean leaks with a warning
 > (211 clean, 18 leak, 104 refused); the twenty-first frees those four
 > and warns of the other four: a function, or a typeclass instance,
-> that returns its function parameter takes it over. **The twenty-first
-> part is measured by probes and hand-written shapes only so far; its
-> chain is running.** Open and next**; the one program that
+> that returns its function parameter takes it over, unless another
+> path of it hands back a view (711 probes as expected, score and
+> lists unchanged, no fixture leaks more, 5 leak less). Open and
+> next**; the one program that
 > failed to build with the flag is refused; the 18 open
 > `owned-containers` reports are measured under this flag and none is
 > closed by it. Step 8 begun: a self
@@ -6106,10 +6107,9 @@ generator's programs; the leak comparison on the probes.
 
 ### Step 8, twenty-first part (2026-12-26): a function that returns its function parameter takes it over
 
-> **Measured so far by probes and hand-written shapes only.** The chain
-> (comparison over the corpus, score, leak gate, forced-on suite, leak
-> comparison, `tests/run.sh`, generator) is running on this compiler;
-> its numbers go here when it ends.
+> **Measured 2026-12-26** by two chains: the whole chain on the first
+> form (commit `9302cfb5`), which found one regression, and a shorter
+> one on the fix (`1de47da3`). Numbers under "Measured" below.
 
 The question this part answers: the nineteenth part made four probes
 leak with nothing said, and the reason given for saying nothing was
@@ -6150,19 +6150,87 @@ returns a new box around the parameter's code and data:
    Without this the second rule moved the leak into the other
    instance.
 
-**Measured so far.**
+4. **The take-over waits for the function's end, and does not happen
+   when another path hands back a view** (`rebox_settle`;
+   `TUR_OSIG_NO_REBOX_DEFER`). The first form took the parameter over
+   wherever the box was the function's value. A function whose other
+   path hands back the payload of another parameter, an element or a
+   global was then an owner on one path and a view on another, so the
+   older rule made it own what it viewed:
+   `(match o (Some f) f (None) d)` called twice with one `o` was
+   refused ("used after it was moved"), and so was a function with a
+   global on the other path. Both built before this part. Now such a
+   function's value stays a view, as it was, and TUR-W0731 says at
+   the path that hands the parameter back that the box has no owner
+   and leaks. Before this part that leak was silent. A plain function
+   only: an instance method or a lambda with that shape is as in the
+   first form.
 
+**Measured.** The first chain ran on the first form against the
+twentieth part's compiler; the second on the fix against the first
+form.
+
+| Check | First form | With the fix | Twentieth part |
+| --- | --- | --- | --- |
+| Emitted C and diagnostics | 35 of 8,364 programs differ | 4 of 8,366 differ from the first form | n/a |
+| Refused, of those programs | 758 | 756 | 757 |
+| Probes | 710 as expected, 3 not | 715 of 715 | 703 of 703 |
+| Gate | 22 | 22 | 22 |
+| Score, 333 owned programs | 211 clean, 18 leak, 0 silent, 104 refused, 0 unsound | same | same |
+| Leak gate, 552 fixtures | 504 clean, 13 leak (11 silent), 33 wrongly warned, 35 refused | 502 clean and 2 timed out; the rest the same | same as the first form |
+| Leaking programs with no warning at all | 0 of 18 owned, 11 of 13 leak-gate | same | same |
+| Explain / ported | 60 / 10 | 60 / 10 | 60 / 10 |
+| Forced-on suite, 5,002 fixtures | 4,883 pass, 96 refused, 6 wrong, 17 snapshot; every list identical to the nineteenth part's | not run | n/a |
+| Leak comparison, 3,660 fixtures | 2,566 clean, 899 same, 88 less, 1 more, 98 no build, 3 errors, 5 timed out | not run | n/a |
+| `tests/run.sh` | 5,335 passed, 0 failed | 5,335 passed, 0 failed | same |
+| Flags suite | 232 | 232 | 232 |
+| Generator | seed 108: 271 built by the base compiler, 189 refused, 20 clean, 5 clean with a warning, 57 leak with a warning, 0 silent, 0 unsound | seed 109: 270 built, 195 refused, 15 clean, 59 leak with a warning, 1 silent leak (24 B; 832 B with no flag), 0 unsound | seed 107: 1 silent leak |
+
+- **The 35 programs that differ in the first chain**: 23 probes (the
+  new ones and those this part changes) and 12 fixtures. Against the
+  nineteenth part's leak comparison, five fixtures leak less with the
+  flag (`closure-arg-factory-result-handed-out-kept` 88 to 64 B,
+  `fn-value-carrier-fat-seams` 208 to 128, `fn-value-through-if-or-match`
+  72 to 48, `poly-fn-float-result-through-typed-sink` 72 to 24, and
+  `narrow-fat-value-into-concrete-carrier` 168 B to clean); none
+  leaks more. The one fixture that leaks more with the flag than
+  without is still `mut-container-sum-captured-by-lambda`.
+- **The three probes that did not match in the first chain.** `n26`
+  is clean (it leaked 80 B). `n28` builds and prints the right answer
+  (it was refused); the vector its two lambdas captured leaks 56 B
+  and TUR-W0731 names it. `n488` was refused: the regression the
+  fourth rule fixes.
+- **The 4 programs that differ in the second chain** are the ones the
+  fix is for: `n488` and fixture `errors/owned-vec-read-returned`
+  build again, and the two new probes `n682` and `n683` (the mixed
+  shape with both paths run, and with a global) build where the first
+  form refused them. They leak 120 B and 80 B, the bytes they leaked
+  before this part, now with TUR-W0731. The forced-on suite and the
+  leak comparison were not run again: no other program's C changed.
+- **Timeouts are the clock, not the change.** In the second chain's
+  leak gate two fixtures hit the 60 s limit,
+  `cps-capturing-letrec-loop-deep` and
+  `cps-capturing-letrec-mutual-deep`; their C is the same as in the
+  first chain, where they were clean. In the first chain's leak
+  comparison `threads-effects-tail-resume` timed out; alone it is
+  clean in about 40 s.
 - `n662` to `n665`: clean (720, 720, 696 and 720 B before; about
-  1,680 B with no flag). Ten new probes, `n672` to `n681`: seven
-  clean, each a leak before (five with nothing said, `n677` with a
+  1,680 B with no flag). Ten probes `n672` to `n681`: seven clean,
+  each a leak before (five with nothing said, `n677` with a
   warning), and three that still leak with nothing said, below.
 - 24 hand-written shapes around the method (the nineteenth part's
-  `f1` to `f16` and `g1` to `g8`): all run right under ASan and all
-  are clean.
-- 16 new ones around a plain function and a method of two function
-  parameters: none reads freed memory, none prints a wrong answer;
-  11 clean (9 of them leaked before), 2 refused as before, 3 leak as
-  before or less.
+  `f1` to `f16` and `g1` to `g8`) and 16 new ones around a plain
+  function and a method of two function parameters, on the first
+  form: none reads freed memory, none prints a wrong answer. Not run
+  again on the fix.
+
+**Not this part's:** the generator's silent leak (seed 109, program
+286) is the same 24 B on the nineteenth and twentieth parts'
+compilers. It is one box made in a function that performs, after the
+`perform`; it is not reduced to a probe yet.
+
+**Not measured:** an instance method or a lambda with the mixed shape
+has no probe.
 
 **Open after this part**, all with nothing said, all the same bytes as
 before or fewer, in
@@ -6175,8 +6243,15 @@ before or fewer, in
 - `n680`: the call's value thrown away, `(do (idf g) (g 1))`. The
   unnamed box is not freed where a statement drops it.
 
-The bare-pointer leaks (`n666` to `n671`) are warned, not freed: that
-needs a `ptr<void>` followed as a view.
+Open with a warning:
+
+- The mixed shape (`n682`, `n683`, and the path of `n488` that does
+  not run): the box around the parameter, and a fresh lambda handed
+  as that parameter, which hangs from the box. The warning names the
+  box only. Freeing it needs the function's value to say at run time
+  whether it is an owner (the drop flag, a later item).
+- The bare-pointer leaks (`n666` to `n671`): that needs a `ptr<void>`
+  followed as a view.
 
 
 ### Roadmap
