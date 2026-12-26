@@ -3204,6 +3204,7 @@ static void fn_local_settle(Os *os, Binding *b);
 /* (the call, or the `let`s the elaborator binds its head's own call to:
  * `(let [__call_head_N (curried 0)] (__call_head_N i))`; or an `if` whose
  * two arms are each such a call) */
+static bool g_fat_dst;   /* the argument asked about goes to a `^fat` parameter of a function read here */
 static bool fn_arg_made_by_call(const Expr *x, int depth) {
     for (int d = 0; x && x->kind == EX_LET && d < 8; d++) x = x->as.let_.body;
     if (!x || x->type.kind != TY_FN || x->type.as.fn.cfnptr) return false;
@@ -3216,10 +3217,13 @@ static bool fn_arg_made_by_call(const Expr *x, int depth) {
      * convention has the callee's own lambda free.  Where this pass's
      * summary says the callee only reads it, nobody did: the lambdas handed
      * to `dfs-solve` as `on-solution`, fixture sx2-dfs-driver; step 8,
-     * seventeenth part) */
+     * seventeenth part.  Only there: bound on its way to a parameter that
+     * is itself a parameter -- a lens handed to `over` -- the lambda lost
+     * the type the callee's by-value copy is chosen by, and six
+     * van-laarhoven-lens-wide fixtures printed addresses; eighteenth part) */
     static int no_lit = -1;
     if (no_lit < 0) no_lit = getenv("TUR_OSIG_NO_FAT_LAMBDA_ARG") != NULL;
-    if (!no_lit && depth == 0 && x->kind == EX_CLOSURE && x->type.as.fn.boxed && x->as.closure_.closure &&
+    if (!no_lit && g_fat_dst && depth == 0 && x->kind == EX_CLOSURE && x->type.as.fn.boxed && x->as.closure_.closure &&
         x->as.closure_.closure->n_captures > 0 && x->as.closure_.closure->fn)
         return true;
     return x->kind == EX_CALL && !x->as.call_.ctor && x->type.as.fn.boxed;
@@ -4261,6 +4265,7 @@ static bool eff_visit(const Expr *x, void *ud) {
     return false;
 }
 static bool g_dj_reads;   /* dict_join: some instance may read a tracked global */
+static bool tv_word_kind(TypeKind k);
 static bool dict_join(Os *os, const Expr *c, uint8_t *ret, uint32_t *ret_params, bool *ret_g) {
     const Binding *fb = loop_fn(c->as.call_.fn_binding);   /* a representative instance's method */
 #define DJ_NO(why) do { if (g_trace && g_final) fprintf(stderr, "osig: dict-opaque %s: %s\n", fb && fb->name ? fb->name->name : "?", why); return false; } while (0)
@@ -4311,6 +4316,16 @@ static bool dict_join(Os *os, const Expr *c, uint8_t *ret, uint32_t *ret_params,
         }
         if (f->ret == R_BOT && f->tr_ret && !f->ret_null && g_final) DJ_NO("an instance method's value was never seen");
         if (f->ret != R_OWNED && f->ret != R_BOT) all_owned = false;
+        /* (a method whose own result type this pass does not follow, and
+         * that is more than a number: `(arr [f] f)` of `Arrow [(->)]` is an
+         * erased carrier there and a lambda at the call.  Nothing was noted,
+         * which is not "it makes a new value": its value may be an argument.
+         * Step 8, eighteenth part; TUR_OSIG_NO_BLIND_RESULT) */
+        static int no_blind = -1;
+        if (no_blind < 0) no_blind = getenv("TUR_OSIG_NO_BLIND_RESULT") != NULL;
+        if (!no_blind && f->ret == R_BOT && !f->tr_ret && !tv_word_kind(m->body->type.kind) &&
+            m->body->type.kind != TY_CSTR)
+            all_owned = false;
         any_g = any_g || f->ret_g;
         g_dj_reads = g_dj_reads || f->g_reads;
     }
@@ -5364,11 +5379,24 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
                          type_eq(w->type, w->as.ascribe_.inner->type)) fs = &w->as.ascribe_.inner;
                 else break;
             }
+            g_fat_dst = false;
+            {
+                const Binding *db = loop_fn(c->as.call_.fn_binding);
+                uint32_t pi = i + call_off(c);
+                if (!dyn_dict(c) && !c->as.call_.fn_expr && db && db->is_global && !db->closure_fn_binding &&
+                    fn_has_body(db) && db->source_fn_def && pi < db->source_fn_def->n_params) {
+                    const Binding *dp = db->source_fn_def->params[pi];
+                    g_fat_dst = dp && dp->is_fat && !dp->is_poly_fn;
+                }
+            }
             if (g_trace && !os->dry && user_fn(os))
                 fprintf(stderr, "osig: fn-arg|%u|known %d takes %d opaque %d back %d pair %d given %d tail %d viewed %d k %d ok %d kind %d\n",
                         (unsigned)(*as)->span.line, (int)known, (int)takes, (int)opaque, (int)back, (int)pair_hand,
                         (int)((c_given & bit) != 0), (int)self_tail, (int)have_viewed, (int)fv.k,
                         (int)fn_arg_temp_ok(os, *fs), (int)(*fs)->kind);
+            if (g_trace && !os->dry && user_fn(os) && fnish(*fs))
+                fprintf(stderr, "osig: fn-arg-res|%u|ret %d params %x type %d tr %d\n", (unsigned)(*as)->span.line,
+                        (int)ret, (unsigned)ret_params, (int)c->type.kind, (int)tr_res);
             /* (nor where the call's value may be the lambda and the summary
              * cannot say so: a value that is a view of nobody it can name --
              * `(gen-unwrap (gen-next (gen [] (yield ((fn [] x))))))` hands
@@ -5379,6 +5407,18 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
             bool res_holds = (tr_res || c->type.kind == TY_FN || c->type.kind == TY_TYVAR ||
                               c->type.kind == TY_PTR_VOID) &&
                              (ret == R_VIEW || ret == R_MIXED);
+            /* (or where the summary saw no value produced at all, and the
+             * call's value is more than a number: the callee's own result
+             * type is one this pass does not follow -- `(arr [f] f)` of
+             * `Arrow [(->)]` is declared `(a b c)` -- so it never noted that
+             * the parameter is handed back.  `(arr (mk-add 7))` freed the
+             * lambda the call's value was: probe n658, and with a lambda
+             * written in place fixture arrow-instance-closure-capture;
+             * step 8, eighteenth part) */
+            static int no_blind = -1;
+            if (no_blind < 0) no_blind = getenv("TUR_OSIG_NO_BLIND_RESULT") != NULL;
+            if (!no_blind && ret == R_BOT && !tv_word_kind(c->type.kind) && c->type.kind != TY_CSTR)
+                res_holds = true;
             /* A named function, or a lambda that captures nothing, on its
              * way into a `^fat` parameter is packed into a 24-byte box.  The
              * base compiler leaves that box to the callee -- a lambda there

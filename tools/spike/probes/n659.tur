@@ -1,0 +1,21 @@
+;; expect: leak
+;; warns: none
+;; prints: 42 10
+;; OPEN (a leak, nothing said; as much as with no flag).  Pinned for what
+;; it must NOT do: `idp` hands its `^fat` parameter back as an erased
+;; pointer.  Its result type is not one this pass follows, so the summary
+;; saw no value produced, and the caller freed the lambda it handed over
+;; while the call's value still was it: heap-use-after-free on the
+;; fifteenth to seventeenth parts' compilers.  Since the eighteenth part a
+;; call whose summary saw nothing produced, and whose value is more than a
+;; number, may hold what it was handed.
+(defn idp [^fat f] : ptr<void> f)
+(defn mk-add [base : int] : (-> int int) (fn [x : int] : int (+ x base)))
+(defn call1 [^fat f x : int] : int (f x))
+(defn main [] : int
+  (let [a (idp (mk-add 7))]
+    (println (call1 a 35)))
+  (let [base 9
+        b    (idp (fn [x : int] : int (+ x base)))]
+    (println (call1 b 1)))
+  0)

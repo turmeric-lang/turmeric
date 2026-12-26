@@ -1,0 +1,15 @@
+;; expect: leak
+;; warns: none
+;; prints: 15 50
+;; OPEN (a leak, nothing said; as much as with no flag).  As n658, the
+;; value of `arr` handed straight on to a function that calls it twice:
+;; the lambda was freed between `arr` and `twice` (heap-use-after-free,
+;; fifteenth to seventeenth parts).
+(load "stdlib/arrow.tur")
+(defn mk-add [base : int] : (-> int int) (fn [x : int] : int (+ x base)))
+(defn twice [f : (-> int int) x : int] : int (f (f x)))
+(defn main [] : int
+  (println (twice (arr (mk-add 7)) 1))
+  (let [k 5]
+    (println (twice (arr (fn [x : int] : int (* x k))) 2)))
+  0)

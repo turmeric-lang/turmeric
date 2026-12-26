@@ -1,0 +1,27 @@
+;; expect: leak
+;; warns: none
+;; prints: 42 42 42 2 7
+;; OPEN (a leak, nothing said; as much as with no flag).  It is pinned for
+;; what it must NOT do.  `(arr [f] f)` of `Arrow [(->)]` hands its argument
+;; back, and its own result type is an erased carrier this pass does not
+;; follow, so its summary noted nothing -- which the join over the instances
+;; read as "the method makes a new value".  The caller then freed the lambda
+;; it handed over while the call's value still was that lambda:
+;; heap-use-after-free from the fifteenth part (a lambda a call made) and
+;; the seventeenth (one written in place) until the eighteenth, where a
+;; method's unnoted result that is more than a number may be an argument.
+;; The lambdas are given up, and leak: 24 B each.
+(load "stdlib/arrow.tur")
+(defn mk-add [base : int] : (-> int int) (fn [x : int] : int (+ x base)))
+(defn main [] : int
+  (let [a (arr (mk-add 7))]
+    (println (a 35)))
+  (let [base 7
+        a    (arr (fn [x : int] : int (+ x base)))]
+    (println (a 35)))
+  (let [a (arr (mk-add 7))
+        b (arr (arr (mk-add 1)))]
+    (println (a 35))
+    (println (b 1))
+    (println (a 0)))
+  0)
