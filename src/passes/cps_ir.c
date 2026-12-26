@@ -1938,7 +1938,12 @@ static CTerm *cps_bind_let_init(CpsB *b, const Expr *let, uint32_t idx, CVar bx,
                  * made it -- `(twice (if c (adder i) (adder 1)) 2)`, whose
                  * argument its pass binds to a local.  The landing pad
                  * registers it, as for a call's above.) */
-                if (cps_osig_vouched_local(let, idx)) {
+                /* (not a join the base rule above already frees arm by arm
+                 * -- fn_join_mark_box_reaps, each re-packed box where it is
+                 * made: registering the joined value too freed the box twice
+                 * in `((if c f (panic "..")) 10)`, fixture
+                 * fn-value-through-if-or-match) */
+                if (cps_osig_vouched_local(let, idx) && !cps_fn_join_owned_confined(let, idx)) {
                     u->as.letcont.reap_env = true;
                     u->as.letcont.reap_at_backedge = cps_closure_only_invoked(let, idx);
                 }

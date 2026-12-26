@@ -1,0 +1,31 @@
+;; expect: leak
+;; warns: none
+;; prints: 495
+;; OPEN.  What the sixteenth part's soundness fixes leave leaking, with
+;; nothing said:
+;;  - a lambda handed to a library function whose own lambda captures the
+;;    `^fat` parameter (`dfs-solve`).  That lambda borrows the parameter
+;;    now -- it freed it before, and a caller that owned the argument freed
+;;    it again -- and the caller of a lambda written in place does not free
+;;    the box it is packed into: 24 B a call.
+;;  - a lambda handed to a generic callee that hands it back through a
+;;    generator (`gbody`): the call's value may be the argument, so the
+;;    argument is not bound, and nothing frees it.
+(load "stdlib/backtrack-dfs.tur")
+(defn gbody [A] [x : A] : A
+  (gen-unwrap (gen-next (gen [] (yield ((fn [] x)))))))
+(defn mk [x : int] : (fn [] int) (fn [] x))
+(defn c1 [c : BtCell] : int
+  (let [g (dfs-choose-int c 1 2)]
+    (dfs-solve g (fn [] true))))
+(defn c2 [i : int] : int ((gbody (mk i))))
+(defn main [] : int
+  (let [c       (bt-cell-new 0)
+        ^mut i   0
+        ^mut acc 0]
+    (while (< i 30)
+      (set! acc (+ acc (+ (c1 c) (c2 i))))
+      (set! i (+ i 1)))
+    (println acc)
+    (bt-cell-free c))
+  0)

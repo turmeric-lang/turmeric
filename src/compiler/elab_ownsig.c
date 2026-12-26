@@ -153,6 +153,10 @@ typedef struct {
     uint32_t refusals;
     SCtx     gen_ctx;
     bool     gen_give;
+    /* inside a form that is read without being rewritten (generic_visit),
+     * reached from a walk that is not a trial: a mark that needs no slot --
+     * a lambda's "borrows the handles it captured" -- is still written */
+    bool     gen_apply;
     uint32_t force_mask;   /* mk_drop: free exactly these fields of a struct */
     bool     g_sets, g_reads, calls_param, ret_g, performs;
     Binding *ret_gb, *ret_cap;
@@ -5322,7 +5326,17 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
                         (unsigned)(*as)->span.line, (int)known, (int)takes, (int)opaque, (int)back, (int)pair_hand,
                         (int)((c_given & bit) != 0), (int)self_tail, (int)have_viewed, (int)fv.k,
                         (int)fn_arg_temp_ok(os, *fs), (int)(*fs)->kind);
-            if (known && !takes && !opaque && !back && !pair_hand && !(c_given & bit) && !self_tail &&
+            /* (nor where the call's value may be the lambda and the summary
+             * cannot say so: a value that is a view of nobody it can name --
+             * `(gen-unwrap (gen-next (gen [] (yield ((fn [] x))))))` hands
+             * `x` back through a generator -- of a type that can hold one.
+             * `((gbody (mk false)))` then called the lambda after the call
+             * that returned it had freed it: fixture
+             * generator-thunk-call-site-carrier, probe n656) */
+            bool res_holds = (tr_res || c->type.kind == TY_FN || c->type.kind == TY_TYVAR ||
+                              c->type.kind == TY_PTR_VOID) &&
+                             (ret == R_VIEW || ret == R_MIXED);
+            if (known && !takes && !opaque && !back && !res_holds && !pair_hand && !(c_given & bit) && !self_tail &&
                 !have_viewed && fv.k == OM_OWNED && n_temps < 24 && fn_arg_temp_ok(os, *fs) &&
                 !fn_arg_later_viewed(os, c, i, n, tr_res && ret != R_OWNED && ret != R_BOT ? ret_params : 0) &&
                 order_before_can(c->as.call_.args, i, late_m, n_temps, 63)) {
@@ -6039,7 +6053,18 @@ static void bind_role(Os *os, Binding *b, OVal v) {
     /* (a partial application's captured argument is typed from the
      * callee's open signature, often as nothing this pass can track: it is
      * still the value it binds -- hole 22) */
-    if (!tracked(os, &b->type) && !fn_bind(b) && !papc_tracked(os, b)) { b->osig_role = ROLE_NONE; return; }
+    /* (nor is a second name for the whole of a `^fat` parameter typed as
+     * nothing but a pointer -- fn_bind's hole 29 -- which the local is typed
+     * as too: `(defn b-comp [^fat f ^fat g] (let [fv f gv g] (fn [x] (gv (fv
+     * x)))))` keeps both parameters, and read as keeping neither its callers
+     * freed the lambdas they passed while the one it returned still called
+     * them -- fixture arrow-instance-vs-bare, probe n656) */
+    bool fat_alias = !fn_bind(b) && b->type.kind == TY_PTR_VOID && v.k == OM_VIEW && v.whole && v.root &&
+                     v.root->is_param && fn_bind(v.root);
+    if (!tracked(os, &b->type) && !fn_bind(b) && !papc_tracked(os, b) && !fat_alias) {
+        b->osig_role = ROLE_NONE;
+        return;
+    }
     /* (a struct of a type this pass frees: its owner frees its lambda
      * fields, whichever name the base compiler would have picked -- for
      * `(let [g h] ...)` it picks `g`, this pass keeps `h`) */
@@ -6369,12 +6394,15 @@ static uint32_t scope_trial_walk(Os *os, Expr *l, uint32_t from, SCtx ctx) {
     if (nc0) memcpy(caps0, os->caps, nc0 * sizeof *caps0);
     bool dry0 = os->dry, dead0 = os->dead, op0 = os->cur->opaque, ch0 = g_changed;
     uint32_t ref0 = os->refusals, rp0 = os->ret_params, cons0 = os->consumed, pin0 = os->pinned;
+    bool ga0 = os->gen_apply;
     os->dry = true;
+    os->gen_apply = false;
     os->refusals = 0;
     OVal v = walk(os, &l->as.let_.body, ctx);
     (void)scope_value(os, from, v, l->span, &l->type);
     uint32_t got = os->refusals;
     os->dry = dry0; os->dead = dead0; os->refusals = ref0;
+    os->gen_apply = ga0;
     os->ret_params = rp0; os->consumed = cons0; os->pinned = pin0;
     os->cur->opaque = op0;
     g_changed = ch0;
@@ -6766,11 +6794,14 @@ static bool match_needs_take_walk(Os *os, Expr *x, OVal sv, SCtx ctx) {
     uint32_t fld0 = os->ret_fld;
     bool any0 = os->ret_any, null0 = os->ret_null;
     uint8_t ret0 = os->ret;
+    bool ga0 = os->gen_apply;
     os->dry = true;
+    os->gen_apply = false;
     os->refusals = 0;
     (void)match_arms(os, x, sv, false, false, ctx);
     bool need = os->refusals != 0;
     os->dry = dry0; os->dead = dead0; os->refusals = ref0;
+    os->gen_apply = ga0;
     os->ret = ret0; os->ret_params = rp0; os->consumed = cons0;
     os->ret_fld = fld0; os->ret_any = any0; os->ret_null = null0;
     if (os->cur) os->cur->opaque = op0;
@@ -7170,10 +7201,13 @@ static OVal walk_kind(Os *os, Expr **slot, SCtx ctx) {
         uint32_t *before = snap(os);
         bool dry0 = os->dry, dead0 = os->dead;
         uint32_t ref0 = os->refusals;
+        bool ga0 = os->gen_apply;
         os->dry = true;
+        os->gen_apply = false;
         (void)walk(os, &x->as.while_.cond, SX_USE);
         OVal bd = walk(os, &x->as.while_.body, SX_DISCARD);
         os->dry = dry0;
+        os->gen_apply = ga0;
         uint32_t in_turn = os->refusals - ref0;
         os->refusals = ref0;
         bool marked = false;
@@ -7680,7 +7714,17 @@ static OVal walk_kind(Os *os, Expr **slot, SCtx ctx) {
             const Binding *soles[8];
             for (uint32_t i = 0; i < cl->n_captures; i++) {
                 const Binding *c0 = cl->captures[i];
-                if (!c0 || c0->is_global || !c0->is_fat || c0->osig_param_idx) continue;
+                /* (a parameter this function only borrows is borrowed by the
+                 * lambda too.  It was left out here, so the lambda freed the
+                 * caller's handle with its own captured data while the
+                 * summary told the caller it still owned it: `(defn use
+                 * [^fat f ..] (run (fn [] (f a))))` called on a named local
+                 * freed it twice -- fixtures self-recursive-goal-into-fat-
+                 * sink and sx2-dfs-driver once an unnamed argument was bound
+                 * too, probe n656) */
+                static int no_bp = -1;
+                if (no_bp < 0) no_bp = getenv("TUR_OSIG_NO_BORROWED_FAT_PARAM") != NULL;
+                if (!c0 || c0->is_global || !c0->is_fat || (c0->osig_param_idx && no_bp)) continue;
                 if (c0->closure_fn_binding && cl->fn && cl->fn->binding &&
                     c0->closure_fn_binding == cl->fn->binding)
                     continue;
@@ -7723,8 +7767,11 @@ static OVal walk_kind(Os *os, Expr **slot, SCtx ctx) {
             if (lent && took)
                 refuse(os, x->span, "a lambda owns one function value it captured and borrows another: "
                        "bind the lambda's result outside it, or capture one of them", NULL, NULL);
-            else if (lent && !os->dry && g_final)
+            else if (lent && (!os->dry || os->gen_apply) && g_final)
                 cl->fat_captures_borrowed = true;
+            if (g_trace && (!os->dry || os->gen_apply) && g_final && (lent || took) && getenv("TUR_OSIG_TRACE_LIB"))
+                fprintf(stderr, "osig: lambda-fat lent %u took %u (line %u)\n", (unsigned)lent, (unsigned)took,
+                        (unsigned)x->span.line);
         }
         OsFn *cf = cf0;
         /* a lambda that discards parts of what it captured: views of those
@@ -7920,11 +7967,14 @@ static bool generic_visit(const Expr *c, void *ud) {
     uint32_t n = os->n_live;
     uint32_t *before = snap(os);
     bool gg = os->gen_give;
+    bool ga0 = os->gen_apply;
+    os->gen_apply = ga0 || !dry0;
     os->dry = true;
     os->in_generic++;
     OVal v = walk(os, &copy, gc);
     os->in_generic--;
     os->dry = dry0;
+    os->gen_apply = ga0;
     os->gen_ctx = gc;
     os->gen_give = gg;
     if (gg && c->kind != EX_CLOSURE) { g_give_span = c->span; give(os, v); }
@@ -8162,6 +8212,7 @@ static void analyze_fn(Os *os, OsFn *f, bool apply) {
     trials_reset();
     os->cur = f;
     os->dry = !apply;
+    os->gen_apply = false;
     os->dead = false;
     os->ret = R_BOT;
     os->ret_params = 0;
@@ -8408,6 +8459,7 @@ static void analyze_top(Os *os, Expr ***slots, uint32_t n_items, bool apply) {
     trials_reset();
     os->cur = NULL;
     os->dry = !apply;
+    os->gen_apply = false;
     os->dead = false;
     os->ret = R_BOT;
     os->ret_params = 0;
