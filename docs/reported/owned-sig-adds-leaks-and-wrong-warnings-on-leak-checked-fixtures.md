@@ -43,7 +43,13 @@ leaks is the base compiler's.)
 **Defect 1: no fixture of the gate leaks with the flag only now** (tenth
 round below). **It is not closed.** Shapes that are not the gate's
 fixtures still leak with the flag and nothing said, each as much with no
-flag; the probes pin them: `n617`, `n623`, `n624`, `n637`, `n644`
+flag; the probes pin them: `n617`, `n623`, `n624`, `n637`, `n644`,
+`n650` (a lambda a call made, written as an argument), `n651` (a
+lambda handed back by a performing function under a handler that
+resumes twice) and `n652` (a `^mut` local that holds a sum of two
+lambdas; generator seed 101). The closures a chained call on a curried
+function makes were one more and are freed since 2026-12-26
+(fourteenth part; `tests/fixtures/owned-sig-curried-call-chain`).
 (`n634` and `n542` were the base compiler's leak and are clean since
 2026-12-25: the box an `Option` keeps a struct in, in a function that
 performs, when the constructor's argument holds a call; what is left of

@@ -48,3 +48,12 @@ application is not given that mark.
 
 `tests/fixtures/pap-partial-application-captured-by-later-init` runs the
 shapes; add `requires.leak-check` to it when this is fixed.
+
+## With `--enable=owned-sig` (measured 2026-12-26): the same, and nothing is said
+
+`tests/fixtures/pap-partial-application-captured-by-later-init` leaks 72
+B in 3 allocations with the flag and with none, and the flag prints no
+ownership warning for it. Not touched by the ownership work so far; it
+is on that plan's list of leaks with nothing said
+([owned-signatures-spike-plan](../upcoming/owned-signatures-spike-plan.md),
+"Order of work").

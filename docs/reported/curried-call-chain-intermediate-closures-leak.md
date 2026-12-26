@@ -5,6 +5,11 @@
 [handle-yielding-curried-fn-value-called-as-code](../archive/handle-yielding-curried-fn-value-called-as-code.md);
 the same before and after that change.
 
+> **Status: open.** With no flag the repro leaks as written below. With
+> `--enable=owned-sig` the chain and the `let` shape are clean since
+> 2026-12-26; the parameter shape still leaks its one argument closure.
+> See "With `--enable=owned-sig`" at the end.
+
 ## Repro
 
 ```turmeric
@@ -69,3 +74,32 @@ adds.
 Since the same day a function result a GENERIC returns from a thin leaf (a
 named function, a captureless lambda) is a static box and is not part of
 this leak; the envs of capturing lambdas still are.
+
+## With `--enable=owned-sig` (2026-12-26): the chain is freed; the default build is not changed
+
+Measured on the same day's tree
+([owned-signatures-spike-plan](../upcoming/owned-signatures-spike-plan.md),
+"Step 8, fourteenth part"), 100 turns each, under ASan:
+
+| Shape | No flag | `--enable=owned-sig` |
+| --- | --- | --- |
+| `(((curried 0) acc) n)` (the repro) | 5,600 B in 200 | clean |
+| `(let [f (curried 0) g (f acc)] (g n))` | 5,600 B in 200 | clean |
+| `(fold (curried 0) 100 0)`, the function reached through a parameter | 3,224 B in 101 | 24 B in 1 (the argument's own closure) |
+
+The ownership pass already marked both closures of the chain as owned
+by the local the elaborator binds them to. A function that calls a
+closure value is lowered by the continuation-style backend, which did
+not read that mark; it does now, under the flag only
+(`cps_osig_vouched_env_freeable`, `src/passes/cps_ir.c`). Fixture:
+`tests/fixtures/owned-sig-curried-call-chain`.
+
+What is left of this report:
+
+- **The default build.** Nothing above runs with no flag. The base
+  compiler still has no fact that says the lambda a lambda hands back
+  is fresh.
+- **With the flag, a lambda a call made that is written as an argument
+  and never bound to a local**: the 24 B above, and `(twice ((curried
+  0) i) 2)` (probe `tools/spike/probes/n650.tur`). Nothing warns of it.
+

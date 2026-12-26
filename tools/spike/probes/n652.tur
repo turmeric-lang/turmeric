@@ -1,0 +1,32 @@
+;; expect: leak
+;; warns: none
+;; prints: 0 1 2 0
+;; OPEN.  A `^mut` local that holds a sum of two lambdas and is never
+;; assigned: nothing frees the two closures and nothing says so, the same
+;; with no flag (1,440 B in 30 turns).  Without `^mut` the flag frees them.
+;; Found by the generator (seed 101, programs 177 and 282); the tenth part
+;; made a `^mut` local own a lambda, not a sum that holds one.
+(defdata Two (T2 (fn [int] int) (fn [int] int)) (T0))
+(defn adder [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+
+(defn b1-c [i : int] : int
+  (let [^mut t : Two (T2 (adder i) (adder 4))]
+    0))
+(defn b1 [i : int n : int acc : int] : int
+  (if (= i n)
+    acc
+    (b1 (+ i 1) n (+ acc (b1-c i)))))
+
+;; The same in a function that prints.
+(defn b2-c [i : int] : int
+  (let [^mut t : Two (T2 (adder i) (adder 4))]
+    (do (println i)
+        0)))
+(defn b2 [i : int n : int acc : int] : int
+  (if (= i n)
+    acc
+    (b2 (+ i 1) n (+ acc (b2-c i)))))
+
+(defn main [] : int
+  (println (+ (b2 0 3 0) (b1 0 30 0)))
+  0)

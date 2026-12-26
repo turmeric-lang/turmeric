@@ -1,0 +1,68 @@
+;; owned-sig-curried-call-chain: the closures a chained call on a curried
+;; function makes, in a function the continuation-style backend lowers.
+;; `(((curried 0) acc) n)` makes two closures a turn: the one `(curried 0)`
+;; hands back and the one calling it hands back.  Neither has a name in the
+;; source; the elaborator binds each to a local of its own.  The pass marks
+;; both "owned here, freed at scope end", and the backend that lowers every
+;; function calling a closure value reads that mark.  Without the flag each
+;; loop below keeps its closures
+;; (docs/reported/curried-call-chain-intermediate-closures-leak.md).
+(defn adder [a : int] : (fn [int] int)
+  (fn [b : int] : int (+ a b)))
+
+(defn curried [k : int] : (fn [int] (fn [int] int))
+  (fn [a : int] : (fn [int] int)
+    (fn [b : int] : int (+ a b k))))
+
+(defn c3 [k : int] : (fn [int] (fn [int] (fn [int] int)))
+  (fn [a : int] : (fn [int] (fn [int] int))
+    (fn [b : int] : (fn [int] int)
+      (fn [c : int] : int (+ a (+ b (+ c k)))))))
+
+;; The factory prints, so the call that hands the lambda back is lowered by
+;; the continuation-style backend too.
+(defn pcur [k : int] : (fn [int] (fn [int] int))
+  (do (println k)
+      (fn [a : int] : (fn [int] int)
+        (fn [b : int] : int (+ a b k)))))
+
+;; One level: the head is a call.
+(defn loop1 [n : int acc : int] : int
+  (if (= n 0) acc (loop1 (- n 1) ((adder acc) n))))
+
+;; Two levels, written as one expression.
+(defn loop2 [n : int acc : int] : int
+  (if (= n 0) acc (loop2 (- n 1) (((curried 0) acc) n))))
+
+;; Two levels, each closure a named local.
+(defn loop-let [n : int acc : int] : int
+  (if (= n 0)
+    acc
+    (let [f (curried 0)
+          g (f acc)]
+      (loop-let (- n 1) (g n)))))
+
+;; Three levels.
+(defn loop3 [n : int acc : int] : int
+  (if (= n 0) acc (loop3 (- n 1) ((((c3 0) acc) 1) n))))
+
+;; Two chains in one expression, and a head chosen by an `if`.
+(defn loop-two [n : int acc : int] : int
+  (if (= n 0)
+    acc
+    (loop-two (- n 1)
+      (+ (((curried 0) acc) n)
+        (((if (> n 5) (curried 0) (curried 1)) 0) 1)))))
+
+;; A chain on a factory that prints.
+(defn loop-print [n : int acc : int] : int
+  (if (= n 0) acc (loop-print (- n 1) (((pcur n) acc) n))))
+
+(defn main [] : int
+  (println (loop1 100 0))
+  (println (loop2 100 0))
+  (println (loop-let 100 0))
+  (println (loop3 100 0))
+  (println (loop-two 20 0))
+  (println (loop-print 3 0))
+  0)
