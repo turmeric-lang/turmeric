@@ -2630,7 +2630,8 @@ static bool etk_inner_visit(const Expr *x, void *ud) {
 typedef struct {
     const Binding *c0, *root;
     const Expr *lam;
-    uint32_t refs_root, refs_c0, caps;
+    uint32_t refs_root, refs_c0, caps, inner;
+    struct Closure *in_cl[8];
     int rep, quiet;
     bool lam_rep, bad;
 } FSole;
@@ -2647,7 +2648,14 @@ static bool fsole_visit(const Expr *x, void *ud) {
         const struct Closure *c = x->kind == EX_CLOSURE ? x->as.closure_.closure
                                 : x->as.fn_.fn ? x->as.fn_.fn->closure : NULL;
         for (uint32_t i = 0; c && i < c->n_captures; i++)
-            if (c->captures[i] == s->c0 || c->captures[i] == s->root) s->caps++;
+            if (c->captures[i] == s->c0 || c->captures[i] == s->root) {
+                s->caps++;
+                /* (one made inside the one lambda: see fat_sole_reader) */
+                if (s->quiet) {
+                    if (s->inner < 8) s->in_cl[s->inner] = (struct Closure *)c;
+                    s->inner++;
+                }
+            }
         if (x == s->lam && s->rep) s->lam_rep = true;
         const FnDef *fd = x->kind == EX_CLOSURE ? (c ? c->fn : NULL) : x->as.fn_.fn;
         if (fd && fd->body) {
@@ -2694,7 +2702,30 @@ static bool fat_sole_reader(Os *os, const Expr *lam, const Binding *c0) {
     (void)fsole_visit(os->cur->fd->body, &u);
     /* (the parameter is read once, by the `let` that names the local --
      * or not at all, when the lambda captured the parameter's own local) */
-    return !u.bad && !u.lam_rep && u.caps == 1 && u.refs_c0 == 0 && u.refs_root <= (c0 == root ? 0u : 1u);
+    if (u.bad || u.lam_rep || u.refs_c0 != 0 || u.refs_root > (c0 == root ? 0u : 1u)) return false;
+    if (u.caps == 1) return true;
+    /* A lambda made inside the one lambda that captures the handle too:
+     *   (defn dfs-and [^fat g1 ^fat g2] (fn [k] (g1 (fn [] (g2 k)))))
+     *   (defn mw [^fat next] (let [_n next]
+     *     (fn [c] (catch-unwind (fn [] (httpd-call _n c))))))
+     * The inner lambda borrows what the outer one captured, so the outer
+     * one is still the handle's one holder -- as long as no lambda that
+     * captured something of the outer one's leaves it (gives_cap: stored,
+     * returned, or handed to something that keeps it).  Counted as a second
+     * reader, nobody freed the handle: every goal handed to `dfs-and`, and
+     * the 24 B the flag added to httpd-mw-recover (step 8, seventeenth
+     * part).  The inner lambdas are marked as borrowing here, whatever
+     * their own walk comes to: unmarked, each would free the handle with
+     * its own captured data, under the outer one's free. */
+    static int no_in = -1;
+    if (no_in < 0) no_in = getenv("TUR_OSIG_NO_INNER_FAT_READER") != NULL;
+    if (no_in || u.inner == 0 || u.inner > 8 || u.caps != 1 + u.inner) return false;
+    const struct Closure *lc = lam->kind == EX_CLOSURE ? lam->as.closure_.closure : NULL;
+    OsFn *lf = (lc && lc->fn) ? fn_register(lc->fn, true) : NULL;
+    if (!lf || lf->gives_cap || lf->opaque) return false;
+    if (g_final)
+        for (uint32_t i = 0; i < u.inner; i++) u.in_cl[i]->fat_captures_borrowed = true;
+    return true;
 }
 
 static bool cap_any(const Os *os, const Binding *b);
@@ -3179,6 +3210,18 @@ static bool fn_arg_made_by_call(const Expr *x, int depth) {
     if (x->kind == EX_IF)
         return depth < 3 && x->as.if_.else_or_null && fn_arg_made_by_call(x->as.if_.then_, depth + 1) &&
                fn_arg_made_by_call(x->as.if_.else_or_null, depth + 1);
+    /* (or a lambda written in place that captures, as a handle: one the
+     * base compiler bound to a local of its own is a variable by now, so
+     * this one it left for the callee -- a `^fat` parameter, which its
+     * convention has the callee's own lambda free.  Where this pass's
+     * summary says the callee only reads it, nobody did: the lambdas handed
+     * to `dfs-solve` as `on-solution`, fixture sx2-dfs-driver; step 8,
+     * seventeenth part) */
+    static int no_lit = -1;
+    if (no_lit < 0) no_lit = getenv("TUR_OSIG_NO_FAT_LAMBDA_ARG") != NULL;
+    if (!no_lit && depth == 0 && x->kind == EX_CLOSURE && x->type.as.fn.boxed && x->as.closure_.closure &&
+        x->as.closure_.closure->n_captures > 0 && x->as.closure_.closure->fn)
+        return true;
     return x->kind == EX_CALL && !x->as.call_.ctor && x->type.as.fn.boxed;
 }
 static bool fn_arg_temp_ok(const Os *os, const Expr *x) {
@@ -5336,6 +5379,33 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
             bool res_holds = (tr_res || c->type.kind == TY_FN || c->type.kind == TY_TYVAR ||
                               c->type.kind == TY_PTR_VOID) &&
                              (ret == R_VIEW || ret == R_MIXED);
+            /* A named function, or a lambda that captures nothing, on its
+             * way into a `^fat` parameter is packed into a 24-byte box.  The
+             * base compiler leaves that box to the callee -- a lambda there
+             * that captures the parameter frees it -- unless it has proven
+             * the callee neither keeps nor drops it, and then the box is a
+             * constant or lives in the call's frame (fn_to_fat_.static_ok,
+             * stack_ok).  This pass has a callee's lambda borrow a parameter
+             * the callee borrows (sixteenth part), so where the summary says
+             * "only read" nobody was left to free the box: 24 B a call,
+             * probe n657, fixtures sx2-dfs-driver and
+             * self-recursive-goal-into-fat-sink.  The summary is that proof.
+             * (not a self tail call: the turn's frame is the next turn's) */
+            {
+                static int no_sb = -1;
+                if (no_sb < 0) no_sb = getenv("TUR_OSIG_NO_FAT_ARG_STACK") != NULL;
+                Expr *w = *fs;
+                if (!no_sb && known && !takes && !opaque && !back && !res_holds && !pair_hand && !(c_given & bit) &&
+                    !(linked_m & bit) && !self_tail && fv.k == OM_OWNED && w->kind == EX_FN_TO_FAT &&
+                    !w->as.fn_to_fat_.inner_is_fat && !w->as.fn_to_fat_.stack_ok && user_fn(os) &&
+                    (!os->dry || os->gen_apply) && g_final) {
+                    w->as.fn_to_fat_.static_ok = true;
+                    w->as.fn_to_fat_.stack_ok = true;
+                    if (g_trace)
+                        fprintf(stderr, "osig: fat-arg-box-borrowed|%s|%u\n",
+                                os->cur ? fn_name(os->cur->fd->binding) : "(top)", (unsigned)(*as)->span.line);
+                }
+            }
             if (known && !takes && !opaque && !back && !res_holds && !pair_hand && !(c_given & bit) && !self_tail &&
                 !have_viewed && fv.k == OM_OWNED && n_temps < 24 && fn_arg_temp_ok(os, *fs) &&
                 !fn_arg_later_viewed(os, c, i, n, tr_res && ret != R_OWNED && ret != R_BOT ? ret_params : 0) &&
