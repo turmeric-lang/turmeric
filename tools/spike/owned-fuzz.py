@@ -37,6 +37,13 @@ type, each branch its own expression, so a lambda, a payload or a field
 `letrec` loop that fills the vector it captured and hands it back, as an
 expression and as a generated function's value.  A lambda's body treats
 what it captured as a loop treats its outer names.
+Since the sixth (2026-12-26, seed 106 on): a typeclass method handed a
+function value, called by name and through a constrained generic (`tagf`,
+`via`: one instance hands the function back, the other calls it and makes
+another), and `^fat` parameters -- one called, one captured by a thunk the
+callee runs, one kept by a lambda the callee returns (`fatcall`, `fatrun`,
+`fatwrap`).  Both holes of step 8's fifteenth to nineteenth parts were of
+these shapes, and the generator had neither.
 Not in it: inline C, handlers that resume twice, and threads that run at
 the same time.
 
@@ -244,6 +251,16 @@ PRELUDE = """\
 (defn ident [A] [x : A] : A x)
 (defn pick [A] [c : int a : A b : A] : A (if (> c 0) a b))
 (defn reset-gv-len [v : (Vec int)] : int (do (set! gv (mk 1)) (vec-len v)))
+(defstruct TA [n : int])
+(defstruct TB [n : int])
+(defclass Tag [t] (tagf [w : t f : (fn [int] int)] : (fn [int] int)))
+(definstance Tag [TA] (tagf [w f] f))
+(definstance Tag [TB] (tagf [w f] (adder (f (. w n)))))
+(defn via [T] [(Tag T)] [w : T f : (fn [int] int)] : (fn [int] int) (tagf w f))
+(defn run0 [th : (fn [] int)] : int (th))
+(defn fatcall [^fat f : (fn [int] int) a : int] : int (f a))
+(defn fatrun [^fat f : (fn [int] int) a : int] : int (run0 (fn [] (f a))))
+(defn fatwrap [^fat f : (fn [int] int)] : (fn [int] int) (fn [x : int] : int (+ (f x) 1)))
 (defn vvlen [vv : (Vec (Vec int))] : int
   (let [^mut i   0
         ^mut acc 0]
@@ -367,7 +384,8 @@ class Gen:
             if d > 0:
                 opts += [("len", 4), ("sum", 3), ("first", 2), ("fieldn", 1), ("call", 3),
                          ("add", 2), ("optlen", 2), ("vvlen", 1), ("resetlen", 1),
-                         ("hn", 1), ("ofcall", 1), ("matchv", 1), ("ifx", 0.5)]
+                         ("hn", 1), ("ofcall", 1), ("matchv", 1), ("ifx", 0.5),
+                         ("fatcall", 1), ("fatrun", 0.7)]
                 if self.fns_returning("int"):
                     opts.append(("ucall", 3))
                 if not self.in_lam and self.perf_ok:
@@ -390,6 +408,13 @@ class Gen:
             if k == "call":
                 # (a call through a function value may assign a global)
                 c = ("call", self.expr("F", env, d - 1), self.expr("int", env, 0))
+                self.stale |= self.views
+                self.assigned = True
+                return c
+            if k in ("fatcall", "fatrun"):
+                # (run 106: a function value into a `^fat` parameter that is
+                # called, or captured by a thunk the callee runs)
+                c = (k, self.expr("F", env, d - 1), self.expr("int", env, 0))
                 self.stale |= self.views
                 self.assigned = True
                 return c
@@ -454,6 +479,11 @@ class Gen:
             opts.append(("lamb", 3))
             if d > 0:
                 opts.append(("hf", 1))
+                # run 106: a typeclass method that hands its function
+                # argument back (TA) or calls it and makes another (TB),
+                # called by name and through a constrained generic; and a
+                # `^fat` parameter a returned lambda keeps
+                opts += [("tagf", 1.2), ("via", 1.2), ("fatwrap", 1)]
         if d > 0:
             # runs 44 to 58: a value out of one branch, a payload or a field
             # taken out by a `match`, a loop that hands back what it captured
@@ -560,6 +590,17 @@ class Gen:
             return ("adder", self.rng.randint(0, 9))
         if k == "lenf":
             return ("lenf", self.expr("V", env, d - 1, True))
+        if k in ("tagf", "via"):
+            inst = self.rng.choice(["TA", "TA", "TB"])
+            n = self.rng.randint(0, 9)
+            f = self.expr("F", env, d - 1, own)
+            if inst == "TB":
+                # (the instance calls the function it is handed)
+                self.stale |= self.views
+                self.assigned = True
+            return (k, inst, n, f)
+        if k == "fatwrap":
+            return ("fatwrap", self.expr("F", env, d - 1, own))
         if k == "lam":
             # body: x plus an int reading what is in scope (immutable names only:
             # a lambda's copy of a `^mut` cell is a different question)
@@ -794,8 +835,10 @@ class Gen:
             return True
         if k == "var":
             return e[1] in self.views
-        if k in ("items", "take", "ident", "hf", "sfo", "sxs", "loopv"):
+        if k in ("items", "take", "ident", "hf", "sfo", "sxs", "loopv", "fatwrap"):
             return self.is_view(e[1])
+        if k in ("tagf", "via"):
+            return e[1] == "TA" and self.is_view(e[3])
         if k == "pick":
             return True
         if k == "matchv":
@@ -918,6 +961,12 @@ def r_expr(x):
     if k == "call":
         f = r_expr(x[1])
         return f"({f} {r_expr(x[2])})"
+    if k in ("fatcall", "fatrun"):
+        return f"({k} {r_expr(x[1])} {r_expr(x[2])})"
+    if k in ("tagf", "via"):
+        return f"({k} ({x[1]} {x[2]}) {r_expr(x[3])})"
+    if k == "fatwrap":
+        return f"(fatwrap {r_expr(x[1])})"
     if k == "add":
         return f"(+ {r_expr(x[1])} {r_expr(x[2])})"
     if k == "optlen":
@@ -1085,6 +1134,18 @@ def ev(x, env, m):
     if k == "call":
         f = ev(x[1], env, m)
         return wrap(f(ev(x[2], env, m)))
+    if k in ("fatcall", "fatrun"):
+        f = ev(x[1], env, m)
+        return wrap(f(ev(x[2], env, m)))
+    if k in ("tagf", "via"):
+        f = ev(x[3], env, m)
+        if x[1] == "TA":
+            return f
+        r = wrap(f(x[2]))
+        return lambda a: wrap(a + r)
+    if k == "fatwrap":
+        f = ev(x[1], env, m)
+        return lambda a: wrap(f(a) + 1)
     if k == "add":
         a = ev(x[1], env, m)
         return wrap(a + ev(x[2], env, m))
@@ -1389,6 +1450,8 @@ FEATURES = [
     ("perform", r"\(perform "),
     ("an aborting handler", r"\(Ask \[n\] r\) \(\+ n"),
     ("generics", r"\((ident|pick) "),
+    ("a typeclass method handed a function", r"\((tagf|via) \(T[AB] \d"),
+    ("a ^fat parameter", r"\((fatcall|fatrun|fatwrap) "),
     ("recursion", r" k : int\]"),
     ("calls of generated functions", r"\(u\d+ "),
     ("side-effecting lambdas", r"\(fn \[x : int\] : int \(do "),
