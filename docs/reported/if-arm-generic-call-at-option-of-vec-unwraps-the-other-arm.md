@@ -35,6 +35,12 @@ condition is false, so `t` is `(Some [4 5])`.
 | the same | `(:: (Some (vec-of 4 5)) (Option (Vec int)))` | -1 | 2 |
 | `(:: (None) (Option (Vec int)))` (no call) | `(Some (vec-of 4))` | 1 | 1 |
 | `(Some (vec-of 4 5))` | `(ident (:: (None) ..))`, taken | -1 | -1 |
+| `(Some (vec-of 2))`, taken | `(ident (:: (None) (Option (Vec int))))` | -1 | 1 |
+
+The last row is the mirror of the first: the generic call is the second
+arm and is not taken, and the first arm's `Some` is the one unwrapped
+(found 2026-12-26, generator seed 104, programs 47 and 142, both with a
+`set!` of a global).
 
 With `(Option int)` in place of `(Option (Vec int))` the answer is right.
 Without the `if`, `(ident (Some (vec-of 4 5)))` is right too.
@@ -74,7 +80,10 @@ Not traced. The shape says the first arm's type came out as `(Vec int)`
 the join then coerced the second arm from `(Option (Vec int))` to it.
 Where to look: how a generic call's result type is read when the
 expected type is `(Option T)` with `T` a pointer-shaped ADT, and the
-option-to-payload coercion at a join (`tur_opt_value_checked`).
+option-to-payload coercion at a join (`tur_opt_value_checked`), which
+`emit_carrier_bridge` writes (`src/compiler/emit_core.c:10910`): it is
+asked to take the arm that is not the call from a carrier option to the
+concrete type, and that arm is not a carrier.
 
 ## Fix directions
 
