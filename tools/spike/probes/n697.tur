@@ -1,0 +1,23 @@
+;; expect: clean
+;; warns: none
+;; prints: 1860
+;; The same with the value bound by a `let` the program wrote: clean before the
+;; twenty-first part, 960 B with nothing said after it, clean again.
+(def ^mut gf : (fn [int] int) (fn [x : int] : int x))
+(defn inc [x : int] : int (+ x 1))
+(defn adder [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+(defn lenf [v : (Vec int)] : (fn [int] int) (fn [x : int] : int (+ x (vec-len v))))
+(defn idf [f : (fn [int] int)] : (fn [int] int) f)
+(defn twice [f : (fn [int] int) x : int] : int (f (f x)))
+(defn app2 [x : int f : (fn [int] int)] : int (f x))
+(defn app3 [a : int f : (fn [int] int) b : int] : int (+ a (+ (f 1) b)))
+(defn side [] : int (do (set! gf (adder 100)) 1))
+(defn c [i : int] : int (let [g (adder i)] (let [h (idf g)] (+ (twice h 3) (twice g 1)))))
+(defn main [] : int
+  (let [^mut i   0
+        ^mut acc 0]
+    (while (< i 30)
+      (set! acc (+ acc (c i)))
+      (set! i (+ i 1)))
+    (println acc))
+  0)

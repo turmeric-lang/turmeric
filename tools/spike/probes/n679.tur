@@ -1,11 +1,11 @@
-;; expect: leak
+;; expect: clean
 ;; warns: none
 ;; prints: 1980
 ;; One named lambda handed twice to a function around a typeclass method, once
-;; at each instance: 1,680 B with nothing said, as before the twenty-first part
-;; (2,400 B with no flag).
-;; OPEN: the second hand-over of a local the first call took is a copy nobody
-;; owns.
+;; at each instance, each value handed to a function that only calls it.  The
+;; value is bound and freed through the retain the pass writes ahead of the
+;; call (twenty-second part).  1,680 B with nothing said before; 2,400 B with
+;; no flag.
 (defstruct TA [n : int])
 (defstruct TB [n : int])
 (def ^mut gf : (fn [int] int) (fn [x : int] : int x))

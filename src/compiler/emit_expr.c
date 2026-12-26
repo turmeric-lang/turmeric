@@ -3300,6 +3300,16 @@ static bool let_binding_env_freeable(const Expr *e, uint32_t idx) {
     }
     const Expr *pinit = init;
     while (pinit && pinit->kind == EX_ASCRIBE) pinit = pinit->as.ascribe_.inner;
+    /* owned-sig: the pass writes a retain ahead of a call that takes a
+     * lambda its caller goes on using -- `(do (retain g) (idf g))` -- and
+     * the value is still the call's.  Without this the `__borrowc` local a
+     * `(twice (idf g) 3)` argument is hoisted into was no longer a fresh
+     * call's, and its box was never freed: 32 B a call, nothing said, with
+     * the flag and not without (probe n696). */
+    for (int d = 0; g_opt_owned_sig && pinit && pinit->kind == EX_DO && pinit->as.do_.n && d < 3; d++) {
+        pinit = pinit->as.do_.items[pinit->as.do_.n - 1];
+        while (pinit && pinit->kind == EX_ASCRIBE) pinit = pinit->as.ascribe_.inner;
+    }
     /* closure-drop-glue S1c: a call to a fresh-closure-returning fn (the
      * make-scaler shape) yields a freshly-malloc'd, uniquely-owned env.  The
      * scalar-capture / scalar-result safety was already checked when

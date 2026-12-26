@@ -1,0 +1,27 @@
+;; expect: clean
+;; warns: none
+;; prints: 1425
+;; A named lambda handed to a function that takes it over, the value handed to
+;; a function that only calls it, and the lambda called again afterwards.
+;; REGRESSION of the twenty-first part, found the next day: clean on the
+;; twentieth part's compiler and with no flag, 960 B with nothing said after.
+;; The retain the pass writes ahead of the call hid the call from the rule that
+;; frees the local its value is hoisted into (cps_fresh_call_env_freeable).
+(def ^mut gf : (fn [int] int) (fn [x : int] : int x))
+(defn inc [x : int] : int (+ x 1))
+(defn adder [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+(defn lenf [v : (Vec int)] : (fn [int] int) (fn [x : int] : int (+ x (vec-len v))))
+(defn idf [f : (fn [int] int)] : (fn [int] int) f)
+(defn twice [f : (fn [int] int) x : int] : int (f (f x)))
+(defn app2 [x : int f : (fn [int] int)] : int (f x))
+(defn app3 [a : int f : (fn [int] int) b : int] : int (+ a (+ (f 1) b)))
+(defn side [] : int (do (set! gf (adder 100)) 1))
+(defn c [i : int] : int (let [g (adder i)] (+ (twice (idf g) 3) (g 1))))
+(defn main [] : int
+  (let [^mut i   0
+        ^mut acc 0]
+    (while (< i 30)
+      (set! acc (+ acc (c i)))
+      (set! i (+ i 1)))
+    (println acc))
+  0)

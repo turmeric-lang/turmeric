@@ -3312,9 +3312,19 @@ static bool fn_arg_made_by_call(const Expr *x, int depth) {
         return true;
     return x->kind == EX_CALL && !x->as.call_.ctor && x->type.as.fn.boxed;
 }
+/* (through a `do` to its last form: the retain this pass writes before a
+ * call that takes a counted lambda -- `(do (retain g) (dyn w g))` -- is one;
+ * TUR_OSIG_NO_FN_TEMP_THRU_DO) */
+static const Expr *do_last(const Expr *x) {
+    static int off = -1;
+    if (off < 0) off = getenv("TUR_OSIG_NO_FN_TEMP_THRU_DO") != NULL;
+    for (int d = 0; !off && x && x->kind == EX_DO && x->as.do_.n && d < 3; d++) x = x->as.do_.items[x->as.do_.n - 1];
+    return x;
+}
 static bool fn_arg_temp_ok(const Os *os, const Expr *x) {
     static int off = -1;
     if (off < 0) off = getenv("TUR_OSIG_NO_FN_ARG_TEMP") != NULL;
+    x = do_last(x);
     if (off || !x || !user_fn(os)) return false;
     /* (not in a function that performs: the scope's free is only vouched
      * for where no continuation can run the scope's end twice) */
@@ -3696,11 +3706,7 @@ static bool discard_here(Os *os, Expr **slot, OVal d) {
      * without (probe n680).  Bound and freed here, as one handed to a
      * parameter its callee only reads is (fn_arg_temp_ok, the same
      * limits).  Step 8, twenty-second part; TUR_OSIG_NO_FN_DISCARD_TEMP */
-    /* (through a `do` to its last form: the retain this pass writes before
-     * a call that takes a counted lambda -- `(do (idf g) (g 1))` -- is one) */
-    const Expr *made = *slot;
-    for (int dd = 0; made && made->kind == EX_DO && made->as.do_.n && dd < 3; dd++)
-        made = made->as.do_.items[made->as.do_.n - 1];
+    const Expr *made = *slot;   /* (fn_arg_temp_ok looks through a `do`) */
     if (d.k == OM_OWNED && (*slot)->type.kind == TY_FN && tracked(os, &(*slot)->type) && made &&
         fn_arg_temp_ok(os, made) && !getenv("TUR_OSIG_NO_FN_DISCARD_TEMP")) {
         g_fn_temp = true;

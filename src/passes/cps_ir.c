@@ -1477,8 +1477,21 @@ static bool cps_any_closure_env_freeable(const Expr *let, uint32_t idx) {
  * its continuation threading. */
 static bool nested_alias_applies(CpsB *b, const Binding *callee, const Expr *e);   /* fwd */
 static bool safe_to_delegate(CpsB *b, const Expr *e);   /* fwd (defined below) */
+/* owned-sig: the pass writes a retain ahead of a call that takes a lambda
+ * its caller goes on using -- `(do (retain g) (idf g))` -- and the value is
+ * still the call's.  Read as "not a call", the `__borrowc` local that the
+ * argument of `(twice (idf g) 3)` is hoisted into was reaped by nothing: 32 B
+ * a call, nothing said, with the flag and not without (probe n696; step 8,
+ * twenty-second part).  The direct emitter does the same
+ * (let_binding_env_freeable). */
+static const Expr *osig_do_peel(const Expr *x) {
+    x = ascribe_peel(x);
+    for (int d = 0; g_opt_owned_sig && x && x->kind == EX_DO && x->as.do_.n && d < 3; d++)
+        x = ascribe_peel(x->as.do_.items[x->as.do_.n - 1]);
+    return x;
+}
 static bool cps_fresh_call_env_freeable(CpsB *b, const Expr *let, uint32_t idx) {
-    const Expr *init = ascribe_peel(let->as.let_.bindings[idx].init);
+    const Expr *init = osig_do_peel(let->as.let_.bindings[idx].init);
     const Binding *bd = let->as.let_.bindings[idx].binding;
     if (!init || !bd || init->kind != EX_CALL) return false;
     if (!init->as.call_.fn_binding || !init->as.call_.fn_binding->returns_fresh_closure)
@@ -1522,8 +1535,8 @@ static bool cps_osig_vouched_env_freeable(CpsB *b, const Expr *let, uint32_t idx
     /* (the call, or the call under the `let`s that bind its own head:
      * `(let [__call_head_N (curried 0)] (__call_head_N acc))`, whose inner
      * local the direct emitter frees by the same marks) */
-    const Expr *init = ascribe_peel(let->as.let_.bindings[idx].init);
-    for (int d = 0; init && init->kind == EX_LET && d < 8; d++) init = ascribe_peel(init->as.let_.body);
+    const Expr *init = osig_do_peel(let->as.let_.bindings[idx].init);
+    for (int d = 0; init && init->kind == EX_LET && d < 8; d++) init = osig_do_peel(init->as.let_.body);
     if (!init || init->kind != EX_CALL || init->as.call_.ctor) return false;
     return safe_to_delegate(b, let->as.let_.bindings[idx].init);
 }
