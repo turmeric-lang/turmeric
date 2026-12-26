@@ -1,7 +1,7 @@
 # Spike: container ownership from per-function summaries
 
 > **Status:** In progress, last measured 2026-12-26 (**step 8, third to
-> eighteenth parts: the flag made 29 of the leak gate's 526 leak-free
+> twentieth parts: the flag made 29 of the leak gate's 526 leak-free
 > fixtures leak, 10 with no warning; it is 0 now, and 33 that do
 > not leak are warned that they do. The last one was a leak with
 > nothing said, counted as warned because another function of its file
@@ -28,7 +28,13 @@
 > pushed it was unsound too, as the sixteenth still was: a typeclass
 > method that hands its argument back had the caller free a lambda
 > still in use; the eighteenth fixes that and the forced-on suite is
-> back to the sixteenth part's lists. Open and next**; the one program that
+> back to the sixteenth part's lists; the nineteenth and twentieth
+> close two more uses of freed memory that shapes written by hand
+> found, a named lambda handed to a typeclass method that hands it
+> back and a parameter returned as a bare pointer, by giving the value
+> up: ten probes leak where they read freed memory, eight with nothing
+> said, and one owned program that was clean leaks with a warning
+> (211 clean, 18 leak, 104 refused). Open and next**; the one program that
 > failed to build with the flag is refused; the 18 open
 > `owned-containers` reports are measured under this flag and none is
 > closed by it. Step 8 begun: a self
@@ -5867,6 +5873,208 @@ from more than one C file; `owned-leak-sites.py` on the probes and the
 generator's programs; the leak comparison on the probes.
 
 
+### Step 8, nineteenth and twentieth parts (2026-12-26): a function handed back through a typeclass method or as a bare pointer -- two more holes, found by writing the generator's new shapes
+
+The eighteenth part ended on "the generator needs a typeclass method
+and a `^fat` parameter before its 0 says anything about them". Writing
+those two shapes into the generator's prelude, and trying each term by
+hand before a seed ran, found a hole the eighteenth part had left. A
+second set of hand-written shapes, against the fix, found another that
+is older than this week's work.
+
+**The nineteenth part's hole.** A typeclass instance that hands its
+function argument back:
+
+```turmeric
+(defclass Tag [t]
+  (tagf [w : t f : (fn [int] int)] : (fn [int] int)))
+(definstance Tag [TA]
+  (tagf [w f] f))
+(defn esc [i : int] : (fn [int] int)
+  (let [g (adder i)]
+    (tagf (TA 0) g)))
+```
+
+An unannotated instance method is emitted with a result type the pass
+does not follow, so its summary notes nothing about the value. The
+eighteenth part kept an unnamed argument of such a call from being
+bound and freed. A named local was still freed where its scope ended,
+and so was the argument of a function around the method (`(defn via
+[T] [(Tag T)] [w : T f : (fn [int] int)] : (fn [int] int) (tagf w
+f))`). With the flag, `((esc i) 2)`, `((via (TA 1) (adder i)) 2)` and
+a global assigned the method's value each called a freed lambda; with
+no flag each ran right.
+
+**The fix** (commits `ae48af89` and `24d84151`, under the flag only),
+three rules:
+
+- a call resolved by name to one instance method whose result the
+  pass does not follow is "blind", as a call through a dictionary
+  already was;
+- a function whose body makes a blind call, and whose own value can
+  hold a function, is blind too (`OsFn.blind`; off with
+  `TUR_OSIG_NO_BLIND_WRAPPER=1`);
+- a function argument of a blind call whose value can hold a function
+  is given up: never freed by the caller (off with
+  `TUR_OSIG_NO_BLIND_GIVE=1`).
+
+**The first form was too broad, and the chain said so.** As first
+pushed (`ae48af89`) every callee with an unfollowed result was blind,
+not only an instance method: a function returning a `(Future int)` or
+a file handle too. It was sound, and the whole chain on it cost:
+probe `n190` (expected clean) leaked; two fixtures were newly refused
+(`fs-stream-walk`, `fs-symlink-perms`: 98 refusals in the forced-on
+suite, from 96); two more fixtures leaked more with the flag than
+with none (`cps-multishot-cell-per-run-with-lambda`, 696 B against
+576 B, and `list-byvalue-adt-elements`, 580 B against 556 B); 19 of
+8,348 programs emitted different C. The second commit keeps the rule
+to instance methods and the functions that call one. The 13 fixtures
+among the 19 emit the eighteenth part's C again.
+
+**The twentieth part's hole.** A function that returns its parameter
+typed as a bare pointer:
+
+```turmeric
+(defn idp [^fat f : (fn [int] int)] : ptr<void> f)
+(defn escp [i : int] : ptr<void>
+  (let [g (adder i)]
+    (idp g)))
+```
+
+The callee's summary says its value views the parameter (the body's
+type is the function's). The call's type is `ptr<void>`, which the
+pass does not follow, so nothing in the caller saw the view leave: `g`
+was freed where its scope ended, under the pointer `escp` returned.
+The same with an unnamed lambda whose pointer a global is assigned,
+and with a container (`(defn idv [v : (Vec int)] : ptr<void> v)`).
+Three of eight hand-written function shapes, the container shape and
+the library's `map-hamt` used the same way read freed memory with the
+flag and ran right with none; `escp` did on `build/tur-step8n` too, so
+the hole is older than the fifteenth part.
+
+**The fix** (commit `7670757f`, under the flag only; off with
+`TUR_OSIG_NO_ERASED_VIEW=1`): an argument the callee's value views, of
+a call whose own type the pass does not follow, is
+
+- given up, when it is a function and the call's value is not a number
+  or a string;
+- read as handed to code nobody read, when it is a container and the
+  call's value is a bare pointer. That one is warned of (TUR-W0731).
+
+**Two wider forms were measured and taken back.** With no limit on the
+call's type, fixture `fn-param-passed-through-fn-value` went from
+refused to leaking: a summary that says "may view" of an `int` result
+is only being careful. With every unfollowed type for a container
+argument, and not only a bare pointer, 94 programs emitted different C
+and 24 more were refused: a getter whose value is an element of a
+plain struct type views its argument too, and that view is a copy.
+
+**What the two fixes cost.** Every shape they reach was a use of freed
+memory and is a leak now, the same bytes as with no flag or fewer:
+probes `n662` to `n665` (nineteenth) and `n666` to `n671`
+(twentieth). The two container probes are warned of; the eight
+function probes leak with nothing said. Beyond the holes:
+
+- Four of the eight bare-pointer function shapes were clean before and
+  leak now. In two the pointer does not outlive the lambda
+  (`(callp (idp (adder i)) 2)`); the rule cannot tell them from the
+  ones that escape.
+- **One owned program moves from clean to leaking.**
+  `owned-maps-local-dropped-kept` reads a map's trie through the
+  library's `map-hamt`, which returns a bare pointer, inside the map's
+  own scope. It leaks 128 B with a warning (1,952 B with no flag).
+  The same getter with the pointer returned out of the map's scope was
+  a use of freed memory (`n671`), so the cost buys a hole and not only
+  a hand-written one. Getting it back needs a bare pointer the pass
+  can follow as a view, which it has no rule for.
+
+**Measured.** The nineteenth part as narrowed (`24d84151`, kept as
+`build/tur-step8t`) had the whole chain. The twentieth (`7670757f`)
+had the comparison of emitted C against it first: 7 of 8,354 programs
+differ, the one fixture and the six new probes, and 757 are refused by
+both. So the two whole-suite runs with the flag, which do not hold
+that fixture, were not run again; everything else was.
+
+| Check | Nineteenth part, `24d84151` | Twentieth part, `7670757f` |
+| --- | --- | --- |
+| `IGNORE_TEMP_NUMBERS=1 owned-same.sh` against the part before | 4 of 8,348 differ: `n662` to `n665` | 7 of 8,354: `owned-maps-local-dropped-kept`, `n666` to `n671` |
+| `owned-probes.sh` | 697 as expected | 703 as expected |
+| `owned-sig-gate.sh` | 22 passed | 22 passed |
+| `owned-score.sh`, 333 owned programs | 212 clean, 17 leak, 104 refused, 0 unsound | **211 clean, 18 leak**, 104 refused, 0 unsound; every leak warned |
+| `SCORE_SET=leak-check owned-score.sh`, 552 fixtures | 504 clean (33 of them warned), 13 leak (11 with no warning), 35 refused | the same |
+| `owned-leak-sites.py` | the gate: 13 leaking, 11 with no warning at all, 1 named; the owned programs: 17 leaking, 2 named | the gate: the same; the owned programs: 18 leaking, 2 named |
+| `owned-ported.sh`, `owned-explain.sh` | 10 of 10 clean; 60 as written | the same |
+| `owned-suite.sh --enable=owned-sig --asan`, 5,002 fixtures | 4,883 pass, 96 refused, 17 snapshot only, 6 wrong (2 with a memory error, 2 timed out): the eighteenth part's lists, and two fixtures more that pass | not run again (same C) |
+| `owned-leak-compare.sh`, 3,660 fixtures | 2,566 leak nothing with the flag, 900 the same, 88 fewer, **1 more** (`mut-container-sum-captured-by-lambda`), 98 do not build, 3 stack overflows that are the same with no flag, 4 timed out | not run again (same C) |
+| `tests/run.sh`, no flag | 5,335 passed, 0 failed | 5,335 passed, 0 failed |
+| `tests/run-flags.sh` | 232 passed, 0 failed | 232 passed, 0 failed |
+
+The first form of the nineteenth part (`ae48af89`) had the whole chain
+too, and that is where its cost above comes from; its other numbers
+were these.
+
+**The generator** (commit `40808235`, and a fix in this one). Its
+prelude has a class `Tag` with two instances (one hands the function
+back, one wraps it), a generic function around the method, and four
+functions with a `^fat` parameter (called, called from a thunk,
+wrapped in a returned lambda). Seeds from 106 on generate different
+programs than before.
+
+- **Seed 106 measured nothing the first time.** A prelude function was
+  named `run0`, which every generated program also defines, so all 300
+  programs failed to build: 109 "the base compiler rejects" and 191
+  "refused", exit 0. The name is `thcall` now, and a run of 20 or more
+  programs in which none was built and run ends with `GEN-ERROR` and
+  exit 1.
+- Seed 106 again, on the nineteenth part's compiler: 26 the base
+  compiler rejects, 23 clean, 4 clean with a warning, 51 leak with a
+  warning, 192 refused; 0 use of freed memory; 1 wrong answer, the base
+  compiler's (program 169, the open
+  [if-arm-generic-call-at-option-of-vec-unwraps-the-other-arm](../reported/if-arm-generic-call-at-option-of-vec-unwraps-the-other-arm.md));
+  3 leak with nothing said, each less than with no flag (programs 24,
+  90 and 109, not read). Of the 81 programs that ran, 27 use the
+  method and 45 a `^fat` parameter.
+- Seed 107, on the twentieth part's compiler: 29 the base compiler
+  rejects, 26 clean, 1 clean with a warning, 52 leak with a warning,
+  191 refused; 0 use of freed memory, 0 wrong answers; 1 leaks with
+  nothing said (program 215: 80 B, 488 B with no flag, not read). Of
+  the 80 that ran, 21 use the method and 50 a `^fat` parameter.
+- Nearly two in three programs are refused now (147 and 174 of 300 on
+  the two seeds before), so each seed runs fewer programs than it did.
+
+**Two bugs of the base compiler met on the way**, both with no flag,
+both in
+[fn-param-returned-as-bare-pointer](../reported/fn-param-returned-as-bare-pointer.md):
+a plain function-typed parameter returned as `ptr<void>` emits C that
+does not compile, and a `^fat` one returned through a written cast
+`(:: f ptr<void>)` is a pointer that crashes when cast back and
+called, where the same function without the cast works.
+
+**What the misses say about the checks, a third time.** Both holes
+were found by hand-written shapes, not by a tool: no fixture, probe or
+generated program had a named lambda handed to a method that returns
+it, or a parameter returned as a bare pointer and kept. The generator
+has the first now. It does not have the second (no `ptr<void>` at
+all), and a generator run that measures nothing now fails.
+
+**Open after these parts**
+([owned-sig-gives-up-what-is-handed-back-untyped](../reported/owned-sig-gives-up-what-is-handed-back-untyped.md)
+holds what these two parts leave). With nothing said: `n662` to `n669`
+(given up, never freed, no warning; the same bytes as with no flag or
+fewer), with `n661`, `n659`, and the `gbody` half of `n657` from
+before. With a warning: `mut-container-sum-captured-by-lambda`, still
+the one fixture that leaks more with the flag, and
+`owned-maps-local-dropped-kept` (above). Refused where it need
+not be: a function handed to a blind call in one arm of an `if` and
+returned as it is in the other ("a value a closure or an untyped call
+may still hold is moved"). Not tested: a struct with a function field
+handed to a blind method; a bare pointer in the generator.
+
+Not measured: `tests/run-leak-check.sh` as a whole; a program built
+from more than one C file; `owned-leak-sites.py` on the probes and the
+generator's programs; the leak comparison on the probes.
+
+
 ### Roadmap
 
 Four stages. Each has a bar, so that "releasable" means something that can
@@ -6002,18 +6210,25 @@ R1. Parity work (items 2 to 6) waits for the decision in step 5.
    off, over the whole suite, and three of the four fixtures that
    leaked more with the flag do not (**done 2026-12-26, "Step 8,
    seventeenth and eighteenth parts"**: the first push of it read
-   freed memory too, through a hole the sixteenth part still had). So
-   the order from here is:
+   freed memory too, through a hole the sixteenth part still had), and
+   the generator has a typeclass method and `^fat` parameters, and
+   writing them found two more uses of freed memory, both closed by
+   giving the value up (**done 2026-12-26, "Step 8, nineteenth and
+   twentieth parts"**: ten new probes leak where they read freed
+   memory; `owned-maps-local-dropped-kept` moved from clean to a
+   warned leak). So the order from here is:
    **what still leaks more with the flag than with none**: the
    returned lambda typed as a bare pointer (`n661`: 2,880 B against
    1,440 B, nothing said) and `mut-container-sum-captured-by-lambda` (128 B,
    warned: a captured `^mut` cell that holds a sum with a container
-   owns nothing yet); **a typeclass method and a `^fat` parameter in the
-   generator**, which has neither and so could see neither hole of the
-   fifteenth to seventeenth parts; then
+   owns nothing yet); **a bare pointer the pass can follow as a view**,
+   which would take `owned-maps-local-dropped-kept` back to clean and
+   free what `n666` to `n671` give up, and a `ptr<void>` in the
+   generator, which has none; then
    **the rest of function types (item 4)**: where the fifteenth part
    does not bind the argument (`n655`), `n657`'s second half and
-   `n659`, a lambda made inside another that leaves, and the unnamed
+   `n659`, a lambda made inside another that leaves, the eight lambdas
+   given up with nothing said (`n662` to `n669`), and the unnamed
    temporary
    `owned-leak-sites.py` found in `owned-hkt-generic-calls-generic`
    (not re-checked since); the other
@@ -6056,7 +6271,11 @@ Two more since (2026-12-25 and 2026-12-26, generator seeds 95, 104 and
 [if-arm-generic-call-at-option-of-vec-unwraps-the-other-arm](../reported/if-arm-generic-call-at-option-of-vec-unwraps-the-other-arm.md)
 (a wrong answer) and
 [fn-join-of-thin-fn-local-and-fat-arm-jumps-into-the-box](../reported/fn-join-of-thin-fn-local-and-fat-arm-jumps-into-the-box.md)
-(a segmentation fault; fixed for one of its two shapes).
+(a segmentation fault; fixed for one of its two shapes). And one met
+by hand the same day:
+[fn-param-returned-as-bare-pointer](../reported/fn-param-returned-as-bare-pointer.md)
+(C that does not compile, and a segmentation fault behind an unchecked
+cast).
 
 ### How the leaks came down (history)
 

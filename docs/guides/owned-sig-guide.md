@@ -135,6 +135,13 @@ lambda is stored, another lambda captured it, it is handed on as a
 `ptr<void>` or to inline C), it is kept for the life of the program
 instead, with `TUR-W0726`.
 
+A value that leaves as a bare pointer is given up. A function that
+returns its parameter typed `ptr<void>`, the library's `map-hamt` among
+them, makes its caller keep the argument for the life of the program: a
+container with `TUR-W0731`, a lambda with no warning yet. A lambda
+handed to a typeclass method that may hand it back is kept the same
+way, also with no warning yet.
+
 A function that is handed a function and returns a lambda built over it
 takes the function over, and the lambda it returns frees it:
 
@@ -435,10 +442,10 @@ LeakSanitizer:
 
 | Programs | Result |
 | --- | --- |
-| the suite's 333 `owned-*` programs | 212 run clean, 17 leak with a warning, 104 are refused, 0 read freed memory or free twice |
-| 693 programs written to attack the rules | all 693 do what their header says (clean, refused, or a named leak) |
-| the other 5,000 fixtures, with the flag forced on | 4,881 pass, 96 are refused, 17 differ only in the C snapshot, 6 fail (below). This run compares output and memory errors, not leaks |
-| 3,659 of those, leaked bytes with the flag against none | 2,565 leak nothing with the flag, 900 the same as with none, 88 fewer, 1 more (below), 98 do not build with it |
+| the suite's 333 `owned-*` programs | 211 run clean, 18 leak with a warning, 104 are refused, 0 read freed memory or free twice |
+| 703 programs written to attack the rules | all 703 do what their header says (clean, refused, or a named leak) |
+| the other 5,002 fixtures, with the flag forced on | 4,883 pass, 96 are refused, 17 differ only in the C snapshot, 6 fail (below). This run compares output and memory errors, not leaks |
+| 3,660 of those, leaked bytes with the flag against none | 2,566 leak nothing with the flag, 900 the same as with none, 88 fewer, 1 more (below), 98 do not build with it |
 | 552 of those that the suite holds leak-free, run for leaks | 504 clean (33 of them with a warning of a leak that does not happen), 13 leak (all 13 leak with no flag too; 11 with no warning), 35 refused, 0 memory errors. With no flag, on the 548 of them measured the day before: 527 clean, 21 leak |
 | 2,052 generated matrix programs | 961 clean, 673 leak, 406 refused, 12 memory errors, which are the base compiler's (the same with no flag) |
 
@@ -452,7 +459,7 @@ longer freed unless it says `^own`; see
 
 So no program is known today that is right without the flag and reads
 freed memory with it. That is a statement about the programs that were
-tried, not a proof, and it has been wrong three times. The generated
+tried, not a proof, and it has been wrong five times. The generated
 programs contain no inline C at all, which is why they never found the
 first one. Until 2026-12-26 two shapes did exactly that with nothing
 reporting it: a function that gives a `^fat` parameter a second name and
@@ -465,7 +472,14 @@ the library's `Arrow` instance for functions, where the caller freed the
 lambda it had handed over while the call's value still was that lambda.
 No probe or generated program has a typeclass method that returns its
 argument; the forced-on run above is what showed it, each time. It is
-fixed and pinned too (probes `n658` to `n660`).
+fixed and pinned too (probes `n658` to `n660`). The fourth and fifth
+were found the same day by shapes written by hand, where no fixture,
+probe or generated program had one: a named lambda handed to a
+typeclass method that hands it back (`n662` to `n665`), and a
+parameter a function returns typed as a bare `ptr<void>`, which the
+library's `map-hamt` does too (`n666` to `n671`). Both are closed by
+giving the value up, so each of those programs leaks where it read
+freed memory, eight of the ten with no warning.
 [What it does not check](#what-it-does-not-check) names shapes nothing
 checks. The plan says what each number rests on and how to run it again.
 
