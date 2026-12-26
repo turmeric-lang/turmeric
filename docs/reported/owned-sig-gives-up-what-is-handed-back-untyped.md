@@ -1,4 +1,4 @@
-# owned-sig gives up a value handed back as a bare pointer, and three shapes of a function parameter handed back still leak with nothing said
+# owned-sig gives up a value handed back as a bare pointer, and five shapes of a function value handed back or dropped still leak with nothing said
 
 > Status: open. Written 2026-12-26 with the fix that made these leaks
 > out of uses of freed memory ("Step 8, nineteenth and twentieth parts"
@@ -9,8 +9,9 @@
 > **Partly fixed 2026-12-26** ("Step 8, twenty-first part"): the
 > typeclass-method shape below is tracked and freed (probes `n662` to
 > `n665` are clean), with the same shape through a plain function.
-> Still open: the bare-pointer rows, the three silent leaks `n678` to
-> `n680`, the mixed shape (`n682`, `n683`: warned), the refused `if`.
+> Still open: the bare-pointer rows, the silent leaks `n678`, `n679`
+> and `n687` to `n689` (`n680` is fixed since the twenty-second part),
+> the mixed shape (`n682`, `n683`: warned), the refused `if`.
 > Measured by two chains; the numbers are in the plan's section.
 
 **Severity: low** (a leak under an experimental flag, never a memory
@@ -43,7 +44,8 @@ What is left open:
 | a lambda handed to an instance method that hands it back, or to a function around one | probes `n662` to `n665` | **fixed**: clean. The instance takes the parameter over and the box it returns frees the lambda |
 | a function parameter handed back through a local, `(let [h f] h)` | probe `n678` | leaks 720 B, **no warning** (1,680 B with no flag) |
 | one named lambda handed twice to a function around a typeclass method, once at each instance | probe `n679` | leaks 1,680 B, **no warning** (2,400 B with no flag) |
-| the value of a function that hands its parameter back, thrown away | probe `n680` | leaks 960 B, **no warning** (1,680 B with no flag) |
+| the value of a function that hands its parameter back, thrown away | probe `n680` | **fixed** (twenty-second part): clean. A function value a statement drops is bound and freed there |
+| a function value dropped by a statement in a function that performs; a dropped partial application; a dropped block whose value is a local | probes `n687`, `n688`, `n689` | leak 720 B each, **no warning**, the same with no flag |
 | a function that hands back its function parameter on one path and a view on another (a payload, an element, a global) | probes `n682`, `n683`; `n488` | leaks 120 B and 80 B, TUR-W0731 at the path that hands the parameter back (the same bytes with nothing said before the fix; refused by its first form). The warning names the box; a fresh lambda handed there leaks with it |
 | a lambda handed to a function that returns it as `ptr<void>` | probes `n666` to `n669` | leaks, TUR-W0731 (since the commit after the fix); two more shapes where the pointer does not outlive the lambda leak too, and were clean before |
 | a container handed to a function that returns it as `ptr<void>` | probes `n670`, `n671` | leaks, TUR-W0731 |
@@ -55,7 +57,8 @@ Run them:
 ```sh
 PROBES='n66[2-9]' bash tools/spike/owned-probes.sh
 PROBES='n67[0-9]' bash tools/spike/owned-probes.sh
-PROBES='n68[0-3]' bash tools/spike/owned-probes.sh
+PROBES='n68?' bash tools/spike/owned-probes.sh
+PROBES='n69?' bash tools/spike/owned-probes.sh
 bash tools/spike/owned-score.sh --enable=owned-sig
 ```
 
@@ -76,8 +79,10 @@ follows.
   parameter, in the walk's `SX_RET`). A local bound to the parameter
   needs the same.
 - `n679`: the second hand-over of a local that the first call took.
-- `n680`: free the unnamed box a call returns where a statement drops
-  it.
+- (Done, twenty-second part: `n680`, the unnamed box a call returns
+  is freed where a statement drops it.)
+- `n687`: the same in a function that performs needs the scope-end
+  free made safe under a continuation that runs twice.
 - `n682`, `n683`: a function's value that says at run time whether
   it is an owner (the drop flag), so the box made on one path can be
   freed by the caller. Until then the value is a view and the box

@@ -493,10 +493,12 @@ giving the value up, so each of those programs leaked where it read
 freed memory. The four through the method are freed since: an instance
 that returns its function parameter takes it over, as a plain function
 that does now does. The six through a bare pointer still leak, with
-`TUR-W0731`. Three more shapes of a function parameter handed back
-leak with no warning (`n678` to `n680`), and one leaks with a warning:
-a function that hands the parameter back on one path and a view on
-another (`n682`, `n683`).
+`TUR-W0731`. Two more shapes of a function parameter handed back leak
+with no warning (`n678`, `n679`), and one leaks with a warning: a
+function that hands the parameter back on one path and a view on
+another (`n682`, `n683`). A function value that a call made and a
+statement drops is freed where it is dropped, except in a function
+that performs an effect (`n687`).
 [What it does not check](#what-it-does-not-check) names shapes nothing
 checks. The plan says what each number rests on and how to run it again.
 

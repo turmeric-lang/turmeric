@@ -1,7 +1,7 @@
 # Spike: container ownership from per-function summaries
 
 > **Status:** In progress, last measured 2026-12-26 (**step 8, third to
-> twenty-first parts: the flag made 29 of the leak gate's 526 leak-free
+> twenty-second parts: the flag made 29 of the leak gate's 526 leak-free
 > fixtures leak, 10 with no warning; it is 0 now, and 33 that do
 > not leak are warned that they do. The last one was a leak with
 > nothing said, counted as warned because another function of its file
@@ -37,8 +37,10 @@
 > (211 clean, 18 leak, 104 refused); the twenty-first frees those four
 > and warns of the other four: a function, or a typeclass instance,
 > that returns its function parameter takes it over, unless another
-> path of it hands back a view (711 probes as expected, score and
-> lists unchanged, no fixture leaks more, 5 leak less). Open and
+> path of it hands back a view (715 probes as expected, score and
+> lists unchanged, no fixture leaks more, 5 leak less); the
+> twenty-second frees a function value a statement drops (723 probes
+> as expected; no fixture's emitted C changes). Open and
 > next**; the one program that
 > failed to build with the flag is refused; the 18 open
 > `owned-containers` reports are measured under this flag and none is
@@ -6252,6 +6254,71 @@ Open with a warning:
   whether it is an owner (the drop flag, a later item).
 - The bare-pointer leaks (`n666` to `n671`): that needs a `ptr<void>`
   followed as a view.
+
+
+### Step 8, twenty-second part (2026-12-26): a function value a statement drops is freed
+
+> **Measured 2026-12-26** by the whole chain on commit `2ff6a550`,
+> against the twenty-first part's compiler.
+
+Probe `n680`, `(do (idf g) (g 1))`, was left open by the twenty-first
+part as "the unnamed box is not freed where a statement drops it".
+The cause is wider than that probe. **A function value that a call
+made and a statement throws away was never freed, with the flag or
+without**: `(do (adder i) i)` leaked 24 B each time. The pass does not
+bind a temporary for a function value, because the base compiler
+frees a lambda it can see never leaves its expression; it sees no
+lambda in a call.
+
+**The rule** (`discard_here`; `TUR_OSIG_NO_FN_DISCARD_TEMP`): an owned
+function value dropped by a statement is bound and freed there, under
+the limits a function-typed argument's temporary already has
+(`fn_arg_temp_ok`): the value is made by a call, in a function the
+program wrote that performs no effect. The retain this pass writes
+before a call that takes a counted lambda is looked through.
+
+**Measured.**
+
+| Check | Result | Twenty-first part |
+| --- | --- | --- |
+| Emitted C and diagnostics, 8,374 programs | 6 differ, all probes (`n680`, `n684` to `n686`, `n690`, `n691`) | n/a |
+| Refused, of those programs | 756 | 756 |
+| Probes | 723 of 723 as expected | 715 of 715 |
+| Gate | 22 | 22 |
+| Score, 333 owned programs | 211 clean, 18 leak, 0 silent, 104 refused, 0 unsound | same |
+| Leak gate, 552 fixtures | 503 clean, 1 timed out, 13 leak (11 silent), 33 wrongly warned, 35 refused | 502 clean, 2 timed out |
+| Explain / ported | 60 / 10 | same |
+| Forced-on suite, 5,002 fixtures | 4,883 pass, 96 refused, 6 wrong, 17 snapshot; every list identical | same |
+| Leak comparison, 3,660 fixtures | 2,567 clean, 899 same, 88 less, 1 more, 98 no build, 3 errors, 4 timed out; the one change is `threads-effects-tail-resume`, clean again | 2,566 clean, 5 timed out |
+| `tests/run.sh` / flags | 5,335 passed, 0 failed / 232 | same |
+| Generator, seed 110 | 274 built by the base compiler: 192 refused, 25 clean, 2 clean with a warning, 54 leak with a warning, 0 silent, 0 unsound, 1 wrong answer that the base compiler gives too | seed 109: 1 silent leak |
+
+- **No fixture has the shape.** The fix changes the emitted C of six
+  probes and of no fixture, so the fixture scores cannot move and did
+  not. What it closes is measured by the probes and the shapes below
+  only.
+- 16 hand-written shapes (a loop body, an `if` of two calls, a
+  `when`, a named function, a lambda that captured a vector, a
+  typeclass method, a `^fat` wrapper, one lambda handed twice): none
+  reads freed memory, none prints a wrong answer. Ten that leaked are
+  clean, one was clean already, two are refused as before, three
+  leak the same bytes as before with nothing said.
+- The generator's wrong answer (seed 110, program 255) is
+  [if-arm-generic-call-at-option-of-vec-unwraps-the-other-arm](../reported/if-arm-generic-call-at-option-of-vec-unwraps-the-other-arm.md),
+  the mirrored row of that report: the base compiler, no flag needed.
+- The leak gate's one timeout is `cps-capturing-letrec-mutual-deep`,
+  at the 60 s limit as in the last chain; its C did not change.
+
+**Open after this part**, all with nothing said, the same bytes with
+the flag or without:
+
+- `n687`: a dropped function value in a function that performs. A
+  temporary's free at a scope's end is only vouched for where no
+  continuation can run that end twice.
+- `n688`: a dropped partial application (the kept partial
+  application of the open list).
+- `n689`: a dropped block whose value is a local that moved out of
+  its `let`, `(do (let [h (adder i)] h) i)`.
 
 
 ### Roadmap
