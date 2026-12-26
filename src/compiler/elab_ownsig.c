@@ -5258,6 +5258,11 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
     bool self_tail = false;
     for (uint32_t i = 0; i < os->n_tails; i++) if (os->tails[i] == c) self_tail = true;
     bool pass_one = known && ret == R_PARAM && ret_params && !(ret_params & (ret_params - 1));
+    /* the callee's value views a parameter, and the call's own type is one
+     * this pass does not follow (and can hold a pointer): the view leaves
+     * unseen -- see where a function argument is given up, below */
+    bool c_erased = known && !tr_res && ret != R_OWNED && ret != R_BOT && !tv_word_kind(c->type.kind) &&
+                    c->type.kind != TY_CSTR && !getenv("TUR_OSIG_NO_ERASED_VIEW");
     bool leaf_pred = known && !opaque && leaf_predicate(c);
     Binding *aroot[32];
     memset(aroot, 0, sizeof aroot);
@@ -5373,6 +5378,20 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
              * that had left it -- step 8, nineteenth part;
              * TUR_OSIG_NO_BLIND_GIVE) */
             if (known && c_blind && ty_can_hold_fn(&c->type) && !getenv("TUR_OSIG_NO_BLIND_GIVE")) back = true;
+            /* (and one the callee's value views, where the call's own type
+             * is one this pass does not follow: `(defn idp [^fat f : (fn
+             * [int] int)] : ptr<void> f)` hands its parameter back as a bare
+             * pointer.  The summary says so -- the body's type is the
+             * function's --, but nobody followed the pointer: `(let [g
+             * (adder i)] (idp g))` as a function's value freed `g` under the
+             * pointer that had left.  Not where the call's value is a number
+             * or a string, which holds no function: a summary that says
+             * "may view" of an `int` result is only being careful, and
+             * giving the argument up there took fixture
+             * fn-param-passed-through-fn-value from refused to leaking.
+             * Probes n666..n669; step 8, twentieth part;
+             * TUR_OSIG_NO_ERASED_VIEW) */
+            if (c_erased && (ret_params & bit)) back = true;
             /* A plain function-typed parameter (a {code, data} pair) handed to a
              * callee nobody here has read: a lambda may keep it (keep_fat_param),
              * through a box minted over the pair that its mark does not reach
@@ -5537,7 +5556,19 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
          * flag and not without) */
         if ((takes || (!opaque && !(c_given & bit) && temp_binds(os, *as))) && !os->dry) unstamp(*as);
         if (takes) { (void)walk(os, as, SX_STORE); continue; }
-        if (opaque || (c_given & bit)) {
+        /* (or the callee hands it back typed as a bare pointer -- `(defn idv
+         * [v : (Vec int)] : ptr<void> v)`: as handed to code nobody read.
+         * `(let [v (vec-of i 2 3)] (idv v))` as a function's value freed
+         * `v` under the pointer: probe n670, and n671 with the library's
+         * `map-hamt`.  It costs a map whose trie is read inside the map's
+         * own scope: fixture owned-maps-local-dropped-kept was clean and
+         * leaks 128 B with a warning.  A bare pointer only: a getter
+         * whose value is an element of a type this pass does not follow,
+         * `(vec-get v 0)` of a vector of plain structs, views its argument
+         * too, and that view is a copy -- with every such type here, 94
+         * programs emitted different C and 24 more were refused) */
+        if (opaque || (c_given & bit) ||
+            (c_erased && (ret_params & bit) && c->type.kind == TY_PTR_VOID)) {
             OVal ov = walk(os, as, SX_HAND);
             garg_check(os, c_sets, ov, (*as)->span);
             fly_note(fly, &n_fly, ov, (*as)->span);

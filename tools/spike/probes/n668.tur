@@ -1,0 +1,27 @@
+;; expect: leak
+;; warns: none
+;; prints: 465
+;; Was a use-after-free (step 8, twentieth part); now a silent leak, the same
+;; bytes as with no flag. An UNNAMED lambda handed to a function that returns
+;; its `^fat` parameter as a bare `ptr<void>`, and the pointer is stored in a
+;; global. The lambda was bound to a hidden local and freed where the statement
+;; ended, under the global.
+;; OPEN: the lambda is given up and nobody frees it, with nothing said.
+(def ^mut gp : ptr<void> (:: 0 ptr<void>))
+(defn adder [k : int] : (fn [int] int)
+  (fn [x : int] : int (+ x k)))
+(defn idp [^fat f : (fn [int] int)] : ptr<void> f)
+(defn callp [p : ptr<void> a : int] : int
+  ((:: p (fn [int] int)) a))
+(defn c [i : int] : int
+  (do
+    (set! gp (idp (adder i)))
+    (callp gp 1)))
+(defn main [] : int
+  (let [^mut i   0
+        ^mut acc 0]
+    (while (< i 30)
+      (set! acc (+ acc (c i)))
+      (set! i (+ i 1)))
+    (println acc))
+  0)

@@ -257,9 +257,9 @@ PRELUDE = """\
 (definstance Tag [TA] (tagf [w f] f))
 (definstance Tag [TB] (tagf [w f] (adder (f (. w n)))))
 (defn via [T] [(Tag T)] [w : T f : (fn [int] int)] : (fn [int] int) (tagf w f))
-(defn run0 [th : (fn [] int)] : int (th))
+(defn thcall [th : (fn [] int)] : int (th))
 (defn fatcall [^fat f : (fn [int] int) a : int] : int (f a))
-(defn fatrun [^fat f : (fn [int] int) a : int] : int (run0 (fn [] (f a))))
+(defn fatrun [^fat f : (fn [int] int) a : int] : int (thcall (fn [] (f a))))
 (defn fatwrap [^fat f : (fn [int] int)] : (fn [int] int) (fn [x : int] : int (+ (f x) 1)))
 (defn vvlen [vv : (Vec (Vec int))] : int
   (let [^mut i   0
@@ -1615,6 +1615,12 @@ def main():
           ", ".join(f"{n} {feat.get(n, 0)}" for n, _ in FEATURES))
     print("summary: " + ", ".join(f"{k} {v}" for k, v in sorted(counts.items())) +
           f" (seed {a.seed}, programs {a.start}..{a.start + a.n - 1})")
+    # (a run in which no program was built and run measured nothing: seed 106
+    # first ran with a prelude name a generated function also used, and its
+    # 300 programs were all BASE-REJECTS or REFUSED, with exit 0)
+    if a.n >= 20 and not any(counts.get(k, 0) for k in counts if not k.startswith(("BASE-REJECTS", "REFUSED"))):
+        print("GEN-ERROR: no program was built and run; read one with --print", flush=True)
+        return 1
     return 1 if fails else 0
 
 

@@ -1,0 +1,22 @@
+;; expect: leak
+;; warns: TUR-W0731
+;; prints: 90
+;; Was a use-after-free (step 8, twentieth part); now a leak the pass warns
+;; of, the same bytes as with no flag.  A container handed to a function
+;; that returns its parameter as a bare `ptr<void>`, and the pointer leaves
+;; the local's scope: the vector was freed where its scope ended, under the
+;; pointer `escv` returned.
+(defn idv [v : (Vec int)] : ptr<void> v)
+(defn escv [i : int] : ptr<void>
+  (let [v (vec-of i 2 3)]
+    (idv v)))
+(defn c [i : int] : int
+  (vec-len (:: (escv i) (Vec int))))
+(defn main [] : int
+  (let [^mut i   0
+        ^mut acc 0]
+    (while (< i 30)
+      (set! acc (+ acc (c i)))
+      (set! i (+ i 1)))
+    (println acc))
+  0)
