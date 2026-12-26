@@ -1,0 +1,20 @@
+;; expect: leak
+;; warns: none
+;; prints: 615
+;; OPEN, and worse with the flag than with none: 2,880 B against 1,440 B,
+;; nothing said.  `mw` gives its `^fat` parameter a second name and hands
+;; back, typed as a bare pointer, a lambda whose inner lambda captured the
+;; name.  With the result typed `(fn [int] int)` and no second name the
+;; same program is clean (the seventeenth part's second fix).  Not traced.
+(defn run [th : (fn [] int)] : int (th))
+(defn add1 [x : int] : int (+ x 1))
+(defn mw [^fat next : (fn [int] int)] : ptr<void> (let [_n next] (fn [c : int] : int (run (fn [] (_n c))))))
+(defn c [i : int] : int (let [h (mw (fn [x : int] : int (+ x i))) k (mw add1)] (+ ((:: h (fn [int] int)) 2) ((:: k (fn [int] int)) 3))))
+(defn main [] : int
+  (let [^mut i   0
+        ^mut acc 0]
+    (while (< i 30)
+      (set! acc (+ acc (c i)))
+      (set! i (+ i 1)))
+    (println acc))
+  0)

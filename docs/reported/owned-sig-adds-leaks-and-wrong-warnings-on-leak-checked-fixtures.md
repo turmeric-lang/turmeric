@@ -48,31 +48,40 @@ as much with no flag; the probes pin them: `n617`, `n623`, `n624`,
 under a handler that resumes twice), `n652` (a `^mut` local that holds
 a sum of two lambdas; generator seed 101), `n655` (a lambda a call
 made, written as an argument, in the five positions the fifteenth part
-does not bind it) and `n657` (below). The closures a chained call on a
+does not bind it), `n657`, `n659` and `n661` (below). The closures a chained call on a
 curried function makes were one more and are freed since 2026-12-26
 (fourteenth part; `tests/fixtures/owned-sig-curried-call-chain`), and
 so is a lambda a call made, written as an argument of a callee that
 only calls it (`n650`; fifteenth part,
 `tests/fixtures/owned-sig-fn-arg-made-by-call`).
 
-**The flag adds a leak outside the gate, found 2026-12-26.** Two
-ordinary fixtures that do not carry `requires.leak-check` leak more
-with the flag than with none, with no warning:
+**The flag added leaks outside the gate, found 2026-12-26; three of the
+four fixtures are fixed.** `tools/spike/owned-leak-compare.sh` compares
+leaked bytes, flag on against flag off, over every ordinary fixture
+(3,659). Four leaked more with the flag than with none:
 
-| Fixture | No flag | Flag, fourteenth part | Flag, sixteenth part |
+| Fixture | No flag | Flag, sixteenth part | Flag now (eighteenth part) |
 | --- | --- | --- | --- |
-| `self-recursive-goal-into-fat-sink` | 480 B | 888 B | 984 B |
-| `sx2-dfs-driver` | 352 B | 664 B | 792 B |
+| `self-recursive-goal-into-fat-sink` | 480 B | 984 B | 480 B |
+| `sx2-dfs-driver` | 352 B | 792 B | 352 B |
+| `httpd-mw-recover` | 0 | 24 B | 0 |
+| `mut-container-sum-captured-by-lambda` | 1,472 B | 1,600 B | **1,600 B, with a warning; open, not read** |
 
-One cause is known and pinned (`n657`: 4,320 B in 180 against 3,600 B
-in 150): a lambda written in place is packed into a 24 B box for a
-`^fat` parameter, and the callee lends the parameter to a lambda of its
-own. That lambda used to free the box, which was a use after free when
-the caller named the argument (sixteenth part); it borrows now, and
-nothing frees the box. What the earlier parts added to these two has
-not been read. The table at the top is the gate's 552 fixtures; no
-check compares leaked bytes with and without the flag over the rest of
-the suite, and that comparison is the next measurement.
+The causes of the first three (plan, "Step 8, seventeenth and eighteenth
+parts"): the box a function or a lambda that captures nothing is packed
+into for a `^fat` parameter the callee only reads (a constant now); a
+`^fat` handle captured by a lambda that leaves and by a lambda made
+inside it (the outer one frees); a capturing lambda written in place for
+a `^fat` parameter (bound and freed). The whole comparison now: 2,565
+fixtures leak nothing with the flag, 900 the same as with none, 88
+fewer, 1 more, 98 do not build with it. `n657`'s first half leaks what
+it does with no flag (3,600 B; 4,320 B before); its second half (a
+lambda handed to a generic callee that hands it back through a
+generator) is open. Open beside it: `n659` (a `^fat` parameter handed
+back as a bare pointer; 48 B, the same with no flag) and `n661` (a
+returned lambda typed as a bare pointer, whose inner lambda captured a
+second name of a `^fat` parameter: 2,880 B with the flag against
+1,440 B with none, nothing said).
 (`n634` and `n542` were the base compiler's leak and are clean since
 2026-12-25: the box an `Option` keeps a struct in, in a function that
 performs, when the constructor's argument holds a call; what is left of

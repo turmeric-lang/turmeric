@@ -43,5 +43,6 @@ frees it: the helpers take the comparator `^borrow`.
 Either way the emitted C changes for every fixture that compares nested
 containers, so the snapshots regenerate in the same change.
 
-`--enable=owned-sig` does not free this box either
-(`tools/spike/probes/n106.tur` records it as a leak).
+With `--enable=owned-sig` the box is a constant since 2026-12-26 and
+nothing leaks (`tools/spike/probes/n106.tur` expects clean). With no
+flag it leaks as described, so this report stays open.

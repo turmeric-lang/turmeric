@@ -1,0 +1,53 @@
+;; owned-sig-fat-arg-borrowed: a function value handed to a ^fat parameter the callee only reads.
+;; What step 8's seventeenth part frees, and what its eighteenth must not.
+;;  - `ca`: a defn and a lambda that captures nothing, packed into a box for
+;;    a `^fat` parameter the callee only reads.  The base compiler allocates
+;;    a box a call and frees none; with the flag the box is a constant.
+;;  - `cb`: `mw` hands back a lambda that owns its `^fat` parameter, and a
+;;    lambda made inside it captures the parameter too.  The inner one
+;;    borrows and the outer one frees: neither freed it, then both would.
+;;  - `cc`: a capturing lambda written in place for a `^fat` parameter is
+;;    bound and freed, in a loop and beside a second use of what it captured.
+;;  - `cd`: `(arr f)` of `Arrow [(->)]` hands `f` back.  The caller freed the
+;;    lambda it handed over while the call's value still was that lambda
+;;    (heap-use-after-free, fifteenth to seventeenth parts).
+;; With no flag `cb` and `cc` read freed memory: the base compiler has a
+;; lambda free every `^fat` handle it captured
+;; (fat-handle-captured-through-alias-freed-under-other-readers, open).
+(load "stdlib/arrow.tur")
+(defn run [th : (fn [] int)] : int (th))
+(defn add1 [x : int] : int (+ x 1))
+(defn adder [n : int] : (fn [int] int) (fn [x : int] : int (+ x n)))
+(defn use0 [^fat f : (fn [int] int) a : int] : int (f a))
+(defn use [^fat f : (fn [int] int) a : int] : int (run (fn [] (f a))))
+(defn ca [i : int] : int
+  (+ (use0 add1 i) (use (fn [x : int] : int (* x 2)) i)))
+(defn mw [^fat next : (fn [int] int)] : (fn [int] int)
+  (fn [c : int] : int (run (fn [] (run (fn [] (next c)))))))
+(defn mw2 [^fat f : (fn [int] int) ^fat g : (fn [int] int)] : (fn [int] int)
+  (fn [c : int] : int (f (run (fn [] (g c))))))
+(defn cb [i : int] : int
+  (let [h (mw (adder i))
+        k (mw add1)
+        l (mw (fn [x : int] : int (* x i)))
+        m (mw2 (adder i) add1)]
+    (+ (h 2) (+ (k 3) (+ (l 4) (+ (m 5) (h 6)))))))
+(defn cc [i : int] : int
+  (let [g      (adder i)
+        ^mut j 0
+        ^mut s 0]
+    (while (< j 3)
+      (set! s (+ s (use (fn [x : int] : int (+ x (+ i j))) 4)))
+      (set! j (+ j 1)))
+    (+ s (+ (use (fn [x : int] : int (g x)) 4) (g 1)))))
+(defn twice [f : (-> int int) x : int] : int (f (f x)))
+(defn cd [i : int] : int
+  (+ ((arr (adder i)) 1) (twice (arr (fn [x : int] : int (+ x i))) 2)))
+(defn main [] : int
+  (let [^mut i   0
+        ^mut acc 0]
+    (while (< i 30)
+      (set! acc (+ acc (+ (ca i) (+ (cb i) (+ (cc i) (cd i))))))
+      (set! i (+ i 1)))
+    (println acc))
+  0)
