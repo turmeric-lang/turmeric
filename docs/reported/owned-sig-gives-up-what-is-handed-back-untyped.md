@@ -1,4 +1,4 @@
-# owned-sig gives up a value handed back as a bare pointer, and five shapes of a function value handed back or dropped still leak with nothing said
+# owned-sig gives up a value handed back as a bare pointer, and six shapes of a function value handed back, dropped or written as an argument still leak with nothing said
 
 > Status: open. Written 2026-12-26 with the fix that made these leaks
 > out of uses of freed memory ("Step 8, nineteenth and twentieth parts"
@@ -9,10 +9,17 @@
 > **Partly fixed 2026-12-26** ("Step 8, twenty-first part"): the
 > typeclass-method shape below is tracked and freed (probes `n662` to
 > `n665` are clean), with the same shape through a plain function.
-> Still open: the bare-pointer rows, the silent leaks `n678`, `n679`
-> and `n687` to `n689` (`n680` is fixed since the twenty-second part),
-> the mixed shape (`n682`, `n683`: warned), the refused `if`.
-> Measured by two chains; the numbers are in the plan's section.
+> **More fixed 2026-12-26 and 27** ("Step 8, twenty-second part"):
+> `n678`, `n679` and `n680` are clean.
+> Still open: the bare-pointer rows, the silent leaks `n687` to
+> `n689`, `n695`, `n701` and `n702`, the mixed shape (`n682`, `n683`:
+> warned), the refused `if`. The numbers are in the plan's sections.
+>
+> **A regression on the way, fixed 2026-12-27:** from the twenty-first
+> part until commit `912246d5`, a named lambda handed to a function
+> that takes it over and used again afterwards leaked 32 B a call with
+> nothing said, where it was clean before and with no flag. Probes
+> `n696` and `n697` pin it.
 
 **Severity: low** (a leak under an experimental flag, never a memory
 error; never more bytes than with no flag).
@@ -42,8 +49,11 @@ What is left open:
 | Shape | Pinned by | Today |
 | --- | --- | --- |
 | a lambda handed to an instance method that hands it back, or to a function around one | probes `n662` to `n665` | **fixed**: clean. The instance takes the parameter over and the box it returns frees the lambda |
-| a function parameter handed back through a local, `(let [h f] h)` | probe `n678` | leaks 720 B, **no warning** (1,680 B with no flag) |
-| one named lambda handed twice to a function around a typeclass method, once at each instance | probe `n679` | leaks 1,680 B, **no warning** (2,400 B with no flag) |
+| a function parameter handed back through a local, `(let [h f] h)` | probe `n678` | **fixed** (twenty-second part): clean. A local that is the parameter whole counts as the parameter |
+| one named lambda handed twice to a function around a typeclass method, once at each instance | probe `n679` | **fixed** (twenty-second part): clean (1,680 B before; 2,400 B with no flag) |
+| a named lambda handed to a function that takes it over, the value handed on, the lambda used again: `(+ (twice (idf g) 3) (g 1))` | probes `n696`, `n697` | **fixed**: clean. A regression of the twenty-first part (960 B, no warning; clean before it and with no flag) |
+| a `^mut` alias of a function parameter, assigned again and handed back | probe `n695` | leaks 120 B, **no warning** |
+| the taking call in both arms of an `if` that is a function-typed argument; a `do` as that argument whose last form is a lambda | probes `n701`, `n702` | leak 960 B and 720 B, **no warning** (1,680 B and 1,416 B with no flag) |
 | the value of a function that hands its parameter back, thrown away | probe `n680` | **fixed** (twenty-second part): clean. A function value a statement drops is bound and freed there |
 | a function value dropped by a statement in a function that performs; a dropped partial application; a dropped block whose value is a local | probes `n687`, `n688`, `n689` | leak 720 B each, **no warning**, the same with no flag |
 | a function that hands back its function parameter on one path and a view on another (a payload, an element, a global) | probes `n682`, `n683`; `n488` | leaks 120 B and 80 B, TUR-W0731 at the path that hands the parameter back (the same bytes with nothing said before the fix; refused by its first form). The warning names the box; a fresh lambda handed there leaks with it |
@@ -74,11 +84,15 @@ follows.
 
 ## Fix directions
 
-- `n678`: the rule that lets a function take over a parameter it
-  returns reads the parameter itself (`EX_POLY_TO_FAT` over the
-  parameter, in the walk's `SX_RET`). A local bound to the parameter
-  needs the same.
-- `n679`: the second hand-over of a local that the first call took.
+- (Done, twenty-second part: `n678`, a local bound to the parameter
+  is read as the parameter; `n679`, the value of a call under the
+  retain the pass writes is bound and freed.)
+- `n695`: the same for a `^mut` local needs the old value's fate at
+  the assignment.
+- `n701`: the hoisted local's value is an `if` of two retained calls;
+  the rules that free it read one call.
+- `n702`: a lambda written under a `do` is not the argument the base
+  compiler frees and not a call the pass binds.
 - (Done, twenty-second part: `n680`, the unnamed box a call returns
   is freed where a statement drops it.)
 - `n687`: the same in a function that performs needs the scope-end

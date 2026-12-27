@@ -1,6 +1,6 @@
 # Spike: container ownership from per-function summaries
 
-> **Status:** In progress, last measured 2026-12-26 (**step 8, third to
+> **Status:** In progress, last measured 2026-12-27 (**step 8, third to
 > twenty-second parts: the flag made 29 of the leak gate's 526 leak-free
 > fixtures leak, 10 with no warning; it is 0 now, and 33 that do
 > not leak are warned that they do. The last one was a leak with
@@ -39,8 +39,11 @@
 > that returns its function parameter takes it over, unless another
 > path of it hands back a view (715 probes as expected, score and
 > lists unchanged, no fixture leaks more, 5 leak less); the
-> twenty-second frees a function value a statement drops (723 probes
-> as expected; no fixture's emitted C changes). Open and
+> twenty-second frees a function value a statement drops and a
+> parameter handed back through a local, and fixes a silent leak the
+> twenty-first had introduced, which no fixture or probe had the
+> shape of (734 probes as expected; two fixtures that leaked with the
+> flag are clean; score and lists unchanged). Open and
 > next**; the one program that
 > failed to build with the flag is refused; the 18 open
 > `owned-containers` reports are measured under this flag and none is
@@ -6319,6 +6322,115 @@ the flag or without:
   application of the open list).
 - `n689`: a dropped block whose value is a local that moved out of
   its `let`, `(do (let [h (adder i)] h) i)`.
+
+#### A parameter handed back through a local (commit `dd808ca0`)
+
+Probe `n678`: `(let [g f] (g 0) g)` in a function whose parameter is
+`f`. The take-over rule of the twenty-first part asked for the
+parameter itself where the value is boxed, and saw a local.
+
+**The rule** (`TUR_OSIG_NO_REBOX_ALIAS`): a local that is not `^mut`
+and not a global, and that is the parameter whole, counts as the
+parameter there.
+
+Measured 2026-12-26 by the short chain (no forced-on suite, no leak
+comparison) against the compiler before it; the next full chain,
+below, ran both.
+
+| Check | Result |
+| --- | --- |
+| Emitted C and diagnostics, 8,378 programs | 6 differ: probes `n678`, `n692` to `n694`, fixtures `fn-value-carrier-fat-seams` and `poly-fn-float-result-through-typed-sink` |
+| Refused | 756 |
+| Probes / gate | 727 of 727 / 22 |
+| Score, 333 owned programs | 211 clean, 18 leak, 0 silent, 104 refused, 0 unsound |
+| Leak gate, 552 fixtures | 504 clean, 13 leak (11 silent), 33 wrongly warned, 35 refused, 0 timed out |
+| `tests/run.sh` / flags | 5,335 passed, 0 failed / 232 |
+| Generator, seed 111 | 267 built by the base compiler: 188 refused, 17 clean, 1 clean with a warning, 57 leak with a warning, 4 silent leaks, 0 unsound, 0 wrong |
+
+- The two fixtures leaked 128 B and 24 B with the flag and are clean.
+- The generator's four silent leaks (programs 63, 138, 164, 170: 24,
+  48, 80, 24 B) leak the same bytes on the twentieth part's compiler.
+  They are not this part's. They are not read yet.
+- 12 hand-written shapes: none reads freed memory, none prints a
+  wrong answer. Six that leaked are clean, three are refused as
+  before, two leak with a warning, and one leaks 1,440 B with
+  nothing said: a `^mut` alias that is assigned again (`n695`, open).
+
+#### A regression of the twenty-first part, found and fixed (commit `912246d5`)
+
+**Since the twenty-first part, a named lambda handed to a function
+that takes it over, and used again afterwards, leaked the box that
+function hands back: 32 B a call, nothing said.**
+
+```turmeric
+(let [g (adder i)]
+  (+ (twice (idf g) 3) (g 1)))
+```
+
+It was clean on the twentieth part's compiler and is clean with no
+flag. No fixture and no probe had the shape, so three chains passed
+over it. Shapes written by hand around `n679` found it.
+
+**Cause.** `idf` now takes `g` over, so the caller retains `g` ahead
+of the call, and the pass writes that as `(do (retain g) (idf g))`.
+The rules that free the local the call's value is bound to ask for a
+call and saw a `do`.
+
+**Fix.** They look through the pass's `do` to the call:
+
+- `cps_fresh_call_env_freeable` and `cps_osig_vouched_env_freeable`
+  (`src/passes/cps_ir.c`), which is what the shape above needed;
+- `let_binding_env_freeable` (`src/compiler/emit_expr.c`), the direct
+  emitter's twin. **Not measured**: every shape written so far goes
+  through the CPS lowering;
+- `fn_arg_temp_ok` (the pass; `TUR_OSIG_NO_FN_TEMP_THRU_DO`), which
+  is what `n679` needed: one named lambda handed twice around a
+  typeclass method. `n679` is clean (1,680 B before).
+
+Measured 2026-12-27 by the whole chain against the compiler of
+`dd808ca0`.
+
+| Check | Result | Before |
+| --- | --- | --- |
+| Emitted C and diagnostics, 8,385 programs | 6 differ, all probes (`n679`, `n696` to `n700`) | n/a |
+| Refused | 756 | 756 |
+| Probes | 734 of 734 as expected | 727 of 727 |
+| Gate | 22 | 22 |
+| Score, 333 owned programs | 211 clean, 18 leak, 0 silent, 104 refused, 0 unsound | same |
+| Leak gate, 552 fixtures | 503 clean, 1 timed out, 13 leak (11 silent), 33 wrongly warned, 35 refused | 504 clean, 0 timed out |
+| Explain / ported | 60 / 10 | same |
+| Forced-on suite, 5,002 fixtures | 4,883 pass, 96 refused, 6 wrong, 17 snapshot; every list identical to the last full chain's | same |
+| Leak comparison, 3,660 fixtures | 2,569 clean, 899 same, 86 less, 1 more, 98 no build, 3 errors, 4 timed out | 2,567 clean, 88 less |
+| `tests/run.sh` / flags | 5,335 passed, 0 failed / 232 | same |
+| Generator, seed 112 | 271 built by the base compiler: 185 refused, 19 clean, 65 leak with a warning, 2 silent leaks, 0 unsound, 0 wrong | seed 111: 4 silent leaks |
+
+- **The regression never showed in a fixture score**, in either
+  direction: no fixture's C changed when it came in or when it went.
+  Probes `n696` and `n697` pin it now.
+- The leak comparison's two changes are the alias rule's two
+  fixtures, clean now (this is the first leak comparison since that
+  rule).
+- The leak gate's timeout is `cps-capturing-letrec-mutual-deep` at
+  the 60 s limit again; its C did not change.
+- The generator's two silent leaks (programs 92 and 239: 24 B and
+  360 B) leak the same bytes on the twentieth part's compiler. Not
+  read yet.
+- 14 hand-written shapes, against the twentieth part's compiler: none
+  reads freed memory, all print what the interpreter prints. Nine are
+  clean on both, three that leaked there are clean (`n698` to
+  `n700`), two leak the same bytes with nothing said (`n701`,
+  `n702`).
+
+**Open after these two**, with nothing said:
+
+- `n695`: a `^mut` alias of a function parameter, assigned again and
+  handed back.
+- `n701`: the taking call in both arms of an `if` that is a
+  function-typed argument.
+- `n702`: a `do` as a function-typed argument whose last form is a
+  lambda written in place.
+- The generator's silent leaks of seeds 109, 111 and 112 (seven
+  programs), all older than the twenty-first part.
 
 
 ### Roadmap
