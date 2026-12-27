@@ -1,0 +1,76 @@
+;; An `if` (or a form around one) that merges a niche `(Option P)` -- P a
+;; pointer -- where one arm is a generic call.  Every line prints 2 unless
+;; its comment says otherwise.
+(load "stdlib/string.tur")
+(defn ident [A] [x : A] : A x)
+(defn optlen [o : (Option (Vec int))] : int
+  (match o (Some v) (vec-len v) (None) -1))
+(defn slen [o : (Option String)] : int
+  (match o (Some s) (string/len s) (None) -1))
+(defn none-v [] : (Option (Vec int)) (None))
+(defn some-v [] : (Option (Vec int)) (Some (vec-of 1 2)))
+(defn pass [p : (Option (Vec int)) c : bool] : int
+  (optlen (if c (ident (Some (vec-of 7))) p)))
+(defstruct Hold [o : (Option (Vec int)) n : int])
+(def ^mut g : (Option (Vec int)) (None))
+(defn main [] : int
+  ;; the report's table
+  (println (optlen (if (> 2 2) (ident (Some (vec-of 7))) (Some (vec-of 1 2)))))
+  (println (optlen (if (> 2 2)
+                     (ident (:: (None) (Option (Vec int))))
+                     (Some (vec-of 1 2)))))
+  (println (optlen (if (> 2 2) (ident (none-v)) (Some (vec-of 1 2)))))
+  (println (optlen (if (> 2 2)
+                     (:: (None) (Option (Vec int)))
+                     (Some (vec-of 1 2)))))
+  (println (optlen (if (> 2 2) (none-v) (Some (vec-of 1 2)))))
+  ;; the arms the other way round
+  (println (optlen (if (> 4 2)
+                     (Some (vec-of 1 2))
+                     (ident (:: (None) (Option (Vec int)))))))
+  (println (optlen (if (> 4 2) (ident (Some (vec-of 1 2))) (Some (vec-of 7)))))
+  ;; bound by a let with an annotation, and stored into a global
+  (let [r : (Option (Vec int)) (if (> 2 2)
+                                 (ident (Some (vec-of 7)))
+                                 (Some (vec-of 1 2)))]
+    (println (optlen r)))
+  (set! g (if (> 2 2) (ident (Some (vec-of 7))) (Some (vec-of 1 2))))
+  (println (optlen g))
+  ;; other arms: a call, a local, a parameter, a field, a match, a do, a
+  ;; let, an inner if, a second generic call
+  (println (optlen (if (> 2 2) (ident (Some (vec-of 7))) (some-v))))
+  (let [o (Some (vec-of 1 2))]
+    (println (optlen (if (> 2 2) (ident (Some (vec-of 7))) o))))
+  (println (pass (Some (vec-of 1 2)) false))
+  (let [h (Hold (Some (vec-of 1 2)) 0)]
+    (println (optlen (if (> 2 2) (ident (Some (vec-of 7))) (.o h)))))
+  (println (optlen (if (> 2 2)
+                     (ident (Some (vec-of 7)))
+                     (match (some-v)
+                       (Some v) (Some v)
+                       (None)   (None)))))
+  (println (optlen (if (> 2 2)
+                     (ident (Some (vec-of 7)))
+                     (do
+                       (set! g (None))
+                       (Some (vec-of 1 2))))))
+  (println (optlen (if (> 2 2)
+                     (ident (Some (vec-of 7)))
+                     (let [q (vec-of 1 2)]
+                       (Some q)))))
+  (println (optlen (if (> 2 2)
+                     (ident (Some (vec-of 7)))
+                     (if (> 1 0) (Some (vec-of 1 2)) (None)))))
+  (println (optlen (if (> 2 2)
+                     (ident (Some (vec-of 7)))
+                     (ident (Some (vec-of 1 2))))))
+  ;; the merge as a match, and a None that has to stay None: -1
+  (println (optlen (match (> 2 2)
+                     true  (ident (Some (vec-of 7)))
+                     false (Some (vec-of 1 2)))))
+  (println (optlen (if (> 2 2) (ident (Some (vec-of 7))) (None))))
+  ;; another pointer payload: 5
+  (println (slen (if (> 2 2)
+                   (ident (Some (string/from-cstr "no")))
+                   (Some (string/from-cstr "hello")))))
+  0)

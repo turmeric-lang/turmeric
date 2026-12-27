@@ -148,7 +148,8 @@ Its first standing run, seeds 1 to 20 (6,000 programs, 2026-12-23), found:
     Reducing it found hole 33, the pass's own form of it.  Probes n536, n537.
   - two base-compiler wrong answers (seed 3: a container field read after a
     later argument assigns it, already reported; seed 15:
-    docs/reported/if-with-generic-call-branch-yields-none.md).
+    docs/archive/if-with-generic-call-branch-yields-none.md, fixed
+    2026-12-27).
   - one unwarned leak that is the base compiler's (seed 12): the flag-off
     arm could not build, so it was not compared.  Such a program is now
     compared with its performs resolved.

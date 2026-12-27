@@ -3432,7 +3432,7 @@ caused it (next section).
 | programs | 2,100 |
 | fail to build with the flag only | **4** (seed 43 programs 27 and 127, seed 44 program 103, seed 47 program 242) |
 | a use of freed memory or a wrong answer the flag causes | 0 |
-| a wrong answer the flag-off build has too | 3 (seed 44 program 165, seed 45 program 299, seed 46 program 9): all [if-with-generic-call-branch-yields-none](../reported/if-with-generic-call-branch-yields-none.md), already filed -- the first reduced to it, the other two have the same `(set! go (if c (ident (:: (None) ...)) (Some ...)))` on the line that prints wrong |
+| a wrong answer the flag-off build has too | 3 (seed 44 program 165, seed 45 program 299, seed 46 program 9): all [if-with-generic-call-branch-yields-none](../archive/if-with-generic-call-branch-yields-none.md), already filed -- the first reduced to it, the other two have the same `(set! go (if c (ident (:: (None) ...)) (Some ...)))` on the line that prints wrong |
 
 All four are `((match <a sum of lambdas> (Some m) (fn ...) (None) (fn
 ...)) n)` where the effect backend lowers the function. Run 62 made the
@@ -3515,7 +3515,7 @@ shape under "Open" above known to be outside what the generator writes.
   with no warning where the flag-off build does not.
 - **The 9 notes are one bug of the base compiler**, a wrong answer with
   the flag on and off, already filed:
-  [if-with-generic-call-branch-yields-none](../reported/if-with-generic-call-branch-yields-none.md).
+  [if-with-generic-call-branch-yields-none](../archive/if-with-generic-call-branch-yields-none.md).
   One was reduced to it; in the other eight the line that prints wrong
   prints the global that a `(set! go (if c (ident (:: (None) ...)) (Some
   ...)))` (or its mirror) set.
@@ -6961,7 +6961,7 @@ accepts shows five of them with the flag on too:
 
 | Report | What | With the flag |
 | --- | --- | --- |
-| [if-with-generic-call-branch-yields-none](../reported/if-with-generic-call-branch-yields-none.md) | `(if c (ident (Some v)) (Some w))` is `None` | the same wrong answer |
+| [if-with-generic-call-branch-yields-none](../archive/if-with-generic-call-branch-yields-none.md) (fixed 2026-12-27, twenty-sixth part) | `(if c (ident (Some v)) (Some w))` was `None` | the same wrong answer |
 | [fresh-closure-argument-runs-before-earlier-arguments](../reported/fresh-closure-argument-runs-before-earlier-arguments.md) | a call that makes a lambda runs before the arguments written before it | the same wrong answer |
 | [field-argument-read-after-later-argument-assigns-it](../reported/field-argument-read-after-later-argument-assigns-it.md) | a container field handed over is read after a later argument assigns it | refused, or the same wrong answer where the global is kept |
 | [mut-fn-local-assigned-beside-perform-called-through-its-cell](../reported/mut-fn-local-assigned-beside-perform-called-through-its-cell.md) | a segmentation fault: a `^mut` function-valued local assigned in a branch that performs | the same crash |
