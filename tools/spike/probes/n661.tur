@@ -1,15 +1,18 @@
 ;; expect: leak
-;; warns: none
+;; warns: TUR-W0733
 ;; prints: 615
-;; OPEN, and worse with the flag than with none: 2,880 B against 1,440 B,
-;; nothing said.  `mw` gives its `^fat` parameter a second name and hands
-;; back, typed as a bare pointer, a lambda whose inner lambda captured the
-;; name.  Cause: `c` casts the pointer back to a function type, which the
+;; OPEN as a leak, and worse with the flag than with none: 2,880 B against
+;; 1,440 B.  Said since 2026-12-27: TUR-W0733 names `c` and `mw` as not
+;; checked, and the cast in `c` as the reason.  `mw` gives its `^fat`
+;; parameter a second name and hands back, typed as a bare pointer, a
+;; lambda whose inner lambda captured the name.  Cause: `c` casts the pointer back to a function type, which the
 ;; pass does not read, so `c` and `mw` are left to the base compiler -- and
 ;; the base compiler frees `h` only where `mw`'s body is the lambda itself,
 ;; not a `let` around it.  With no flag the inner lambda frees the handle
 ;; it captured (unsound when the outer one is called twice); with the flag
-;; it borrows, and the outer lambda that should free it is never freed.
+;; it borrows, and the outer lambda that should free it is never freed
+;; (in either build: nothing frees a lambda held as a `ptr<void>`).  So the
+;; 1,440 B more are the handles the flag-off build frees early.
 ;; Typed `(fn [int] int)` the same program is clean; without the second
 ;; name it is clean with the flag and reads freed memory with none.
 (defn run [th : (fn [] int)] : int (th))

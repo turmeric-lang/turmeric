@@ -85,7 +85,10 @@ SILENT-LEAK(base) (a NOTE line) and does not fail the run -- unless the
 program has a clause that does not resume and the same program with every
 clause resuming leaks less: then the abort leak went unwarned, and it is a
 SILENT-LEAK.  "Warned" means any TUR-W0721 to W0732 in the build, so an
-unwarned leak in a program with some other warning passes.
+unwarned leak in a program with some other warning passes.  TUR-W0733 ("a
+function is not checked") does not count: it names a function, not what
+leaks, and counting it would pass every leak of a program that has one
+unchecked function anywhere.  A leak it does explain is classified by hand.
 
 Steering
 --------

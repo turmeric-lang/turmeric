@@ -1,16 +1,26 @@
 # owned-sig: the leaks it leaves without a warning
 
-**Summary:** with `--enable=owned-sig`, 50 probe programs leak memory and the
-build prints none of the "this is kept, not freed" warnings. One of them
-leaks more than the same program built with no flag.
-**Severity:** low each (a leak, never a memory error). The one that leaks
-more with the flag (`n661`) blocks R1 of
+**Summary:** with `--enable=owned-sig`, 46 probe programs leak memory and the
+build says nothing about the leak: 45 print none of the "this is kept, not
+freed" warnings, and 1 prints one that is about another function. None of
+them leaks more than the same program built with no flag.
+**Severity:** low each (a leak, never a memory error). None blocks R1 of
 [owned-signatures-spike-plan](../upcoming/owned-signatures-spike-plan.md).
 
 > Status: OPEN. This is the tracking list. Decided by the project owner on
 > 2026-12-27: a leak with nothing said that is no larger than the flag-off
 > build's does not block R1 (the opt-in beta), and every such leak is listed
 > here. A row leaves this list when its probe is clean or its build warns.
+>
+> **2026-12-27, later the same day:** four rows left, because their builds
+> now warn. A function the pass cannot read says so (`TUR-W0733`, new), and
+> each of `n122`, `n142`, `n390` and `n661` leaks from one the warning
+> names. `n140` gets the warning too, but for a helper that has nothing to
+> do with its leak, so it stays (last table). `n661`
+> was the one row that leaked more with the flag than without, so the
+> "blocks R1" table below is empty. Its leak is still there (2,880 B against
+> 1,440 B) and is tracked in
+> [owned-sig-adds-leaks-and-wrong-warnings-on-leak-checked-fixtures](owned-sig-adds-leaks-and-wrong-warnings-on-leak-checked-fixtures.md).
 
 ## How to re-run
 
@@ -19,12 +29,17 @@ bash tools/spike/owned-leak-table.sh           # every leaking probe, both build
 bash tools/spike/owned-leak-table.sh --check   # every silent-leak probe has a row here
 ```
 
-The first prints, for each of the 176 probes that start `;; expect: leak`,
+The first prints, for each of the 178 probes that start `;; expect: leak`,
 the bytes leaked with the flag, the bytes leaked with no flag, and the
 warnings the flag-on build printed. Measured on `main` after PR #1552
-(2026-12-27): 126 warn, 50 do not. The second is run by the `probes` step of
+(2026-12-27): 126 warned and 50 did not; with `TUR-W0733`, 133 warn and 45
+do not (`n741` and `n742`, new, are two of the 133, and so is `n140`, whose
+warning is not about its leak). The second is run by the `probes` step of
 `tools/spike/owned-chain.sh`; it also fails on a leaking probe with no
-`;; warns:` line, so a new leak is either warned or listed.
+`;; warns:` line, so a new leak is either warned or listed. A probe whose
+only warning is about something else says so on a
+`;; warning-not-about-the-leak:` line, and the check holds it to this list
+as well.
 
 A program counts as warned when its build prints any of the warnings. A
 warned program can still hold a second leak that nothing names; this list
@@ -32,9 +47,11 @@ does not see those.
 
 ## More with the flag than without (blocks R1)
 
-| Probe | With the flag (B) | With no flag (B) | What leaks | Also in |
-| --- | ---: | ---: | --- | --- |
-| `n661` | 2,880 | 1,440 | a `^fat` parameter given a second name, captured, and handed back typed as a bare pointer | [owned-sig-adds-leaks-and-wrong-warnings-on-leak-checked-fixtures](owned-sig-adds-leaks-and-wrong-warnings-on-leak-checked-fixtures.md) |
+None since 2026-12-27. The row that was here (`n661`: a `^fat` parameter
+given a second name, captured, and handed back typed as a bare pointer;
+2,880 B against 1,440 B) is warned now. The 1,440 B more are
+handles the flag-off build frees too early: called twice, that build reads
+freed memory (probe `n741`).
 
 ## The same with the flag as without
 
@@ -47,10 +64,6 @@ The pass frees nothing here that the base compiler did not, and says nothing.
 | `n98` | 152 | 152 | a fresh struct that holds a lambda, when only a part of it is read | here |
 | `n105` | 144 | 144 | nodes of a `^copy` recursive type shared through a list (the type has no drop code; the guide's answer is a region) | here |
 | `n111` | 56 | 56 | a lambda the library's `comp` hands back, whose free would release the caller's own lambdas | here |
-| `n122` | 112 | 112 | a vector element handed on as a plain word (a cast to `int`) and then overwritten | here |
-| `n140` | 56 | 56 | a fresh vector handed to a function that may keep a part of it | here |
-| `n142` | 112 | 112 | a vector element a callee hands on as a plain word | here |
-| `n390` | 56 | 56 | a vector a constrained generic hands back as its own parameter, read through a cast | [owned-sig-carrier-readback-makes-caller-opaque](owned-sig-carrier-readback-makes-caller-opaque.md) |
 | `n392` | 43 | 43 | 43 B of the String runtime's own, for an opaque handle the program frees itself | here |
 | `n400` | 152 | 152 | a lambda an instance method hands to a function that stores it | here |
 | `n570` | 56 | 56 | what a function still held when a caught panic left it | here |
@@ -105,6 +118,12 @@ rest.
 | --- | ---: | ---: | --- | --- |
 | `n582` | 24 | n/a | a handle captured by two lambdas made in a loop (the flag-off build reads freed memory here) | [fat-handle-captured-through-alias-freed-under-other-readers](fat-handle-captured-through-alias-freed-under-other-readers.md) |
 
+## Warned, but not about the leak
+
+| Probe | With the flag (B) | With no flag (B) | What leaks | Also in |
+| --- | ---: | ---: | --- | --- |
+| `n140` | 56 | 56 | a fresh vector handed to a function that may keep a part of it. `TUR-W0733` names `kept-len`, the helper that reads the stash back, which is not where the vector is given up | here |
+
 ## The rows no other report covers
 
 "here" in the last column means this section is the row's only write-up.
@@ -128,7 +147,6 @@ a different type, not a free.
 **A value that travels as a plain word.** The pass does not follow a value
 through a cast to `int` or a type-variable slot, so it gives the value up.
 
-- `n122`, `n142`: a vector element handed on as a plain word.
 - `n140`: a fresh vector handed to a function that may keep a part of it.
 - `n412`: a lambda that keeps an argument of its host's type variable.
 - Direction: the give-up is where to warn (`TUR-W0731` covers an owner given

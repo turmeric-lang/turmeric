@@ -1,0 +1,28 @@
+;; expect: leak
+;; warns: TUR-W0733
+;; prints: 5
+;; TUR-W0733 names an instance's method by its class.  `stash` casts a
+;; local word to a vector, so it is not checked; `via`, which it calls, is
+;; not checked either; and the instance's `bump`, which `via` reaches
+;; through the class and which assigns a global, goes with them.  The build
+;; says so three times, the third as "the method 'bump' of an instance of
+;; 'Bump'" (the method's own name is a mangled one).  80 B leak with the
+;; flag as with none: `main`'s vector, handed on as a `ptr<void>`
+;; (TUR-W0731 says that), and the global's first value, which `bump`
+;; replaces.
+(def ^mut g : (Vec int) (vec-new))
+(defclass Bump [t]
+  (bump [w : t n : int] : int))
+(defstruct TA [x : int])
+(definstance Bump [TA]
+  (bump [w n] (do (set! g (vec-new)) (vec-push! g n) (+ n 1))))
+(defn via [A] [(Bump A)] [w : A n : int] : int
+  (bump w n))
+(defn stash [p : ptr<void>] : int
+  (let [q p]
+    (+ (via (TA 0) 3) (vec-len (:: q (Vec int))))))
+(defn main [] : int
+  (let [v (vec-new)]
+    (vec-push! v 7)
+    (println (stash (:: v ptr<void>))))
+  0)

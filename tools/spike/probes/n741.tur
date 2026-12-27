@@ -1,0 +1,22 @@
+;; expect: leak
+;; warns: TUR-W0733
+;; prints: 1200
+;; n661 with the handed-back lambda called twice.  With the flag: right
+;; output, 2,880 B leaked, and TUR-W0733 says `c` and `mw` are not checked.
+;; With no flag the lambda inside frees the handle it captured on the first
+;; call, and the second call reads freed memory (ASan: heap-use-after-free).
+;; So n661's "1,440 B more with the flag" is the handle the flag-off build
+;; frees too early; the leak both builds share is the outer lambda, which
+;; nothing frees while it is held as a `ptr<void>`.
+(defn run [th : (fn [] int)] : int (th))
+(defn add1 [x : int] : int (+ x 1))
+(defn mw [^fat next : (fn [int] int)] : ptr<void> (let [_n next] (fn [c : int] : int (run (fn [] (_n c))))))
+(defn c [i : int] : int (let [h (mw (fn [x : int] : int (+ x i))) k (mw add1)] (+ (+ ((:: h (fn [int] int)) 2) ((:: h (fn [int] int)) 5)) ((:: k (fn [int] int)) 3))))
+(defn main [] : int
+  (let [^mut i   0
+        ^mut acc 0]
+    (while (< i 30)
+      (set! acc (+ acc (c i)))
+      (set! i (+ i 1)))
+    (println acc))
+  0)

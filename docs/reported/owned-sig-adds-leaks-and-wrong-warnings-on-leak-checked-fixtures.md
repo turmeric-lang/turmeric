@@ -86,7 +86,10 @@ generator) is open. Open beside it: `n659` (a `^fat` parameter handed
 back as a bare pointer; 48 B, the same with no flag) and `n661` (a
 returned lambda typed as a bare pointer, whose inner lambda captured a
 second name of a `^fat` parameter: 2,880 B with the flag against
-1,440 B with none, nothing said).
+1,440 B with none; warned since 2026-12-27 by `TUR-W0733`, which says
+the two functions are not checked. Still a leak. The 1,440 B more are
+the handles the flag-off build frees too early: with the returned lambda
+called twice that build reads freed memory, probe `n741`).
 (`n634` and `n542` were the base compiler's leak and are clean since
 2026-12-25: the box an `Option` keeps a struct in, in a function that
 performs, when the constructor's argument holds a call; what is left of

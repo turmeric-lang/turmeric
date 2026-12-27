@@ -1,0 +1,40 @@
+;; --enable=owned-sig: a function the pass cannot read says so (TUR-W0733).
+;;
+;; `c` casts a `ptr<void>` back to a function type.  Where the pointer came
+;; from cannot be read off the code, so the pass leaves `c` unchecked, and
+;; `mw` with it, which `c` calls.  The lambda `mw` hands back is never freed
+;; (nothing frees a lambda held as a `ptr<void>`), and with the flag it keeps
+;; the handle it was given: the program leaks, and until 2026-12-27 the build
+;; said nothing.  It now names both functions and the cast's line;
+;; tests/run-flags.sh (owned-sig-unchecked-fn-warned) checks the text.
+;;
+;; This file checks the answer.  Each handed-back lambda is called twice:
+;; with no flag the lambda inside frees the captured handle on the first
+;; call and the second reads freed memory, so the flag is what makes this
+;; program right.  Probes n661 and n741 of tools/spike/probes are the same
+;; shape.
+(defn run [th : (fn [] int)] : int
+  (th))
+
+(defn add1 [x : int] : int
+  (+ x 1))
+
+(defn mw [^fat next : (fn [int] int)] : ptr<void>
+  (let [_n next]
+    (fn [c : int] : int
+      (run (fn [] (_n c))))))
+
+(defn c [i : int] : int
+  (let [h (mw (fn [x : int] : int (+ x i)))
+        k (mw add1)]
+    (+ (+ ((:: h (fn [int] int)) 2) ((:: h (fn [int] int)) 5))
+      ((:: k (fn [int] int)) 3))))
+
+(defn main [] : int
+  (let [^mut i   0
+        ^mut acc 0]
+    (while (< i 30)
+      (set! acc (+ acc (c i)))
+      (set! i (+ i 1)))
+    (println acc))
+  0)

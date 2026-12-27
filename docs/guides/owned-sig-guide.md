@@ -349,8 +349,13 @@ per name.
 | `TUR-W0731` | a local the checker would have freed that is handed on, handed back as a bare pointer, or whose type has no free |
 | `TUR-W0732` | what a function written in inline C returns, when it holds a container and the function does not say whose it is (`^own` or `^borrow` before the return type) |
 | `TUR-W0721` | a `^mut` global in a program that can start threads: another thread may be using the old value |
+| `TUR-W0733` | everything a function makes, when the checker cannot read the function at all: a cast makes a tracked value out of a `ptr<void>` or an `int`, a generic function keeps a value of one of its type variables, or its caller is unchecked. The function is compiled as with no flag |
 
 `tur explain <code>` has the long form of each.
+
+`TUR-W0733` is said once per function, and names the reason and its line.
+A lambda written inside such a function is still checked. The library's own
+unchecked functions are not reported.
 
 ## What it does not check
 
@@ -420,8 +425,8 @@ the pass warns of what it does not free itself and does not know what
 the compiler still frees
 ([report](https://github.com/turmeric-lang/turmeric/blob/main/docs/reported/owned-sig-adds-leaks-and-wrong-warnings-on-leak-checked-fixtures.md)).
 
-It also still leaks, with no warning, in 50 small programs that are kept as
-tests. All but one leak no more than the same program built with no flag.
+It also still leaks, with nothing said about the leak, in 46 small programs
+that are kept as tests. None leaks more than the same program built with no flag.
 The
 [list](https://github.com/turmeric-lang/turmeric/blob/main/docs/reported/owned-sig-silent-leaks.md)
 gives each one's size with the flag and without. The shapes are also in the

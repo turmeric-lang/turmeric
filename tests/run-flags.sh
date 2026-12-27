@@ -132,6 +132,30 @@ else
     fi
 fi
 
+# owned-sig-unchecked-fn-warned: under --enable=owned-sig a function of the
+# program the pass leaves unchecked is named, with the reason (TUR-W0733);
+# the function it calls is named too; nothing is said with no flag; and the
+# code has an explanation.  Until 2026-12-27 such a function looked like a
+# checked one, and tools/spike/probes/n661 leaked more with the flag than
+# without in silence.
+_f="tests/fixtures/owned-sig-unchecked-fn-warned/input.tur"
+out=$("$TUR" --enable=owned-sig emit-c "$_f" 2>&1 >/dev/null || true)
+out2=$("$TUR" emit-c "$_f" 2>&1 >/dev/null || true)
+out3=$("$TUR" explain TUR-W0733 2>&1 || true)
+if ! grep -q "warning \[TUR-W0733\]: 'c' is not checked by the owned-sig pass: a cast" <<< "$out"; then
+    fail "owned-sig-unchecked-fn-warned" "no TUR-W0733 naming 'c' and the cast"
+elif ! grep -q "warning \[TUR-W0733\]: 'mw' is not checked by the owned-sig pass: a function that is not checked calls it" <<< "$out"; then
+    fail "owned-sig-unchecked-fn-warned" "no TUR-W0733 naming 'mw', which 'c' calls"
+elif [ "$(grep -c "TUR-W0733" <<< "$out")" != "2" ]; then
+    fail "owned-sig-unchecked-fn-warned" "expected the warning twice, once per function"
+elif grep -q "TUR-W0733" <<< "$out2"; then
+    fail "owned-sig-unchecked-fn-warned" "the warning is printed with no flag"
+elif ! grep -q "^TUR-W0733: a function is not checked" <<< "$out3"; then
+    fail "owned-sig-unchecked-fn-warned" "tur explain TUR-W0733 has no entry"
+else
+    pass "owned-sig-unchecked-fn-warned"
+fi
+
 # tur-explain-orphan-instance: --explain TUR-E0013 should mention "orphan"
 out=$("$TUR" --explain TUR-E0013 2>&1); rc=$?
 if [ $rc -ne 0 ]; then

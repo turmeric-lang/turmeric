@@ -132,7 +132,20 @@ typedef struct OsFn {
     /* a call in its body may hand a function argument back with nothing
      * noted (g_cs_blind), and its own result can hold one: so may it */
     bool blind;
+    /* TUR-W0733: why the function is opaque, for the one warning that says
+     * it is not checked (the first reason found; `opq_who` is a name the
+     * reason ends on, or NULL) */
+    const char *opq_why, *opq_who;
+    uint32_t    opq_line;
+    bool        opq_tv;   /* ... about a value of one of its type variables */
 } OsFn;
+/* (the first reason stands: later ones follow from it) */
+static void opq_note(OsFn *f, const char *why, const char *who, uint32_t line) {
+    if (!f || f->opq_why) return;
+    f->opq_why = why;
+    f->opq_who = who;
+    f->opq_line = line;
+}
 
 /* A let-bound lambda `l` captured `b`: while the lambda stays where it was
  * bound (only called, or lent to functions that are done with it when they
@@ -784,6 +797,8 @@ static void refuse(Os *os, Span sp, const char *why, const Binding *b, const Typ
         if (g_trace)
             fprintf(stderr, "osig: opaque-because %s: %s%s%s (line %u)\n", fn_name(os->cur->fd->binding), why,
                     b && b->name ? " " : "", b && b->name ? b->name->name : "", (unsigned)sp.line);
+        if (!os->cur->opq_why) os->cur->opq_tv = !lib;
+        opq_note(os->cur, why, b && b->name ? b->name->name : NULL, sp.line);
         os->cur->opaque = true;
         g_changed = true;
     }
@@ -3956,7 +3971,11 @@ static OVal walk_var(Os *os, Expr **slot, SCtx ctx) {
         if (f && !g_link_walk && !f->unlinked) { f->unlinked = true; g_changed = true; }
         g_link_walk = false;
         /* (its instantiations are no longer all seen) */
-        if (f && f->tv_plain && !f->opaque) { f->opaque = true; g_changed = true; }
+        if (f && f->tv_plain && !f->opaque) {
+            opq_note(f, "it is generic and used as a value, so not every type it is called at is seen", NULL, 0);
+            f->opaque = true;
+            g_changed = true;
+        }
         /* (it captures nothing: there is nothing to free, and any number
          * of places may hold it) */
         if (!tracked(os, &x->type)) return OV_NONE;
@@ -4692,6 +4711,8 @@ static bool callee_summary(Os *os, const Expr *c, uint32_t *consumed, uint8_t *r
             if (g_trace)
                 fprintf(stderr, "osig: opaque-because %s: a call binds a type variable to a type "
                                 "that may own something (line %u)\n", fn_name(fb), (unsigned)c->span.line);
+            opq_note(f, "it is generic and a call binds one of its type variables to a type that may own "
+                        "something", NULL, c->span.line);
             f->opaque = true;
             g_changed = true;
         }
@@ -7555,6 +7576,8 @@ static OVal walk_kind(Os *os, Expr **slot, SCtx ctx) {
                 if (g_trace)
                     fprintf(stderr, "osig: opaque-because %s: a cast makes a tracked value out of a word "
                                     "(line %u)\n", fn_name(os->cur->fd->binding), (unsigned)x->span.line);
+                opq_note(os->cur, "a cast makes a value the pass tracks out of a plain pointer or integer, and "
+                                  "where that came from cannot be read off the code", NULL, x->span.line);
                 os->cur->opaque = true;
                 g_changed = true;
             }
@@ -9076,6 +9099,10 @@ static bool opq_visit(const Expr *x, void *ud) {
              * this call's instantiation is not checked) */
             if (f && !f->opaque && f->tv_plain) hazard = true;
             if (f && !f->opaque && hazard) {
+                opq_note(f, "a function that is not checked calls it, and it may free what that caller "
+                            "still holds",
+                         g_opq_from && g_opq_from->fd->binding && g_opq_from->fd->binding->name
+                             ? g_opq_from->fd->binding->name->name : "a top-level form", 0);
                 f->opaque = true;
                 g_changed = true;
                 if (g_trace)
@@ -9095,7 +9122,14 @@ static bool opq_visit(const Expr *x, void *ud) {
             for (uint32_t i = 0; i < g_n_fns; i++) {
                 OsFn *f = g_fns[i];
                 if (!f->is_method || f->tc != tc || f->midx != midx || f->opaque) continue;
-                if (f->inval || f->g_disc || f->g_sets) { f->opaque = true; g_changed = true; }
+                if (f->inval || f->g_disc || f->g_sets) {
+                    opq_note(f, "a function that is not checked calls it through its class, and it may free "
+                                "what that caller still holds",
+                             g_opq_from && g_opq_from->fd->binding && g_opq_from->fd->binding->name
+                                 ? g_opq_from->fd->binding->name->name : NULL, 0);
+                    f->opaque = true;
+                    g_changed = true;
+                }
             }
     }
     cps_visit_children(x, opq_visit, ud);
@@ -9359,6 +9393,51 @@ void elab_ownsig_program(Elab *e, Expr **items, uint32_t n_items) {
     gdefer_settle(&os);
     if (g_threads) tl_exit_build(&os, sl.v, sl.n);
     tl_exit_warn();
+    /* TUR-W0733: a function of the program that is left unchecked says so.
+     * Nothing in it is freed by this pass, and what it hands to checked code
+     * is taken as a value nobody owns: with nothing said, a user who turned
+     * the flag on could not tell such a function from a checked one.  Probe
+     * n661 leaked more with the flag than without, in silence, for this: a
+     * lambda left its unchecked maker as a `ptr<void>` and was never freed,
+     * and the handle it holds -- which the lambda inside it frees early with
+     * no flag, wrongly -- stayed with it. */
+    {
+        static int no_w = -1;
+        if (no_w < 0) no_w = getenv("TUR_OSIG_NO_UNCHECKED_WARNING") != NULL;
+        for (uint32_t i = 0; !no_w && os.n_refused == 0 && i < g_n_fns; i++) {
+            const OsFn *f = g_fns[i];
+            const Binding *fb = f->fd ? f->fd->binding : NULL;
+            if (!f->opaque || !f->opq_why || !fb || !fb->name || fb->is_from_stdlib || !f->fd->body ||
+                diag_file_is_stdlib(f->fd->body->span.file_id) || diag_file_is_stdlib(fb->span.file_id))
+                continue;
+            /* (an instance's method is named by its class: its own name is
+             * a mangled one; other compiler-made functions are not named) */
+            char who[160];
+            if (f->is_method && f->tc && f->tc->name && f->midx < f->tc->n_methods &&
+                f->tc->methods[f->midx].name)
+                snprintf(who, sizeof who, "the method '%.60s' of an instance of '%.60s'",
+                         f->tc->methods[f->midx].name->name, f->tc->name->name);
+            else if (strncmp(fb->name->name, "__", 2) == 0)
+                continue;
+            else
+                snprintf(who, sizeof who, "'%.120s'", fb->name->name);
+            char at[80] = "";
+            if (f->opq_who && f->opq_line)
+                snprintf(at, sizeof at, " ('%.40s', line %u)", f->opq_who, (unsigned)f->opq_line);
+            else if (f->opq_who)
+                snprintf(at, sizeof at, " ('%.40s')", f->opq_who);
+            else if (f->opq_line)
+                snprintf(at, sizeof at, " (line %u)", (unsigned)f->opq_line);
+            diag_emit_with_code(DIAG_WARNING, fb->span, TUR_W0733_FN_NOT_CHECKED,
+                                "%s is not checked by the owned-sig pass: %s%s%s. The pass frees nothing "
+                                "in it, and what it hands back is taken as a value nobody owns, so what it "
+                                "makes or is handed can leak (said once per function; "
+                                "`tur explain TUR-W0733`)",
+                                who, f->opq_why, at,
+                                f->opq_tv ? ", and the value is of one of its type variables, which one body "
+                                            "cannot own at every type it is called at" : "");
+        }
+    }
     gu_say_flush(os.n_refused != 0);
     leaf_say_flush(os.n_refused != 0);
     for (uint32_t k = 0; k < e->global.n; k++) {

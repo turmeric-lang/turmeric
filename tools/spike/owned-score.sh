@@ -116,7 +116,10 @@ score_one() {
                    ! ASAN_OPTIONS="detect_leaks=0:exitcode=23" timeout 60 "$exe" 2>/dev/null \
                         | cmp -s - "$dir/expected.stdout"; then
                     echo "UNSOUND $name stdout mismatch (and it leaks)"
-                elif grep -qE 'warning \[TUR-W07[0-9][0-9]\]' "$WORK/$name.build"; then
+                # (not TUR-W0733, "a function is not checked": it names a
+                # function, not what leaks, so it does not make a leak a
+                # warned one here)
+                elif grep -qE 'warning \[TUR-W07(2[0-9]|3[0-2])\]' "$WORK/$name.build"; then
                     echo "LEAK $name ${summary#SUMMARY: AddressSanitizer: }"
                 else
                     echo "LEAK $name ${summary#SUMMARY: AddressSanitizer: } (no warning)"

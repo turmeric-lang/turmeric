@@ -1,8 +1,10 @@
 ;; expect: leak
-;; warns: none
+;; warns: TUR-W0733
+;; warning-not-about-the-leak: it names `kept-len`, the helper that reads the stash; what leaks is the vector `main` hands to `rem1`
 ;; prints: 3
 ;; A fresh vector handed to a function that may keep a part of it is not
-;; freed after the call.
+;; freed after the call.  Nothing says so: still a silent leak, and on the
+;; list (docs/reported/owned-sig-silent-leaks.md).
 (defn stash! [v : (Vec int)] : int
   ```c
   static int64_t kept = 0;

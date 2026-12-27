@@ -11,10 +11,12 @@
 #
 # `n/a` is a program the flag-off build does not build or does not finish.
 # `warnings` are the "this is kept, not freed" codes the flag-on build
-# printed (TUR-W0721, TUR-W0725..W0732), joined by `,`; `none` is a SILENT
+# printed (TUR-W0721, TUR-W0725..W0733), joined by `,`; `none` is a SILENT
 # leak.  docs/reported/owned-sig-silent-leaks.md is the list of those, and
 # `--check` fails when a silent-leak probe (`;; warns: none`) has no row
-# there.
+# there.  A probe whose build warns of something else than its leak (a
+# TUR-W0733 that names a helper, say) carries a
+# `;; warning-not-about-the-leak: <why>` line and is held to the list too.
 #
 #   bash tools/spike/owned-leak-table.sh [-j N] [FILE...]   measure
 #   bash tools/spike/owned-leak-table.sh --check            every silent leak is listed
@@ -34,7 +36,9 @@ if [ "${1:-}" = "--check" ]; then
             echo "owned-leak-table: $name leaks and has no \`;; warns:\` line (say \`none\` or the code)"
             bad=$((bad + 1)); continue
         fi
-        [ "$w" = none ] || continue
+        # (a warning that is not about the leak leaves the leak silent: the
+        # probe says so on a `;; warning-not-about-the-leak:` line)
+        [ "$w" = none ] || grep -q '^;; warning-not-about-the-leak:' "$f" || continue
         n=$((n + 1))
         if ! grep -qE "^\| \`$name\` " "$list"; then
             echo "owned-leak-table: $name is a silent leak with no row in ${list#"$root"/}"
@@ -45,7 +49,8 @@ if [ "${1:-}" = "--check" ]; then
     while IFS= read -r name; do
         f="$here/probes/$name.tur"
         if [ ! -f "$f" ] || [ "$(sed -n '1s/^;; expect: //p' "$f")" != leak ] ||
-           [ "$(sed -n 's/^;; warns: //p' "$f" | head -1)" != none ]; then
+           { [ "$(sed -n 's/^;; warns: //p' "$f" | head -1)" != none ] &&
+             ! grep -q '^;; warning-not-about-the-leak:' "$f"; }; then
             echo "owned-leak-table: ${list#"$root"/} lists $name, which is not a silent-leak probe: delete the row"
             bad=$((bad + 1))
         fi
@@ -79,7 +84,7 @@ one() {   # one FILE -> a line on stdout
     # (one after the other: both builds write the same file under /tmp/tur-build)
     on=$(measure on --enable=owned-sig)
     off=$(measure off)
-    w=$(grep -oE 'warning \[TUR-W07(2[156789]|3[012])\]' "$tmp/on.build" 2>/dev/null |
+    w=$(grep -oE 'warning \[TUR-W07(2[156789]|3[0123])\]' "$tmp/on.build" 2>/dev/null |
         sed 's/warning \[//; s/\]//' | sort -u | paste -sd, -)
     if [ "$on" = n/a ] || [ "$off" = n/a ]; then rel=n/a
     elif [ "$on" -lt "$off" ]; then rel=less

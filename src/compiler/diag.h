@@ -637,6 +637,7 @@ typedef enum DiagCode {
      * as one the function still holds, so a new one leaks.  Once per
      * function. */
     TUR_W0732_INLINE_C_RESULT_NOT_FREED,
+    TUR_W0733_FN_NOT_CHECKED,
 } DiagCode;
 
 typedef enum DiagLevel {

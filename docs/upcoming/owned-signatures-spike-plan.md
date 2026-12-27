@@ -105,8 +105,9 @@
 > On `main` since 2026-12-27 (PR #1552). Decided that day: a leak with
 > nothing said that is no larger than the flag-off build's does not block
 > R1, and each is tracked in
-> [owned-sig-silent-leaks](../reported/owned-sig-silent-leaks.md) (50
-> probes; one, `n661`, leaks more with the flag and does block).
+> [owned-sig-silent-leaks](../reported/owned-sig-silent-leaks.md) (46
+> probes, none larger with the flag: the one that was, `n661`, is warned
+> since `TUR-W0733`, "Step 8, twenty-fifth part").
 
 ## The question
 
@@ -6637,6 +6638,136 @@ runs that step and the rest; `--list` shows what is done. It refuses
 to carry on in a directory another compiler started, and discards a
 step under which `build/tur` changed.
 
+### Step 8, twenty-fifth part (2026-12-27): a function the pass cannot read says so
+
+The one silent leak that blocked R1 was `n661`: 2,880 B with the flag
+against 1,440 B with none, nothing said.
+
+```turmeric
+(defn mw [^fat next : (fn [int] int)] : ptr<void>
+  (let [_n next]
+    (fn [c : int] : int (run (fn [] (_n c))))))
+(defn c [i : int] : int
+  (let [h (mw (fn [x : int] : int (+ x i)))]
+    ((:: h (fn [int] int)) 2)))
+```
+
+**What happens.** `c` casts a `ptr<void>` to a function type. Where
+the pointer came from cannot be read off the code, so the pass marks
+`c` as not checked, and `mw` with it, which `c` calls. The lambda `mw`
+hands back is never freed, in either build: nothing frees a lambda
+held as a `ptr<void>`. The lambda inside it captured the handle `_n`.
+With no flag that inner lambda frees the handle with its own captured
+data, on the first call. With the flag it borrows the handle, which
+stays with the outer lambda and leaks with it.
+
+**The 1,440 B more are not the pass's.** They are the handles the
+flag-off build frees too early. Probe `n741` is `n661` with the
+handed-back lambda called twice: with no flag it reads freed memory
+(ASan: heap-use-after-free); with the flag it prints the right answer
+and leaks the same 2,880 B.
+
+**What was wrong was the silence.** A function the pass gives up on
+looked like a checked one. Several reasons can mark a function this
+way, and none of them was ever printed outside `TUR_OSIG_TRACE`.
+
+**The change: `TUR-W0733`, "a function is not checked by the owned-sig
+pass".** Each place that marks a function records its reason and line.
+After the last round the pass prints one warning per such function of
+the program, naming the reason:
+
+```
+warning [TUR-W0733]: 'c' is not checked by the owned-sig pass: a cast
+makes a value the pass tracks out of a plain pointer or integer, and
+where that came from cannot be read off the code (line 18). The pass
+frees nothing in it, and what it hands back is taken as a value
+nobody owns, so what it makes or is handed can leak
+```
+
+An instance's method is named by its class ("the method 'bump' of an
+instance of 'Bump'": probe `n742`). The library's own functions and
+other compiler-made ones are not reported. `tur explain TUR-W0733` has
+the reasons and what to write instead.
+`TUR_OSIG_NO_UNCHECKED_WARNING=1` turns it off.
+
+**How often it fires**, with the flag forced on:
+
+| Where | Programs that print it | Of |
+| --- | ---: | ---: |
+| probes | 32 | 774 |
+| fixture programs (`tests/fixtures/*/input.tur`) | 48 | 4,082 |
+
+The 48 fixtures print it 114 times, 7 of them for an instance's method:
+
+| Reason | Times |
+| --- | ---: |
+| a generic function called at a type that may own something | 44 |
+| a cast from a plain pointer or integer to a tracked type | 39 |
+| a generic function whose value views a local that ends with it | 14 |
+| a generic function stores a value nobody there owns where an owner is needed | 8 |
+| called by a function that is not checked | 5 |
+| a generic function keeps a borrowed parameter, stores a part of a local, or is owned on one path only | 4 |
+
+**What it costs.** The warning is about checking, not a claim that the
+program leaks, and it fires on programs that do not:
+
+- 11 of the 32 probes are clean. All 11 read a stashed word back with
+  one helper, `(vec-len (:: (kept-word) (Vec int)))`.
+- 6 of the 48 fixtures carry `requires.leak-check`, so the base
+  compiler builds them leak-free:
+  `erased-capture-box-handed-out-by-lambda-result-freed`,
+  `fat-box-ascribed-aggregate-return`,
+  `fnfield-struct-through-generic-identity-freed`,
+  `generic-spawn-of-tyvar-sum-lambda`,
+  `poly-combinator-application-element-inference` and
+  `sum-payload-drop-dictionary-dispatch`. Whether each leaks with the
+  flag was not measured in this part.
+
+**The scores do not count it.** `owned-score.sh` and `owned-fuzz.py`
+call a leak "warned" on any of `TUR-W0721` to `TUR-W0732`.
+`TUR-W0733` is left out of both on purpose: it names a function, not
+what leaks, and counting it would pass every leak of a program with
+one unchecked function anywhere. So "0 silent" keeps its old meaning,
+and a generated program of `n661`'s shape still shows as a silent leak
+there and is classified by hand. The leak gate's "wrongly warned"
+count (33) reads `TUR-W0726`, `TUR-W0727` and `TUR-W0731` only, so it
+does not move either; the 6 fixtures above are beside it, not in it.
+
+**Probes.** Four silent leaks now warn, each from a function the
+warning names, and left
+[owned-sig-silent-leaks](../reported/owned-sig-silent-leaks.md):
+`n122`, `n142`, `n390` and `n661`. A fifth, `n140`, prints the warning
+for a helper that has nothing to do with its leak. It stays on the
+list, under "Warned, but not about the leak"; a probe line
+`;; warning-not-about-the-leak:` makes `owned-leak-table.sh --check`
+hold it there. The list has 46 rows, none larger with the flag than
+without. `n741` and `n742` are new.
+
+**The gate holds what claims to be leak-free.**
+`tools/spike/owned-sig-gate.sh` took every `tests/fixtures/owned-sig-*`
+fixture. The new `owned-sig-unchecked-fn-warned` pins the answer of a
+program that leaks by design, so the gate now holds the fixtures that
+carry `requires.leak-check` (22) and names the others (1).
+`tests/run-flags.sh` checks the warning's text on that fixture.
+
+| Check, on the final build | Result |
+| --- | --- |
+| `owned-probes.sh`, 774 probes | 774 as expected |
+| `owned-sig-gate.sh` | 22 passed, 0 failed, 1 not held |
+| `owned-leak-table.sh --check` | 46 rows, 0 out of step |
+| `tests/run-flags.sh` | 233 passed, 0 failed |
+| `tests/run-demangle.sh` | 16 passed; precision 25 of a ceiling of 25 |
+| `tests/run.sh` | 5,337 passed, 0 failed |
+
+Not run in this part: the full chain (`owned-chain.sh`), so the score,
+the forced-on suite, the leak comparison and the generator have no new
+numbers. The change adds a warning and frees nothing differently.
+
+**R1 after this part.** No listed silent leak is larger with the flag
+than without. Left, in order: the generator's bar of 20 fresh seeds on
+the final build, the 33 wrong warnings, and rewrite pairs for 22 of the
+refusal messages.
+
 
 ### Roadmap
 
@@ -6655,11 +6786,12 @@ warning. Never a wrong answer and never a silent leak of the pass's own.
 **What counts as the pass's own, decided by the project owner on
 2026-12-27:** a leak with nothing said that is no larger than the same
 program's with no flag does not block R1. Every such leak is tracked in
-[owned-sig-silent-leaks](../reported/owned-sig-silent-leaks.md): 50 probe
-programs, of which 31 leak the same as with no flag, 17 less, 1 has no
-flag-off number, and 1 leaks more. That one, `n661`, is the pass's own and
-blocks R1. `bash tools/spike/owned-leak-table.sh` measures all 176 leaking
-probes with the flag and without; its `--check` (run by the chain's
+[owned-sig-silent-leaks](../reported/owned-sig-silent-leaks.md): 46 probe
+programs, of which 28 leak the same as with no flag, 17 less and 1 has no
+flag-off number. One leaked more and blocked R1, `n661`; its build warns
+since "Step 8, twenty-fifth part" (`TUR-W0733`), so it is a leak with a
+warning and no longer blocks. `bash tools/spike/owned-leak-table.sh`
+measures all 178 leaking probes with the flag and without; its `--check` (run by the chain's
 `probes` step) fails when a leaking probe says neither which warning its
 build gives nor has a row in the list.
 
@@ -6793,7 +6925,7 @@ R1. Parity work (items 2 to 6) waits for the decision in step 5.
    warned leak). So the order from here is:
    **what still leaks more with the flag than with none**: the
    returned lambda typed as a bare pointer (`n661`: 2,880 B against
-   1,440 B, nothing said) and `mut-container-sum-captured-by-lambda` (128 B,
+   1,440 B; **warned since 2026-12-27, "Step 8, twenty-fifth part"**) and `mut-container-sum-captured-by-lambda` (128 B,
    warned: a captured `^mut` cell that holds a sum with a container
    owns nothing yet); **a bare pointer the pass can follow as a view**,
    which would take `owned-maps-local-dropped-kept` back to clean and
