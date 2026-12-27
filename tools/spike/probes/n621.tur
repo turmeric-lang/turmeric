@@ -1,0 +1,17 @@
+;; expect: clean
+;; warns: none
+;; prints: 150
+;; A `defdata` of one constructor that holds two containers and no lambda.
+(defdata PV (Pv (Vec int) (Vec int)))
+(defn b1 [i : int] : int
+  (let [p (Pv (vec-of i 2) (vec-of 3))]
+    (match p (Pv a b) (+ (vec-len a) (vec-len b)))))
+(defn b2 [i : int] : int
+  (let [p (Pv (vec-of i 2) (vec-of 3))
+        a (match p (Pv x y) x)]
+    (vec-len a)))
+(defn run [i : int n : int acc : int] : int
+  (if (= i n) acc (run (+ i 1) n (+ acc (+ (b1 i) (b2 i))))))
+(defn main [] : int
+  (println (run 0 30 0))
+  0)

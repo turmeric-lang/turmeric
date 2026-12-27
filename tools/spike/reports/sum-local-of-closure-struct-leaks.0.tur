@@ -1,0 +1,7 @@
+(defstruct Handler [f : (fn [int] int) n : int])
+(defdata Slot (Full Handler) (Empty))
+
+(defn main [] : int
+  (let [s (Full (Handler (fn [x : int] : int {x + 1}) 2))]
+    (println (match s (Full h) ((. h f) 5) (Empty) 0)))
+  0)

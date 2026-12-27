@@ -1,0 +1,5 @@
+;; expect: refused
+;; a getter of the Ok payload of a two-payload sum must not move the whole
+(defn mk [n : int] : (Result (Vec int) (Vec int)) (if (> n 0) (ok (vec-of n n)) (err (vec-of 1 2 3 4 5))))
+(defn whole [n : int] : (Vec int) (let [r (mk n)] (ok-val r)))
+(defn main [] : int (println (vec-len (whole 2))) (println (vec-len (whole -1))) 0)

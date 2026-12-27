@@ -1,0 +1,36 @@
+;; expect: clean
+;; warns: none
+;; prints: 4860
+;; A `defdata` of one constructor with unnamed fields that holds a lambda is
+;; freed where its local's scope ends (step 8, eleventh part): built from a
+;; parameter the function took over, from a call, matched once or twice, and
+;; matched in place.
+(defn mk0 [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+(defdata Hold (Hd int (fn [int] int)))
+(defdata One (O1 (fn [int] int)))
+(defdata Two (T2 (fn [int] int) (fn [int] int)))
+(defn b1-padt [f : (fn [int] int)] : int
+  (let [p (Hd 3 f)]
+    (match p (Hd n h) (h n))))
+(defn b1 [i : int] : int
+  (let [cl (mk0 i)]
+    (+ (b1-padt cl) (cl 1))))
+(defn b2 [i : int] : int
+  (let [p (Hd 3 (mk0 i))]
+    (match p (Hd n h) (h n))))
+(defn b3 [i : int] : int
+  (let [p (O1 (mk0 i))]
+    (match p (O1 h) (h 2))))
+(defn b4 [i : int] : int
+  (let [p (T2 (mk0 i) (fn [x : int] : int (* x i)))]
+    (match p (T2 a b) (+ (a 1) (b 2)))))
+(defn b5 [i : int] : int
+  (match (Hd 3 (mk0 i)) (Hd n h) (h n)))
+(defn b6 [i : int] : int
+  (let [p (Hd 3 (mk0 i))]
+    (+ (match p (Hd n h) (h n)) (match p (Hd n h) (h 1)))))
+(defn run [i : int n : int acc : int] : int
+  (if (= i n) acc (run (+ i 1) n (+ acc (+ (b1 i) (b2 i) (b3 i) (b4 i) (b5 i) (b6 i))))))
+(defn main [] : int
+  (println (run 0 30 0))
+  0)

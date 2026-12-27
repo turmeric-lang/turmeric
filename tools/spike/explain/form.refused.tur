@@ -1,0 +1,9 @@
+;; refused: ownership cannot be placed inside a form this spike does not rewrite
+(defn renew! [v : &mut (Vec int)] : int
+  (do (set! @v (vec-of 9 9 9))
+      (vec-len @v)))
+(defn main [] : int
+  (let [^mut v (vec-of 1 2)]
+    (println (renew! &mut v))
+    (println (vec-len v))
+    0))

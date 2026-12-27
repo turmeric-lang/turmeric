@@ -1,0 +1,13 @@
+;; expect: refused
+;; warns: none
+;; the sum read again after a match took its lambda out and the let that
+;; held the lambda ended.
+(defn mk [k : int] : (Option (fn [int] int)) (Some (fn [x : int] : int (+ x k))))
+(defn twice [k : int] : (fn [int] int)
+  (let [o (mk k)
+        a (match o (Some f) f (None) (fn [x : int] : int x))]
+    (println (match o (Some g) (g 1) (None) 0))
+    a))
+(defn main [] : int
+  (let [f (twice 5)] (println (f 2)))
+  0)

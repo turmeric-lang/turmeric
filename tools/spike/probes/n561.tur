@@ -1,0 +1,25 @@
+;; expect: clean
+;; warns: TUR-W0732
+;; prints: 1 1
+;; Hole 35: a struct by value whose field is a vector the C still holds.
+;; Nothing in it is freed here.
+```c
+static void *stash;
+```
+
+(defn keep [^borrow v : (Vec int)] : nil
+  ```c
+  stash = (void *)(intptr_t)v;
+  ```)
+(defstruct Box [xs : (Vec int) n : int])
+(defn boxed [] : Box
+  ```c
+  return (__TUR_RET__){ (int64_t)(intptr_t)stash, 1 };
+  ```)
+(defn main [] : int
+  (let [v : (Vec int) (vec-new)]
+    (vec-push! v 7)
+    (keep v)
+    (println (vec-len (.xs (boxed))))
+    (println (vec-len (.xs (boxed))))
+    0))

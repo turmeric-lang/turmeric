@@ -1,0 +1,10 @@
+;; expect: refused
+;; P6 letrec loop passed as a value to a higher-order function
+(defn twice [f : (fn [int (Vec int)] (Vec int)) v : (Vec int)] : (Vec int)
+  (f 0 (f 0 v)))
+(defn main [] : int
+  (letrec [go (fn [i : int acc : (Vec int)] : (Vec int)
+                (if (>= i 2) acc (do (vec-push! acc i) (go (+ i 1) acc))))]
+    (let [r (twice go (vec-new))]
+      (println (vec-len r))))
+  0)

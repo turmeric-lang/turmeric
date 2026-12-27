@@ -1,0 +1,57 @@
+;; expect: clean
+;; warns: none
+;; prints: 4305
+;; The same box (see n643) in a program whose handlers resume once: a
+;; `^mut` local stored again, the struct taken out and handed back, a
+;; struct that owns a vector, the `Option` pushed into a vector.
+(defstruct Pt [x : int y : int])
+(defstruct HV [n : int v : (Vec int)])
+(defstruct Hold [n : int h : (fn [int] int)])
+(defn mk0 [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+(defn idf [i : int] : int (+ i 0))
+(defeffect Ask [n : int] : int)
+(defn work [i : int] : int
+  (let [j (perform (Ask i))]
+    (+ j i)))
+(defn pts [o : (Option Pt)] : int
+  (match o
+    (Some p) (+ (. p x) (. p y))
+    (None)   0))
+(defn b1-c [i : int] : int
+  (let [^mut o (Some (Pt 3 (idf i)))]
+    (do (set! o (Some (Pt 5 (idf i))))
+        (+ (work i) (pts o)))))
+(defn b1 [i : int] : int
+  (handle (b1-c i)
+    (Ask [n] k) (resume k n)))
+(defn b2-un [i : int] : Pt
+  (let [o (Some (Pt 3 (idf i)))]
+    (do (work i) (match o (Some p) p (None) (Pt 0 0)))))
+(defn b2-c [i : int] : int (. (b2-un i) y))
+(defn b2 [i : int] : int
+  (handle (b2-c i)
+    (Ask [n] k) (resume k n)))
+(defn b3-c [i : int] : int
+  (let [o (Some (HV 3 (vec-of i 2)))]
+    (+ (work i) (match o (Some p) (+ (. p n) (vec-len (. p v))) (None) 0))))
+(defn b3 [i : int] : int
+  (handle (b3-c i)
+    (Ask [n] k) (resume k n)))
+(defn b4-c [i : int] : int
+  (let [v (vec-of (Some (Pt 1 1)))
+        o (Some (Pt 3 (idf i)))]
+    (do (vec-push! v o) (+ (work i) (pts (vec-get v 1))))))
+(defn b4 [i : int] : int
+  (handle (b4-c i)
+    (Ask [n] k) (resume k n)))
+(defn run [i : int n : int acc : int] : int
+  (if (= i n)
+    acc
+    (run (+ i 1) n
+      (+ acc (b1 i)
+         (b2 i)
+         (b3 i)
+         (b4 i)))))
+(defn main [] : int
+  (println (run 0 30 0))
+  0)

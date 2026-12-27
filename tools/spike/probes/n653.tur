@@ -1,0 +1,71 @@
+;; expect: clean
+;; warns: none
+;; prints: 2 2 2 10685
+;; A lambda a call made, written as an argument of a callee that only
+;; calls it (step 8, fifteenth part): alone, after an operand that has to
+;; run first, two in one call, nested calls, a callee that prints, an `if`
+;; of two calls, one in each arm of an `if`, three deep.  The pass binds
+;; each to a local of its own whose scope frees it.
+(defn adder [a : int] : (fn [int] int) (fn [b : int] : int (+ a b)))
+(defn curried [k : int] : (fn [int] (fn [int] int))
+  (fn [a : int] : (fn [int] int)
+    (fn [b : int] : int (+ a b k))))
+(defn twice [g : (fn [int] int) x : int] : int (g (g x)))
+(defn app2 [x : int g : (fn [int] int)] : int (g x))
+(defn tw3 [g : (fn [int] int) h : (fn [int] int) x : int] : int (g (h x)))
+(defn ptwice [g : (fn [int] int) x : int] : int
+  (do (println x)
+      (g (g x))))
+(defn lpf [f : (fn [int] int) n : int acc : int] : int
+  (if (= n 0) acc (lpf f (- n 1) (+ acc (f n)))))
+
+(defn b1 [i : int n : int acc : int] : int
+  (if (= i n) acc (b1 (+ i 1) n (+ acc (twice ((curried 0) i) 2)))))
+
+(defn b2-c [i : int] : int
+  (let [v (vec-of 1 2 i)]
+    (app2 (vec-len v) ((curried 0) i))))
+(defn b2 [i : int n : int acc : int] : int
+  (if (= i n) acc (b2 (+ i 1) n (+ acc (b2-c i)))))
+
+(defn b3 [i : int n : int acc : int] : int
+  (if (= i n) acc (b3 (+ i 1) n (+ acc (tw3 ((curried 0) i) ((curried 1) i) (+ i 1))))))
+
+(defn b4 [i : int n : int acc : int] : int
+  (if (= i n)
+    acc
+    (b4 (+ i 1) n (+ acc (twice ((curried 0) i) (twice ((curried 1) i) 2))))))
+
+(defn b5 [i : int n : int acc : int] : int
+  (if (= i n) acc (b5 (+ i 1) n (+ acc (ptwice ((curried 0) i) 2)))))
+
+(defn b6 [i : int n : int acc : int] : int
+  (if (= i n)
+    acc
+    (b6 (+ i 1) n
+      (+ acc
+        (twice (if (> i 3) ((curried 0) i) (if (> i 1) (adder 1) ((curried 2) i)))
+          2)))))
+
+(defn b7-c [i : int] : int
+  (if (> i 5) (twice ((curried 0) i) 2) (twice (adder i) 3)))
+(defn b7 [i : int n : int acc : int] : int
+  (if (= i n) acc (b7 (+ i 1) n (+ acc (b7-c i)))))
+
+(defn b8 [i : int n : int acc : int] : int
+  (if (= i n)
+    acc
+    (b8 (+ i 1) n
+      (+ acc (twice ((curried 0) i) (twice ((curried 0) i) (twice ((curried 0) i) 1)))))))
+
+(defn b9 [i : int n : int acc : int] : int
+  (if (= i n) acc (b9 (+ i 1) n (+ acc (lpf ((curried 0) i) 3 0)))))
+
+(defn main [] : int
+  (println
+    (+ (b9 0 30 0)
+      (+ (b8 0 30 0)
+        (+ (b7 0 30 0)
+          (+ (b6 0 30 0)
+            (+ (b5 0 3 0) (+ (b4 0 30 0) (+ (b3 0 30 0) (+ (b2 0 30 0) (b1 0 30 0))))))))))
+  0)

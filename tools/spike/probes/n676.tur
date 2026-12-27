@@ -1,0 +1,33 @@
+;; expect: clean
+;; warns: none
+;; prints: 1200
+;; A typeclass method whose one instance hands its function parameter back and
+;; whose other calls it and returns a new lambda. The class owns the parameter,
+;; so the second instance frees it. Leaked 720 B with nothing said before step
+;; 8's twenty-first part (1,440 B with no flag).
+(defstruct TA [n : int])
+(defstruct TB [n : int])
+(defstruct Hd [f : (fn [int] int) n : int])
+(def ^mut gf : (fn [int] int) (fn [x : int] : int x))
+(defn adder [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+(defclass Tag [t] (tagf [w : t f : (fn [int] int)] : (fn [int] int)))
+(definstance Tag [TA] (tagf [w f] f))
+(definstance Tag [TB] (tagf [w f] (adder (f (. w n)))))
+(defn via [T] [(Tag T)] [w : T f : (fn [int] int)] : (fn [int] int) (tagf w f))
+(defn via2 [T] [(Tag T)] [w : T f : (fn [int] int)] : (fn [int] int) (via w f))
+(defn vialet [T] [(Tag T)] [w : T f : (fn [int] int)] : (fn [int] int) (let [r (tagf w f)] r))
+(defn viah [T] [(Tag T)] [w : T f : (fn [int] int)] : Hd (Hd (tagf w f) 1))
+(defn stash [T] [(Tag T)] [w : T f : (fn [int] int)] : int (do (set! gf (tagf w f)) 0))
+(defn esc [i : int] : (fn [int] int) (let [g (adder i)] (via (TA 0) g)))
+(defn esc2 [i : int] : (fn [int] int) (let [g (adder i)] (tagf (TA 0) g)))
+(defn esch [i : int] : Hd (let [g (adder i)] (Hd (via (TA 0) g) 1)))
+(defn twice [f : (fn [int] int) x : int] : int (f (f x)))
+(defn c [i : int] : int (twice (via (TB 4) (adder i)) 3))
+(defn main [] : int
+  (let [^mut i   0
+        ^mut acc 0]
+    (while (< i 30)
+      (set! acc (+ acc (c i)))
+      (set! i (+ i 1)))
+    (println acc))
+  0)

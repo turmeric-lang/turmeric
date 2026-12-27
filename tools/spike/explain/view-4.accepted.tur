@@ -1,0 +1,8 @@
+;; prints: 2 1
+(defn main [] : int
+  (let [^mut v (vec-of 1 2)
+        n      (vec-len v)]
+    (set! v (vec-of 3))
+    (println n)
+    (println (vec-len v))
+    0))

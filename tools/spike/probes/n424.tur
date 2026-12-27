@@ -1,0 +1,15 @@
+;; expect: refused
+;; warns: none
+;; one of two captured variables: no single variable to name.
+(defn pick [n : int] : (Vec int)
+  (let [a (:: (vec-new) (Vec int))
+        b (:: (vec-new) (Vec int))]
+    (letrec [go (fn [i : int] : (Vec int)
+                  (if (>= i n) (if (= n 3) a b)
+                    (do (vec-push! a i) (vec-push! b (* i 2))
+                        (go (+ i 1)))))]
+      (go 0))))
+(defn main [] : int
+  (println (vec-get (pick 3) 2))
+  (println (vec-get (pick 4) 3))
+  0)

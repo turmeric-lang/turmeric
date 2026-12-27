@@ -1,0 +1,26 @@
+;; expect: clean
+;; warns: none
+;; prints: 1980
+;; One named lambda handed twice to a function around a typeclass method, once
+;; at each instance, each value handed to a function that only calls it.  The
+;; value is bound and freed through the retain the pass writes ahead of the
+;; call (twenty-second part).  1,680 B with nothing said before; 2,400 B with
+;; no flag.
+(defstruct TA [n : int])
+(defstruct TB [n : int])
+(def ^mut gf : (fn [int] int) (fn [x : int] : int x))
+(defn adder [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+(defclass Tag [t] (tagf [w : t f : (fn [int] int)] : (fn [int] int)))
+(definstance Tag [TA] (tagf [w f] f))
+(definstance Tag [TB] (tagf [w f] (adder (f (. w n)))))
+(defn dyn [T] [(Tag T)] [w : T f : (fn [int] int)] : (fn [int] int) (tagf w f))
+(defn twice [f : (fn [int] int) x : int] : int (f (f x)))
+(defn c [i : int] : int (let [g (adder i)] (+ (twice (dyn (TB 1) g) 3) (twice (dyn (TA 1) g) 3))))
+(defn main [] : int
+  (let [^mut i   0
+        ^mut acc 0]
+    (while (< i 30)
+      (set! acc (+ acc (c i)))
+      (set! i (+ i 1)))
+    (println acc))
+  0)

@@ -1,0 +1,26 @@
+;; expect: leak
+;; warns: none
+;; prints: 960
+;; A `do` as a function-typed argument whose last form is a lambda written in
+;; place: 720 B with nothing said, as before (1,416 B with no flag).
+;; OPEN: a lambda literal under a `do` is not the argument the base compiler
+;; frees, and not a call the pass binds.
+(def ^mut gf : (fn [int] int) (fn [x : int] : int x))
+(defeffect Ask [n : int] : int)
+(defn inc [x : int] : int (+ x 1))
+(defn adder [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+(defn lenf [v : (Vec int)] : (fn [int] int) (fn [x : int] : int (+ x (vec-len v))))
+(defn idf [f : (fn [int] int)] : (fn [int] int) f)
+(defn twice [f : (fn [int] int) x : int] : int (f (f x)))
+(defn app2 [x : int f : (fn [int] int)] : int (f x))
+(defn app3 [a : int f : (fn [int] int) b : int] : int (+ a (+ (f 1) b)))
+(defn side [] : int (do (set! gf (adder 100)) 1))
+(defn c [i : int] : int (twice (do (side) (fn [x : int] : int (+ x i))) 3))
+(defn main [] : int
+  (let [^mut i   0
+        ^mut acc 0]
+    (while (< i 30)
+      (set! acc (+ acc (c i)))
+      (set! i (+ i 1)))
+    (println acc))
+  0)

@@ -1,0 +1,9 @@
+;; refused: a function that consumes a parameter is used as a value
+(def ^mut saved : (Vec (Vec int)) (vec-new))
+(defn save [v : (Vec int)] : int
+  (do (vec-push! saved v) (vec-len saved)))
+(defn main [] : int
+  (let [f save
+        v (vec-of 1 2)]
+    (println (f v))
+    0))

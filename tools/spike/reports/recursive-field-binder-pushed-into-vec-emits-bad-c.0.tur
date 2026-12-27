@@ -1,0 +1,8 @@
+(defdata L (Nil) (Cons int L))
+(defn mkf [n : int] : L (if (= n 0) (Nil) (Cons n (mkf (- n 1)))))
+(defn tl [l : L] : int
+  (let [k (vec-new)]
+    (match l
+      (Cons x r) (do (vec-push! k r) (vec-len k))
+      (Nil)      0)))
+(defn main [] : int (println (tl (mkf 3))) 0)

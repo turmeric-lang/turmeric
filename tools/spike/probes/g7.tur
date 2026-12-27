@@ -1,0 +1,13 @@
+;; expect: refused
+;; two aliases of the same field, both pushed
+(defstruct H [xs : (Vec int) tag : (Vec int)])
+(defn tag-of [^borrow h : H] : (Vec int) (.tag h))
+(defn main [] : int
+  (let [rows : (Vec (Vec int)) (vec-new)
+        o (H (vec-of 1 2) (vec-of 3))
+        t (tag-of o)
+        u (.tag o)]
+    (vec-push! rows t)
+    (vec-push! rows u)
+    (println (vec-len rows))
+    0))

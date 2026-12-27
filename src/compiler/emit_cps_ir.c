@@ -10009,7 +10009,14 @@ static void emit_e2a_fat_dispatch(CE *ce, const char *callee, const char *who,
          * or NULL (a malloc'd one: it owns nothing); a closure env box's is its
          * drop glue, always.  Only the former has the direct entry in slot 1. */
         ce_line(ce, "  void *__e2ah = ((void **)__e2ab)[-1];");
-        ce_line(ce, "  if (__e2ah == (void *)__tur_fatbox_keep || __e2ah == NULL) {");
+        /* (owned-sig: or the header a counted malloc'd one carries --
+         * ensure_osig_pin; only in a program the pass counted or marked
+         * something in) */
+        if (g_opt_owned_sig && elab_ownsig_pin_used() && ensure_osig_pin(ce->ctx))
+            ce_line(ce, "  if (__e2ah == (void *)__tur_fatbox_keep || __e2ah == NULL || "
+                        "__e2ah == (void *)__tur_osig_counted_fat) {");
+        else
+            ce_line(ce, "  if (__e2ah == (void *)__tur_fatbox_keep || __e2ah == NULL) {");
         ce_line(ce, "    __tur_cps_fn __e2as = __tur_cps_lookup(__e2ab[1]);");
         ce_line(ce, "    if (__e2as) return ((%s)__e2as)(%s%s%s); }", thin_cast, av, sep, thread);
         char *fb = e2a_fallback_stmt(ce, sig, args, n, "__e2ab", thread, call);
@@ -11180,6 +11187,15 @@ static void emit_term_inner(CE *ce, const CTerm *t) {
                     rct_lc && strcmp(rct_lc, "int64_t") == 0)
                     ce_line(ce, "%s = *(tur_tagged_t *)(intptr_t)%s(%s); /* cps->direct (any elem) */",
                             bn, fn, argv);
+                /* cps-direct-call-of-lambda-factory-into-word-binder: a
+                 * callee that returns a pointer -- `adder`, a lambda's box
+                 * as `void *` -- bound to a one-word hoist binder,
+                 * `(Some (adder (perform (Ask 2))))`.  Assigned raw it is a
+                 * -Wint-conversion: a warning under gcc 13, an error under
+                 * clang and gcc 14, so the program did not build there. */
+                else if (bct_lc && strcmp(bct_lc, "int64_t") == 0 && rct_lc && rct_lc[0] &&
+                         rct_lc[strlen(rct_lc) - 1] == '*')
+                    ce_line(ce, "%s = (int64_t)(intptr_t)%s(%s); /* cps->direct */", bn, fn, argv);
                 else
                     ce_line(ce, "%s = %s(%s); /* cps->direct */", bn, fn, argv);
             }
@@ -13212,6 +13228,23 @@ static void emit_lifted(CE *ce, const char *name, LHMode mode,
              * held across a multi-shot perform, which is the only way the
              * same one could arrive twice. */
             emit_binding_spine_reap(ce, &tmp, x_bind, xcty, xname);
+            /* owned-sig: a lambda a callee lowered here handed back, which
+             * the pass followed to this local and found still owned where
+             * its scope ends (osig_fn_fate 1, osig_fn_vouched): the scope
+             * frees it, as the direct emitter does by the same marks and as
+             * the landing pad of a local join does (letcont.reap_env).
+             * Once: a callee resumed twice after it made the lambda
+             * delivers the same one again.  TUR_OSIG_NO_CPS_VOUCHED=1 turns
+             * it off. */
+            if (g_opt_owned_sig && x_bind->osig_fn_fate == 1 && x_bind->osig_fn_vouched &&
+                !x_bind->is_mut && !x_bind->is_mut_cell && x_bind->type.kind == TY_FN &&
+                x_bind->type.as.fn.boxed && !x_bind->type.as.fn.cfnptr &&
+                !x_bind->fnfield_moved_into && !x_bind->owned_by_capture && xcty &&
+                (strcmp(xcty, "int64_t") == 0 || strchr(xcty, '*')) &&
+                !getenv("TUR_OSIG_NO_CPS_VOUCHED")) {
+                indent_buf(&tmp, 4);
+                buf_printf(&tmp, "__dk_reap_closure_once((tur_dkw)%s);\n", xname);
+            }
         }
         /* cps-let-bound-sum-payload-box-leaks: a `let` local bound to an
          * await arrives here; its boxed value-struct payload is the scope's

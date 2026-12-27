@@ -1,0 +1,48 @@
+;; expect: clean
+;; warns: none
+;; prints: 3 10 7 4 4 4 8 2 3
+;; What TUR-W0731 must not say (run 64).  cell: a `^mut` local a lambda
+;; captures is given to its cell, which frees it.  via-none: a function-typed
+;; parameter handed on is not this function's to free.  pickf: a lambda that
+;; leaves, capturing a function value out of its `match`'s own scrutinee, is
+;; that handle's holder and frees it (hole 33).  stays: a lambda that stays
+;; in its scope borrows what it captured.  vec-in-global: a container a
+;; global's lambda captured is the lambda's, freed when the global is
+;; assigned again.  fresh-args: two fresh arguments of a call that hands
+;; back either are bound and freed together.  Flag off: the same lines,
+;; 464 B.
+(defstruct Hd [f : (fn [int] int) n : int])
+(def ^mut gV : (fn [int] int) (fn [x : int] : int x))
+(defn somef [k : int] : (Option (fn [int] int)) (Some (fn [x : int] : int (+ x k))))
+(defn cell [] : int
+  (let [^mut v (vec-of 1 2)
+        f      (fn [] : int (vec-len v))]
+    (set! v (vec-of 1 2 3))
+    (f)))
+(defn via-none [d : (fn [int] int)] : int
+  ((unwrap-or (none) d) 5))
+(defn pickf [k : int] : (fn [int] int)
+  (match (somef k)
+    (Some m) (fn [x : int] : int (+ x (m 4)))
+    (None) (fn [x : int] : int x)))
+(defn stays [k : int] : int
+  (let [v (vec-of k 2 3)
+        f (fn [x : int] : int (+ x (vec-len v)))]
+    (f 1)))
+(defn vec-in-global [] : int
+  (let [v (vec-of 8 0 6)]
+    (set! gV (fn [x : int] : int (+ x (vec-len v))))
+    (gV 1)))
+(defn fresh-args [k : int] : int
+  (vec-len (unwrap-or (if (> k 0) (Some (vec-of k k)) (None)) (vec-of 1 2 3))))
+(defn main [] : int
+  (println (cell))
+  (println (via-none (fn [x : int] : int (* x 2))))
+  (println ((pickf 2) 1))
+  (println (stays 4))
+  (println (vec-in-global))
+  (println (vec-in-global))
+  (println (gV 5))
+  (println (fresh-args 2))
+  (println (fresh-args -2))
+  0)

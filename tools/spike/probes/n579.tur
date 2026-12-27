@@ -1,0 +1,26 @@
+;; expect: clean
+;; warns: none
+;; prints: 7 1
+;; A sum local whose value is a `match` over a call, its payload a boxed
+;; struct that holds a lambda. The pass frees the lambda and leaves the box
+;; to the base compiler, which frees it when every tail of the value is
+;; fresh. The pass carries the match's value past the free of the scrutinee
+;; in a hidden local, and the base compiler read that local as "not fresh":
+;; 16 B a call, with the flag only.
+(defstruct Handler [f : (fn [int] int) n : int])
+(defn mk [k : int] : (Option Handler)
+  (if (> k 0)
+    (Some (Handler (fn [x : int] : int (+ x k)) 2))
+    (None)))
+(defn direct [k : int] : int
+  (let [s (match (mk k)
+            (Some p) (Some (Handler (fn [x : int] : int (* x 2)) (.n p)))
+            (None)   (None))
+        n 1]
+    (match s
+      (Some q) (+ n ((. q f) 3))
+      (None)   n)))
+(defn main [] : int
+  (println (direct 1))
+  (println (direct 0))
+  0)

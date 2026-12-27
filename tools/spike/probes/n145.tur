@@ -1,0 +1,16 @@
+;; expect: refused
+;; A vector a match binder views cannot leave the local it is part of.
+(defstruct Pos [x : int y : int])
+(defstruct Id [v : int])
+(defstruct Game [items : (Vec int) at : Pos score : int])
+(defdata Scene (Play Game (Vec int)) (Idle))
+(defdata Shape (Circle Pos (Vec int)) (Tag Id (Vec int) Pos) (Dot Pos) (Nil))
+(defdata Hold [A] (Has Pos A Id) (Gone))
+(defstruct World [scene : Scene tick : int])
+(defstruct Rs [r : (Result (Vec int) Pos) n : int])
+(defn take [s : Scene] : (Vec int)
+  (match s (Play g v) v (Idle) (vec-new)))
+(defn main [] : int
+  (let [v (take (Play (Game (vec-of 1 2 3) (Pos 4 5) 10) (vec-of 7 8)))]
+    (println (vec-len v)))
+  0)

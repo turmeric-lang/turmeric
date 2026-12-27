@@ -1,0 +1,16 @@
+;; expect: refused
+;; A function that performs, where the value of a scope with something to free
+;; is a lambda that captures: the value cannot be carried past the free there
+;; (the effect backend lowers no such local). This failed to build with that
+;; backend's error; it is a refusal now.
+(defeffect Ask [n : int] : int)
+(defn somef [k : int] : (Option (fn [int] int)) (Some (fn [x : int] : int (+ x k))))
+(defn case-a [k : int] : int
+  (let [f (match (somef 1)
+            (Some v) (fn [x : int] : int (+ x k))
+            (None)   (fn [x : int] : int (+ x 2)))]
+    (do (println (f 8))
+        (perform (Ask 7)))))
+(defn main [] : int
+  (println (handle (case-a 3) (Ask [n] k) (resume k (+ n 1))))
+  0)

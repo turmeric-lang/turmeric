@@ -1,0 +1,12 @@
+;; expect: refused
+;; the lambda a global holds, handed to a function that stores it elsewhere
+(def ^mut cb : (Option (fn [int] int)) (None))
+(def ^mut keep : (Vec (fn [int] int)) (vec-new))
+(defn stash [f : (fn [int] int)] : nil (vec-push! keep f))
+(defn main [] : int
+  (let [k 5]
+    (set! cb (Some (fn [x : int] : int (+ x k))))
+    (match cb (Some f) (stash f) (None) (println 0))
+    (set! cb (None))
+    (println ((vec-get keep 0) 1)))
+  0)

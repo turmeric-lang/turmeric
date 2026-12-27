@@ -1,0 +1,12 @@
+;; expect: refused
+;; bare-function global: the global handed to a function that stores it in another global
+(def ^mut h : (fn [int] int) (fn [x : int] : int x))
+(defn mk [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+(def ^mut other : (fn [int] int) (fn [x : int] : int x))
+(defn keep! [f : (fn [int] int)] : nil (set! other f))
+(defn main [] : int
+  (set! h (mk 6))
+  (keep! h)
+  (set! h (mk 1))
+  (println (other 10))
+  0)

@@ -1,0 +1,13 @@
+;; expect: leak
+;; warns: TUR-W0730
+;; prints: 43
+;; a value bound from a generic call's value, live across a perform under a
+;; clause that does not resume: the two fresh arguments are hidden locals of
+;; the pass, freed after the perform, and a hidden local had no warning (found
+;; by the generator, seed 17 program 253).  Since run 60 TUR-W0730 names the
+;; line the value is made on.
+(defeffect Ask [n : int] : int)
+(defn pick [A] [c : int a : A b : A] : A (if (> c 0) a b))
+(defn optlen [o : (Option (Vec int))] : int (match o (Some v) (vec-len v) (None) -1))
+(defn c2 [] : int (let [o : (Option (Vec int)) (pick 9 (Some (vec-of 1 2)) (:: (None) (Option (Vec int))))] (do (println (perform (Ask 7))) 0)))
+(defn main [] : int (println (handle (c2) (Ask [n] r) (+ n 36))) 0)

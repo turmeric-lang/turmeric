@@ -1,0 +1,32 @@
+;; expect: leak
+;; warns: TUR-W0731
+;; prints: 1320
+;; The same struct captured by a lambda that leaves, in an `Option`, in a
+;; vector: leaks as much with no flag, and the warning says so.
+(defdata Box (B (fn [int] int)) (E))
+(defstruct M [f : (fn [int] int) b : Box n : int])
+(defn mk [g : (fn [int] int)] : Box (B g))
+(defn mkb [k : int] : Box (B (fn [x : int] : int (+ x k 1000))))
+(defn use-box [o : Box] : int (match o (B h) (h 5) (E) -1))
+(defn b1-mkf [k : int] : (fn [int] int)
+  (let [w (M (fn [x : int] : int (* x 2)) (B (fn [x : int] : int (+ x k))) 3)]
+    (fn [y : int] : int (+ ((.f w) y) (use-box (.b w))))))
+(defn b1 [k : int] : int
+  (let [g (b1-mkf k)] (g 1)))
+(defn b2 [k : int] : int
+  (let [o (Some (M (fn [x : int] : int (* x 2)) (B (fn [x : int] : int (+ x k))) 3))]
+    (match o (Some w) (+ ((.f w) 1) (use-box (.b w))) (None) 0)))
+(defn b3 [k : int] : int
+  (let [w (M (fn [x : int] : int (* x 2)) (B (fn [x : int] : int (+ x k))) 3)
+        v (vec-of w)]
+    (vec-len v)))
+(defn run [i : int n : int acc : int] : int
+  (if (= i n)
+    acc
+    (run (+ i 1) n
+      (+ acc (b1 i)
+         (b2 i)
+         (b3 i)))))
+(defn main [] : int
+  (println (run 0 30 0))
+  0)

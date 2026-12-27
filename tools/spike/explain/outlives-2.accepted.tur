@@ -1,0 +1,6 @@
+;; prints: 3
+(defn main [] : int
+  (let [v    (vec-of 1 2 3)
+        size (fn [] : int (vec-len v))]
+    (println (size))
+    0))

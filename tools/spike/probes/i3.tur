@@ -1,0 +1,16 @@
+;; expect: refused
+;; An instance method body hands a part of its borrowed argument to a
+;; function that keeps (and frees) what it is given.
+(defstruct B [v : (Vec int)])
+(defn eat [v : (Vec int)] : int
+  (let [b (B v)]
+    (vec-len (.v b))))
+(defclass G [a]
+  (inner [x : a] : int))
+(definstance G [B]
+  (inner [^borrow x : B] : int (eat (.v x))))
+(defn main [] : int
+  (let [b (B (vec-of 1 2 3))]
+    (println (inner b))
+    (println (vec-len (.v b)))
+    0))

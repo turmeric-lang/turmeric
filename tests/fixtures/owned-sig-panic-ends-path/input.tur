@@ -1,0 +1,24 @@
+;; --enable=owned-sig: a path that ends in panic is ended, as one that ends
+;; in return is. take-or-panic moves a field out and panics on one path and
+;; reads the field on the other; pick panics on one arm and makes its value
+;; on the other. Neither was accepted: the move was taken to reach the read.
+;; (The panicking paths are not taken here: a panic frees nothing on its way
+;; out, so a run that took one would leak.)
+(defstruct G [xs : (Vec int) ys : (Vec int) n : int])
+(defn mk [k : int] : G (G (vec-of k) (vec-of k (+ k 1)) k))
+(defn take-or-panic [k : int rows : (Vec (Vec int))] : int
+  (let [a (mk 2)]
+    (when (= k 0)
+      (vec-push! rows (.xs a))
+      (panic "boom"))
+    (vec-len (.xs a))))
+(defn pick [k : int] : (Vec int)
+  (if (= k 0) (panic "no row") (vec-of k k)))
+(defn main [] : int
+  (let [rows (:: (vec-new) (Vec (Vec int)))
+        v    (pick 1)]
+    (println (take-or-panic 1 rows))
+    (println (vec-len rows))
+    (println (vec-len v))
+    (println (vec-get v 0))
+    0))

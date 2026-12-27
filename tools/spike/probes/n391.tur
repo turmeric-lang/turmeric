@@ -1,0 +1,29 @@
+;; expect: clean
+;; warns: none
+;; prints: 3 2
+;; a sum that holds an opaque handle beside a container: the Result an
+;; inline-C function hands back is owned, because the function says so
+;; (`^own` before its return type; hole 35 -- before it, any Result from
+;; inline C whose arguments it could not view was taken as owned).  The
+;; match takes the vector out of it, and the vector is freed when v ends
+;; (the IoError handle is a word).
+(load "stdlib/io-error.tur")
+(defn lines [p : cstr] ^own : (Result (Vec int) IoError)
+  ```c
+  struct __tur_vec { int64_t *data; int64_t len; int64_t cap; };
+  int64_t n = (int64_t)strlen(p);
+  if (n == 0) return tur_err_int(2);
+  struct __tur_vec *h = (struct __tur_vec *)calloc(1, sizeof *h);
+  h->data = (int64_t *)calloc(4, sizeof(int64_t));
+  h->cap = 4;
+  for (int64_t i = 0; i < n && i < 4; i++) h->data[h->len++] = i;
+  return tur_ok_ptr(h);
+  ```)
+(defn main [] : int
+  (match (lines "abc")
+    (Ok v) (println (vec-len v))
+    (Err e) (println (io-error/code e)))
+  (match (lines "")
+    (Ok v) (println (vec-len v))
+    (Err e) (println (io-error/code e)))
+  0)

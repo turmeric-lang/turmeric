@@ -1,0 +1,7 @@
+(defdata Mode (Idle) (Drag (Vec int) int) (Pick int))
+(defn mk [n : int] : int
+  (let [p (Pick n)]
+    (match p (Pick k) k (Idle) 0 (Drag v k) 0)))
+(defn main [] : int
+  (println (mk 3))
+  0)

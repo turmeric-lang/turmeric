@@ -1,0 +1,19 @@
+;; expect: refused
+;; warns: none
+;; a partial application of a generic function that keeps its argument,
+;; returned and called with a vector its caller frees after the call: the
+;; vector of vectors then holds it.  Run 46 to run 50 accepted it without a
+;; word, a heap-use-after-free under ASan (hole 27).
+(defn mk2 [] : (fn [(Vec int)] nil)
+  (let [v (:: (vec-new) (Vec (Vec int)))]
+    (vec-push! v)))
+(def ^mut keep : (Vec (Vec int)) (:: (vec-new) (Vec (Vec int))))
+(defn mk3 [] : (fn [(Vec int)] nil)
+  (vec-push! keep))
+(defn main [] : int
+  (let [f (mk3)]
+    (let [w (:: (vec-new) (Vec int))]
+      (vec-push! w 9)
+      (f w)))
+  (println (vec-len (vec-get keep 0)))
+  0)

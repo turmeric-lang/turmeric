@@ -1,0 +1,25 @@
+(defstruct Pos [x : int y : int])
+(defn same [o : (Option Pos)] : (Option Pos) o)
+(defn find [k : int] : (Option Pos)
+  (let [^mut out (None) ^mut i 0]
+    (while (< i 5)
+      (when (= i k) (set! out (Some (Pos i 9))))
+      (set! i (+ i 1)))
+    out))
+(defn keep-old [k : int] : int
+  (let [^mut out (Some (Pos 0 0)) ^mut i 0]
+    (while (< i 5)
+      (set! out (if (= i k) out (Some (Pos i 1))))
+      (set! out (same out))
+      (set! i (+ i 1)))
+    (match out (Some p) (.x p) (None) -1)))
+(defn aliased [k : int] : int
+  (let [^mut out (Some (Pos k 0))]
+    (let [q out]
+      (set! out (Some (Pos 7 7)))
+      (+ (match q (Some p) (.x p) (None) -1) (match out (Some p) (.x p) (None) -1)))))
+(defn main [] : int
+  (println (match (find 3) (Some p) (.x p) (None) -1))
+  (println (keep-old 2))
+  (println (aliased 4))
+  0)

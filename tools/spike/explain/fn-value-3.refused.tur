@@ -1,0 +1,16 @@
+;; refused: a function written in C that does not say its value is new is used as a value
+(defn make-row [] : (Vec int)
+  ```c
+  int64_t *h = calloc(3, sizeof *h);   /* a vector: data, len, cap */
+  int64_t *d = calloc(4, sizeof *d);
+  d[0] = 7;
+  h[0] = (int64_t)(intptr_t)d;
+  h[1] = 1;
+  h[2] = 4;
+  return (__TUR_RET__)(intptr_t)h;
+  ```)
+(defn twice [f : (fn [] (Vec int))] : int
+  (+ (vec-get (f) 0) (vec-get (f) 0)))
+(defn main [] : int
+  (println (twice make-row))
+  0)

@@ -6671,6 +6671,10 @@ static void emit_fn_def_body(EmitCtx *ctx, Buf *file, const Expr *e) {
                         /* closure-stored-beyond-its-let-has-no-owner: a capture
                          * this env owns (emit_expr.c twin). */
                         emit_owned_capture_release(file, cap);
+                    } else if (emit_mut_cell_counted(cap)) {
+                        /* owned-place-drop-orphans-captured-mut-cell: the count
+                         * this env took at its fill (emit_expr.c twin). */
+                        emit_counted_cell_capture_release(file, cap);
                     } else if (cap && cap->scp_env_lam) {
                         /* closure-sum-field-handed-out-leaks (`cap`) */
                         emit_owned_capture_release_scp(ctx, file, fd->closure, cap);

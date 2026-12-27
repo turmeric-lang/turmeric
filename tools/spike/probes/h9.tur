@@ -1,0 +1,15 @@
+;; expect: refused
+;; an element view bound before a loop whose body discards an element
+(defstruct Row [n : int items : (Vec int)])
+(defn main [] : int
+  (let [v (vec-new)]
+    (vec-push! v (Row 1 (vec-of 1 2 3)))
+    (vec-push! v (Row 2 (vec-of 4 5)))
+    (vec-push! v (Row 3 (vec-of 6)))
+    (let [g (vec-get v 2)
+          ^mut i 0]
+      (while (< i 2)
+        (println (vec-len (.items g)))
+        (vec-drop-last! v)
+        (set! i (+ i 1)))
+      0)))

@@ -1,0 +1,32 @@
+;; --enable=owned-sig: a self tail call whose new argument is made from the
+;; parameter it replaces. The old value has to be freed before the call (a
+;; loop must not grow the stack) and the argument reads it, so the compiler
+;; computes the arguments into locals first, in the order written, frees,
+;; then calls. The function owns that parameter. This was refused.
+;; build returns its accumulator; total only reads it; go and hop print
+;; from both arguments, so the order they run in shows.
+(defn build [n : int m : (Map int int)] : (Map int int)
+  (if (= n 0) m (build (- n 1) (map-assoc m n n))))
+(defn total [m : (Map int int) n : int] : int
+  (if (= n 0) (map-count m) (total (map-assoc m n n) (- n 1))))
+(defn note [x : int] : int
+  (println x)
+  x)
+(defn grow [v : (Vec int) x : int] : (Vec int)
+  (vec-push! v (note (* x 10)))
+  v)
+(defn fresh [v : (Vec int) x : int] : (Vec int)
+  (let [w (:: (vec-new) (Vec int))]
+    (vec-push! w (+ (vec-len v) (note (* x 100))))
+    w))
+(defn go [n : int v : (Vec int)] : (Vec int)
+  (if (= n 0) v (go (note (- n 1)) (grow v n))))
+(defn hop [n : int v : (Vec int)] : (Vec int)
+  (if (= n 0) v (hop (note (- n 1)) (fresh v n))))
+(defn main [] : int
+  (println (map-count (build 4 (map-new))))
+  (println (map-count (build 100000 (map-new))))
+  (println (total (map-new) 5))
+  (println (vec-len (go 3 (vec-new))))
+  (println (vec-get (hop 3 (vec-new)) 0))
+  0)

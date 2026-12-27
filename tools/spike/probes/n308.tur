@@ -1,0 +1,13 @@
+;; expect: refused
+;; the lambda a global holds is pushed into a vector, then the global is reassigned
+(def ^mut cb : (Option (fn [int] int)) (None))
+(defn main [] : int
+  (let [k 5
+        v : (Vec (fn [int] int)) (vec-new)]
+    (set! cb (Some (fn [x : int] : int (+ x k))))
+    (match cb
+      (Some f) (vec-push! v f)
+      (None) (println 0))
+    (set! cb (None))
+    (println ((vec-get v 0) 1)))
+  0)

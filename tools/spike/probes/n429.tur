@@ -1,0 +1,13 @@
+;; expect: refused
+;; warns: none
+;; hole 28: the loop assigns the global a captured variable views, then reads
+;; the variable.
+(def ^mut g (vec-of 1 2 3))
+(defn main [] : int
+  (let [v g]
+    (letrec [go (fn [i : int] : int
+                  (if (= i 0) (vec-get v 0)
+                    (do (set! g (vec-of i 7))
+                        (go (- i 1)))))]
+      (println (go 2))))
+  0)

@@ -1,0 +1,49 @@
+;; expect: clean
+;; warns: none
+;; prints: no no no no no no no no no no no 2389
+;; A `^mut` local lambda that moved (into a vector, an `Option`, a factory that
+;; takes it over, another local, the function's value) and is then assigned.
+(defn mk0 [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+(defn compose [f : (fn [int] int) g : (fn [int] int)] : (fn [int] int)
+  (fn [x : int] : int (g (f x))))
+(defn b1 [i : int] : int
+  (let [v      (:: (vec-new) (Vec (fn [int] int)))
+        ^mut g (mk0 i)]
+    (vec-push! v g)
+    (set! g (mk0 2))
+    (+ ((vec-get v 0) 1) (g 1))))
+(defn b2 [i : int] : int
+  (let [^mut g (mk0 i)
+        o      (Some g)]
+    (set! g (mk0 2))
+    (+ (g 1) (match o
+               (Some f) (f 1)
+               (None)   0))))
+(defn b3 [i : int] : int
+  (let [^mut g (mk0 i)]
+    (set! g (compose g (mk0 1)))
+    (g 1)))
+(defn b4 [i : int] : int
+  (let [v      (:: (vec-new) (Vec (fn [int] int)))
+        ^mut g (mk0 i)]
+    (if (> i 10) (vec-push! v g) (println "no"))
+    (set! g (mk0 2))
+    (+ (vec-len v) (g 1))))
+(defn b5 [i : int] : int
+  (let [^mut g (mk0 i)
+        ^mut h (mk0 2)]
+    (set! g h)
+    (set! h (mk0 3))
+    (+ (h 1) (g 1))))
+(defn b6-pick [i : int] : (fn [int] int)
+  (let [^mut g (mk0 1)]
+    (set! g (mk0 i))
+    g))
+(defn b6 [i : int] : int
+  (let [f (b6-pick i)]
+    (f 1)))
+(defn run [i : int n : int acc : int] : int
+  (if (= i n) acc (run (+ i 1) n (+ acc (+ (b1 i) (b2 i) (b3 i) (b4 i) (b5 i) (b6 i))))))
+(defn main [] : int
+  (println (run 0 30 0))
+  0)

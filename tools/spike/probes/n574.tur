@@ -1,0 +1,17 @@
+;; expect: clean
+;; warns: none
+;; prints: 11 8
+;; The shape of n571 in a function that does not perform, called by one that
+;; does: it builds, and must not be refused.
+(defeffect Ask [n : int] : int)
+(defn somef [k : int] : (Option (fn [int] int)) (Some (fn [x : int] : int (+ x k))))
+(defn helper [k : int n : int] : int
+  ((match (somef 1)
+     (Some v) (fn [x : int] : int (+ x k))
+     (None)   (fn [x : int] : int (+ x 2))) n))
+(defn case-f [k : int] : int
+  (do (println (helper k 8))
+      (perform (Ask 7))))
+(defn main [] : int
+  (println (handle (case-f 3) (Ask [n] k) (resume k (+ n 1))))
+  0)

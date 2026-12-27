@@ -1,0 +1,44 @@
+;; expect: clean
+;; warns: none
+;; prints: 71 4 72 71 4 72 16
+;; hole 32: a lambda handed to a function that takes it over, from a caller
+;; compiled through the effects backend.  `u0` owns `p2` (the `Some` it is put
+;; in frees it); the base compiler's "this slot keeps nothing" answer still had
+;; the caller register the lambda for a free at the handler's exit, so it was
+;; freed twice.  Four ways to write the argument, and a callee that is on the
+;; effects path only because it calls a function value.
+(defeffect Ask [n : int] : int)
+(defn lenf [v : (Vec int)] : (fn [int] int) (fn [x : int] : int (+ x (vec-len v))))
+(defn somef [k : int] : (Option (fn [int] int)) (Some (fn [x : int] : int (+ x k))))
+(defn u0 [p2 : (fn [int] int)] : int
+  (match (Some p2) (Some m3) (m3 1) (None) 3))
+(defn u2 [p2 : (fn [int] int)] : int
+  (match (Some p2)
+    (Some m3) (match (somef 8) (Some fo) (fo 8) (None) -1)
+    (None) 3))
+(defn case-a [] : int
+  (do (println (perform (Ask 1)))
+      (u0 (lenf (vec-of 8 0 6)))))
+(defn case-b [] : int
+  (let [n (perform (Ask 1))]
+    (u0 (fn [x : int] : int (+ x n)))))
+(defn case-c [] : int
+  (let [f (lenf (vec-of 8 0 6))]
+    (do (println (perform (Ask 1)))
+        (u0 f))))
+(defn case-d [] : int
+  (let [n (perform (Ask 1))
+        f (fn [x : int] : int (+ x n))]
+    (u0 f)))
+(defn case-e [] : int (u2 (lenf (vec-of 8 0 6))))
+(defn run-a [] : int (handle (case-a) (Ask [n] r) (resume r (+ n 70))))
+(defn run-b [] : int (handle (case-b) (Ask [n] r) (resume r (+ n 70))))
+(defn run-c [] : int (handle (case-c) (Ask [n] r) (resume r (+ n 70))))
+(defn run-d [] : int (handle (case-d) (Ask [n] r) (resume r (+ n 70))))
+(defn main [] : int
+  (println (run-a))
+  (println (run-b))
+  (println (run-c))
+  (println (run-d))
+  (println (case-e))
+  0)

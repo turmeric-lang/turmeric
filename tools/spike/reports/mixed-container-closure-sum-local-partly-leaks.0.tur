@@ -1,0 +1,19 @@
+(defn mk [n : int] : (Result (Vec int) (fn [int] int))
+  (if (> n 0) (ok (vec-of n n)) (err (fn [x : int] : int (+ x n)))))
+(defn rd [r : (Result (Vec int) (fn [int] int))] : int
+  (match r (Ok v) (vec-len v) (Err g) (g 10)))
+(defn mutl [] : int
+  (let [^mut s (mk 3)]
+    (set! s (mk -4))
+    (set! s (mk 5))
+    (rd s)))
+(defn early [d : bool] : (Result (Vec int) (fn [int] int))
+  (let [s (mk 6)]
+    (when d (return s))
+    (println (rd s))
+    (mk -1)))
+(defn main [] : int
+  (println (mutl))
+  (println (rd (early true)))
+  (println (rd (mk -2)))
+  0)

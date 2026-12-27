@@ -1,0 +1,15 @@
+;; expect: refused
+;; warns: none
+;; two loops that call each other and hand back different variables.
+(defn build [n : int] : (Vec int)
+  (let [a (vec-of 1)
+        b (vec-of 2)]
+    (letrec [even (fn [i : int] : (Vec int)
+                    (if (>= i n) a (odd (+ i 1))))
+             odd  (fn [i : int] : (Vec int)
+                    (if (>= i n) b (even (+ i 1))))]
+      (even 0))))
+(defn main [] : int
+  (println (vec-get (build 5) 0))
+  (println (vec-get (build 4) 0))
+  0)

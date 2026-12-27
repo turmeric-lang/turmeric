@@ -1,0 +1,11 @@
+;; expect: refused
+;; The vector a partial application captured is moved while the lambda
+;; can still run.
+(defn at2 [v : (Vec int) i : int] : int (vec-get v i))
+(defn sink [^own v : (Vec int)] : int (vec-len v))
+(defn main [] : int
+  (let [v (vec-of 1 2 3)
+        g (at2 v)]
+    (println (sink v))
+    (println (g 1)))
+  0)

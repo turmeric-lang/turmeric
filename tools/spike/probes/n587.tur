@@ -1,0 +1,42 @@
+;; expect: leak
+;; warns: TUR-W0731
+;; prints: 12 4 13 9
+;; n583's rule attacked: the struct a `handle`, a `perform` or a generic
+;; call hands over is one somebody else owns and frees. The base compiler's
+;; free of the local that receives it must not run beside that owner's:
+;; no memory error is the point. `answers` leaks its lambda (24 B) with
+;; no flag too; `by-clause` is freed, and warned all the same.
+(defstruct Holder [run : (fn [int] int)  tag : int])
+(defstruct Only [g : (fn [int] int)])
+(defeffect Pick [] : bool)
+(defeffect Give [] : Holder)
+(defn picked [k : int] : Holder
+  (let [p (perform (Pick))
+        f (fn [x : int] : int (if p (+ x k) (- x k)))]
+    (Holder f 1)))
+(defn idg [A] [x : A] : A x)
+(defn idg2 [A] [x : A] : A (idg x))
+(defn idg3 [A] [x : A] : A (let [y (idg2 x)] y))
+;; a generic call that hands back its argument
+(defn a1 [k : int] : int
+  (let [o (Only (fn [x : int] : int (+ x k)))
+        p (idg3 o)]
+    ((. p g) 1)))
+;; the clause, not the body, is the handle's value: a struct this function owns
+(defn by-clause [k : int] : int
+  (let [h0 (Holder (fn [x : int] : int (+ x k)) 2)
+        h  (handle (picked 3) (Pick [] c) h0)]
+    ((.run h) 10)))
+;; a `perform` answered with a struct the handler's function owns
+(defn asks [] : int
+  (let [c (perform (Give))]
+    ((.run c) 4)))
+(defn answers [k : int] : int
+  (let [h0 (Holder (fn [x : int] : int (+ x k)) 3)]
+    (handle (asks) (Give [] c) (resume c h0))))
+(defn main [] : int
+  (println (a1 11))
+  (println (a1 3))
+  (println (by-clause 3))
+  (println (answers 5))
+  0)

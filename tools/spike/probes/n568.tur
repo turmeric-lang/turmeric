@@ -1,0 +1,23 @@
+;; expect: clean
+;; warns: none
+;; prints: 1 0 2 1
+;; A path that ends in panic is ended: the field moved on it is not moved on
+;; the path that goes on. (The panicking path is not taken here.)
+(defstruct G [xs : (Vec int) ys : (Vec int) n : int])
+(defn mk [k : int] : G (G (vec-of k) (vec-of k (+ k 1)) k))
+(defn take-or-panic [k : int rows : (Vec (Vec int))] : int
+  (let [a (mk 2)]
+    (when (= k 0)
+      (vec-push! rows (.xs a))
+      (panic "boom"))
+    (vec-len (.xs a))))
+(defn pick [k : int] : (Vec int)
+  (if (= k 0) (panic "no row") (vec-of k k)))
+(defn main [] : int
+  (let [rows (:: (vec-new) (Vec (Vec int)))
+        v    (pick 1)]
+    (println (take-or-panic 1 rows))
+    (println (vec-len rows))
+    (println (vec-len v))
+    (println (vec-get v 0))
+    0))

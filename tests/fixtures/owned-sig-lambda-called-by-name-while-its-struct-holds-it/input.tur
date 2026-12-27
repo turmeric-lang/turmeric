@@ -1,0 +1,45 @@
+;; A lambda a struct (or sum) local's constructor took is still called by
+;; its own name. While that local is whole, unmoved and in scope it is the
+;; one holder and the call borrows its field: no never-freed mark, no
+;; TUR-W0726, nothing leaks. The holder is returned, handed to a callee
+;; that frees it AFTER the call, or dropped at the scope's end.
+(defstruct Holder [run : (fn [int] int)  tag : int])
+(defeffect Pick [] : bool)
+(defn eat [^own h : Holder] : int ((.run h) 1))
+(defn add2 [a : int b : int] : int (+ a b))
+(defn twice [k : int] : Holder
+  (let [cap (fn [x : int] : int (+ x k))
+        h   (Holder cap 1)]
+    (println (cap 1))
+    h))
+(defn spin [k : int n : int] : int
+  (let [cap    (fn [x : int] : int (+ x k))
+        h      (Holder cap 3)
+        ^mut a 0
+        ^mut i 0]
+    (while (< i n)
+      (set! a (cap a))
+      (set! i (+ i 1)))
+    (+ a ((.run h) 0))))
+(defn before [k : int] : int
+  (let [cap (fn [x : int] : int (+ x k))
+        h   (Holder cap 1)]
+    (add2 (cap 1) (eat h))))
+(defn cps [k : int] : int
+  (let [cap (fn [x : int] : int (+ x k))
+        h   (Holder cap 1)
+        p   (perform (Pick))]
+    (if p (cap 1) (+ (cap 2) (eat h)))))
+(defn summed [k : int] : int
+  (let [cap (fn [x : int] : int (+ x k))
+        o   (Some cap)]
+    (+ (cap 1) (match o (Some g) (g 2) (None) 0))))
+(defn main [] : int
+  (let [a (twice 3)]
+    (println ((.run a) 10)))
+  (println (spin 2 5))
+  (println (before 3))
+  (println (before 3))
+  (println (handle (cps 3) (Pick [] r) (resume r false)))
+  (println (summed 3))
+  0)

@@ -728,6 +728,7 @@ static TypeClassMethod *parse_typeclass_method(Elab *e, Form *method_form, Span 
     }
     const Symbol *name = name_form->as.sym;
     uint32_t borrow_param_mask = 0;
+    uint32_t own_param_mask = 0;
     
     /* Parse parameter vector */
     Form *params_form = method_form->as.list.items[1];
@@ -828,10 +829,17 @@ static TypeClassMethod *parse_typeclass_method(Elab *e, Form *method_form, Span 
         /* actual_p: number of real parameters encountered (keywords don't count). */
         uint8_t actual_p = 0;
         bool pending_borrow = false;
+        bool pending_own = false;
         for (uint32_t i = 0; i < n_params; i++) {
             Form *p = params_form->as.list.items[i];
             if (p->tag == F_SYM && p->as.sym == e->sym_caret_borrow) {
                 pending_borrow = true;
+                continue;
+            }
+            /* (`^own` marks the next parameter, as `^borrow` does: it is not
+             * a parameter itself) */
+            if (p->tag == F_SYM && p->as.sym == e->sym_caret_own) {
+                pending_own = true;
                 continue;
             }
             /* ECS E2d-P6 (Issue 2 secondary): substructural / borrow caret
@@ -860,6 +868,8 @@ static TypeClassMethod *parse_typeclass_method(Elab *e, Form *method_form, Span 
                 param_is_fn[actual_p] = false;
                 if (pending_borrow && actual_p < 32) borrow_param_mask |= 1u << actual_p;
                 pending_borrow = false;
+                if (pending_own && actual_p < 32) own_param_mask |= 1u << actual_p;
+                pending_own = false;
                 actual_p++;
             } else if (p->tag == F_KEYWORD) {
                 /* Inline type annotation for the previous parameter:
@@ -1234,6 +1244,7 @@ static TypeClassMethod *parse_typeclass_method(Elab *e, Form *method_form, Span 
     method->param_refine_vars  = param_refine_vars;
     method->param_explicit_type = param_explicit_type;
     method->borrow_param_mask = borrow_param_mask;
+    method->own_param_mask = own_param_mask;
     method->n_params = n_params;
     method->return_type = return_type;
     method->return_refine_pred = return_refine_pred;
@@ -4567,8 +4578,14 @@ static Expr *elab_definstance_inner(Elab *e, const Form *call) {
                 method_param_types = (Type *)arena_alloc(e->arena, 
                     max_method_params * sizeof(Type));
                 
+                bool inst_pending_own = false;
                 for (uint8_t j = 0; j < max_method_params; j++) {
                     Form *p = impl_params_form->as.list.items[j];
+                    /* (`^own` marks the next parameter; it is not one) */
+                    if (p->tag == F_SYM && p->as.sym == e->sym_caret_own) {
+                        inst_pending_own = true;
+                        continue;
+                    }
                     /* typeclass-method-resolution-ignores-the-class, "Trap for
                      * anyone writing a repro": a substructural / borrow caret
                      * annotates the NEXT parameter and is not a parameter
@@ -4894,6 +4911,12 @@ static Expr *elab_definstance_inner(Elab *e, const Form *call) {
                         if (n_method_params < 32 &&
                             (tc->methods[i].borrow_param_mask & (1u << n_method_params)))
                             method_params[n_method_params]->is_borrow = true;
+                        /* The class signature's `^own`, or the instance's. */
+                        if (inst_pending_own ||
+                            (n_method_params < 32 &&
+                             (tc->methods[i].own_param_mask & (1u << n_method_params))))
+                            method_params[n_method_params]->is_own = true;
+                        inst_pending_own = false;
                         if (param_is_poly) {
                             method_params[n_method_params]->is_poly_fn = true;
                             Type *pt = (Type *)arena_alloc(e->arena, sizeof(Type));
@@ -4955,6 +4978,11 @@ static Expr *elab_definstance_inner(Elab *e, const Form *call) {
                             if (n_method_params < 32 &&
                                 (tc->methods[i].borrow_param_mask & (1u << n_method_params)))
                                 method_params[n_method_params]->is_borrow = true;
+                            if (inst_pending_own ||
+                                (n_method_params < 32 &&
+                                 (tc->methods[i].own_param_mask & (1u << n_method_params))))
+                                method_params[n_method_params]->is_own = true;
+                            inst_pending_own = false;
                             if (param_is_poly) {
                                 method_params[n_method_params]->is_poly_fn = true;
                                 Type *pt = (Type *)arena_alloc(e->arena, sizeof(Type));

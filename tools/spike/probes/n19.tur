@@ -1,0 +1,13 @@
+;; expect: refused
+;; a lambda read out of one vector, handed to a function that keeps it in another
+(defn keep [fs : (Vec (fn [int] int)) f : (fn [int] int)] : int
+  (vec-push! fs f)
+  0)
+(defn main [] : int
+  (let [n (vec-len (vec-of 1 2 3))
+        a (:: (vec-new) (Vec (fn [int] int)))
+        b (:: (vec-new) (Vec (fn [int] int)))]
+    (vec-push! a (fn [x : int] : int (+ x n)))
+    (keep b (vec-get a 0))
+    (println ((vec-get b 0) 1))
+    0))

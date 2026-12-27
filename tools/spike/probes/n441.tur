@@ -1,0 +1,15 @@
+;; expect: refused
+;; warns: none
+;; two loops that call each other, both handing back the same variable:
+;; each captured the other, a function value, so neither is a loop (a limit, not
+;; a hazard).
+(defn build [n : int] : (Vec int)
+  (let [out (:: (vec-new) (Vec int))]
+    (letrec [even (fn [i : int] : (Vec int)
+                    (if (>= i n) out (do (vec-push! out i) (odd (+ i 1)))))
+             odd  (fn [i : int] : (Vec int)
+                    (if (>= i n) out (do (vec-push! out (- 0 i)) (even (+ i 1)))))]
+      (even 0))))
+(defn main [] : int
+  (println (vec-get (build 5) 3))
+  0)

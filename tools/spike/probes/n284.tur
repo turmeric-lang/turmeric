@@ -1,0 +1,12 @@
+;; expect: refused
+;; P6 loop pops (discards elements of) a captured container
+(defn drain [v : (Vec (Vec int))] : int
+  (let loop [n 0]
+    (if (= (vec-len v) 0) n (do (vec-pop! v) (loop (+ n 1))))))
+(defn main [] : int
+  (let [v : (Vec (Vec int)) (vec-new)]
+    (vec-push! v (vec-new))
+    (vec-push! v (vec-new))
+    (println (drain v))
+    (println (vec-len v)))
+  0)

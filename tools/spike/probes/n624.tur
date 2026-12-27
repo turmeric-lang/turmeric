@@ -1,0 +1,17 @@
+;; expect: leak
+;; warns: none
+;; prints: 645
+;; OPEN: such a value inside another is not freed, and nothing says so (the
+;; same with no flag).
+(defn mk0 [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+(defdata Hold (Hd int (fn [int] int)))
+(defdata Nest (Ns Hold int))
+(defn useh [p : Hold] : int (match p (Hd n h) (h n)))
+(defn b1 [i : int] : int
+  (let [q (Ns (Hd 3 (mk0 i)) 4)]
+    (match q (Ns p m) (+ m (useh p)))))
+(defn run [i : int n : int acc : int] : int
+  (if (= i n) acc (run (+ i 1) n (+ acc (b1 i)))))
+(defn main [] : int
+  (println (run 0 30 0))
+  0)

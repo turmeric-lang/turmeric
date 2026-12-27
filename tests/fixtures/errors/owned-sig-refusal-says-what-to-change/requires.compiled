@@ -1,0 +1,1 @@
+the owned-sig pass runs only when compiling: tur --interpret ignores --enable=owned-sig (docs/guides/owned-sig-guide.md), so the refusal this pins is never raised there

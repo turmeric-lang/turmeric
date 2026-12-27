@@ -2663,6 +2663,42 @@ struct TypeClassInstance *elab_sole_owner_drop_inst(Elab *e, const Type *t);
 bool elab_type_owns_drop_deep(Elab *e, const Type *t);
 Expr *elab_body_under_scope_drops(Elab *e, Expr *body, Span span);
 /* owned-containers-plan (elab_owned.c), --enable=owned-containers. */
+/* owned-signatures-spike-plan (elab_ownsig.c): the summary pass, and the
+ * type-directed frees it borrows from elab_owned.c. */
+void elab_ownsig_program(Elab *e, Expr **items, uint32_t n_items);
+void elab_ownsig_finish(Elab *e);
+bool osig_type_droppable(Elab *e, const Type *t);
+void osig_set_fn_leaf(bool on);
+void osig_set_positional(bool on);
+bool osig_fn_leaf_on(void);
+bool osig_env_take_fnstruct(Elab *e, const Expr *lam, Binding *v);
+bool osig_type_droppable_fn(Elab *e, const Type *t);   /* owned-sig: a lambda is a part of a global's replaced value */
+bool osig_type_owns(Elab *e, const Type *t);
+int64_t osig_cell_desc(const Type *t);
+bool osig_type_unboxed_sum(Elab *e, const Type *t);
+Expr *osig_build_drop(Elab *e, Binding *v, Span span);
+Expr *osig_build_drop_fields(Elab *e, Binding *v, uint32_t mask, Span span);
+Expr *osig_build_node_release(Elab *e, Binding *v, Span span);
+Expr *osig_build_closure_drop(Elab *e, Binding *v, Span span);
+Expr *osig_build_closure_pin(Elab *e, Binding *v, Span span);
+Expr *osig_build_closure_retain(Elab *e, Binding *v, Span span);
+Expr *osig_build_zero(Elab *e, Span span);
+void osig_mark_own_slot(Expr *a);
+uint32_t osig_struct_owned_fields(Elab *e, const Type *t);
+bool osig_type_boxed_sum(Elab *e, const Type *t);
+/* Field `fi` of the by-value struct `t` is a by-value struct that owns
+ * memory, held inline. */
+bool osig_field_inline_part(Elab *e, const Type *t, uint32_t fi);
+Expr *osig_drop_defer(Elab *e, Expr *call, Span span);
+bool osig_patch_elem_op(Elab *e, Expr *x);
+void osig_retarget(Expr *x, const Binding *from, Binding *to);
+void osig_closure_drop_setup(Elab *e);
+bool osig_env_take(Elab *e, const Expr *lam, Binding *v);
+bool osig_env_take_fn(Elab *e, const Expr *lam, Binding *v);
+Expr *osig_build_polyfn_drop(Elab *e, Binding *v, Span span);
+bool osig_type_boxes_payload(Elab *e, const Type *t);
+bool osig_type_reaches_container(Elab *e, const Type *t);
+Expr *osig_build_drop_replaced(Elab *e, Binding *v, uint32_t mask, Span span);
 bool owned_vec_type(const Type *t);
 bool owned_container_type(const Type *t);
 int64_t elab_owned_value_desc(const Type *t);

@@ -11802,6 +11802,12 @@ static bool ov_struct_depth1_containers(const AdtDef *sd);
 /* Set while a local's free is built: a struct of containers' Option/Result
  * pointer box is the base compiler's to free (ov_csum_local_cstruct). */
 static bool g_ov_csum_free_local = false;
+/* owned-signatures-spike-plan: set while that pass builds the free of a
+ * value a `set!` REPLACES.  The base compiler frees an Option's or a
+ * Result's pointer box for the value a local holds when its scope ends; the
+ * one a `set!` lets go of before that is nobody's, so its free takes the
+ * box too. */
+static bool g_osig_box_release = false;
 
 /* P5: the conditional hand-off.  The let's value -- through its `do`s and
  * both arms of each `if` -- has leaves that hand the container local `v` to
@@ -22322,7 +22328,81 @@ static bool ov_place_exit_drops(const Binding *b) {
            !g_ov_place_keeps[b->owned_place_id];
 }
 
+/* owned-signatures-spike-plan: under --enable=owned-sig a `^thread-local`
+ * global of a type that pass tracks owns its value as any global does (a
+ * `set!` frees the one it replaces), so a thread's last value is freed when
+ * the thread exits, through the hooks the place machinery above feeds the
+ * emitter.  Which: 1 a container or an optional container (by descriptor);
+ * 3 a by-value struct (its container fields, leaf by leaf).  0 none --
+ * closures, rc handles and boxes a plain copy shares are never freed here. */
+static int osig_field_kind(const AdtDef *sd, uint32_t fi, int depth);
+static const AdtDef *osig_struct_def(const Type *t);
+bool osig_global_kept(const Binding *g);   /* elab_ownsig.c */
+static int osig_tl_exit_class(const Binding *b) {
+    /* (the flag alone: with owned-containers itself enabled too, its place
+     * analysis has run and answers -- g_ov_place_decided.  That flag's
+     * global is on from the end of the spike's pass to the emitter, so it
+     * says nothing here.) */
+    if (!g_opt_owned_sig || g_ov_place_decided || !b || !b->is_global ||
+        !b->is_thread_local || !b->is_mut)
+        return 0;
+    /* (a value the spike's pass saw handed on -- a view of the global a
+     * lambda in a shared global captured -- outlives the thread: not freed
+     * at its exit, and the pass says so with TUR-W0728) */
+    if (osig_global_kept(b)) return 0;
+    bool sflag = g_opt_owned_containers;
+    g_opt_owned_containers = true;
+    int cls = 0;
+    OvKind k = OC_NONE;
+    bool cl = false;
+    if (ov_optc_inner(&b->type, NULL)) cls = 1;
+    else if (ov_drop_eligible(&b->type, &k, &cl) && k != OC_NONE && !cl) cls = 1;
+    else if (osig_struct_def(&b->type)) cls = 3;
+    g_opt_owned_containers = sflag;
+    return cls;
+}
+
+/* owned-signatures-spike-plan (TUR-W0728): does the thread-exit free above
+ * free everything a value of `b`'s type owns?  A container or an optional
+ * container; a by-value struct whose every owned field is one of those, or
+ * an inline struct of the same kind, none behind a box (the leaves
+ * owned_place_exit_leaf frees).  Anything else -- a function value, a sum,
+ * a box -- is lost with the thread. */
+static bool osig_tl_struct_frees_all(const AdtDef *sd, int depth) {
+    if (!sd || !sd->ctors[0] || depth > 6) return false;
+    for (uint32_t fi = 0; fi < sd->ctors[0]->n_fields; fi++) {
+        int fk = osig_field_kind(sd, fi, depth);
+        if (!fk) continue;
+        if (ov_field_boxed(sd, fi)) return false;
+        if (fk == 1 || fk == 3) continue;
+        const Type *ft = sd->ctors[0]->fields[fi].full_type;
+        const AdtDef *nd = (fk == 4 && ft) ? ov_byval_struct(ft) : NULL;
+        if (nd && nd != sd && osig_tl_struct_frees_all(nd, depth + 1)) continue;
+        return false;
+    }
+    return true;
+}
+bool osig_tl_exit_frees_all(const Binding *b) {
+    int cls = osig_tl_exit_class(b);
+    if (cls == 1) return true;
+    if (cls != 3) return false;
+    bool sflag = g_opt_owned_containers;
+    g_opt_owned_containers = true;
+    bool ok = osig_tl_struct_frees_all(ov_byval_struct(&b->type), 0);
+    g_opt_owned_containers = sflag;
+    return ok;
+}
+
 int64_t owned_place_exit_desc(const Binding *b) {
+    if (osig_tl_exit_class(b) == 1) {
+        bool sflag = g_opt_owned_containers;
+        g_opt_owned_containers = true;
+        Type in;
+        int64_t d = ov_optc_inner(&b->type, &in) ? ov_container_desc(&in, 0)
+                                                 : ov_container_desc(&b->type, 0);
+        g_opt_owned_containers = sflag;
+        return d;
+    }
     if (!ov_place_exit_drops(b) || b->owned_place_kind == OV_STRUCT_PLACE ||
         b->owned_place_kind == OV_SUM_PLACE || b->owned_place_kind == OV_DSUM_PLACE)
         return 0;
@@ -24508,6 +24588,43 @@ bool owned_place_exit_leaf(const Binding *b, uint32_t i, uint8_t *kind, const ch
     *desc = 0;
     *type = NULL;
     *boxdef = NULL;
+    if (osig_tl_exit_class(b) == 3) {
+        /* (the spike: the containers, and the optional containers, its free
+         * of the struct frees -- a field the struct owns, at any depth of
+         * inline structs; nothing else) */
+        bool sflag = g_opt_owned_containers;
+        g_opt_owned_containers = true;
+        bool more = false;
+        const AdtDef *sd = ov_byval_struct(&b->type);
+        OvLeaf ls2[OV_MAX_LEAVES];
+        uint32_t nl2 = sd ? ov_struct_leaves(sd, ls2) : 0;
+        if (nl2 < OV_MAX_LEAVES && i < nl2) {
+            const OvLeaf *l2 = &ls2[i];
+            more = true;
+            bool ok = !l2->cl && !l2->csum && l2->type && l2->n >= 1 && l2->n <= 4 &&
+                      osig_field_kind(sd, l2->idx[0], 0) != 0 &&
+                      osig_field_kind(sd, l2->idx[0], 0) != 5;
+            const AdtDef *d2 = sd;
+            for (uint32_t s2 = 0; ok && s2 < l2->n; s2++) {
+                if (!d2 || l2->idx[s2] >= d2->ctors[0]->n_fields ||
+                    !d2->ctors[0]->fields[l2->idx[s2]].name || ov_field_boxed(d2, l2->idx[s2])) {
+                    ok = false;
+                    break;
+                }
+                names[s2] = d2->ctors[0]->fields[l2->idx[s2]].name;
+                thru[s2] = NULL;
+                if (s2 + 1 < l2->n) d2 = ov_field_part(d2, l2->idx[s2], 1);
+            }
+            if (ok) {
+                Type in;
+                if (l2->opt) *desc = ov_optc_inner(l2->type, &in) ? ov_container_desc(&in, 0) : 0;
+                else *desc = ov_container_desc(l2->type, 0);
+                if (*desc) *n = l2->n;
+            }
+        }
+        g_opt_owned_containers = sflag;
+        return more;
+    }
     if (!ov_place_exit_drops(b) || b->owned_place_kind != OV_STRUCT_PLACE) return false;
     const AdtDef *def = ov_byval_struct(&b->type);
     if (!def) return false;
@@ -26160,6 +26277,13 @@ static bool ov_csum_is_node(const Type *t) {
  * drop can free -- at least one of those.  (Drop glue a closure field gives
  * the type is the only kind admitted: an rc or a drop-glued struct field is
  * neither.) */
+/* owned-sig: an opaque newtype is its int64 handle, and the pass tracks
+ * none -- so a sum that holds one beside a container, `(Result (Vec cstr)
+ * IoError)`, frees the container and leaves the handle to whoever freed it
+ * before.  (Not under owned-containers, which reads such a sum as nobody's.) */
+static bool ov_osig_opaque_word(const Type *t) {
+    return g_opt_owned_sig && t && t->kind == TY_ADT && t->as.adt_.def && t->as.adt_.def->is_opaque;
+}
 static const AdtDef *ov_csum_def(const Type *t) {
     Type args[16];
     uint8_t n = 0;
@@ -26191,6 +26315,7 @@ static const AdtDef *ov_csum_def(const Type *t) {
                 return NULL;
             }
             bool scalar = ov_scalar_kind(ft.kind);
+            if (!scalar && ov_osig_opaque_word(&ft)) scalar = true;
             /* (a struct of containers owns them: ov_csum_type_cstruct) */
             bool owner = !scalar && (ov_csum_type_owner(&ft) || ov_csum_type_cstruct(&ft));
             /* A plain struct -- inline, or a box the place frees -- except
@@ -26317,7 +26442,7 @@ static bool ov_csum_local_type(const Type *t) {
             Type ft = ov_csum_field_type(t, c, fi);
             bool fcl = !ov_csum_is_node(t) && ov_csum_type_closure(&ft);
             bool fct = ov_csum_type_container(&ft) || ov_csum_local_cstruct(t, def, &ft);
-            bool ok = fcl || fct || ov_scalar_kind(ft.kind) ||
+            bool ok = fcl || fct || ov_scalar_kind(ft.kind) || ov_osig_opaque_word(&ft) ||
                       (ov_csum_type_plain_struct(&ft) && !ov_csum_field_boxed(t, def, &ft));
             free_struct_app_type(ft);
             if (!ok) return false;
@@ -27913,7 +28038,8 @@ static Form *ov_csum_free_named(Elab *e, const Type *t, const char *old, int64_t
                     sub[nsub++] = form_list(a, sp, let_i, 3);
                 }
                 if (ov_csum_field_boxed(t, def, &fty) &&
-                    !(g_ov_csum_free_local && adt_field_is_ros_pointer_box(def, &fty))) {
+                    !(g_ov_csum_free_local && !g_osig_box_release &&
+                      adt_field_is_ros_pointer_box(def, &fty))) {
                     Form *ref_i[2] = { form_sym(a, sp, intern_cstr(e->st, "&")),
                                        form_sym(a, sp, intern_cstr(e->st, old)) };
                     Form *w_i[4] = { form_sym(a, sp, intern_cstr(e->st, "tur-owned-sum-field-word")),
@@ -36471,3 +36597,950 @@ void elab_owned_named_loop(Elab *e, Expr *letrec) {
         g_ov_cur_fn = saved;
     }
 }
+
+/* ------------------------------------------------------------------------
+ * owned-signatures-spike-plan: the type-directed frees, exported for
+ * elab_ownsig.c.  Nothing here decides who owns a value; each answers "what
+ * does freeing a value of this type take".
+ * ------------------------------------------------------------------------ */
+/* (Each runs with owned-containers' representation tests on: the frees are
+ * that feature's, and read the layouts it stores.) */
+/* How the free of field `fi` of the by-value struct `sd` is built: 0 it owns
+ * nothing; 1 an optional container; 2 a sum of containers; 3 a container; 4
+ * anything else a local of the field's type would free (a struct in the
+ * struct, a sum with a free of its own) -- by a local of that type. */
+static int osig_sclass(const Type *t, int depth);
+static bool osig_field_node_type(const CtorField *f, Type *out);
+static int osig_plain_class(const Type *t);
+static int osig_field_kind(const AdtDef *sd, uint32_t fi, int depth) {
+    OvKind k;
+    Type cst;
+    if (fi >= sd->ctors[0]->n_fields) return 0;
+    if (ov_cstruct_optc_field(sd, fi)) return 1;
+    if (ov_slocal_csum_field(sd, fi, &cst)) return 2;
+    if (ov_struct_field_container(sd, fi, &k) && k != OC_NONE) return 3;
+    const Type *ft = sd->ctors[0]->fields[fi].full_type;
+    Type nt;
+    /* (a sum stored as its node's word: a part whose free is built from its
+     * type, osig_sclass) */
+    if (!ft && sd->ctors[0]->fields[fi].name && osig_field_node_type(&sd->ctors[0]->fields[fi], &nt))
+        return osig_sclass(&nt, 0) == 1 ? 4 : 0;
+    if (!ft || !sd->ctors[0]->fields[fi].name || depth > 6) return 0;
+    /* (a function value: a lambda's captured data, freed through its header) */
+    if (ft->kind == TY_FN && !ft->as.fn.cfnptr) return 5;
+    const AdtDef *nd = ov_byval_struct(ft);
+    if (nd && nd != sd) {
+        for (uint32_t fj = 0; fj < nd->ctors[0]->n_fields; fj++)
+            if (osig_field_kind(nd, fj, depth + 1)) return 4;
+        return 0;
+    }
+    if (osig_plain_class(ft) == 2) return 4;
+    /* (a part whose free is built from its type: osig_sclass) */
+    return osig_sclass(ft, 0) == 1 ? 4 : 0;
+}
+static const AdtDef *osig_struct_def(const Type *t) {
+    const AdtDef *sd = ov_byval_struct(t);
+    if (!sd) return NULL;
+    for (uint32_t fi = 0; fi < sd->ctors[0]->n_fields; fi++)
+        if (osig_field_kind(sd, fi, 0)) return sd;
+    return NULL;
+}
+
+/* ------------------------------------------------------------------------
+ * owned-signatures-spike-plan, "a drop built from a type's structure".
+ *
+ * The frees above are one per SHAPE (ov_csum_local_type, ov_optc_inner,
+ * ov_dsum_def, a struct's field kinds): a type gets one only where a list
+ * names it.  The two functions below answer by recursion over the type
+ * instead -- a sum is its constructors, a struct is its fields, and the
+ * leaves are the containers -- so a composition of freeable parts is
+ * freeable, whatever its shape.  They are asked only for a type none of
+ * the lists names (osig_drop_class), so no free built before changes.
+ *
+ * What stops the recursion (osig_sclass -1, "no free is built"): a lambda
+ * (a global's is kept by rule; a local's is the base compiler's), a type
+ * variable, a counted handle, a `^heap` or recursive type, a sum held in
+ * another sum's constructor, and any layout the emitter's probes do not
+ * read (a struct kept behind a word, an unnamed field).
+ * ------------------------------------------------------------------------ */
+static bool g_osig_sfree_field = false;   /* the value freed is a struct's field, not a local */
+
+/* A field written as a non-generic sum is stored as the sum's node -- one
+ * word, the field's own type dropped and the sum's def kept in erased_adt.
+ * The type the program wrote, in *out. */
+static bool osig_field_node_type(const CtorField *f, Type *out) {
+    if (f->full_type || f->drop_inner_def || !f->erased_adt || f->kind != TY_INT) return false;
+    const AdtDef *d = f->erased_adt;
+    if (d->n_type_params != 0 || d->is_heap || d->is_opaque || d->n_ctors < 2 ||
+        adt_is_byvalue_product(d))
+        return false;
+    *out = type_adt((AdtDef *)d);
+    return true;
+}
+
+/* The sum `t` is, by its layout: a non-generic defdata (a node, or by value),
+ * a Result, an Option of a by-value struct (a pointer box), or a generic
+ * defdata's by-value monomorph. */
+static bool g_osig_fn_leaf = false;   /* osig_set_fn_leaf, below */
+static const AdtDef *osig_shead(const Type *t, Type *args, uint8_t *n) {
+    *n = 0;
+    if (!t) return NULL;
+    if (t->kind == TY_ADT) {
+        const AdtDef *def = t->as.adt_.def;
+        return (def && def->n_type_params == 0) ? def : NULL;
+    }
+    AdtDef *def = NULL;
+    if (!type_extract_adt_app(t, &def, args, n) || !def || !def->name || *n == 0 ||
+        *n != def->n_type_params)
+        return NULL;
+    if (strcmp(def->name, "Result") == 0) return def;
+    /* (an Option of a lambda is a tagged by-value sum, no niche) */
+    if (strcmp(def->name, "Option") == 0)
+        return (*n == 1 && (ov_byval_struct(&args[0]) ||
+                            (g_osig_fn_leaf && args[0].kind == TY_FN && !args[0].as.fn.cfnptr)))
+                   ? def : NULL;
+    return adt_app_is_byvalue_product(*t) ? def : NULL;
+}
+static bool osig_shead_ok(const AdtDef *def) {
+    /* (the library's Result and Option are `^copy` for their plain uses; one
+     * that holds a container is tracked like any owner, as the lists above
+     * have it.  A program's own `^copy` type says its copies share.) */
+    bool lib = def && def->name && def->from_stdlib &&
+               (strcmp(def->name, "Result") == 0 || strcmp(def->name, "Option") == 0);
+    return def && def->ctors && !def->is_heap && !def->is_opaque && !def->is_self_recursive &&
+           !def->has_result_types && !def->is_refined && (lib || !def->is_copy);
+}
+/* Field `fi` of `c`, the sum's type arguments put in (free_struct_app_type). */
+static bool osig_sfield_type(const AdtDef *def, const Type *args, uint8_t n, const CtorDef *c,
+                             uint32_t fi, Type *out) {
+    const CtorField *f = &c->fields[fi];
+    if (osig_field_node_type(f, out)) return true;
+    if (f->drop_inner_def || !f->full_type) return false;
+    *out = n ? substitute_adt_app_type_owned(f->full_type, def, args)
+             : clone_struct_app_type(*f->full_type);
+    return true;
+}
+/* A by-value struct a constructor of the sum `t` holds is behind a word: a
+ * node boxes every struct, an Option or a Result its payload, and a generic
+ * monomorph one wider than a word. */
+static bool osig_sfield_boxed(const Type *t, const AdtDef *def, const Type *ft) {
+    if (!ov_byval_struct(ft)) return false;
+    if (ov_csum_is_node(t) || adt_field_is_ros_pointer_box(def, ft)) return true;
+    if (t->kind == TY_ADT) return false;
+    return adt_field_is_wide_box(def, ft);
+}
+
+/* 0: a value of `t` owns nothing this pass frees.  1: it owns memory, and
+ * osig_sfree builds the free.  -1: it owns, or may own, memory no free is
+ * built for. */
+/* Set while the value a `set!` of a global replaces is freed (the pass's
+ * KEPT rules have already said nothing else holds it): a function value is
+ * then a part like a container, freed through the header every lambda's
+ * free goes through.  Off everywhere else -- a local holding a lambda is
+ * the base compiler's to free. */
+void osig_set_fn_leaf(bool on) { g_osig_fn_leaf = on; }
+bool osig_fn_leaf_on(void) { return g_osig_fn_leaf; }
+/* TUR_OSIG_NO_POSITIONAL=1: a by-value product whose owning fields have no
+ * names has no free (the behaviour before step 8's eleventh part). */
+static bool g_osig_positional = true;
+void osig_set_positional(bool on) { g_osig_positional = on; }
+static int osig_sclass(const Type *t, int depth) {
+    if (!t || depth > 6) return -1;
+    if (ov_scalar_kind(t->kind)) return 0;
+    if (t->kind == TY_FN) return t->as.fn.cfnptr ? 0 : g_osig_fn_leaf ? 1 : -1;
+    if (t->kind == TY_TYVAR) return -1;
+    if (ov_owns_nothing(*t, 0)) return 0;
+    OvKind k = OC_NONE;
+    bool cl = false;
+    Type in;
+    if (ov_is_container(t)) return (ov_drop_eligible(t, &k, &cl) && k != OC_NONE && !cl) ? 1 : -1;
+    if (ov_optc_inner(t, &in))
+        return (ov_drop_eligible(&in, &k, &cl) && k != OC_NONE && !cl) ? 1 : -1;
+    const AdtDef *sd = ov_byval_struct(t);
+    if (sd) {
+        if (sd->is_copy || sd->is_self_recursive) return -1;
+        /* (drop glue a struct has only for its function fields -- each a
+         * boxed handle -- is the free this builds, when a function value is
+         * a part; anything else that gives it glue is not read here) */
+        if (sd->needs_drop_glue) {
+            if (!g_osig_fn_leaf || sd->is_heap) return -1;
+            const CtorDef *c0 = sd->ctors[0];
+            bool fnf = false;
+            for (uint32_t fi = 0; fi < c0->n_fields; fi++) {
+                const CtorField *f = &c0->fields[fi];
+                if (f->drop_inner_def || f->kind == TY_RC || f->kind == TY_REF || f->kind == TY_WEAK ||
+                    f->kind == TY_ANY)
+                    return -1;
+                if (f->full_type && f->full_type->kind == TY_FN && !f->full_type->as.fn.cfnptr) fnf = true;
+            }
+            if (!fnf) return -1;
+        }
+        bool any = false;
+        const CtorDef *c = sd->ctors[0];
+        for (uint32_t fi = 0; fi < c->n_fields; fi++) {
+            const CtorField *f = &c->fields[fi];
+            Type nt;
+            const Type *ft = osig_field_node_type(f, &nt) ? &nt : f->full_type;
+            if (f->drop_inner_def || (f->erased_adt && !ft)) return -1;
+            if (!ft) {
+                if (ov_scalar_kind(f->kind)) continue;
+                return -1;
+            }
+            int fc = osig_sclass(ft, depth + 1);
+            /* (an owning field with no name -- a `defdata` of one
+             * constructor -- is reached by a `match`: osig_sfree) */
+            if (fc < 0 || (fc > 0 && !f->name && !(g_osig_positional && c->name))) return -1;
+            any |= fc > 0;
+        }
+        return any ? 1 : 0;
+    }
+    Type args[16];
+    uint8_t n = 0;
+    const AdtDef *def = osig_shead(t, args, &n);
+    if (def && osig_shead_ok(def)) {
+        bool any = false;
+        for (uint32_t ci = 0; ci < def->n_ctors; ci++) {
+            const CtorDef *c = def->ctors[ci];
+            if (!c) return -1;
+            for (uint32_t fi = 0; fi < c->n_fields; fi++) {
+                const CtorField *f = &c->fields[fi];
+                Type ft;
+                if (f->drop_inner_def) return -1;
+                bool node = osig_field_node_type(f, &ft);
+                if (!f->full_type && !node) {
+                    if (!f->erased_adt && ov_scalar_kind(f->kind)) continue;
+                    return -1;
+                }
+                if (!osig_sfield_type(def, args, n, c, fi, &ft)) return -1;
+                int fc;
+                if (ov_scalar_kind(ft.kind)) fc = 0;
+                /* (a sum stored as its node's word is a part like any other) */
+                else if (node || ov_is_container(&ft) || ov_optc_inner(&ft, &in) ||
+                         ov_byval_struct(&ft) || (g_osig_fn_leaf && ft.kind == TY_FN))
+                    fc = osig_sclass(&ft, depth + 1);
+                /* (a by-value sum in a sum, a handle, a lambda: how the
+                 * constructor holds it is not read here) */
+                else fc = ov_owns_nothing(ft, 0) ? 0 : -1;
+                free_struct_app_type(ft);
+                if (fc < 0) return -1;
+                any |= fc > 0;
+            }
+        }
+        return any ? 1 : 0;
+    }
+    /* (an opaque handle owns nothing this pass frees: it is a plain word) */
+    if (t->kind == TY_ADT && t->as.adt_.def && t->as.adt_.def->is_opaque) return 0;
+    return -1;
+}
+
+static Form *osig_sym(Elab *e, const char *nm, Span sp) {
+    return form_sym(e->arena, sp, intern_cstr(e->st, nm));
+}
+static const char *osig_fresh(Elab *e, const char *pre) {
+    char *nm = (char *)arena_alloc(e->arena, 32);
+    snprintf(nm, 32, "__osig_%s%u", pre, (unsigned)elab_fresh_id(e));
+    return nm;
+}
+/* The free of the value the variable `nm` (of type `t`, osig_sclass 1)
+ * holds, as a form.  `top`: the variable is the program's own local, whose
+ * Option or Result payload box the base compiler frees at the end of its
+ * scope -- anywhere else (a field, a constructor's payload, a value a
+ * `set!` replaces) this frees the box. */
+static Form *osig_sfree(Elab *e, const Type *t, const char *nm, bool top, Span sp) {
+    Arena *a = e->arena;
+    OvKind k = OC_NONE;
+    bool cl = false;
+    Type in;
+    if (t->kind == TY_FN) {
+        /* (tur_closure_drop (:: (:: nm :int) ptr)): through the carrier
+         * word, as osig_build_closure_call; a named function's constant
+         * box is left alone by it */
+        /* (through a local: a `match` binder is a pointer in C, not the
+         * carrier word the cast starts from) */
+        const char *fw = osig_fresh(e, "fw");
+        Form *asw[3] = { osig_sym(e, "::", sp), osig_sym(e, fw, sp),
+                         form_keyword(a, sp, intern_cstr(e->st, "int")) };
+        Form *asc[3] = { osig_sym(e, "::", sp), form_list(a, sp, asw, 3), osig_sym(e, "ptr", sp) };
+        Form *cl_i[2] = { osig_sym(e, "tur_closure_drop", sp), form_list(a, sp, asc, 3) };
+        Form *fb_i[2] = { osig_sym(e, fw, sp), osig_sym(e, nm, sp) };
+        Form *fl_i[3] = { osig_sym(e, "let", sp), form_vec(a, sp, fb_i, 2), form_list(a, sp, cl_i, 2) };
+        return form_list(a, sp, fl_i, 3);
+    }
+    if (ov_is_container(t)) {
+        (void)ov_drop_eligible(t, &k, &cl);
+        return ov_drop_form(e, ov_sym_target, nm, k, false, ov_elem_desc(t), ov_mm_boxed_vals(t), sp);
+    }
+    if (ov_optc_inner(t, &in)) return ov_optc_free_named(e, t, nm, sp);
+    const AdtDef *sd = ov_byval_struct(t);
+    if (sd) {
+        /* (do (let [F (. nm f)] FREE(F)) ... 0) */
+        const CtorDef *c = sd->ctors[0];
+        bool positional = false;
+        for (uint32_t fi = 0; fi < c->n_fields; fi++) {
+            const CtorField *f = &c->fields[fi];
+            Type nt;
+            const Type *fty = osig_field_node_type(f, &nt) ? &nt : f->full_type;
+            if (fty && !f->name && osig_sclass(fty, 1) == 1) positional = true;
+        }
+        if (positional) {
+            /* fields with no names, a `defdata` of one constructor:
+             * (match nm (C _ b1 ..) (do FREE(b1) .. 0)) */
+            Form **pat = (Form **)arena_alloc(a, (c->n_fields + 1) * sizeof(Form *));
+            Form **pb = (Form **)arena_alloc(a, (c->n_fields + 2) * sizeof(Form *));
+            uint32_t np = 0;
+            pb[np++] = osig_sym(e, "do", sp);
+            pat[0] = osig_sym(e, c->name, sp);
+            for (uint32_t fi = 0; fi < c->n_fields; fi++) {
+                const CtorField *f = &c->fields[fi];
+                Type nt;
+                const Type *fty = osig_field_node_type(f, &nt) ? &nt : f->full_type;
+                pat[fi + 1] = osig_sym(e, "_", sp);
+                if (!fty || osig_sclass(fty, 1) != 1) continue;
+                const char *bn = osig_fresh(e, "sb");
+                pat[fi + 1] = osig_sym(e, bn, sp);
+                pb[np++] = osig_sfree(e, fty, bn, false, sp);
+            }
+            pb[np++] = form_int(a, sp, 0);
+            Form *m_i[4] = { osig_sym(e, "match", sp), osig_sym(e, nm, sp),
+                             form_list(a, sp, pat, c->n_fields + 1), form_list(a, sp, pb, np) };
+            return form_list(a, sp, m_i, 4);
+        }
+        Form **body = (Form **)arena_alloc(a, (c->n_fields + 2) * sizeof(Form *));
+        uint32_t nb = 0;
+        body[nb++] = osig_sym(e, "do", sp);
+        for (uint32_t fi = 0; fi < c->n_fields; fi++) {
+            const CtorField *f = &c->fields[fi];
+            Type nt;
+            const Type *fty = osig_field_node_type(f, &nt) ? &nt : f->full_type;
+            if (!fty || !f->name || osig_sclass(fty, 1) != 1) continue;
+            const char *fn = osig_fresh(e, "sf");
+            Form *rd_i[3] = { osig_sym(e, ".", sp), osig_sym(e, nm, sp), osig_sym(e, f->name, sp) };
+            Form *b_i[2] = { osig_sym(e, fn, sp), form_list(a, sp, rd_i, 3) };
+            Form *let_i[3] = { osig_sym(e, "let", sp), form_vec(a, sp, b_i, 2),
+                               osig_sfree(e, fty, fn, false, sp) };
+            body[nb++] = form_list(a, sp, let_i, 3);
+        }
+        body[nb++] = form_int(a, sp, 0);
+        return form_list(a, sp, body, nb);
+    }
+    Type args[16];
+    uint8_t n = 0;
+    const AdtDef *def = osig_shead(t, args, &n);
+    if (!def) return form_int(a, sp, 0);
+    /* (do (match nm (C b0 _ b2) (do FREE(b0) FREE(b2) BOX... 0) ...)
+     *     (tur-owned-node-release nm) 0) */
+    uint32_t nm_items = 2 + 2 * def->n_ctors;
+    Form **m_i = (Form **)arena_alloc(a, nm_items * sizeof(Form *));
+    m_i[0] = osig_sym(e, "match", sp);
+    m_i[1] = osig_sym(e, nm, sp);
+    for (uint32_t ci = 0; ci < def->n_ctors; ci++) {
+        const CtorDef *c = def->ctors[ci];
+        Form **pat = (Form **)arena_alloc(a, (c->n_fields + 1) * sizeof(Form *));
+        Form **body = (Form **)arena_alloc(a, (2 * c->n_fields + 2) * sizeof(Form *));
+        uint32_t nb = 0;
+        body[nb++] = osig_sym(e, "do", sp);
+        pat[0] = osig_sym(e, c->name, sp);
+        for (uint32_t fi = 0; fi < c->n_fields; fi++) {
+            Type ft;
+            pat[fi + 1] = osig_sym(e, "_", sp);
+            if (!osig_sfield_type(def, args, n, c, fi, &ft)) continue;
+            if (!ov_scalar_kind(ft.kind) && osig_sclass(&ft, 1) == 1) {
+                const char *bn = osig_fresh(e, "sb");
+                pat[fi + 1] = osig_sym(e, bn, sp);
+                body[nb++] = osig_sfree(e, &ft, bn, false, sp);
+            }
+            if (osig_sfield_boxed(t, def, &ft) &&
+                !(top && !g_osig_box_release && adt_field_is_ros_pointer_box(def, &ft))) {
+                /* the struct's box: its word, read out of `nm` (a binder is
+                 * a copy of the struct, not the box) */
+                Form *ref_i[2] = { osig_sym(e, "&", sp), osig_sym(e, nm, sp) };
+                Form *w_i[4] = { osig_sym(e, "tur-owned-sum-field-word", sp),
+                                 form_list(a, sp, ref_i, 2), form_int(a, sp, (int64_t)ci),
+                                 form_int(a, sp, (int64_t)fi) };
+                Form *rel_i[2] = { osig_sym(e, "tur-owned-box-release", sp),
+                                   form_list(a, sp, w_i, 4) };
+                body[nb++] = form_list(a, sp, rel_i, 2);
+            }
+            free_struct_app_type(ft);
+        }
+        body[nb++] = form_int(a, sp, 0);
+        m_i[2 + 2 * ci] = form_list(a, sp, pat, c->n_fields + 1);
+        m_i[3 + 2 * ci] = form_list(a, sp, body, nb);
+    }
+    if (!ov_csum_is_node(t)) return form_list(a, sp, m_i, nm_items);
+    Form *rel_i[2] = { osig_sym(e, "tur-owned-node-release", sp), osig_sym(e, nm, sp) };
+    Form *do_i[4] = { osig_sym(e, "do", sp), form_list(a, sp, m_i, nm_items),
+                      form_list(a, sp, rel_i, 2), form_int(a, sp, 0) };
+    return form_list(a, sp, do_i, 4);
+}
+
+/* (the representation tests' flag is the caller's to have set) */
+static int osig_plain_class(const Type *t) {
+    if (!t || t->kind == TY_FN || t->kind == TY_TYVAR) return 0;
+    return (ov_dsum_def(t) || ov_optc_inner(t, NULL) || ov_csum_local_type(t)) ? 2 : 0;
+}
+/* 0 nothing to free; 1 a container; 2 a sum local with its own free; 3 a
+ * by-value struct, field by field; 4 a container of closures (not freed). */
+/* (the fn-leaf flag on) `t` is freed by its structure, and only because a
+ * function value is a part */
+static bool osig_sclass_by_fn(const Type *t) {
+    if (osig_sclass(t, 0) != 1) return false;
+    g_osig_fn_leaf = false;
+    int c = osig_sclass(t, 0);
+    g_osig_fn_leaf = true;
+    return c != 1;
+}
+static int osig_drop_class(Elab *e, const Type *t, OvKind *kind) {
+    if (!t) return 0;
+    bool closures = false;
+    bool sflag = g_opt_owned_containers;
+    const Elab *so = g_ov_open_elab;
+    g_opt_owned_containers = true;
+    g_ov_open_elab = e;
+    int cls = 0;
+    *kind = OC_NONE;
+    if (t->kind == TY_FN || t->kind == TY_TYVAR) cls = 0;
+    /* (a sum the lists free, when a function value is a part and the
+     * structural free covers it only because of that: freed by structure,
+     * lambdas and all -- the lists' free takes the containers beside a
+     * lambda and leaves the lambda) */
+    else if (osig_plain_class(t) == 2) cls = (g_osig_fn_leaf && osig_sclass_by_fn(t)) ? 5 : 2;
+    else if (ov_drop_eligible(t, kind, &closures) && *kind != OC_NONE) cls = closures ? 4 : 1;
+    else if (osig_struct_def(t)) cls = 3;
+    /* (none of the lists names it: by its structure) */
+    else if (osig_sclass(t, 0) == 1) cls = 5;
+    g_ov_open_elab = so;
+    g_opt_owned_containers = sflag;
+    return cls;
+}
+
+/* Does a value of `t` own heap memory this walk places an owner for? */
+bool osig_type_owns(Elab *e, const Type *t) {
+    OvKind k;
+    if (!t) return false;
+    if (osig_drop_class(e, t, &k) != 0) return true;
+    bool sflag = g_opt_owned_containers;
+    g_opt_owned_containers = true;
+    bool c = owned_container_type(t);
+    g_opt_owned_containers = sflag;
+    return c;
+}
+
+/* A sum whose values are nodes of their own: a deep sum, or a defdata of
+ * containers on the int64 carrier (ov_csum_is_node).  (The flag is the
+ * caller's to have set.) */
+static bool osig_sum_is_node(const Type *t) {
+    return ov_dsum_def(t) != NULL || (ov_csum_local_type(t) && ov_csum_is_node(t));
+}
+
+/* A sum whose payload a `match` can take out with nothing left to free: no
+ * box of its own (an optional container, a by-value sum of containers). */
+bool osig_type_unboxed_sum(Elab *e, const Type *t) {
+    OvKind k;
+    if (osig_drop_class(e, t, &k) != 2) return false;
+    bool sflag = g_opt_owned_containers;
+    g_opt_owned_containers = true;
+    bool boxed = osig_sum_is_node(t);
+    g_opt_owned_containers = sflag;
+    return !boxed;
+}
+
+/* A sum whose values are nodes of their own: the node is freed once a
+ * `match` has taken out what it held. */
+bool osig_type_boxed_sum(Elab *e, const Type *t) {
+    OvKind k;
+    if (osig_drop_class(e, t, &k) != 2) return false;
+    bool sflag = g_opt_owned_containers;
+    g_opt_owned_containers = true;
+    bool boxed = osig_sum_is_node(t);
+    g_opt_owned_containers = sflag;
+    return boxed;
+}
+
+bool osig_type_droppable(Elab *e, const Type *t) {
+    OvKind k;
+    int c = osig_drop_class(e, t, &k);
+    return c == 1 || c == 2 || c == 3 || c == 4 || c == 5;
+}
+/* ... when a function value it holds is a part (osig_set_fn_leaf). */
+bool osig_type_droppable_fn(Elab *e, const Type *t) {
+    bool s = g_osig_fn_leaf;
+    g_osig_fn_leaf = true;
+    bool r = osig_type_droppable(e, t);
+    g_osig_fn_leaf = s;
+    return r;
+}
+
+/* The fields of the by-value struct `t` that own memory, as a mask of field
+ * indices; 0 for any other type. */
+uint32_t osig_struct_owned_fields(Elab *e, const Type *t) {
+    OvKind k;
+    if (osig_drop_class(e, t, &k) != 3) return 0;
+    bool sflag = g_opt_owned_containers;
+    g_opt_owned_containers = true;
+    const AdtDef *sd = ov_byval_struct(t);
+    uint32_t m = 0;
+    for (uint32_t fi = 0; sd && fi < sd->ctors[0]->n_fields && fi < 31; fi++)
+        if (osig_field_kind(sd, fi, 0)) m |= 1u << fi;
+    g_opt_owned_containers = sflag;
+    return m;
+}
+
+/* Field `fi` of the by-value struct `t` is itself a by-value struct that
+ * owns memory, held inline (not behind a box): a part whose own fields can
+ * be handed out one at a time, as the struct's can. */
+bool osig_field_inline_part(Elab *e, const Type *t, uint32_t fi) {
+    bool sflag = g_opt_owned_containers;
+    const Elab *so = g_ov_open_elab;
+    g_opt_owned_containers = true;
+    g_ov_open_elab = e;
+    const AdtDef *sd = ov_byval_struct(t);
+    bool r = false;
+    if (sd && fi < sd->ctors[0]->n_fields) {
+        const Type *ft = sd->ctors[0]->fields[fi].full_type;
+        const AdtDef *nd = ft ? ov_byval_struct(ft) : NULL;
+        r = nd && nd != sd && osig_field_kind(sd, fi, 0) == 4 && !ov_field_boxed(sd, fi);
+    }
+    g_ov_open_elab = so;
+    g_opt_owned_containers = sflag;
+    return r;
+}
+
+/* A value of `t` holds a box a plain copy of it shares: a sum that boxes a
+ * plain struct, `(Option Pos)`, or a by-value struct with a field of one.
+ * Nothing owns such a box, so nothing frees it when a global is reassigned. */
+static bool osig_boxes_payload_rec(const Type *t, int depth) {
+    if (!t || depth > 4) return false;
+    if (ov_glued_sum(t)) return true;
+    const AdtDef *sd = ov_byval_struct(t);
+    if (!sd) return false;
+    for (uint32_t fi = 0; fi < sd->ctors[0]->n_fields; fi++)
+        if (osig_boxes_payload_rec(sd->ctors[0]->fields[fi].full_type, depth + 1)) return true;
+    return false;
+}
+bool osig_type_boxes_payload(Elab *e, const Type *t) {
+    bool sflag = g_opt_owned_containers;
+    const Elab *so = g_ov_open_elab;
+    g_opt_owned_containers = true;
+    g_ov_open_elab = e;
+    bool r = osig_boxes_payload_rec(t, 0);
+    g_ov_open_elab = so;
+    g_opt_owned_containers = sflag;
+    return r;
+}
+
+/* A value of `t` holds a container somewhere: in a field, in a sum's
+ * constructor, in a struct beside a counted handle.  (Whether anything
+ * frees it is another question: this is "there is heap memory to lose".) */
+bool osig_type_reaches_container(Elab *e, const Type *t) {
+    bool sflag = g_opt_owned_containers;
+    const Elab *so = g_ov_open_elab;
+    g_opt_owned_containers = true;
+    g_ov_open_elab = e;
+    bool r = t && ov_type_reaches_container(t);
+    g_ov_open_elab = so;
+    g_opt_owned_containers = sflag;
+    return r;
+}
+
+/* The lambda `lam`'s captured data takes the container local `v`: its drop
+ * glue frees `v` by its descriptor, as the base own pass arranges for a
+ * local it proves the lambda the only holder of (ov_env_takes).  Who else
+ * can reach `v` is the caller's to have settled; this is the part that
+ * depends on the type and on the lambda's representation.  False: no
+ * descriptor frees that type, or the env cannot own a capture. */
+bool closure_container_capture_can_be_owned(const Expr *lam, const Binding *b);
+bool osig_env_take(Elab *e, const Expr *lam, Binding *v) {
+    if (!lam || lam->kind != EX_CLOSURE || !v || g_interpret_mode) return false;
+    struct Closure *c = lam->as.closure_.closure;
+    if (!c || !c->fn || !c->fn->body) return false;
+    bool sflag = g_opt_owned_containers;
+    const Elab *so = g_ov_open_elab;
+    g_opt_owned_containers = true;
+    g_ov_open_elab = e;
+    bool ok = false;
+    if (ov_is_container(&v->type) && !v->is_mut && !v->is_mut_cell && !v->is_moved &&
+        !v->own_moved && !v->owned_by_capture && !v->is_global) {
+        int64_t desc = ov_container_desc(&v->type, 1);
+        uint32_t at = UINT32_MAX;
+        for (uint32_t i = 0; i < c->n_captures; i++)
+            if (c->captures[i] == v) at = i;
+        Binding *dw = scope_lookup(&e->global, intern_cstr(e->st, "tur-owned-drop-word"));
+        if (desc && at < 32 && dw && dw->is_global && closure_container_capture_can_be_owned(lam, v)) {
+            c->owned_capture_mask |= 1u << at;
+            v->owned_by_capture = true;
+            v->owned_env_container = true;
+            v->owned_env_desc = desc;
+            v->owned_env_dropw = dw;
+            ok = true;
+        }
+    }
+    g_ov_open_elab = so;
+    g_opt_owned_containers = sflag;
+    return ok;
+}
+
+/* The lambda `lam`'s captured data takes the plain function-typed parameter
+ * `v`, which this function took over: its drop glue drops the pair's env.
+ * Who else can reach `v` is the caller's to have settled.  False: the env
+ * cannot own a capture (inline C touches it, the lambda's value may view
+ * what it captured). */
+bool osig_env_take_fn(Elab *e, const Expr *lam, Binding *v) {
+    (void)e;
+    if (!lam || lam->kind != EX_CLOSURE || !v || g_interpret_mode) return false;
+    struct Closure *c = lam->as.closure_.closure;
+    if (!c || !c->fn || !c->fn->body) return false;
+    if (!v->is_param || v->is_fat || v->is_mut || v->is_mut_cell || v->is_global ||
+        v->is_borrow || v->owned_by_capture)
+        return false;
+    /* (the {env, fn} pair, or a function type's one handle) */
+    if (!v->is_poly_fn && !(v->type.kind == TY_FN && !v->type.as.fn.cfnptr)) return false;
+    uint32_t at = UINT32_MAX;
+    for (uint32_t i = 0; i < c->n_captures; i++)
+        if (c->captures[i] == v) at = i;
+    if (at >= 32 || !closure_container_capture_can_be_owned(lam, v)) return false;
+    c->owned_capture_mask |= 1u << at;
+    v->owned_by_capture = true;
+    v->owned_env_poly_fn = v->is_poly_fn;   /* (a handle: the emitter's TY_FN release) */
+    return true;
+}
+
+/* The lambda `lam`'s captured data takes the by-value struct `v`, all of
+ * whose owned parts are function fields held as boxed handles: its drop
+ * glue releases each of them (emit_owned_capture_release's struct arm,
+ * which the base compiler uses for a struct local a lambda is the only
+ * holder of).  Who else can reach `v` is the caller's to have settled.
+ * False: a field owns something that arm does not release, or the env
+ * cannot own a capture. */
+bool osig_env_take_fnstruct(Elab *e, const Expr *lam, Binding *v) {
+    (void)e;
+    if (!lam || lam->kind != EX_CLOSURE || !v || g_interpret_mode) return false;
+    struct Closure *c = lam->as.closure_.closure;
+    if (!c || !c->fn || !c->fn->body) return false;
+    if (v->is_mut || v->is_mut_cell || v->is_global || v->is_borrow || v->owned_by_capture ||
+        v->is_moved || v->own_moved || v->type.kind != TY_ADT)
+        return false;
+    const AdtDef *def = v->type.as.adt_.def;
+    if (!def || def->is_heap || def->is_opaque || def->is_copy || def->is_self_recursive ||
+        def->n_type_params != 0 || def->n_ctors != 1 || !def->ctors[0])
+        return false;
+    const CtorDef *ct = def->ctors[0];
+    bool any = false;
+    for (uint32_t fi = 0; fi < ct->n_fields; fi++) {
+        const CtorField *f = &ct->fields[fi];
+        if (f->drop_inner_def || f->erased_adt) return false;
+        if (f->kind == TY_FN && f->full_type && f->full_type->kind == TY_FN) {
+            /* (an unboxed one is a plain code pointer: nothing to free) */
+            if (f->full_type->as.fn.boxed && !f->full_type->as.fn.cfnptr) any = true;
+            continue;
+        }
+        if (!f->full_type) {
+            if (ov_scalar_kind(f->kind)) continue;
+            return false;
+        }
+        if (!ov_scalar_kind(f->full_type->kind) && !ov_owns_nothing(*f->full_type, 0)) return false;
+    }
+    if (!any) return false;
+    uint32_t at = UINT32_MAX;
+    for (uint32_t i = 0; i < c->n_captures; i++)
+        if (c->captures[i] == v) at = i;
+    if (at >= 32 || !closure_container_capture_can_be_owned(lam, v)) return false;
+    c->owned_capture_mask |= 1u << at;
+    v->owned_by_capture = true;
+    return true;
+}
+
+/* Make the emitted program's own closure free (`tur_closure_drop`, in every
+ * program's preamble) callable by name.  The declaration is elaborated for
+ * its binding only: no prototype is emitted, the definition comes first. */
+/* An argument handed to a parameter the callee takes over: the callee drops
+ * the function value's data, so a plain function pointer has to travel in a
+ * box (ov_mark_own_slot: the emitter boxes it, and copies a carrier that
+ * would otherwise be the address of a local). */
+void osig_mark_own_slot(Expr *a) { ov_mark_own_slot(a); }
+static bool g_osig_pin_used;
+static void osig_extern_void_ptr(Elab *e, const char *cname) {
+    Arena *a = e->arena;
+    Span sp = {0};
+    const Symbol *nm = intern_cstr(e->st, cname);
+    if (scope_lookup(e->scope, nm)) return;
+    Form *ps[2] = { form_sym(a, sp, intern_cstr(e->st, "h")),
+                    form_keyword(a, sp, intern_cstr(e->st, "ptr")) };
+    Form *ex[4] = { form_sym(a, sp, intern_cstr(e->st, "extern-c")), form_sym(a, sp, nm),
+                    form_vec(a, sp, ps, 2), form_keyword(a, sp, intern_cstr(e->st, "void")) };
+    (void)elab_form(e, form_list(a, sp, ex, 4));
+}
+void osig_closure_drop_setup(Elab *e) {
+    osig_extern_void_ptr(e, "tur_closure_drop");
+    /* (defined by the emitter when a program uses it: ensure_osig_pin) */
+    osig_extern_void_ptr(e, "tur_osig_closure_pin");
+    osig_extern_void_ptr(e, "tur_osig_closure_retain");
+    g_osig_pin_used = false;
+}
+
+/* The free of the node of the boxed sum `v` alone: what it held was taken
+ * out.  Elaborated by name. */
+Expr *osig_build_node_release(Elab *e, Binding *v, Span span) {
+    Arena *a = e->arena;
+    Form *r[2] = { form_sym(a, span, intern_cstr(e->st, "tur-owned-node-release")),
+                   form_sym(a, span, intern_cstr(e->st, v->name->name)) };
+    bool sflag = g_opt_owned_containers;
+    bool sb = g_ov_building_drop;
+    g_opt_owned_containers = true;
+    g_ov_building_drop = true;
+    Expr *x = elab_form(e, form_list(a, span, r, 2));
+    g_ov_building_drop = sb;
+    g_opt_owned_containers = sflag;
+    return x;
+}
+
+/* The free of the function value the local `v` holds, elaborated by name:
+ * `(tur_closure_drop (:: v ptr))`, the C function every lambda's free goes
+ * through (it does nothing for a named function's constant box). */
+static Expr *osig_build_closure_call(Elab *e, Binding *v, Span span, const char *cname);
+Expr *osig_build_closure_drop(Elab *e, Binding *v, Span span) {
+    return osig_build_closure_call(e, v, span, "tur_closure_drop");
+}
+/* Mark the function value `v` never-freed (emit_module.c's ensure_osig_pin
+ * has the header rule).  For a lambda the pass found more than one holder
+ * of; every later drop of it, by any of them, then does nothing. */
+bool elab_ownsig_pin_used(void) { return g_osig_pin_used; }
+Expr *osig_build_closure_pin(Elab *e, Binding *v, Span span) {
+    Expr *x = osig_build_closure_call(e, v, span, "tur_osig_closure_pin");
+    if (x) g_osig_pin_used = true;
+    return x;
+}
+/* One more holder of the function value `v` (ensure_osig_pin has the
+ * count's rule): `(tur_osig_closure_retain (:: v ptr))`. */
+Expr *osig_build_closure_retain(Elab *e, Binding *v, Span span) {
+    Expr *x = osig_build_closure_call(e, v, span, "tur_osig_closure_retain");
+    if (x) g_osig_pin_used = true;
+    return x;
+}
+/* The free of the plain function-typed parameter `v`, which its function
+ * took over: `TUR_OSIG_POLYFN_DROP(v)`, a macro of the block ensure_osig_pin
+ * writes (the parameter is a by-value {env, fn} pair in C, which no cast in
+ * the language reads the env out of). */
+static const BuiltinSpec g_osig_polyfn_drop_spec = {
+    "TUR_OSIG_POLYFN_DROP", NULL, 1, 1, {.kind = TY_UNKNOWN}, {.kind = TY_NIL},
+    BS_FUNC_CALL, "TUR_OSIG_POLYFN_DROP", NULL
+};
+Expr *osig_build_polyfn_drop(Elab *e, Binding *v, Span span) {
+    if (!v || !v->is_param || !v->is_poly_fn || v->is_fat) return NULL;
+    Expr *var = expr_new(e->arena, EX_VAR, v->type, span);
+    var->as.var.binding = v;
+    Expr **args = (Expr **)arena_alloc(e->arena, sizeof(Expr *));
+    args[0] = var;
+    Expr *call = expr_new(e->arena, EX_BUILTIN, TYPE_NIL, span);
+    call->as.builtin.spec = &g_osig_polyfn_drop_spec;
+    call->as.builtin.args = args;
+    call->as.builtin.n = 1;
+    g_osig_pin_used = true;
+    return call;
+}
+/* (the literal a let binds beside the pin, so the pin can sit between two
+ * of its bindings: `p (do (pin g) 0)`) */
+Expr *osig_build_zero(Elab *e, Span span) {
+    return elab_form(e, form_int(e->arena, span, 0));
+}
+static Expr *osig_build_closure_call(Elab *e, Binding *v, Span span, const char *cname) {
+    Arena *a = e->arena;
+    /* (through the carrier word: a cast of a function-typed NAME straight
+     * to `ptr` is a change of representation, which builds a new handle
+     * around the old one and would free that instead) */
+    Form *asw[3] = { form_sym(a, span, intern_cstr(e->st, "::")),
+                     form_sym(a, span, intern_cstr(e->st, v->name->name)),
+                     form_keyword(a, span, intern_cstr(e->st, "int")) };
+    Form *asc[3] = { form_sym(a, span, intern_cstr(e->st, "::")),
+                     form_list(a, span, asw, 3),
+                     form_sym(a, span, intern_cstr(e->st, "ptr")) };
+    Form *cl[2] = { form_sym(a, span, intern_cstr(e->st, cname)),
+                    form_list(a, span, asc, 3) };
+    bool sflag = g_opt_owned_containers;
+    bool sb = g_ov_building_drop;
+    g_opt_owned_containers = true;
+    g_ov_building_drop = true;
+    Expr *x = elab_form(e, form_list(a, span, cl, 2));
+    g_ov_building_drop = sb;
+    g_opt_owned_containers = sflag;
+    return x;
+}
+
+/* The free of the local `v`, elaborated by name: `v` must be in scope.  For
+ * a by-value struct, only the fields in `mask`. */
+Expr *osig_build_drop(Elab *e, Binding *v, Span span) {
+    return osig_build_drop_fields(e, v, ~0u, span);
+}
+Expr *osig_build_drop_fields(Elab *e, Binding *v, uint32_t mask, Span span) {
+    OvKind kind;
+    int cls = osig_drop_class(e, &v->type, &kind);
+    bool sflag = g_opt_owned_containers;
+    const Elab *so = g_ov_open_elab;
+    g_opt_owned_containers = true;
+    g_ov_open_elab = e;
+    Expr *r = NULL;
+    if (cls == 1 || cls == 4) {
+        r = ov_drop_call(e, v, NULL, kind, cls == 4, ov_elem_desc(&v->type),
+                         ov_mm_boxed_vals(&v->type), span);
+    } else if (cls == 2) {
+        r = ov_drop_call(e, v, NULL, OC_NONE, false, 0, false, span);
+    } else if (cls == 5) {
+        bool sb = g_ov_building_drop;
+        g_ov_building_drop = true;
+        r = elab_form(e, osig_sfree(e, &v->type, v->name->name, !g_osig_sfree_field, span));
+        g_ov_building_drop = sb;
+    } else if (cls == 3) {
+        const AdtDef *sd = ov_byval_struct(&v->type);
+        Expr *calls[64];
+        uint32_t n = 0;
+        for (uint32_t fi = 0; fi < sd->ctors[0]->n_fields && n < 64; fi++) {
+            OvKind fk;
+            Type cst;
+            Expr *c = NULL;
+            if (fi < 31 && !(mask & (1u << fi))) continue;
+            if (ov_cstruct_optc_field(sd, fi)) c = ov_optc_field_drop_call(e, v, sd, fi, span);
+            else if (ov_slocal_csum_field(sd, fi, &cst))
+                c = ov_csum_field_drop_call(e, v, sd, fi, &cst, span);
+            else if (ov_struct_field_container(sd, fi, &fk) && fk != OC_NONE)
+                c = ov_field_drop_call(e, v, sd, fi, fk, span);
+            else if (osig_field_kind(sd, fi, 0) == 5) {
+                /* a function value: `(tur_closure_drop (:: (. v f) ptr))` --
+                 * the C function every lambda's free goes through, which
+                 * does nothing for a named function's constant box */
+                Arena *a = e->arena;
+                const CtorField *f = &sd->ctors[0]->fields[fi];
+                Form *asc[3] = { form_sym(a, span, intern_cstr(e->st, "::")),
+                                 ov_cform(e, v, f->name, span),
+                                 form_sym(a, span, intern_cstr(e->st, "ptr")) };
+                Form *cl[2] = { form_sym(a, span, intern_cstr(e->st, "tur_closure_drop")),
+                                form_list(a, span, asc, 3) };
+                bool sb = g_ov_building_drop;
+                g_ov_building_drop = true;
+                c = elab_form(e, form_list(a, span, cl, 2));
+                g_ov_building_drop = sb;
+            } else if (osig_field_kind(sd, fi, 0) == 4) {
+                /* a struct in the struct, a sum with a free of its own: read
+                 * into a local of the field's type, which is freed as one */
+                const CtorField *f = &sd->ctors[0]->fields[fi];
+                char nm[48];
+                Type nt;
+                snprintf(nm, sizeof nm, "__osig_f%u", (unsigned)elab_fresh_id(e));
+                Binding *t2 = binding_new(e, intern_cstr(e->st, nm),
+                                          osig_field_node_type(f, &nt) ? nt : *f->full_type, false,
+                                          false, span);
+                scope_add(e->scope, t2);
+                bool sff = g_osig_sfree_field;
+                g_osig_sfree_field = true;
+                Expr *inner = osig_build_drop_fields(e, t2, ~0u, span);
+                g_osig_sfree_field = sff;
+                g_opt_owned_containers = true;
+                g_ov_open_elab = e;
+                bool sb = g_ov_building_drop;
+                g_ov_building_drop = true;
+                Expr *rd = inner ? elab_form(e, ov_cform(e, v, f->name, span)) : NULL;
+                g_ov_building_drop = sb;
+                if (rd) {
+                    c = expr_new(e->arena, EX_LET, inner->type, span);
+                    c->as.let_.bindings = (LetBinding *)arena_alloc(e->arena, sizeof(LetBinding));
+                    c->as.let_.bindings[0].binding = t2;
+                    c->as.let_.bindings[0].init = rd;
+                    c->as.let_.n = 1;
+                    c->as.let_.body = inner;
+                    t2->let_init = rd;
+                }
+            }
+            if (c) calls[n++] = c;
+        }
+        if (n == 1) r = calls[0];
+        else if (n > 1) {
+            r = expr_new(e->arena, EX_DO, calls[n - 1]->type, span);
+            r->as.do_.items = (Expr **)arena_alloc(e->arena, n * sizeof(Expr *));
+            memcpy(r->as.do_.items, calls, n * sizeof(Expr *));
+            r->as.do_.n = n;
+        }
+    }
+    g_ov_open_elab = so;
+    g_opt_owned_containers = sflag;
+    return r;
+}
+
+/* The free of the value `v` holds as a `set!` replaces it: what a local's
+ * free at the end of its scope frees, and the pointer box an Option or a
+ * Result keeps a struct of containers in -- which the base compiler frees
+ * for the value a local ends its scope with, and for no other. */
+Expr *osig_build_drop_replaced(Elab *e, Binding *v, uint32_t mask, Span span) {
+    bool sb = g_osig_box_release;
+    g_osig_box_release = true;
+    Expr *r = osig_build_drop_fields(e, v, mask, span);
+    g_osig_box_release = sb;
+    return r;
+}
+
+/* An operation that discards elements of the container its first argument
+ * is (overwrite, remove, clear, the program's own free): every container owns
+ * its elements, so the operation frees what it discards -- its `owned` word
+ * is set from the container's TYPE.  False: nothing to patch. */
+bool osig_patch_elem_op(Elab *e, Expr *x) {
+    if (!x || x->kind != EX_CALL || x->as.call_.fn_expr || !x->as.call_.fn_binding ||
+        !x->as.call_.fn_binding->is_global || x->as.call_.n_args < 1 || !x->as.call_.args[0])
+        return false;
+    const char *nm = ov_fn_name(x->as.call_.fn_binding);
+    if (!nm) return false;
+    const Type *ct = &x->as.call_.args[0]->type;
+    if ((ct->kind == TY_REF_IMMUT || ct->kind == TY_REF_MUT) && ct->as.ref_borrow.target_full)
+        ct = ct->as.ref_borrow.target_full;
+    OvKind kind;
+    int ecls = osig_drop_class(e, ct, &kind);
+    if (ecls != 1 && ecls != 4) return false;
+    bool sflag = g_opt_owned_containers;
+    const Elab *so = g_ov_open_elab;
+    g_opt_owned_containers = true;
+    g_ov_open_elab = e;
+    int64_t edesc = ov_elem_desc(ct);
+    bool mmbox = ov_mm_boxed_vals(ct);
+    int64_t vec_owned = ecls == 4 ? 4 : ov_elem_desc_bits(edesc);
+    int64_t mm_owned = ecls == 4 ? 1 : mmbox ? 2 : ov_elem_desc_bits(edesc);
+    bool did = false;
+    uint32_t n = x->as.call_.n_args;
+    if (kind == OC_VEC && vec_owned &&
+        ((strcmp(nm, "vec-set-o!") == 0 && n == 4) ||
+         ((strcmp(nm, "vec-drop-last-o!") == 0 || strcmp(nm, "vec-free-o") == 0) && n == 2))) {
+        Expr *lit = expr_new(e->arena, EX_INT_LIT, TYPE_INT, x->span);
+        lit->as.i = vec_owned;
+        x->as.call_.args[n - 1] = lit;
+        did = true;
+    } else if (kind == OC_MUTMAP && mm_owned) {
+        if (strcmp(nm, "mutmap-set!") == 0 && n == 4)
+            did = ov_retarget_owned(e, x, "mutmap-set-o!", mm_owned);
+        else if (strcmp(nm, "mutmap-delete!") == 0 && n == 3)
+            did = ov_retarget_owned(e, x, "mutmap-delete-o!", mm_owned);
+        else if (strcmp(nm, "mutmap-free") == 0 && n == 1)
+            did = ov_retarget_owned(e, x, "mutmap-free-o", mm_owned);
+    }
+    g_ov_open_elab = so;
+    g_opt_owned_containers = sflag;
+    return did;
+}
+
+Expr *osig_drop_defer(Elab *e, Expr *call, Span span) { return ov_drop_defer(e, call, span); }
+
+void osig_retarget(Expr *x, const Binding *from, Binding *to) {
+    OvRetarget r = { from, to };
+    ov_retarget_visit(x, &r);
+}
+
+/* owned-sig (leak A, owned-sig-mut-cell-leak-investigation): the descriptor a
+ * `^mut` cell that owns its container drops it by -- 0 unless the type is a
+ * container whose elements (and keys) can hold nothing, ov_cell_own's own
+ * test.  The spike decides the rest itself. */
+int64_t osig_cell_desc(const Type *t) {
+    Type ev, ek;
+    memset(&ev, 0, sizeof ev);
+    memset(&ek, 0, sizeof ek);
+    OvKind kd = ov_container_kind(t, &ev, &ek);
+    if (kd == OC_NONE || !ov_tco_cannot_hold(&ev, NULL, 0) ||
+        ((kd == OC_MAP || kd == OC_MUTMAP) && !ov_tco_cannot_hold(&ek, NULL, 0)))
+        return 0;
+    return ov_container_desc(t, 1);
+}
+

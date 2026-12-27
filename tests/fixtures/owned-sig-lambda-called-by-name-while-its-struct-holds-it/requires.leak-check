@@ -1,0 +1,1 @@
+a lambda a struct local took and that is still called by name is freed with the struct, not marked never-freed

@@ -1,0 +1,14 @@
+;; expect: refused
+;; warns: none
+;; fresh on one path, what it captured on another.
+(defn build [n : int] : (Vec int)
+  (let [out (vec-of 5)]
+    (letrec [go (fn [i : int] : (Vec int)
+                  (if (>= i 9) (vec-of i)
+                    (if (>= i n) out
+                      (go (+ i 1)))))]
+      (go 0))))
+(defn main [] : int
+  (println (vec-get (build 4) 0))
+  (println (vec-get (build 12) 0))
+  0)

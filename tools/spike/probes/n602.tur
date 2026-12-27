@@ -1,0 +1,14 @@
+;; expect: refused
+;; A factory that takes its parameter over, bound to a name as a value: a
+;; call through the name cannot say "takes over".
+(defn mk [f : (fn [int] int)] : (fn [int] int)
+  (fn [x : int] : int (f x)))
+(defn body [i : int] : int
+  (let [m mk
+        g (m (fn [x : int] : int (+ x i)))]
+    (g 1)))
+(defn run [i : int n : int acc : int] : int
+  (if (= i n) acc (run (+ i 1) n (+ acc (body i)))))
+(defn main [] : int
+  (println (run 0 30 0))
+  0)

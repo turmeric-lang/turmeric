@@ -1,0 +1,39 @@
+;; expect: clean
+;; warns: none
+;; prints: 3453
+;; The same returned, in an `Option`, read by a lambda that stays, built from
+;; a parameter with an early `return`, holding a container too, and under a
+;; second name.
+(defn mk0 [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+(defdata Hold (Hd int (fn [int] int)))
+(defdata HV (Hv (Vec int) (fn [int] int)))
+(defn useh [p : Hold] : int (match p (Hd n h) (h n)))
+(defn b1-mkh [i : int] : Hold (Hd i (mk0 i)))
+(defn b1 [i : int] : int
+  (useh (b1-mkh i)))
+(defn b2 [i : int] : int
+  (let [o (Some (Hd 3 (mk0 i)))]
+    (match o
+      (Some p) (useh p)
+      (None)   0)))
+(defn b3 [i : int] : int
+  (let [p (Hd 3 (mk0 i))
+        f (fn [x : int] : int (+ x (useh p)))]
+    (f 1)))
+(defn b4-pick [i : int f : (fn [int] int)] : int
+  (let [p (Hd i f)]
+    (if (> i 20) (return 7) 0)
+    (useh p)))
+(defn b4 [i : int] : int (b4-pick i (mk0 i)))
+(defn b5 [i : int] : int
+  (let [p (Hv (vec-of i 2) (mk0 i))]
+    (match p (Hv v h) (h (vec-len v)))))
+(defn b6 [i : int] : int
+  (let [p (Hd 3 (mk0 i))
+        q p]
+    (match q (Hd n h) (h n))))
+(defn run [i : int n : int acc : int] : int
+  (if (= i n) acc (run (+ i 1) n (+ acc (+ (b1 i) (b2 i) (b3 i) (b4 i) (b5 i) (b6 i))))))
+(defn main [] : int
+  (println (run 0 30 0))
+  0)

@@ -1,0 +1,60 @@
+;; --enable=owned-sig: whose a value is that a function written in inline C
+;; returns. The compiler cannot read the body, so the function says:
+;; `^own` before the return type is a new value the caller frees, `^borrow`
+;; is one the body still holds, which the caller only reads. Before this,
+;; every container such a function returned was freed by the caller, and
+;; one the body still held was then read after it was freed (hole 35;
+;; the fixture inline-c-tur-ret-heap-result, with the flag forced on).
+```c
+static void *stash;
+```
+
+(defn keep [^borrow v : (Vec int)] : nil
+  ```c
+  stash = (void *)(intptr_t)v;
+  ```)
+
+(defn kept [] ^borrow : (Vec int)
+  ```c
+  return (__TUR_RET__)(intptr_t)stash;
+  ```)
+
+(defn find [] ^borrow : (Option (Vec int))
+  ```c
+  return tur_some_ptr(stash);
+  ```)
+
+(defn make-row [n : int] ^own : (Vec int)
+  ```c
+  int64_t *h = calloc(3, sizeof *h);   /* a vector: data, len, cap */
+  int64_t *d = calloc(4, sizeof *d);
+  d[0] = n;
+  h[0] = (int64_t)(intptr_t)d;
+  h[1] = 1;
+  h[2] = 4;
+  return (__TUR_RET__)(intptr_t)h;
+  ```)
+
+(defn size [] : int
+  (match (find)
+    (Some v) (vec-len v)
+    (None)   0))
+
+(defn twice [f : (fn [int] (Vec int))] : int
+  (+ (vec-get (f 4) 0) (vec-get (f 4) 0)))
+
+(defn main [] : int
+  (let [v    (vec-of 7)
+        r    (make-row 5)
+        rows (:: (vec-new) (Vec (Vec int)))]
+    (keep v)
+    (println (vec-get (kept) 0))
+    (println (vec-get (kept) 0))
+    (println (size))
+    (println (size))
+    (println (vec-get r 0))
+    (println (vec-len (make-row 6)))
+    (vec-push! rows r)
+    (println (vec-len rows))
+    (println (twice make-row))
+    0))

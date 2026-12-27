@@ -1,0 +1,8 @@
+;; refused: used after it was moved
+(defn main [] : int
+  (let [v    (vec-of 1 2 3)
+        rows (:: (vec-new) (Vec (Vec int)))]
+    (vec-push! rows v)
+    (println (vec-len v))
+    (println (vec-len rows))
+    0))

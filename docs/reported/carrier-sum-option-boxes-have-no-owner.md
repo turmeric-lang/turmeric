@@ -533,3 +533,24 @@ facts to travel with the dictionary at runtime, or the monomorphization this
 report has always named. `hkt-constrained-continuation-dict` (outside the
 sweep list) is the same path with two user instances, 48 B. The 176 B and 16 B
 rows are the fixtures' own erasure, as attributed on 2026-10-08.
+
+## Outside the sweep list: `hkt-generic-calls-generic`, 1904 B (2026-12-20)
+
+Found scoring P5 of the owned-signatures spike, where this fixture (as
+`owned-hkt-generic-calls-generic`) moved from refused to leak. The leak is
+the base compiler's: with the flag off it is the same **1904 B in 107
+allocations** (83 cells of 16 B, 23 of 24 B). LeakSanitizer attributes them
+to `__tur_fatspill_tur_adt_Option__int_1` / `..._Result__int__int_1`,
+`__inst_Monad_bind_Option`, `__inst_Monad_bind_Result_tyvar`, `ok` /
+`ctor_Result_Ok`, and the `count_down__dict_*` / `add_one__dict_*` dict
+clones. That is the self-recursive constrained generic (`count-down` calls
+itself through `add-one`) and the `chain-twice` continuation path, neither of
+which the 2026-11-07 pinning covers. Repro:
+
+```sh
+TUR_RUNTIME=source TUR_CC_FLAGS="-O0 -g -fsanitize=address -Lbuild/src" \
+  ./build/tur build tests/fixtures/hkt-generic-calls-generic/input.tur -o /tmp/hg
+ASAN_OPTIONS=detect_leaks=1 /tmp/hg
+```
+
+Not attributed row by row yet; it is not counted in the 224 B above.

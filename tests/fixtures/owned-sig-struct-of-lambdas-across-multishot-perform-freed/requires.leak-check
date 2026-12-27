@@ -1,0 +1,1 @@
+a struct of lambdas live across a perform keeps the base compiler's once-only free

@@ -1,0 +1,14 @@
+;; expect: refused
+;; warns: none
+;; a field of a captured struct handed back as the function's value: a part
+;; of a local that ends with it.
+(defstruct Acc [xs : (Vec int) n : int])
+(defn run [n : int] : (Vec int)
+  (let [a (Acc (vec-of 1) n)]
+    (letrec [go (fn [i : int] : (Vec int)
+                  (if (= i 0) (.xs a)
+                    (do (vec-push! (.xs a) i) (go (- i 1)))))]
+      (go n))))
+(defn main [] : int
+  (println (vec-len (run 4)))
+  0)

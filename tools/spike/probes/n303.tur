@@ -1,0 +1,15 @@
+;; expect: refused
+;; P5 a user method chosen by the type it must give owns its argument: a read after the call is a use after a move
+(def ^mut keep : (Vec (Vec int)) (vec-new))
+(defclass Wr [f]
+  (wr [x : (Vec int) c : bool] : (f int)))
+(definstance Wr [Option]
+  (wr [x c] (if c (do (vec-push! keep x) (some 1)) (none))))
+(defn main [] : int
+  (let [v : (Vec int) (vec-of 1 2)
+        o (:: (wr v false) (Option int))]
+    (println (vec-len v))
+    (match o
+      (Some n) (println n)
+      (None) (println 0)))
+  0)

@@ -1,0 +1,25 @@
+;; expect: refused
+;; A field of one global is moved into another global.
+(defstruct Pos [x : int y : int])
+(defstruct Id [v : int])
+(defstruct Game [items : (Vec int) at : Pos score : int])
+(defdata Scene (Play Game (Vec int)) (Idle))
+(defdata Shape (Circle Pos (Vec int)) (Tag Id (Vec int) Pos) (Dot Pos) (Nil))
+(defdata Hold [A] (Has Pos A Id) (Gone))
+(defstruct World [scene : Scene tick : int])
+(defstruct Rs [r : (Result (Vec int) Pos) n : int])
+(defn mk [n : int] : Scene (Play (Game (vec-of n n) (Pos n n) n) (vec-of n)))
+(defn len [s : Scene] : int (match s (Play g v) (+ (vec-len v) (vec-len (. g items))) (Idle) 0))
+(def ^mut scene : Scene (Idle))
+(def ^mut world : World (World (Idle) 0))
+(defn swap! [^own s : Scene] : int (do (set! scene s) 1))
+(defn grab [] : int
+  (match scene (Play g v) (vec-len v) (Idle) 0))
+(defn main [] : int
+  (println (swap! (mk 1)))
+  (println (swap! (mk 2)))
+  (println (grab))
+  (set! world (World (mk 3) 1))
+  (set! scene (. world scene))
+  (println (grab))
+  0)

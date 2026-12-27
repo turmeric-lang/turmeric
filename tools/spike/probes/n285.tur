@@ -1,0 +1,10 @@
+;; expect: refused
+;; P6 the captured local is handed to a consuming callee before the loop runs -> must refuse
+(defn eat [^own v : (Vec int)] : int (vec-len v))
+(defn main [] : int
+  (let [v : (Vec int) (vec-new)]
+    (vec-push! v 3)
+    (letrec [go (fn [i : int] : int (if (< i 2) (go (+ i 1)) (vec-len v)))]
+      (println (eat v))
+      (println (go 0))))
+  0)

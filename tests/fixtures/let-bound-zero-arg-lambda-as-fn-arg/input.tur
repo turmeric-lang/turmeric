@@ -1,0 +1,39 @@
+;; let-bound-zero-arg-lambda-segfaults-as-fn-arg: a let-bound lambda that takes
+;; no arguments and captures nothing is a bare C function pointer.  Handed to a
+;; function-typed parameter it was read as a box (slot 0 = the code pointer),
+;; so the call jumped into the function's own machine code.  The fix for
+;; arities 1 and up (let-bound-noncapturing-lambda-segfaults-as-fn-arg) left
+;; arity 0 out.  Every result kind, a hand-on through a second function, an
+;; alias of a named function, and a choice between two such lambdas.
+(defstruct P [x : int y : int])
+(defn call-int [f : (fn [] int)] : int (f))
+(defn call-float [f : (fn [] float)] : float (f))
+(defn call-bool [f : (fn [] bool)] : bool (f))
+(defn call-cstr [f : (fn [] cstr)] : cstr (f))
+(defn call-p [f : (fn [] P)] : int (let [p (f)] (+ (.x p) (.y p))))
+(defn twice [f : (fn [] int)] : int (+ (f) (f)))
+(defn via [f : (fn [] int)] : int (twice f))
+(defn seven [] : int 7)
+(defn pick [c : bool] : int
+  (let [a (fn [] : int 1)
+        b (fn [] : int 2)]
+    (if c (call-int a) (call-int b))))
+(defn main [] : int
+  (let [gi (fn [] : int 7)
+        gf (fn [] : float 7.1)
+        gb (fn [] : bool true)
+        gs (fn [] : cstr "seven")
+        gp (fn [] : P (P 3 4))
+        al seven]
+    (println (call-int gi))
+    (println (call-float gf))
+    (println (call-bool gb))
+    (println (call-cstr gs))
+    (println (call-p gp))
+    (println (twice gi))
+    (println (via gi))
+    (println (call-int al))
+    (println (pick true))
+    (println (pick false))
+    (println (gi))
+    0))

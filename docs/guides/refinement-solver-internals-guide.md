@@ -1101,7 +1101,7 @@ gate-off build catches and the gate-on build lets through.
 went with the oracle; see "The Z3 oracle -- RETIRED in 0.32.5" above for why
 that costs less coverage than it sounds like.)
 
-Run the suite with the mandatory 12-minute timeout:
+Run the suite:
 
 ```sh
 bash tests/run.sh 2>&1 | grep -E '^(FAIL|summary)'

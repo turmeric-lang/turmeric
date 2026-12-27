@@ -1,0 +1,16 @@
+;; expect: clean
+;; warns: none
+;; prints: 22 7 8 515
+;; hole 30 (order of evaluation, run 59): an `if` and nested calls before a fresh argument.
+(def ^mut c 0)
+(defn nx [] : int (do (set! c (+ c 1)) c))
+(defn mkc [] : (Vec int) (do (set! c (* c 10)) (vec-of c)))
+(defn mkv [] : (Vec int) (do (set! c (+ c 100)) (vec-of c c)))
+(defstruct P [k : int v : (Vec int)])
+(defn mkp [] : P (do (set! c (+ c 1000)) (P c (vec-of c))))
+(defn f2 [k : int v : (Vec int)] : int (+ k (vec-get v 0)))
+(defn f3 [a : int b : (Vec int) d : int] : int (+ a (+ (vec-get b 0) d)))
+(defn g2 [v : (Vec int) w : (Vec int)] : int (+ (vec-get v 0) (vec-get w 0)))
+(defn own1 [^own v : (Vec int) w : (Vec int)] : int (+ (vec-len v) (vec-get w 0)))
+(defn say [n : int] : int (do (println n) n))
+(defn main [] : int (println (f2 (if (> (nx) 0) (nx) 0) (mkc))) (println (f3 (say 7) (mkc) (f2 (say 8) (mkv)))) 0)

@@ -1,0 +1,18 @@
+;; expect: leak
+;; warns: TUR-W0731
+;; prints: 90
+;; A `^mut` local lambda that captured a local read after it.
+(defn mk0 [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+(defn b1 [i : int] : int
+  (let [v      (vec-of i 2 3)
+        ^mut g (fn [x : int] : int (+ x (vec-len v)))]
+    (set! g (fn [x : int] : int (* x (vec-len v))))
+    (vec-len v)))
+(defn main [] : int
+  (let [^mut i 0
+        ^mut s 0]
+    (while (< i 30)
+      (set! s (+ s (b1 i)))
+      (set! i (+ i 1)))
+    (println s)
+    0))

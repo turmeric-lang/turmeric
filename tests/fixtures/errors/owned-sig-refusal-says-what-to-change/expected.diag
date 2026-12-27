@@ -1,0 +1,2 @@
+error [TUR-E0724]: owner not placed: used after it was moved ('v')
+help: read what you need from it before the move, or move it last (`tur explain TUR-E0724 moved`)

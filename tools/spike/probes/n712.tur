@@ -1,0 +1,13 @@
+;; expect: clean
+;; warns: none
+;; prints: 2370
+;; The lambda a `match` took out is called after the local is assigned: the
+;; `match` takes it, so the `set!` frees nothing of it (1,440 B before).
+(defstruct W [f : (fn [int] int) n : int])
+(def ^mut gof : (Option (fn [int] int)) (None))
+(defn adder [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+(defn callo [o : (Option (fn [int] int)) x : int] : int (match o (Some f) (f x) (None) x))
+(defn ido [o : (Option (fn [int] int))] : (Option (fn [int] int)) o)
+(defn mko [k : int] : (Option (fn [int] int)) (if (> k 3) (Some (adder k)) (None)))
+(defn c [i : int] : int (let [^mut y : (Option (fn [int] int)) (Some (adder i))] (match y (Some f) (do (set! y (Some (adder 50))) (+ (f i) (callo y 0))) (None) 0)))
+(defn main [] : int (let [^mut i 0 ^mut acc 0] (while (< i 30) (set! acc (+ acc (c i))) (set! i (+ i 1))) (println acc)) 0)

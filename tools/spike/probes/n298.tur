@@ -1,0 +1,11 @@
+;; expect: refused
+;; P5 a field of a live struct handed to pure would have two owners
+(defstruct Two [a : (Vec int) b : (Vec int)])
+(defn main [] : int
+  (let [t (make-struct Two :a (vec-of 1) :b (vec-of 2 3))
+        o (:: (pure (.a t)) (Option (Vec int)))]
+    (println (vec-len (.a t)))
+    (match o
+      (Some w) (println (vec-len w))
+      (None) (println 0)))
+  0)

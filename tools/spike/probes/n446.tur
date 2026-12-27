@@ -1,0 +1,11 @@
+;; expect: refused
+;; warns: none
+;; the part handed out by the inner scope was also stored by the arm: two
+;; owners.
+(defdata P (PV (Vec int) (Vec int)) (PN))
+(defn main [] : int
+  (let [all (:: (vec-new) (Vec (Vec int)))
+        v (let [o (PV (vec-of 1) (vec-of 2 3))]
+            (match o (PV a b) (do (vec-push! all b) b) (PN) (vec-of 9)))]
+    (println (+ (vec-len v) (vec-len all))))
+  0)

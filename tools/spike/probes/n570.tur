@@ -1,0 +1,21 @@
+;; expect: leak
+;; warns: none
+;; prints: 0 1 2
+;; The panicking path is taken, and caught around the call. The vector was
+;; handed to rows before the panic and is not freed twice; what the function
+;; still held (a.ys) is not freed: a panic frees nothing on its way out.
+(defstruct G [xs : (Vec int) ys : (Vec int) n : int])
+(defn mk [k : int] : G (G (vec-of k) (vec-of k (+ k 1)) k))
+(def rows-g (:: (vec-new) (Vec (Vec int))))
+(defn take-or-panic [k : int] : int
+  (let [a (mk 2)]
+    (when (= k 0)
+      (vec-push! rows-g (.xs a))
+      (panic "boom"))
+    (vec-len (.xs a))))
+(defn main [] : int
+  (println (vec-len rows-g))
+  (catch-unwind (fn [] : int (take-or-panic 0)))
+  (println (vec-len rows-g))
+  (println (vec-get (vec-get rows-g 0) 0))
+  0)

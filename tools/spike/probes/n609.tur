@@ -1,0 +1,51 @@
+;; expect: clean
+;; warns: none
+;; prints: 3050
+;; A `^mut` local of function type bound to a NAMED function owns what a
+;; later `set!` gives it; the free leaves the named function's box alone.
+(defn mk0 [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+(defn inc1 [x : int] : int (+ x 1))
+(defn dbl [x : int] : int (* x 2))
+(defn compose [f : (fn [int] int) g : (fn [int] int)] : (fn [int] int)
+  (fn [x : int] : int (g (f x))))
+(defn b1 [i : int] : int
+  (let [^mut g inc1]
+    (set! g (mk0 i))
+    (set! g inc1)
+    (set! g (mk0 (+ i 1)))
+    (g 1)))
+(defn b2 [i : int] : int
+  (let [^mut g inc1]
+    (if (> i 10) (set! g dbl) (set! g (mk0 i)))
+    (g 3)))
+(defn b3 [i : int] : int
+  (let [^mut g inc1]
+    (set! g (compose g dbl))
+    (set! g (compose g (mk0 i)))
+    (g 3)))
+(defn b4 [i : int] : int
+  (let [v      (:: (vec-new) (Vec (fn [int] int)))
+        ^mut g inc1]
+    (vec-push! v g)
+    (set! g (mk0 i))
+    (vec-push! v g)
+    (set! g dbl)
+    (+ (g 3) (+ ((vec-get v 0) 1) ((vec-get v 1) 1)))))
+(defn b5-pick [i : int] : (fn [int] int)
+  (let [^mut g inc1]
+    (if (> i 10) (set! g (mk0 i)) (set! g dbl))
+    g))
+(defn b5 [i : int] : int
+  (let [f (b5-pick i)]
+    (f 3)))
+(defn b6 [i : int] : int
+  (let [^mut g inc1]
+    (if (> i 10) (return (g i)) 0)
+    (set! g (mk0 i))
+    (if (> i 5) (return (g 2)) 0)
+    (g 1)))
+(defn run [i : int n : int acc : int] : int
+  (if (= i n) acc (run (+ i 1) n (+ acc (+ (b1 i) (b2 i) (b3 i) (b4 i) (b5 i) (b6 i))))))
+(defn main [] : int
+  (println (run 0 30 0))
+  0)

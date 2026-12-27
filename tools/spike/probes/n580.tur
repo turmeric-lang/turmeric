@@ -1,0 +1,15 @@
+;; expect: leak
+;; warns: TUR-W0731
+;; prints: 13 12
+;; The lambda is not the handle's only reader: the function calls it again
+;; after the lambda is gone. The lambda borrows it (hole 33's rule stands),
+;; so freeing the lambda does not free the handle under the later call.
+(defn both [^fat next : (fn [int] int)] : int
+  (let [_n next]
+    (let [g (fn [c : int] : int (+ (_n c) 1))]
+      (println (g 2)))
+    (_n 2)))
+(defn main [] : int
+  (let [a 10]
+    (println (both (fn [x : int] : int (+ x a)))))
+  0)

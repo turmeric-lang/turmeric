@@ -1,0 +1,10 @@
+;; expect: refused
+;; the linked call hands v over, and the callee reads v after it
+(defstruct Box [v : (Vec int)])
+(defn wrap [^own x : (Vec int)] : Box (Box x))
+(defn apply-then [f : (fn [(Vec int)] Box) ^own v : (Vec int)] : int
+  (let [b (f v)]
+    (+ (vec-len (.v b)) (vec-len v))))
+(defn main [] : int
+  (println (apply-then wrap (vec-of 1 2 3)))
+  0)

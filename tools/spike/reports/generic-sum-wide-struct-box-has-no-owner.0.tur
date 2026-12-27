@@ -1,0 +1,7 @@
+(defstruct Pos [x : int y : int])
+(defdata Hold [A] (Has Pos A) (Gone))
+(defn main [] : int
+  (let [h (Has (Pos 3 4) 5)
+        k h]
+    (println (match k (Has p v) (+ (. p y) v) (Gone) 0)))
+  0)

@@ -586,6 +586,11 @@ struct Binding {
      * owned_by_capture): the env's drop glue frees it through
      * `owned_env_dropw` (stdlib tur-owned-drop-word) by `owned_env_desc`. */
     bool          owned_env_container;
+    /* owned-sig: a plain function-typed parameter (the by-value {env, fn}
+     * pair) its function took over, captured by the one lambda that can
+     * still reach it: that lambda's captured data drops the pair's env
+     * (osig_env_take_fn; emit_owned_capture_release). */
+    bool          owned_env_poly_fn;
     int64_t       owned_env_desc;
     const struct Binding *owned_env_dropw;
     /* owned-container-in-mut-cell-never-dropped: this `^mut` cell (is_mut_cell)
@@ -747,6 +752,16 @@ struct Binding {
      * (Binding.spawn_share_closure) when its last reference goes, not by its
      * `let` -- a spawn may still be running on it when the let exits. */
     bool          cell_owned_by_share;
+    /* owned-place-drop-orphans-captured-mut-cell (a counted cell): no single
+     * owner frees this `^mut` cell, so it is counted.  Every cell box carries
+     * a count after its struct (emit_heap_ctor_body), 1 for the `let`; every
+     * env that captures it takes one at its fill and gives it back in its drop
+     * glue (keyed on this flag, so the two always pair), and the `let` gives
+     * its own back at its normal exit.  The last release frees the cell.
+     * Decided at the end of elaboration (emit_cell_count_decide); a program
+     * that can resume a continuation twice counts nothing
+     * (emit_mut_cell_counted). */
+    bool          cell_counted;
     /* r7rs-procedure-body-forward-reference: a `(def ^mut name : any init)`
      * the Pass-1 pre-pass declared ahead of the bodies, so a procedure
      * written above the def can name it; elab_def fills this binding in
@@ -1306,6 +1321,73 @@ struct Binding {
     const struct Expr  *owned_optc_init;
     /* owned-containers-plan: bit i set when parameter i is declared `^own`. */
     uint32_t            own_param_mask;
+    /* owned-signatures-spike-plan (hole 35): what a defn says of its own
+     * value, written before the return type -- `(defn f [] ^own : (Vec int)
+     * ...)`.  1 `^own`: a new value, the caller's to free.  2 `^borrow`: one
+     * the function still holds.  0: nothing said.  Read for a function
+     * written in C outside the library, whose body nobody here can read. */
+    uint8_t             result_decl;
+    /* owned-signatures-spike-plan (elab_ownsig.c).  On a function binding,
+     * its summary: what its value is (OSIG_RET_*), the parameters that value
+     * may be or view, and the parameters it consumes.  On a local, its role
+     * in the walk. */
+    uint8_t             osig_ret;
+    uint32_t            osig_ret_params;
+    uint32_t            osig_consumed;
+    bool                osig_addr_taken;
+    uint8_t             osig_role;       /* OSIG_ROLE_* */
+    struct Binding     *osig_root;       /* a view's owner, or NULL */
+    bool                osig_whole;      /* a view of the whole of osig_root */
+    uint32_t            osig_vfield;     /* a view of exactly this part of osig_root (OVal.field) */
+    uint32_t            osig_vfm;        /* a view: its owner's osig_fmoved when bound */
+    uint8_t             osig_moved;      /* OSIG_MV_* */
+    uint32_t            osig_fmoved;     /* fields of a struct owner moved out */
+    bool                osig_shell;      /* free only the node (payload taken) */
+    uint32_t            osig_gen;        /* an owner: bumped when views of it go stale */
+    uint32_t            osig_vgen;       /* a view: its owner's osig_gen when bound */
+    uint32_t            osig_pgen;       /* an owner: bumped when views of its PARTS go stale */
+    uint32_t            osig_vpgen;      /* a view of a part: its owner's osig_pgen when bound */
+    bool                osig_deep;       /* a view that reaches into a container's elements */
+    bool                osig_volatile;   /* a lambda that outlives the call discards parts of it */
+    bool                osig_captured;
+    bool                osig_ppin;       /* ...by a `perform` under a handler that may resume
+                                          * twice (pin_live), and for no other reason before */
+    bool                osig_counted;    /* owned-sig: a lambda with more than one holder whose
+                                          * holders are counted, not marked never-freed */
+    struct Binding     *osig_holder;     /* owned-sig: the struct or sum local whose
+                                          * constructor took this lambda local (held_live) */
+    bool                osig_given;      /* handed to code the pass has not read, or aliased by a
+                                          * name it does not follow: it frees nothing of it */
+    bool                osig_gkept;      /* a global so handed on: a `set!` keeps what it held */
+    struct Binding     *osig_gsrc;       /* a view of a global: which one (see OVal.g) */
+    bool                osig_let_bound;  /* a `let` of the program binds it (walk_let) */
+    bool                osig_shared;     /* a lambda with more than one holder: marked never-freed where it is bound (TUR-W0726) */
+    bool                osig_plain;      /* a lambda read as a plain value (not called, lent or aliased) */
+    bool                osig_lent;       /* a let-bound lambda captured it at some point */
+    bool                osig_loop_val;   /* a letrec-bound lambda read as a value or captured (never reset) */
+    bool                osig_loop_ok;    /* a letrec-bound lambda read as a named function (elab_ownsig loop_fn) */
+    uint8_t             osig_fn_fate;    /* a let-bound lambda: 0 the base compiler decides whether its
+                                          * scope frees it; 1 it does (still owned there, never handed
+                                          * on); 2 it does not (moved into another owner); 3 a `match`
+                                          * binder that took a lambda out of a node the base compiler
+                                          * frees nothing of: the owned-sig pass frees it */
+    bool                osig_fn_to_callee; /* a local function value handed to a parameter its callee
+                                          * takes over: the callee (or the lambda that took the
+                                          * parameter) frees it, so the continuation-style backend's
+                                          * own free of the local is off (cps_ir.c).  Also set for a
+                                          * `^mut` local that holds a lambda, every free of which is
+                                          * the owned-sig pass's.  Any other move leaves that
+                                          * backend's rule as it was. */
+    bool                osig_fn_vouched; /* osig_fn_fate 1, and the value may be freed through its header
+                                          * whatever expression made it (scope_end) */
+    bool                osig_frees_fns;  /* a local whose lambdas (in a sum, or in a sum in a struct) the
+                                          * owned-sig pass frees or moved on: the emitter frees none */
+    bool                osig_ret_lambda_ok; /* a function: every lambda it can hand back is one whose
+                                          * free releases its box and what the owned-sig pass gave its
+                                          * captured data, nothing else (ret_lambdas_settle) */
+    uint32_t            osig_param_idx;  /* 1-based, for a parameter */
+    struct Expr        *osig_first_move; /* where it was first moved */
+    uint32_t            osig_tk_mark;    /* scratch: bound inside the form a trial's key is taken of (trial_key) */
     /* owned-containers-plan R1: every value this function returns is a
      * closure nobody else holds -- a lambda written in its body, a named
      * function, or the result of a call to another such function -- so R1
@@ -2001,6 +2083,10 @@ struct FnDef {
      * declared_effect_row lives in Type.as.fn.effect_row (the annotated row);
      * this field carries the pass-computed row so both can coexist. */
     EffectRow     *inferred_effect_row;
+    /* owned-sig TUR-W0730 (elab_ownsig.c, abort_fns): this function's slot
+     * in the pass's may-perform-an-aborting-effect table, valid while
+     * osig_ab_gen is that table's generation. */
+    uint32_t       osig_ab_idx, osig_ab_gen;
     /* serial-receiver-effect-under-if-closure-or-leaf (shape 3): the effects
      * of the context callees of every serial-reset that hands this function
      * its continuation -- the frames a `(k v)` in it runs, whose effects

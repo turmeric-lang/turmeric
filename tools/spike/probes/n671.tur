@@ -1,0 +1,23 @@
+;; expect: leak
+;; warns: TUR-W0731
+;; prints: 30
+;; Was a use-after-free (step 8, twentieth part); now a leak the pass warns
+;; of (3,840 B; 6,000 B with no flag).  The library's `map-hamt` hands back
+;; the map's trie as a bare pointer, and the pointer leaves the map's scope:
+;; the map was freed where its scope ended, under the pointer `escm`
+;; returned.  The cost of the rule: a map whose trie is read inside the
+;; map's own scope is given up too (fixture owned-maps-local-dropped-kept,
+;; clean before, leaks 128 B with a warning now).
+(defn escm [n : int] : ptr<void>
+  (let [m (map-assoc (:: (map-new) (Map int int)) 1 n)]
+    (map-hamt m)))
+(defn c [i : int] : int
+  (hamt/count (escm i)))
+(defn main [] : int
+  (let [^mut i   0
+        ^mut acc 0]
+    (while (< i 30)
+      (set! acc (+ acc (c i)))
+      (set! i (+ i 1)))
+    (println acc))
+  0)

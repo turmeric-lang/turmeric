@@ -1,0 +1,5 @@
+;; expect: refused
+;; a lambda hands back the lambda it captured (review, run 59).
+(defn mk [k : int v : (Vec int)] : (fn [int] int) (fn [x : int] : int (+ x (+ k (vec-len v)))))
+(defn id1 [x : int] : int x)
+(defn main [] : int (let [g (mk 2 (vec-of 1 2)) t (fn [] : (fn [int] int) g)] (let [h (t)] (println (h 1))) (println (g 1)) (let [h (t)] (println (h 3)))) 0)

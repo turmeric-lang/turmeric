@@ -1,0 +1,11 @@
+;; expect: refused
+;; P6 loop hands its vec to a consuming callee on exit; caller reads the vec after -> must refuse
+(defn eat [^own v : (Vec int)] : int (vec-len v))
+(defn main [] : int
+  (let [v0 : (Vec int) (vec-new)]
+    (vec-push! v0 1)
+    (let [n (let loop [i 0 v v0]
+              (if (= i 2) (eat v) (do (vec-push! v i) (loop (+ i 1) v))))]
+      (println n)
+      (println (vec-len v0))))
+  0)

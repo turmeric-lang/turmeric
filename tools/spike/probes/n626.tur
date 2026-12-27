@@ -1,0 +1,52 @@
+;; expect: clean
+;; warns: none
+;; prints: 5056
+;; The lambda a factory returns owns the struct parameter it captured, when
+;; every owned part of the struct is a function field (step 8, eleventh
+;; part): a named local, two function fields, stored in a vector and a
+;; global, a path that makes no lambda, a named function in the field, the
+;; caller's own parameter, through two levels.
+(defn mk0 [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+(defstruct Only [g : (fn [int] int)])
+(defstruct Two [g : (fn [int] int) n : int])
+(defstruct FF [f : (fn [int] int) g : (fn [int] int)])
+(defn wrap [o : Only] : (fn [int] int) (fn [x : int] : int ((. o g) x)))
+(defn wrap2 [o : Two] : (fn [int] int) (fn [x : int] : int (+ ((. o g) x) (. o n))))
+(defn wrapff [o : FF] : (fn [int] int) (fn [x : int] : int ((. o g) ((. o f) x))))
+(def ^mut gf : (fn [int] int) (fn [x : int] : int x))
+(defn b1 [i : int] : int
+  (let [o (Only (mk0 i))
+        f (wrap o)]
+    (f 2)))
+(defn b2 [i : int] : int
+  (let [f (wrapff (FF (mk0 i) (fn [x : int] : int (* x 2))))]
+    (f 3)))
+(defn b3 [i : int] : int
+  (let [v (:: (vec-new) (Vec (fn [int] int)))]
+    (vec-push! v (wrap (Only (mk0 i))))
+    (set! gf (wrap2 (Two (mk0 i) 3)))
+    (+ ((vec-get v 0) 1) (gf 1))))
+(defn b4-maybe [c : bool o : Only] : (fn [int] int)
+  (if c (fn [x : int] : int ((. o g) x)) (mk0 1)))
+(defn b4 [i : int] : int
+  (let [f (b4-maybe (> i 10) (Only (mk0 i)))]
+    (f 2)))
+(defn b5-inc1 [x : int] : int (+ x 1))
+(defn b5 [i : int] : int
+  (let [f (wrap (Only b5-inc1))
+        g (wrap (Only b5-inc1))]
+    (+ (f i) (g 2))))
+(defn b6-pass [o : Only] : int
+  (let [f (wrap o)]
+    (f 3)))
+(defn b6 [i : int] : int (b6-pass (Only (mk0 i))))
+(defn b7-outer [i : int] : (fn [int] int) (wrap (Only (mk0 i))))
+(defn b7 [i : int] : int
+  (let [f (b7-outer i)
+        g (b7-outer (+ i 1))]
+    (+ (f 1) (g 1))))
+(defn run [i : int n : int acc : int] : int
+  (if (= i n) acc (run (+ i 1) n (+ acc (+ (b1 i) (b2 i) (b3 i) (b4 i) (b5 i) (b6 i) (b7 i))))))
+(defn main [] : int
+  (println (run 0 30 0))
+  0)

@@ -1,0 +1,11 @@
+;; expect: refused
+;; bare-function global: the global's value returned from a function, kept across a set!
+(def ^mut h : (fn [int] int) (fn [x : int] : int x))
+(defn mk [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+(defn get-h [] : (fn [int] int) h)
+(defn main [] : int
+  (set! h (mk 9))
+  (let [f (get-h)]
+    (set! h (mk 1))
+    (println (f 10)))
+  0)

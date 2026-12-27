@@ -1,0 +1,2 @@
+error [TUR-E0724]: owner not placed: a function written in C that does not say its value is new is used as a value ('make-row')
+help: write `^own` before its return type if each call makes a new value; if it hands back one it holds, call it by name (`tur explain TUR-E0724 fn-value`)

@@ -1,0 +1,15 @@
+;; expect: refused
+;; warns: TUR-W0726
+;; a lambda handing a plain parameter it captured to a call nobody here
+;; has read: the lambda cannot give the pair up (a function type cannot say
+;; so), and the box minted over it would outlive the data.
+(defn scale2 [x : float] : float (* x 2.0))
+(defn mk-sf [k : float] : (fn [(fn [float] float)] (fn [float] float))
+  (fn [^fat sig : (fn [float] float)] : (fn [float] float)
+    (fn [t : float] : float (* k (sig t)))))
+(defn through [g : (fn [float] float)] : (fn [] (fn [float] float))
+  (fn [] : (fn [float] float) ((mk-sf 2.0) g)))
+(defn main [] : int
+  (let [r (let [n 0.5 base (fn [t : float] : float (+ t n))] ((through base)))]
+    (println (r 7.1)))
+  0)

@@ -1,0 +1,15 @@
+;; expect: leak
+;; warns: TUR-W0730
+;; prints: 2
+;; a fresh argument bound to a hidden local, live across a perform in a later
+;; argument, under a clause that does not resume: TUR-W0730 names its line
+;; (run 60; before, nothing was said of a hidden local).  The flag-off build
+;; does not lower this perform.
+(defeffect Ask [n : int] : int)
+(defn two [v : (Vec int) k : int] : int (+ (vec-len v) k))
+(defn case0 [] : int
+  (do (println (two (vec-of 1 2) (perform (Ask 1))))
+      0))
+(defn main [] : int
+  (println (handle (case0) (Ask [n] r) (+ n 1)))
+  0)

@@ -521,6 +521,14 @@ A new prefix has to be added to `diag_looks_like_code` as well as to the
 table; one it does not accept is elaborated as source, and comes back as
 "unbound symbol 'TUR-X0001'".
 
+`tur explain <code> <topic>` prints one entry of a code that has several.
+Today that is `TUR-E0724` alone: `cmd_explain_main` calls
+`diag_explain_topic`, which looks the topic up in
+`src/compiler/diag_osig.inc` (generated; see
+[owned-sig-guide](owned-sig-guide.md#when-the-compiler-refuses-tur-e0724)).
+The topic may also be the reason as the error printed it. `tur --explain`
+does not take a topic.
+
 The REPL's `:explain [code]` (`turi/repl.c`) and the playground
 (`web/wasm_glue.c`) use the same three functions. Bare `:explain` explains
 the last code the REPL saw.

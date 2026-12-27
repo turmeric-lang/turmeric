@@ -1,0 +1,50 @@
+;; expect: leak
+;; warns: TUR-W0731
+;; prints: 4 4 4 5 2 3 7
+;; TUR-W0731, run 64: a local owner this pass would have freed where its
+;; scope ends and does not, said where it was given up.  One function per
+;; reason: stored into a struct the pass has no free for (into-struct);
+;; captured by a lambda that then leaves its scope (captured); the value of
+;; two branches that view different locals (either-branch, the first shape of
+;; owned-sig-view-of-either-owner-leaks-silently); a call that hands back
+;; either argument, with a named local (either-call, its second shape) and
+;; with a fresh argument nothing binds (either-arg).  All five leaked with
+;; no warning before.  Flag off: the same lines, 536 B.
+(defstruct Hd [f : (fn [int] int) n : int])
+(defstruct WH [x : Hd n : int])
+(defdata P (PV (Vec int) (Vec int)) (PN))
+(defn mkh [k : int] : Hd (Hd (fn [x : int] : int (+ x k)) k))
+(defn somef [k : int] : (Option (fn [int] int)) (Some (fn [x : int] : int (+ x k))))
+(defn maybe-vec [n : int] : (Option (Vec int))
+  (if (< n 0) (None) (Some (vec-of n n))))
+(defn pick [A] [c : int a : A b : A] : A (if (> c 0) a b))
+(defn into-struct [p : Hd] : int
+  (let [w (WH p 1)]
+    ((. (. w x) f) 1)))
+(defn captured [k : int] : int
+  (let [v (vec-of k 2 3)
+        f (fn [x : int] : int (+ x (vec-len v)))
+        h (Hd f 1)]
+    ((. h f) 1)))
+(defn either-branch [k : int] : int
+  (let [d (vec-of 7 8)
+        o (if (> k 2) (PV (vec-of k 1) (vec-of k 2 3)) (PN))
+        v (match o (PV a b) b (PN) d)]
+    (+ (vec-len v) (vec-len d))))
+(defn either-call [k : int] : int
+  (let [o (maybe-vec k)
+        d (vec-of 1 2 3)]
+    (vec-len (unwrap-or o d))))
+(defn either-arg [k : int] : int
+  (let [h (somef k)
+        g (pick 1 h (somef 2))]
+    (match g (Some m) (m 1) (None) 0)))
+(defn main [] : int
+  (println (into-struct (mkh 3)))
+  (println (captured 4))
+  (println (either-branch 1))
+  (println (either-branch 5))
+  (println (either-call 2))
+  (println (either-call -2))
+  (println (either-arg 6))
+  0)

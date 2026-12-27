@@ -1,0 +1,10 @@
+;; expect: refused
+;; handed back to its own function at another position: what reaches the
+;; other parameter is not what reaches this one.
+(defn walk-2 [f : (fn [(Vec int)] int) g : (fn [(Vec int)] int) n : int] : int
+  (if (= n 0) 0 (+ (f (vec-of n)) (walk-2 g f (- n 1)))))
+(defn take-len [^own v : (Vec int)] : int (vec-len v))
+(defn read-len [v : (Vec int)] : int (vec-len v))
+(defn main [] : int
+  (println (walk-2 take-len read-len 3))
+  0)

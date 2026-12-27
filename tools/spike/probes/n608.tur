@@ -1,0 +1,48 @@
+;; expect: clean
+;; warns: none
+;; prints: 378
+;; The same in functions the direct backend emits (the lambda is never called
+;; there): assigned, moved and assigned, in a loop with a `return`, handed out,
+;; and with lambdas written in place.
+(defn mk0 [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+(defn b1 [i : int] : int
+  (let [^mut g (mk0 1)]
+    (set! g (mk0 i))
+    5))
+(defn b2 [i : int] : int
+  (let [v      (:: (vec-new) (Vec (fn [int] int)))
+        ^mut g (mk0 1)]
+    (set! g (mk0 i))
+    (vec-push! v g)
+    (set! g (mk0 2))
+    (vec-len v)))
+(defn b3 [i : int] : int
+  (let [^mut g (mk0 1)
+        ^mut k 0]
+    (while (< k 4)
+      (set! g (mk0 (+ i k)))
+      (if (> (+ i k) 20) (return k) 0)
+      (set! k (+ k 1)))
+    k))
+(defn b4-keep [i : int] : (fn [int] int)
+  (let [^mut g (mk0 1)]
+    (set! g (mk0 i))
+    g))
+(defn b4 [i : int] : int
+  (let [v (:: (vec-new) (Vec (fn [int] int)))]
+    (vec-push! v (b4-keep i))
+    (vec-len v)))
+(defn b5 [i : int] : int
+  (let [^mut g (fn [x : int] : int (+ x i))]
+    (set! g (fn [x : int] : int (* x i)))
+    (set! g (let [v (vec-of i i)]
+              (fn [x : int] : int (+ x (vec-len v)))))
+    3))
+(defn main [] : int
+  (let [^mut i 0
+        ^mut s 0]
+    (while (< i 30)
+      (set! s (+ s (+ (b1 i) (b2 i) (b3 i) (b4 i) (b5 i))))
+      (set! i (+ i 1)))
+    (println s)
+    0))

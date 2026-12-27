@@ -478,7 +478,16 @@ const char *diag_code_to_string(DiagCode code) {
         case TUR_E0720_ELEMENT_BORROW_KEPT:        return "TUR-E0720";
         case TUR_W0721_PLACE_NOT_DROPPED_THREADS:  return "TUR-W0721";
         case TUR_E0722_CONTAINER_GLOBAL_REASSIGNED: return "TUR-E0722";
+        case TUR_E0724_OWNER_NOT_PLACED:           return "TUR-E0724";
         case TUR_W0723_GLOBAL_NOT_SEND:            return "TUR-W0723";
+        case TUR_W0725_GLOBAL_KEEPS_REPLACED:      return "TUR-W0725";
+        case TUR_W0726_LAMBDA_SHARED_KEPT:         return "TUR-W0726";
+        case TUR_W0727_LIVE_ACROSS_MULTISHOT:      return "TUR-W0727";
+        case TUR_W0728_THREAD_LOCAL_EXIT_KEPT:     return "TUR-W0728";
+        case TUR_W0729_METHOD_TYPE_PARAM_DROPPED:  return "TUR-W0729";
+        case TUR_W0730_LIVE_ACROSS_ABORT:          return "TUR-W0730";
+        case TUR_W0731_LOCAL_OWNER_GIVEN_UP:       return "TUR-W0731";
+        case TUR_W0732_INLINE_C_RESULT_NOT_FREED:  return "TUR-W0732";
         case TUR_E0400_CONTRACT_VIOLATED:          return "TUR-E0400";
         case TUR_E0401_POSTCOND_VIOLATED:          return "TUR-E0401";
         /* No `default:` -- a member added to the enum without a case is a
@@ -700,7 +709,16 @@ DiagCode diag_code_from_string(const char *s) {
     if (strcmp(s, "TUR-E0720") == 0) return TUR_E0720_ELEMENT_BORROW_KEPT;
     if (strcmp(s, "TUR-W0721") == 0) return TUR_W0721_PLACE_NOT_DROPPED_THREADS;
     if (strcmp(s, "TUR-E0722") == 0) return TUR_E0722_CONTAINER_GLOBAL_REASSIGNED;
+    if (strcmp(s, "TUR-E0724") == 0) return TUR_E0724_OWNER_NOT_PLACED;
     if (strcmp(s, "TUR-W0723") == 0) return TUR_W0723_GLOBAL_NOT_SEND;
+    if (strcmp(s, "TUR-W0725") == 0) return TUR_W0725_GLOBAL_KEEPS_REPLACED;
+    if (strcmp(s, "TUR-W0726") == 0) return TUR_W0726_LAMBDA_SHARED_KEPT;
+    if (strcmp(s, "TUR-W0727") == 0) return TUR_W0727_LIVE_ACROSS_MULTISHOT;
+    if (strcmp(s, "TUR-W0728") == 0) return TUR_W0728_THREAD_LOCAL_EXIT_KEPT;
+    if (strcmp(s, "TUR-W0729") == 0) return TUR_W0729_METHOD_TYPE_PARAM_DROPPED;
+    if (strcmp(s, "TUR-W0730") == 0) return TUR_W0730_LIVE_ACROSS_ABORT;
+    if (strcmp(s, "TUR-W0731") == 0) return TUR_W0731_LOCAL_OWNER_GIVEN_UP;
+    if (strcmp(s, "TUR-W0732") == 0) return TUR_W0732_INLINE_C_RESULT_NOT_FREED;
     if (strcmp(s, "TUR-E0400") == 0) return TUR_E0400_CONTRACT_VIOLATED;
     if (strcmp(s, "TUR-E0401") == 0) return TUR_E0401_POSTCOND_VIOLATED;
     return DIAG_CODE_NONE;
@@ -3831,7 +3849,9 @@ static const DiagExplanation diag_explanations_[] = {
       "that can start a thread (thread, threadpool, future, taskgroup, session,\n"
       "httpd) another thread may be using the value a `set!` would free.  The\n"
       "global is not freed on reassignment there (and does not count its\n"
-      "uses): the old value leaks, as it did before.\n"
+      "uses): the old value leaks, as it did before.  --enable=owned-sig\n"
+      "applies the same rule, to the value a `set!` replaces and to an\n"
+      "element a global container discards.\n"
       "\n"
       "The way out, when one thread uses the global or each thread should have\n"
       "its own, is `^thread-local`:\n"
@@ -3874,6 +3894,317 @@ static const DiagExplanation diag_explanations_[] = {
       "See docs/archive/send-check-ignores-rc-inside-a-struct-or-global.md.\n",
     },
     /* Retired, but `tur explain` still knows the code, so say what it was. */
+    /* owned-signatures-spike-plan */
+    { TUR_W0725_GLOBAL_KEEPS_REPLACED,
+      "TUR-W0725: a `^mut` global keeps the value a `set!` replaces\n"
+      "\n"
+      "Under --enable=owned-sig a `^mut` global that holds a container owns\n"
+      "it, and a `set!` frees the one it replaces.  That is sound because a\n"
+      "container has one owner: every other use of it is a view the compiler\n"
+      "follows, and a view of a global may not be used after the global is\n"
+      "assigned.\n"
+      "\n"
+      "Some values are not like that.  A function value may be the one that\n"
+      "is running when the `set!` happens, and a copy of it may be held\n"
+      "anywhere.  A sum that boxes a plain struct, `(Option Pos)`, is copied\n"
+      "freely, and every copy shares the box.  Nothing counts those uses, so\n"
+      "a `set!` of such a global does not free what it replaces: the old\n"
+      "value leaks.  The same holds for a type no free is built for yet (a\n"
+      "sum that holds a function value), and for a `set!` inside a form the\n"
+      "pass does not rewrite (`unsafe`).\n"
+      "\n"
+      "A `set!` of one field, `(set! (.sel g) v)`, frees what the field\n"
+      "held when the field is one of the global itself and its value has\n"
+      "one owner (a container, a sum or struct of containers).  A field of\n"
+      "a field, and a field of the kinds above, keep the old value.\n"
+      "\n"
+      "A global whose value, or a part of it, is handed to code the pass has\n"
+      "not read -- inline C, a function it could not check, a cast to a\n"
+      "plain word -- may still be held there.  Such a global keeps its old\n"
+      "value at a `set!`, at a field store and when an element of it is\n"
+      "overwritten or removed.\n"
+      "\n"
+      "    (def ^mut handler : (fn [int] int) start)\n"
+      "    (set! handler (make-handler))        ; TUR-W0725, once per global\n"
+      "\n"
+      "The warning is given once per global.  It costs memory, never safety.\n"
+      "Where it matters -- a global reassigned in a loop -- the ways out are\n"
+      "to hold the value in a container, which has one owner and is freed on\n"
+      "reassignment (a one-element `(Vec T)`), or to keep the global and\n"
+      "change what it points at rather than replace it.  In a program that\n"
+      "can start threads the reason is different and so is the code:\n"
+      "TUR-W0721.  See docs/upcoming/owned-signatures-spike-plan.md.\n",
+    },
+    { TUR_W0728_THREAD_LOCAL_EXIT_KEPT,
+      "TUR-W0728: a thread-local global's last value is lost with its thread\n"
+      "\n"
+      "Under --enable=owned-sig each thread has its own copy of a\n"
+      "`^mut ^thread-local` global.  A `set!` frees the value it replaces,\n"
+      "but the value a thread leaves behind has no later `set!`.  The thread\n"
+      "exit frees it as a `set!` would -- containers, sums and structs of\n"
+      "them, the lambdas they hold -- unless a part of it was handed to code\n"
+      "that may still hold it (stored in another global, given to inline C),\n"
+      "or its type is one no free is built for: a plain copy that shares a\n"
+      "box (`(Option Pos)`), a counted handle, a struct holding a lambda\n"
+      "stored inside another struct or a sum.  Such a value is lost with the\n"
+      "thread:\n"
+      "\n"
+      "    (defstruct Pos [x : int y : int])\n"
+      "    (def ^mut ^thread-local pick : (Option Pos) (None))\n"
+      "    (set! pick (Some (Pos 1 2)))         ; TUR-W0728, once per global\n"
+      "\n"
+      "Said only when the program can start a thread: the main thread's\n"
+      "copy is a global's last value at program exit, which is not counted\n"
+      "as a leak.  It costs memory, never safety.  The way out is to hold\n"
+      "the value in a container (a one-element `(Vec T)`), or to `set!` the\n"
+      "global to a value that owns nothing before the thread returns.  See\n"
+      "docs/upcoming/owned-signatures-spike-plan.md.\n",
+    },
+    { TUR_W0729_METHOD_TYPE_PARAM_DROPPED,
+      "TUR-W0729: an instance method drops a type-parameter value it owns\n"
+      "\n"
+      "Under --enable=owned-sig an instance method that hands a parameter on\n"
+      "-- stores it, returns it inside a constructor -- on some path owns it:\n"
+      "every call of the method gives the argument up.  When the parameter's\n"
+      "type is the class's type parameter, a path that does not hand it on\n"
+      "has nothing to free it with (the type is not known there), so a value\n"
+      "that owns something leaks on that path:\n"
+      "\n"
+      "    (defclass Keep [f] (keep [x : a] : (f a)))\n"
+      "    (definstance Keep [Option]\n"
+      "      (keep [x] (if (coin) (Some x) (None))))  ; TUR-W0729 on the None arm\n"
+      "\n"
+      "Borrowing the parameter instead would be unsafe: what the method hands\n"
+      "it to may keep it.  It costs memory, never safety.  The way out is to\n"
+      "hand the value on on every path.  See\n"
+      "docs/upcoming/owned-signatures-spike-plan.md.\n",
+    },
+    { TUR_W0730_LIVE_ACROSS_ABORT,
+      "TUR-W0730: an owner live across a perform leaks if the handler does not resume\n"
+      "\n"
+      "Under --enable=owned-sig a value with one owner -- a container, a\n"
+      "lambda that captures, a struct or sum of those -- is freed where its\n"
+      "owner's scope ends.  When that scope contains a `perform`, the code\n"
+      "after the `perform` is a continuation, and the free is part of it.  A\n"
+      "handler clause that returns without resuming the continuation -- an\n"
+      "exception, an early exit -- never runs that code, so the value leaks:\n"
+      "\n"
+      "    (defn work [k : int] : int\n"
+      "      (let [v (vec-of k 2 3)\n"
+      "            a (perform (Ask 1))]   ; TUR-W0730: v is live here\n"
+      "        (vec-push! v a)\n"
+      "        (vec-len v)))\n"
+      "    ... (handle (work 1) (Ask [n] r) (+ n 100))   ; r is never resumed\n"
+      "\n"
+      "The warning is given when some handler of the effect performed (or,\n"
+      "for a call to a function that performs, of any effect) may return\n"
+      "without resuming: its clause does not resume on every path.  A clause\n"
+      "that ends in `panic` or `exit` does not count -- the program ends.\n"
+      "Said once per name.  It costs memory, never safety.\n"
+      "\n"
+      "The ways out are to make the value after the `perform` rather than\n"
+      "before it, to hand it to the code that performs, or to resume.  See\n"
+      "docs/upcoming/owned-sig-free-on-abort-plan.md, which plans freeing\n"
+      "it on that path too.\n",
+    },
+    { TUR_W0731_LOCAL_OWNER_GIVEN_UP,
+      "TUR-W0731: a local owner is given up, and leaks\n"
+      "\n"
+      "Under --enable=owned-sig a value with one owner -- a container, a\n"
+      "lambda that captures, a struct or sum of those -- is freed where its\n"
+      "owner's scope ends.  This local is one the pass would have freed\n"
+      "there and does not, and nothing else frees it.  The message says\n"
+      "which of five reasons applies:\n"
+      "\n"
+      "  - It is stored or handed where the pass frees nothing: into a\n"
+      "    struct or sum the pass has no free for, to inline C that may\n"
+      "    keep it, to a function the pass has not read.\n"
+      "\n"
+      "        (defstruct WH [x : Hd n : int])     ; Hd holds a lambda\n"
+      "        (defn u [p : Hd] : int\n"
+      "          (let [w (WH p 1)]                 ; TUR-W0731: p\n"
+      "            ((. (. w x) f) 1)))\n"
+      "\n"
+      "  - A lambda that may outlive it captured it.  Such a lambda does\n"
+      "    not free what it captured:\n"
+      "\n"
+      "        (let [v (vec-of 1 2 3)\n"
+      "              f (fn [x : int] : int (+ x (vec-len v)))]\n"
+      "          (Hd f 1))                         ; TUR-W0731: v\n"
+      "\n"
+      "  - A value may be it or another local -- two branches, or a call\n"
+      "    that hands back either argument.  Neither is freed:\n"
+      "\n"
+      "        (let [d (vec-of 1 2 3) o (maybe-vec k)]\n"
+      "          (vec-len (unwrap-or o d)))        ; TUR-W0731: d\n"
+      "\n"
+      "  - A call hands it back as a bare pointer (`ptr<void>`).  The pass\n"
+      "    does not follow a bare pointer, so it cannot tell when the\n"
+      "    pointer's last use is, and frees nothing:\n"
+      "\n"
+      "        (defn raw [v : (Vec int)] : ptr<void> v)\n"
+      "        (let [v (vec-of 1 2 3)]\n"
+      "          (c-sum (raw v)))                  ; TUR-W0731: v\n"
+      "\n"
+      "    (For a library function that does this, `map-hamt`, the\n"
+      "    message is the first one.)\n"
+      "\n"
+      "  - Its type has no free: the pass cannot write one for it.\n"
+      "\n"
+      "A `^mut` local of function type has one more: in a function that\n"
+      "performs an effect, the lambda it holds is not freed when the local\n"
+      "is assigned (the `set!` could run once per resume).  Elsewhere it is.\n"
+      "\n"
+      "A function that hands back its function parameter on one path and a\n"
+      "view of something else on another has one more.  The parameter comes\n"
+      "back in a new box; the function's value is a view, so nobody owns\n"
+      "that box:\n"
+      "\n"
+      "        (defn first-or [o : (Option (fn [int] int)) d : (fn [int] int)]\n"
+      "            : (fn [int] int)\n"
+      "          (match o\n"
+      "            (Some f) f\n"
+      "            (None)   d))                    ; TUR-W0731: the box around d\n"
+      "\n"
+      "A fifth message is a leak one run may not show: a lambda stored in\n"
+      "a global captured the local.  The global's lambda holds it, and the\n"
+      "next `set!` of that global frees the lambda and not what it captured:\n"
+      "\n"
+      "        (let [f (adder k)]\n"
+      "          (set! on-event (fn [x : int] : int (f x))))   ; TUR-W0731: f\n"
+      "\n"
+      "A container captured that way is not warned of: the lambda owns it and\n"
+      "frees it.  Nor is a `^mut` local a lambda captures: its cell frees it.\n"
+      "\n"
+      "Said once per name.  It costs memory, never safety.  The ways out\n"
+      "depend on the reason: make the value where it is used (a fresh\n"
+      "argument is freed), hand over a copy, bind the lambda to a name and\n"
+      "call it in the same scope, or keep the value in a container or struct\n"
+      "the pass frees.  See docs/upcoming/owned-signatures-spike-plan.md.\n",
+    },
+    { TUR_W0732_INLINE_C_RESULT_NOT_FREED,
+      "TUR-W0732: a container an inline-C function returns is not freed\n"
+      "\n"
+      "Under --enable=owned-sig a container has one owner, which frees it.\n"
+      "The compiler finds the owner by reading each function.  It cannot\n"
+      "read a body written in C, so for a function in your own code whose\n"
+      "body is inline C and whose value is a container, or a sum or struct\n"
+      "that holds one, it has to be told whose the container is.  The body\n"
+      "may make a new one on each call, or hand back one it still holds (a\n"
+      "static, a cache, one of its arguments).  Freeing the second kind\n"
+      "would free it under its holder, so with nothing said the value is\n"
+      "taken as held: the caller never frees it, it cannot be stored where\n"
+      "an owner is needed, and a new container the body made leaks.\n"
+      "\n"
+      "Say which, before the return type:\n"
+      "\n"
+      "    (defn make-row [n : int] ^own : (Vec int)      ; a new one: the\n"
+      "      ```c ... ```)                                ; caller frees it\n"
+      "\n"
+      "    (defn cached-row [] ^borrow : (Vec int)        ; one it holds: the\n"
+      "      ```c ... ```)                                ; caller only reads\n"
+      "\n"
+      "Nothing checks the body against what is written.  `^own` on a body\n"
+      "that returns a container it still holds is a use of freed memory.\n"
+      "\n"
+      "The box of an `(Option T)` or `(Result T E)` an inline-C body returns\n"
+      "is the caller's whatever is written, and is freed as it is without\n"
+      "the flag (docs/guides/inline-c-results-guide.md); this is about the\n"
+      "container inside it.  The library's own inline C is not asked.  Said\n"
+      "once per function.  See docs/guides/owned-sig-guide.md.\n",
+    },
+    { TUR_W0727_LIVE_ACROSS_MULTISHOT,
+      "TUR-W0727: an owner live across a perform is never freed (multi-shot)\n"
+      "\n"
+      "Under --enable=owned-sig a value with one owner -- a container, a\n"
+      "lambda that captures, a struct or sum of those -- is freed where its\n"
+      "owner's scope ends.  When that scope contains a `perform`, the code\n"
+      "after the `perform` is a continuation.  A handler in the program that\n"
+      "resumes a continuation twice (`(Op [] ^multishot k)`) runs that code\n"
+      "twice, so a free written there would free the value twice:\n"
+      "\n"
+      "    (let [v (vec-of k 2 3)\n"
+      "          c (perform (Pick))]      ; TUR-W0727: v is live here\n"
+      "      (vec-push! v c)\n"
+      "      (vec-len v))\n"
+      "\n"
+      "So in a program that has such a handler anywhere, nothing live across\n"
+      "a `perform` is freed by the function that owns it.  It leaks, and this\n"
+      "warning says so once per name.  It costs memory, never safety.\n"
+      "\n"
+      "In a program whose handlers all resume at most once, these values are\n"
+      "freed as usual and nothing is said.  The ways out are to make the\n"
+      "value after the `perform` rather than before it, or to hand it to the\n"
+      "code that performs instead of keeping it across the call.  See\n"
+      "docs/upcoming/owned-signatures-spike-plan.md.\n",
+    },
+    { TUR_W0726_LAMBDA_SHARED_KEPT,
+      "TUR-W0726: a function value with two holders is never freed\n"
+      "\n"
+      "Under --enable=owned-sig a lambda that captures has one owner, which\n"
+      "frees it and what it captured.  Handing it to something that keeps\n"
+      "it -- a struct field, a global, a function that stores it -- moves\n"
+      "it there.  A program that then uses the same name again has two\n"
+      "holders of one lambda:\n"
+      "\n"
+      "    (let [g (fn [x : int] : int (+ x k))]\n"
+      "      (register g)               ; g moves: register stores it\n"
+      "      (g 1))                     ; g again: two holders\n"
+      "\n"
+      "That program is accepted without a warning: the compiler counts the\n"
+      "holders, and the last one to let go frees the lambda.  It can count\n"
+      "them when it can say where each holder takes the lambda.  This\n"
+      "warning is for the shapes where it cannot:\n"
+      "\n"
+      "    (register (if c g h))        ; taken on one path only\n"
+      "    (fn [t : int] : int (g t))   ; another lambda captured g\n"
+      "    (perform (Pick))             ; g live where a handler may resume\n"
+      "                                 ; twice\n"
+      "\n"
+      "and for a lambda's own `^fat` parameter and a lambda first found\n"
+      "shared late in the analysis.  There the lambda is marked so that no\n"
+      "holder frees it: it and everything it captured stay allocated until\n"
+      "the program ends.  It costs memory, never safety.  The warning is\n"
+      "given once per name.\n"
+      "\n"
+      "Where it matters -- the lambda is made in a loop -- the ways out are\n"
+      "to bind the value of the `if` to a name first, to write the lambda\n"
+      "once per holder (each is then its own value with one owner), to give\n"
+      "the holders a named top-level function (which captures nothing and\n"
+      "is never freed anyway), or to lend the lambda to code that only\n"
+      "calls it instead of storing it.  Covered: a name a `let` binds to a\n"
+      "function value, and a `^fat` function parameter.  A plain function\n"
+      "parameter, a `match` binder and a struct that holds a lambda, used\n"
+      "after they moved, are still refused (TUR-E0724).  See\n"
+      "docs/upcoming/owned-signatures-spike-plan.md.\n",
+    },
+    { TUR_E0724_OWNER_NOT_PLACED,
+      "TUR-E0724: the owner of a value could not be placed\n"
+      "\n"
+      "Under --enable=owned-sig every container, every lambda that captures\n"
+      "and every struct or sum that holds one has one owner, and is freed\n"
+      "where its owner's scope ends.  The compiler finds the owner from each\n"
+      "function's summary: its value is new, or a view of a parameter; a\n"
+      "parameter is borrowed, or taken.  Where it cannot say who owns a value\n"
+      "it stops with this error.  It never guesses, and a refused program is\n"
+      "not necessarily wrong: it is one the checker cannot free safely.\n"
+      "\n"
+      "The message after `owner not placed:` is the reason, and the `help`\n"
+      "line under it says what to change.  The reasons fall into the topics\n"
+      "below.  Each topic has an entry with a refused program and the rewrite\n"
+      "that is accepted:\n"
+      "\n"
+      "    tur explain TUR-E0724 <topic>\n"
+      "    tur explain TUR-E0724 '<the reason, as printed>'\n"
+      "\n"
+      "The ways out are few: read what you need before a value moves; take a\n"
+      "part out (`vec-pop!`, `mutmap-take!`, a `match` on the owner) instead\n"
+      "of reading it; write `^own` on a parameter the function keeps; bind a\n"
+      "value with a `let`; or share it with `rc<T>`.  The guide is\n"
+      "docs/guides/owned-sig-guide.md.\n"
+      "\n"
+      "Topics, and the reasons in each:\n",
+    },
     { TUR_E0722_CONTAINER_GLOBAL_REASSIGNED,
       "TUR-E0722: a global that holds a container is reassigned (retired)\n"
       "\n"
@@ -4166,10 +4497,56 @@ static const DiagExplanation diag_explanations_[] = {
 
 /* Phase HKT-P5: Print the long-form explanation for `code` to `out`.
  * Returns true if an explanation was found and printed, false otherwise. */
+typedef struct { const char *why, *topic, *help; } OsigReason;
+typedef struct { const char *topic, *title, *text; } OsigTopic;
+#include "diag_osig.inc"
+#define N_OSIG_REASONS ((int)(sizeof osig_reasons_ / sizeof osig_reasons_[0]))
+#define N_OSIG_TOPICS  ((int)(sizeof osig_topics_ / sizeof osig_topics_[0]))
+
+const char *diag_osig_reason(const char *why, const char **topic) {
+    if (topic) *topic = NULL;
+    if (!why) return NULL;
+    for (int i = 0; i < N_OSIG_REASONS; i++)
+        if (strcmp(osig_reasons_[i].why, why) == 0) {
+            if (topic) *topic = osig_reasons_[i].topic;
+            return osig_reasons_[i].help;
+        }
+    return NULL;
+}
+
+bool diag_explain_topic(DiagCode code, const char *topic, FILE *out) {
+    if (code != TUR_E0724_OWNER_NOT_PLACED || !topic) return false;
+    /* (a reason's text, with or without the "owner not placed: " in front
+     * and the name in brackets behind) */
+    const char *t = topic;
+    if (strncmp(t, "owner not placed: ", 18) == 0) t += 18;
+    for (int i = 0; i < N_OSIG_REASONS; i++) {
+        size_t n = strlen(osig_reasons_[i].why);
+        if (strncmp(osig_reasons_[i].why, t, n) == 0 && (t[n] == '\0' || t[n] == ' ')) {
+            t = osig_reasons_[i].topic;
+            break;
+        }
+    }
+    for (int i = 0; i < N_OSIG_TOPICS; i++)
+        if (strcmp(osig_topics_[i].topic, t) == 0) {
+            fputs(osig_topics_[i].text, out);
+            return true;
+        }
+    return false;
+}
+
 bool diag_explain(DiagCode code, FILE *out) {
     for (int i = 0; i < N_DIAG_EXPLANATIONS; i++) {
         if (diag_explanations_[i].code == code) {
             fputs(diag_explanations_[i].text, out);
+            /* TUR-E0724: the topics, each with its reasons */
+            if (code == TUR_E0724_OWNER_NOT_PLACED)
+                for (int t = 0; t < N_OSIG_TOPICS; t++) {
+                    fprintf(out, "\n  %-9s %s\n", osig_topics_[t].topic, osig_topics_[t].title);
+                    for (int r = 0; r < N_OSIG_REASONS; r++)
+                        if (strcmp(osig_reasons_[r].topic, osig_topics_[t].topic) == 0)
+                            fprintf(out, "              - %s\n", osig_reasons_[r].why);
+                }
             return true;
         }
     }

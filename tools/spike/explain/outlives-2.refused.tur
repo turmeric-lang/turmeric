@@ -1,0 +1,6 @@
+;; refused: a lambda's value must be owned (it hands back a view)
+(defn main [] : int
+  (let [v     (vec-of 1 2 3)
+        whole (fn [] : (Vec int) v)]
+    (println (vec-len (whole)))
+    0))

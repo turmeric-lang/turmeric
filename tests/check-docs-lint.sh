@@ -16,7 +16,7 @@ for check in tests/check-reported-index.sh tests/check-r7rs-srfi-sync.sh \
              tests/check-running-tests-guide.sh tests/check-driver-headers.py \
              tests/check-src-doc-citations.sh tests/check-let-alignment.py \
              tests/check-annotation-spacing.py tests/check-extern-c-widths.py \
-             tests/check-web-specs-in-ci.py; do
+             tests/check-web-specs-in-ci.py tests/check-osig-reasons.py; do
     case "$check" in
         *.py) python3 "$check" || fail=1 ;;
         *)    bash "$check" || fail=1 ;;

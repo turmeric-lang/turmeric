@@ -1,0 +1,6 @@
+;; expect: refused
+;; a lambda and a second one that captured it, one per branch (review, run 59).
+(defn mk [k : int v : (Vec int)] : (fn [int] int) (fn [x : int] : int (+ x (+ k (vec-len v)))))
+(defn id1 [x : int] : int x)
+(defn run [k : int] : (fn [int] int) (let [h (mk k (vec-of 1)) t (fn [x : int] : int (h x))] (if (> k 3) t h)))
+(defn main [] : int (println ((run 5) 1)) (println ((run 1) 1)) 0)

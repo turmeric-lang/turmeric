@@ -1,0 +1,88 @@
+;; The box an `Option` or a `Result` keeps a struct in, when the
+;; constructor's argument holds a call and the function performs.  The call
+;; is hoisted into a `let` around the constructor, `(let [__ctlhoist_N (idf
+;; i)] (Some (Pt 3 __ctlhoist_N)))`, so the local's init was no call, the
+;; CPS backend named the `let` on no term, and the box had no owner: 16
+;; bytes leaked per call.  Each function below leaked before the fix.
+(defstruct Pt [x : int y : int])
+(defstruct HV [n : int v : (Vec int)])
+(defstruct Hold [n : int h : (fn [int] int)])
+(defn mk0 [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+(defn idf [i : int] : int (+ i 0))
+(defeffect Ask [n : int] : int)
+(defn work [i : int] : int
+  (let [j (perform (Ask i))]
+    (+ j i)))
+(defn pts [o : (Option Pt)] : int
+  (match o
+    (Some p) (+ (. p x) (. p y))
+    (None)   0))
+(defn b1-c [i : int] : int
+  (let [o (Some (Pt 3 (idf i)))]
+    (+ (work i) (pts o))))
+(defn b1 [i : int] : int
+  (handle (b1-c i)
+    (Ask [n] ^multishot k) (+ (resume k n) (resume k (+ n 1)))))
+(defn b2-c [i : int] : int
+  (let [o (Some (Pt 3 (work i)))]
+    (+ (work i) (pts o))))
+(defn b2 [i : int] : int
+  (handle (b2-c i)
+    (Ask [n] ^multishot k) (+ (resume k n) (resume k (+ n 1)))))
+(defn b3-c [i : int] : int
+  (let [o (:: (Ok (Pt 3 (idf i))) (Result Pt int))]
+    (+ (work i) (match o (Ok p) (. p y) (Err z) z))))
+(defn b3 [i : int] : int
+  (handle (b3-c i)
+    (Ask [n] ^multishot k) (+ (resume k n) (resume k (+ n 1)))))
+(defn b4-c [i : int] : int
+  (let [o (if (> i 10) (Some (Pt 3 (idf i))) (Some (Pt 4 (idf i))))]
+    (+ (work i) (pts o))))
+(defn b4 [i : int] : int
+  (handle (b4-c i)
+    (Ask [n] ^multishot k) (+ (resume k n) (resume k (+ n 1)))))
+(defn b5-c [i : int] : int
+  (let [o (Some (Pt 3 (idf i)))
+        q o]
+    (+ (work i) (+ (pts o) (pts q)))))
+(defn b5 [i : int] : int
+  (handle (b5-c i)
+    (Ask [n] ^multishot k) (+ (resume k n) (resume k (+ n 1)))))
+(defn b6-lp [i : int k : int acc : int] : int
+  (if (= k 0)
+    acc
+    (let [o (Some (Pt k (idf i)))]
+      (b6-lp i (- k 1) (+ acc (+ (work k) (pts o)))))))
+(defn b6-c [i : int] : int (b6-lp i 5 0))
+(defn b6 [i : int] : int
+  (handle (b6-c i)
+    (Ask [n] ^multishot k) (+ (resume k n) (resume k (+ n 1)))))
+(defn b7-c [i : int] : int
+  (let [^mut o (Some (Pt 3 (idf i)))]
+    (do (set! o (Some (Pt 5 (idf i))))
+        (+ (work i) (pts o)))))
+(defn b7 [i : int] : int
+  (handle (b7-c i)
+    (Ask [n] k) (resume k n)))
+(defn b8-un [i : int] : Pt
+  (let [o (Some (Pt 3 (idf i)))]
+    (do (work i) (match o (Some p) p (None) (Pt 0 0)))))
+(defn b8-c [i : int] : int (. (b8-un i) y))
+(defn b8 [i : int] : int
+  (handle (b8-c i)
+    (Ask [n] k) (resume k n)))
+(defn run [i : int n : int acc : int] : int
+  (if (= i n)
+    acc
+    (run (+ i 1) n
+      (+ acc (b1 i)
+         (b2 i)
+         (b3 i)
+         (b4 i)
+         (b5 i)
+         (b6 i)
+         (b7 i)
+         (b8 i)))))
+(defn main [] : int
+  (println (run 0 30 0))
+  0)

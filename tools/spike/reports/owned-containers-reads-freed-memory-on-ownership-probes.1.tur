@@ -1,0 +1,8 @@
+(defstruct Panel [on : (Option (fn [int] int)) n : int])
+(def ^mut panel : Panel (Panel (None) 0))
+(defn main [] : int
+  (let [v : (Vec int) (vec-of 1 2 3)]
+    (set! (.on panel) (Some (fn [x : int] : int (+ x (vec-len v)))))
+    (let [old (. panel on)]
+      (set! (.on panel) (None))
+      (match old (Some f) (println (f 1)) (None) (println 0)))))

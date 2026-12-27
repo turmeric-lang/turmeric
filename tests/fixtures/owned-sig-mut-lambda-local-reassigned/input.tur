@@ -1,0 +1,170 @@
+;; owned-sig, step 8 (tenth part): a `^mut` local that holds a lambda owns it.
+;; The lambda it held is freed when the local is assigned, on a path that did
+;; not hand it on, at a `return`, and where the scope ends; a local bound to
+;; a named function is an owner too (the free leaves a named function's box
+;; alone).  Every function here leaked a lambda per call before; the flag-off
+;; build still does (requires.leak-check runs it with the flag).
+(defn mk0 [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+(defn inc1 [x : int] : int (+ x 1))
+(defn dbl [x : int] : int (* x 2))
+(defn compose [f : (fn [int] int) g : (fn [int] int)] : (fn [int] int)
+  (fn [x : int] : int (g (f x))))
+(defn a1 [i : int] : int
+  (let [^mut g (mk0 1)
+        ^mut k 0]
+    (while (< k 5)
+      (set! g (mk0 (+ i k)))
+      (set! k (+ k 1)))
+    (g 1)))
+(defn a2 [i : int] : int
+  (let [^mut g (mk0 i)]
+    (set! g g)
+    (g 1)))
+(defn a3 [i : int] : int
+  (let [^mut g (mk0 i)]
+    (set! g (if (> i 10) g (mk0 2)))
+    (g 1)))
+(defn a4 [i : int] : int
+  (let [^mut g (mk0 i)]
+    (if (> i 10) (set! g (mk0 2)) (set! g g))
+    (g 1)))
+(defn a5 [i : int] : int
+  (let [^mut g (mk0 i)]
+    (set! g (mk0 (g 1)))
+    (g 1)))
+(defn m1 [i : int] : int
+  (let [v      (:: (vec-new) (Vec (fn [int] int)))
+        ^mut g (mk0 i)]
+    (vec-push! v g)
+    (set! g (mk0 2))
+    (+ ((vec-get v 0) 1) (g 1))))
+(defn m2 [i : int] : int
+  (let [^mut g (mk0 i)
+        o      (Some g)]
+    (set! g (mk0 2))
+    (+ (g 1) (match o
+               (Some f) (f 1)
+               (None)   0))))
+(defn m3 [i : int] : int
+  (let [^mut g (mk0 i)]
+    (set! g (compose g (mk0 1)))
+    (g 1)))
+(defn m4 [i : int] : int
+  (let [v      (:: (vec-new) (Vec (fn [int] int)))
+        ^mut g (mk0 i)]
+    (if (> i 10) (vec-push! v g) (println "no"))
+    (set! g (mk0 2))
+    (+ (vec-len v) (g 1))))
+(defn m5 [i : int] : int
+  (let [^mut g (mk0 i)
+        ^mut h (mk0 2)]
+    (set! g h)
+    (set! h (mk0 3))
+    (+ (h 1) (g 1))))
+(defn m6-pick [i : int] : (fn [int] int)
+  (let [^mut g (mk0 1)]
+    (set! g (mk0 i))
+    g))
+(defn m6 [i : int] : int
+  (let [f (m6-pick i)]
+    (f 1)))
+(defn d1 [i : int] : int
+  (let [^mut g (mk0 1)]
+    (set! g (mk0 i))
+    5))
+(defn d2 [i : int] : int
+  (let [v      (:: (vec-new) (Vec (fn [int] int)))
+        ^mut g (mk0 1)]
+    (set! g (mk0 i))
+    (vec-push! v g)
+    (set! g (mk0 2))
+    (vec-len v)))
+(defn d3 [i : int] : int
+  (let [^mut g (mk0 1)
+        ^mut k 0]
+    (while (< k 4)
+      (set! g (mk0 (+ i k)))
+      (if (> (+ i k) 20) (return k) 0)
+      (set! k (+ k 1)))
+    k))
+(defn d4-keep [i : int] : (fn [int] int)
+  (let [^mut g (mk0 1)]
+    (set! g (mk0 i))
+    g))
+(defn d4 [i : int] : int
+  (let [v (:: (vec-new) (Vec (fn [int] int)))]
+    (vec-push! v (d4-keep i))
+    (vec-len v)))
+(defn d5 [i : int] : int
+  (let [^mut g (fn [x : int] : int (+ x i))]
+    (set! g (fn [x : int] : int (* x i)))
+    (set! g (let [v (vec-of i i)]
+              (fn [x : int] : int (+ x (vec-len v)))))
+    3))
+(defn n1 [i : int] : int
+  (let [^mut g inc1]
+    (set! g (mk0 i))
+    (set! g inc1)
+    (set! g (mk0 (+ i 1)))
+    (g 1)))
+(defn n2 [i : int] : int
+  (let [^mut g inc1]
+    (if (> i 10) (set! g dbl) (set! g (mk0 i)))
+    (g 3)))
+(defn n3 [i : int] : int
+  (let [^mut g inc1]
+    (set! g (compose g dbl))
+    (set! g (compose g (mk0 i)))
+    (g 3)))
+(defn n4 [i : int] : int
+  (let [v      (:: (vec-new) (Vec (fn [int] int)))
+        ^mut g inc1]
+    (vec-push! v g)
+    (set! g (mk0 i))
+    (vec-push! v g)
+    (set! g dbl)
+    (+ (g 3) (+ ((vec-get v 0) 1) ((vec-get v 1) 1)))))
+(defn n5-pick [i : int] : (fn [int] int)
+  (let [^mut g inc1]
+    (if (> i 10) (set! g (mk0 i)) (set! g dbl))
+    g))
+(defn n5 [i : int] : int
+  (let [f (n5-pick i)]
+    (f 3)))
+(defn n6 [i : int] : int
+  (let [^mut g inc1]
+    (if (> i 10) (return (g i)) 0)
+    (set! g (mk0 i))
+    (if (> i 5) (return (g 2)) 0)
+    (g 1)))
+(defn total [i : int] : int
+  (+ 0
+          (a1 i)
+          (a2 i)
+          (a3 i)
+          (a4 i)
+          (a5 i)
+          (m1 i)
+          (m2 i)
+          (m3 i)
+          (m4 i)
+          (m5 i)
+          (m6 i)
+          (d1 i)
+          (d2 i)
+          (d3 i)
+          (d4 i)
+          (d5 i)
+          (n1 i)
+          (n2 i)
+          (n3 i)
+          (n4 i)
+          (n5 i)
+          (n6 i)))
+(defn run [i : int n : int acc : int] : int
+  (if (= i n) acc (run (+ i 1) n (+ acc (total i)))))
+(defn main [] : int
+  (println (total 3))
+  (println (total 12))
+  (println (run 0 30 0))
+  0)

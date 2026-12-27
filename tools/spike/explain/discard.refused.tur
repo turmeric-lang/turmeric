@@ -1,0 +1,13 @@
+;; refused: a callee or lambda discards elements of a container that was handed to code which may still hold them
+(defn checksum [v : (Vec int)] : int
+  ```c
+  return v ? 1 : 0;
+  ```)
+(defn overwrite! [rows : (Vec (Vec int))] : int
+  (do (vec-set! rows 0 (vec-of 9)) 0))
+(defn main [] : int
+  (let [rows (vec-of (vec-of 1 2 3))]
+    (println (checksum (vec-get rows 0)))
+    (overwrite! rows)
+    (println (vec-len rows))
+    0))

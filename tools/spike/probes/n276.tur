@@ -1,0 +1,10 @@
+;; expect: refused
+;; P6 a loop that captures a scalar and is used as a value via let alias
+(defn main [] : int
+  (let [k 2]
+    (letrec [go (fn [i : int acc : (Vec int)] : (Vec int)
+                  (if (>= i k) acc (do (vec-push! acc i) (go (+ i 1) acc))))]
+      (let [g go
+            r (g 0 (vec-new))]
+        (println (vec-len r)))))
+  0)

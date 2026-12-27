@@ -262,6 +262,7 @@ Start with the map, then the guide for the stage you are changing.
 
 - **[emitted-code-ownership-guide.md](emitted-code-ownership-guide.md)** -- Who frees what in emitted direct-style C: move tracking, drop glue, by-value recursive spines, scope-exit frees, closure environments, boxes, and the leak-check workflow
 - **[regions-internals-guide.md](regions-internals-guide.md)** -- How region brackets work: generations, rewind vs retire, the static walk and the escape note, the store-hook rule and every place it is applied
+- **[owned-sig-guide.md](owned-sig-guide.md)** -- The experimental ownership checker (`--enable=owned-sig`): owners, views and moves, every `TUR-E0724` refusal with its rewrite, the warnings, and what it does not check
 - **[gc-guide.md](gc-guide.md)** -- How memory is managed -- reference counting, the Bacon-Rajan cycle collector, arenas, and what is (and isn't) GC-managed
 - **[ownership-guide.md](ownership-guide.md)** -- Which ownership strategy to reach for -- persistent-immutable, single-owner mutable, linear/affine handles, `rc<T>` for genuine sharing, and `weak<T>` to break the resulting cycles
 

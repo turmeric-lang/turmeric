@@ -1,0 +1,28 @@
+;; expect: leak
+;; warns: TUR-W0731
+;; prints: 495
+;; Was a use-after-free (step 8, twentieth part); now a leak the pass warns of,
+;; the same bytes as with no flag. A NAMED lambda handed to a function that
+;; returns its `^fat` parameter as a bare `ptr<void>`, and the pointer leaves
+;; the local's scope. The callee's summary said its value views the parameter,
+;; but the call's type is one the pass does not follow, so the local was freed
+;; where its scope ended, under the pointer `escp` returned.
+(def ^mut gp : ptr<void> (:: 0 ptr<void>))
+(defn adder [k : int] : (fn [int] int)
+  (fn [x : int] : int (+ x k)))
+(defn idp [^fat f : (fn [int] int)] : ptr<void> f)
+(defn callp [p : ptr<void> a : int] : int
+  ((:: p (fn [int] int)) a))
+(defn escp [i : int] : ptr<void>
+  (let [g (adder i)]
+    (idp g)))
+(defn c [i : int] : int
+  (callp (escp i) 2))
+(defn main [] : int
+  (let [^mut i   0
+        ^mut acc 0]
+    (while (< i 30)
+      (set! acc (+ acc (c i)))
+      (set! i (+ i 1)))
+    (println acc))
+  0)

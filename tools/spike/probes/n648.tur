@@ -1,0 +1,36 @@
+;; expect: clean
+;; warns: none
+;; prints: 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1543
+;; The same (see n647) where the factory prints, so the call that hands the
+;; lambda back is lowered by the continuation-style backend too: a chain, a
+;; lambda handed back from a function, one handed back from one arm of an
+;; `if`.
+(defn adder [a : int] : (fn [int] int) (fn [b : int] : int (+ a b)))
+(defn curried [k : int] : (fn [int] (fn [int] int))
+  (fn [a : int] : (fn [int] int)
+    (fn [b : int] : int (+ a b k))))
+(defn pcur [k : int] : (fn [int] (fn [int] int))
+  (do (println k)
+      (fn [a : int] : (fn [int] int)
+        (fn [b : int] : int (+ a b k)))))
+(defn padd [k : int] : (fn [int] int)
+  (do (println k)
+      (fn [b : int] : int (+ k b))))
+
+(defn b1 [i : int n : int acc : int] : int
+  (if (= i n)
+    acc
+    (b1 (+ i 1) n (+ acc (((pcur 0) i) 2)))))
+(defn b2-mk [i : int] : (fn [int] int) ((pcur 0) i))
+(defn b2 [i : int n : int acc : int] : int
+  (if (= i n)
+    acc
+    (b2 (+ i 1) n (+ acc ((b2-mk i) 3)))))
+(defn b3-mk [i : int] : (fn [int] int) (let [g (padd i)] (if (> i 3) g (adder 1))))
+(defn b3 [i : int n : int acc : int] : int
+  (if (= i n)
+    acc
+    (b3 (+ i 1) n (+ acc ((b3-mk i) 3)))))
+(defn main [] : int
+  (println (+ (b3 0 30 0) (+ (b2 0 30 0) (+ (b1 0 30 0) 0))))
+  0)

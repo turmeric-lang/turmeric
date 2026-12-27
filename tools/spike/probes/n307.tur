@@ -1,0 +1,12 @@
+;; expect: refused
+;; a function hands back the lambda a global holds; the caller reassigns the global and calls it
+(def ^mut cb : (Option (fn [int] int)) (None))
+(defn idf [x : int] : int x)
+(defn fetch [] : (fn [int] int) (match cb (Some f) f (None) idf))
+(defn main [] : int
+  (let [k 5]
+    (set! cb (Some (fn [x : int] : int (+ x k))))
+    (let [g (fetch)]
+      (set! cb (None))
+      (println (g 1))))
+  0)

@@ -1,0 +1,9 @@
+;; expect: refused
+;; the lambda's body frees the container it captured
+(defn mk [] : (fn [int] int)
+  (let [v (vec-of 1 2 3)]
+    (fn [x : int] : int (do (vec-free v) x))))
+(defn main [] : int
+  (let [f (mk)]
+    (println (+ (f 1) (f 2))))
+  0)

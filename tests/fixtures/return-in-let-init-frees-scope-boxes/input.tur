@@ -1,0 +1,24 @@
+;; return-in-let-init-skips-scope-frees: a `return` in a `let` binding's value
+;; leaves every enclosing scope, so their frees run first.  The emitter's walk
+;; for "can this body leave" read a `let`'s body and not its bindings' values,
+;; and the outer `let` here was emitted as if nothing in it could leave: the
+;; `return` jumped past the free of `r`'s payload box (16 bytes per call).
+(defstruct Pos [x : int y : int])
+
+(defn f [c : int] : int
+  (let [r (:: (Err (Pos c c)) (Result int Pos))]
+    (let [x (if (> c 1) (return 7) 0)]
+      (+ x (+ 100 (match r (Ok v) v (Err p) (. p x)))))))
+
+;; The same through a `match` in the binding's value.
+(defn g [c : int] : int
+  (let [r (:: (Err (Pos c c)) (Result int Pos))]
+    (let [x (match r (Ok v) (return v) (Err p) (if (> (. p x) 1) (return 8) 1))]
+      (+ x 200))))
+
+(defn main [] : int
+  (println (f 1))                                      ; 101
+  (println (f 2))                                      ; 7
+  (println (g 1))                                      ; 201
+  (println (g 2))                                      ; 8
+  0)

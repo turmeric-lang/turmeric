@@ -1,0 +1,30 @@
+;; expect: clean
+;; warns: none
+;; prints: 1860
+;; The lambda that takes the parameter over leaves inside an `Option`, a
+;; struct, a vector and a global.
+(defn mk [f : (fn [int] int)] : (fn [int] int)
+  (fn [x : int] : int (f x)))
+(def ^mut gf : (fn [int] int) (fn [x : int] : int x))
+(defstruct H [f : (fn [int] int) n : int])
+(defn some-mk [f : (fn [int] int)] : (Option (fn [int] int))
+  (Some (fn [x : int] : int (f x))))
+(defn h-mk [f : (fn [int] int)] : H (H (fn [x : int] : int (f x)) 1))
+(defn un [o : (Option (fn [int] int)) x : int] : int
+  (match o
+    (Some h) (h x)
+    (None)   x))
+(defn in-vec [i : int] : int
+  (let [v : (Vec (fn [int] int)) (vec-new)]
+    (vec-push! v (mk (fn [x : int] : int (+ x i))))
+    ((vec-get v 0) 1)))
+(defn body [i : int] : int
+  (+ (un (some-mk (fn [x : int] : int (+ x i))) 1)
+     (let [s (h-mk (fn [x : int] : int (+ x i)))] ((.f s) 1))
+     (in-vec i)
+     (do (set! gf (mk (fn [x : int] : int (+ x i)))) (gf 1))))
+(defn run [i : int n : int acc : int] : int
+  (if (= i n) acc (run (+ i 1) n (+ acc (body i)))))
+(defn main [] : int
+  (println (run 0 30 0))
+  0)

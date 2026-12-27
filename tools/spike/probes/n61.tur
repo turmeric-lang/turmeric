@@ -1,0 +1,19 @@
+;; expect: clean
+;; warns: none
+;; prints: 2 1 9
+;; a global that holds a lambda frees the one a set! replaces: none of its
+;; lambdas assigns it (kept, with TUR-W0725, until the bare-function slice)
+(defn start [x : int] : int x)
+(def ^mut handler : (fn [int] int) start)
+(defn make-acc [] : (fn [int] int)
+  (let [v (:: (vec-new) (Vec int))]
+    (fn [x : int] : int (do (vec-push! v x) (vec-len v)))))
+(defn main [] : int
+  (set! handler (make-acc))
+  (handler 1)
+  (println (handler 2))
+  (set! handler (make-acc))
+  (println (handler 9))
+  (set! handler start)
+  (println (handler 9))
+  0)

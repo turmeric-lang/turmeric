@@ -1,0 +1,6 @@
+;; refused: a value is owned on one path and borrowed on another
+(defn main [] : int
+  (let [v (vec-of 1 2)
+        w (if (> (vec-len v) 1) v (vec-of 9))]
+    (println (vec-len w))
+    0))

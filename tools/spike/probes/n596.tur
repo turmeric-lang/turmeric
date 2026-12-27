@@ -1,0 +1,28 @@
+;; expect: clean
+;; warns: none
+;; prints: 837
+;; The same for a function type that travels as one handle (an argument
+;; that is a struct), with a lambda, a named function, the value of another
+;; factory and two factories deep (the fixture closure-combinator-env-released).
+(defstruct ^copy D [e : int x : int])
+(defn count-if [n : int pred : (fn [D] bool)] : int
+  (let [^mut i 0
+        ^mut c 0]
+    (while (< i n)
+      (when (pred (D i 0)) (set! c (+ c 1)))
+      (set! i (+ i 1)))
+    c))
+(defn is3 [d : D] : bool (= (.e d) 3))
+(defn q-e [e : int] : (fn [D] bool) (fn [d : D] : bool (= (.e d) e)))
+(defn q-not [p : (fn [D] bool)] : (fn [D] bool) (fn [d : D] : bool (not (p d))))
+(defn q-and [p : (fn [D] bool) q : (fn [D] bool)] : (fn [D] bool)
+  (fn [d : D] : bool (if (p d) (q d) false)))
+(defn body [i : int] : int
+  (+ (count-if 10 (q-not (q-e i))) (count-if 10 (q-not is3))
+     (count-if 10 (q-not (q-not (fn [d : D] : bool (> (.e d) i)))))
+     (count-if 10 (q-and (q-not (q-e i)) (fn [d : D] : bool (< (.e d) 8))))))
+(defn run [i : int n : int acc : int] : int
+  (if (= i n) acc (run (+ i 1) n (+ acc (body i)))))
+(defn main [] : int
+  (println (run 0 30 0))
+  0)

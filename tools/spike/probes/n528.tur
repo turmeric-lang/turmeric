@@ -1,0 +1,21 @@
+;; expect: clean
+;; warns: none
+;; prints: 100 1 400 2 5 100 3 400 4 1 500 5 1
+;; hole 30 (order of evaluation, run 59): a field of a fresh struct read at the end of a
+;; block, discarded or returned: the struct is bound inside the block, after
+;; the statements ahead of it.
+(defstruct Outer [ys : (Vec int) tag : (Vec int)])
+(def ^mut c 0)
+(defn mk0 [k : int] : Outer (do (set! c (+ c 1)) (println c) (Outer (vec-of k 2 3) (vec-of 1))))
+(defn say [n : int] : int (do (println n) n))
+(defn a [k : int] : int
+  (do (say 100) (.tag (mk0 k)))
+  (let [z (say 400)] (.tag (mk0 z)))
+  k)
+(defn b [k : int] : (Vec int)
+  (do (say 500) (.tag (mk0 k))))
+(defn main [] : int
+  (println (a 5))
+  (println (a 1))
+  (println (vec-len (b 2)))
+  0)

@@ -1,6 +1,15 @@
 # Plan: containers that own their elements
 
-> **Status:** In progress, 2026-12-09. P1-P7 are built behind
+> **Status:** Stopped. **Decided 2026-12-23: `--enable=owned-sig` replaces
+> this work** ([owned-signatures-spike-plan](owned-signatures-spike-plan.md),
+> item 9 and "Step 5", where the two flags were measured with the same
+> tools). No more work is done here. The code, the flag and the `owned-*`
+> fixtures stay in the tree until `owned-sig` meets its opt-in bar (R1
+> there); they are deleted then, after the helpers `owned-sig` shares are
+> moved out of `elab_owned.c`. This plan moves to `docs/archive/` at that
+> point, not before: P8 below is not done and will not be. What follows is
+> the state when work stopped on 2026-12-17 (written 2026-12-09, last
+> touched by PR #1548 on 2026-12-22). P1-P7 are built behind
 > `--enable=owned-containers` (prototype). `Vec`, `MutableMap`, `Map` and
 > `Set` own their elements: closures, containers, `rc` handles, and structs
 > and sums (`Option`, `Result`, `defdata`, recursive ones included) of them.
@@ -603,7 +612,7 @@ the flag forced on (a user experiments file enabling it for every fixture):
   (both leak-checked), `errors/owned-global-closure-sum-set`,
   `errors/owned-global-closure-sum-kept`,
   `errors/owned-global-closure-sum-not-owner`. Filed:
-  [owned-place-drop-orphans-captured-mut-cell](../reported/owned-place-drop-orphans-captured-mut-cell.md).
+  [owned-place-drop-orphans-captured-mut-cell](../archive/owned-place-drop-orphans-captured-mut-cell.md).
 - **A global of a generic defdata (2026-12-03): the same 18 refused.**
   `(Bag int)` and the like, bare, in a struct field or `^thread-local`,
   are sum places when SR2 gives them a by-value monomorph. Suite forced on:
@@ -5794,7 +5803,7 @@ R1's own rule; any other local moved in (using it again is
      before, such a global was not refused at all, and a `set!` leaked the
      closure it replaced. A closure the place drops leaves a `^mut` it
      captured behind
-     ([owned-place-drop-orphans-captured-mut-cell](../reported/owned-place-drop-orphans-captured-mut-cell.md),
+     ([owned-place-drop-orphans-captured-mut-cell](../archive/owned-place-drop-orphans-captured-mut-cell.md),
      as P6's fn global does). Fixtures: `owned-global-closure-sums`,
      `owned-global-thread-local-closure-sums` (both leak-checked; the
      interpreter prints the same for the first),

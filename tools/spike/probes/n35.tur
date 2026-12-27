@@ -1,0 +1,13 @@
+;; expect: clean
+;; prints: 4 7 3
+;; a local vector a lambda captured is assigned a new one while the lambda
+;; is in scope: the lambda reads it through its cell, which owns it (leak A)
+;; -- the set! frees the old vector, the cell's free the new one
+(defn main [] : int
+  (let [^mut v (vec-of 1 2 3)
+        f      (fn [x : int] : int (+ x (vec-get v 2)))]
+    (println (f 1))
+    (set! v (vec-of 4 5 6))
+    (println (f 1))
+    (println (vec-len v))
+    0))

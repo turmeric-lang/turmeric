@@ -1,0 +1,16 @@
+;; expect: refused
+;; A global's lambda, and a struct's field read again afterwards, handed to
+;; a factory that takes its parameter over.
+(defn mk [f : (fn [int] int)] : (fn [int] int)
+  (fn [x : int] : int (f x)))
+(def ^mut gf : (fn [int] int) (fn [x : int] : int x))
+(defstruct H [f : (fn [int] int) n : int])
+(defn body [i : int] : int
+  (let [s (H (fn [x : int] : int (+ x i)) 1)]
+    (set! gf (fn [x : int] : int (+ x i)))
+    (+ ((mk gf) 1) (gf 2) ((mk (.f s)) 1) ((.f s) 2))))
+(defn run [i : int n : int acc : int] : int
+  (if (= i n) acc (run (+ i 1) n (+ acc (body i)))))
+(defn main [] : int
+  (println (run 0 30 0))
+  0)

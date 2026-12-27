@@ -1,0 +1,15 @@
+;; expect: clean
+;; warns: none
+;; prints: 9 5
+;; an Option built by the library's `some`: not read yet in the first round,
+;; so its payload is not known yet either (it was read as nobody's, for good).
+(defn mk [k : int v : (Vec int)] : (fn [int] int) (fn [x : int] : int (+ x (+ k (vec-len v)))))
+(defn id1 [x : int] : int x)
+(defn get [k : int] : (fn [int] int)
+  (let [o (:: (some (mk k (vec-of 1 2))) (Option (fn [int] int)))]
+    (match o (Some h) h (None) id1)))
+(defn main [] : int
+  (let [f (get 5) g (get 1)]
+    (println (f 2))
+    (println (g 2)))
+  0)

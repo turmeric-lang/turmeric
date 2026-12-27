@@ -1,0 +1,20 @@
+;; prints: 9 2
+(defn row [k : int] : (Vec int)
+  (vec-of k (* k 2)))
+
+(defn sum [v : (Vec int)] : int
+  (let [^mut i 0
+        ^mut s 0]
+    (while (< i (vec-len v))
+      (set! s (+ s (vec-get v i)))
+      (set! i (+ i 1)))
+    s))
+
+(defn main [] : int
+  (let [rows (:: (vec-new) (Vec (Vec int)))
+        r    (row 3)]
+    (println (sum r))         ; `r` is lent to `sum`
+    (vec-push! rows r)        ; `r` moves into `rows`
+    (vec-push! rows (row 4))  ; a new value moves straight in
+    (println (vec-len rows))
+    0))                       ; `rows` is freed here, and both rows with it

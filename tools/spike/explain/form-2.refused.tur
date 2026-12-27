@@ -1,0 +1,14 @@
+;; refused: a function value is the value of a scope that has something to free, in a function that performs an effect
+(defeffect Ask [n : int] : int)
+(defn somef [k : int] : (Option (fn [int] int))
+  (Some (fn [x : int] : int (+ x k))))
+(defn case-a [k : int] : int
+  (let [f (match (somef 1)
+            (Some v) (fn [x : int] : int (+ x k))
+            (None)   (fn [x : int] : int (+ x 2)))]
+    (do (println (f 8))
+        (perform (Ask 7)))))
+(defn main [] : int
+  (println (handle (case-a 3)
+             (Ask [n] k) (resume k (+ n 1))))
+  0)

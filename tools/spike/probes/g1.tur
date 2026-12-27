@@ -1,0 +1,11 @@
+;; expect: refused
+;; alias of a getter's field, pushed (moves the field), then the field read again
+(defstruct H [xs : (Vec int) tag : (Vec int)])
+(defn tag-of [^borrow h : H] : (Vec int) (.tag h))
+(defn main [] : int
+  (let [rows : (Vec (Vec int)) (vec-new)
+        o (H (vec-of 1 2) (vec-of 3))
+        t (tag-of o)]
+    (vec-push! rows t)
+    (println (vec-len (tag-of o)))
+    0))

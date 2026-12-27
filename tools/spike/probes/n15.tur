@@ -1,0 +1,14 @@
+;; expect: refused
+;; a handler in a global vector that replaces its own slot while it runs,
+;; then reads what it captured
+(def ^mut handlers : (Vec (fn [int] int)) (vec-new))
+(defn plain [k : int] : (fn [int] int)
+  (fn [x : int] : int (+ x k)))
+(defn self-replacing [k : int] : (fn [int] int)
+  (fn [x : int] : int
+    (do (vec-set! handlers 0 (plain 1000))
+        (+ x k))))
+(defn main [] : int
+  (vec-push! handlers (self-replacing 5))
+  (println ((vec-get handlers 0) 1))
+  0)

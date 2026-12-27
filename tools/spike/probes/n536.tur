@@ -1,0 +1,50 @@
+;; expect: clean
+;; warns: none
+;; prints: 9 7 7 7 7 3 7 7 4 7 5
+;; hole 33: a lambda that captures a function value a `match` took out of a
+;; sum.  The base emitter has the lambda's captured data free every such
+;; handle; the value matched on frees it too.  With the flag the lambda is
+;; marked as borrowing it, unless it is the handle's only holder (`pickf`,
+;; `pick2`: the lambda leaves, and the value matched on cannot be named
+;; again).  Without the flag every case but the first and the last two reads
+;; freed memory: docs/reported/match-payload-lambda-captured-by-lambda-freed-twice.md
+(defdata Two (T2 (fn [int] int) (fn [int] int)) (T0))
+(defn adder [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+(defn somef [k : int] : (Option (fn [int] int)) (Some (fn [x : int] : int (+ x k))))
+(defn app [f : (fn [int] int) x : int] : int (f x))
+(defn use [o : (Option (fn [int] int))] : int
+  (match o
+    (Some m) (let [f (fn [x : int] : int (+ x (m 4)))] (f 1))
+    (None) 0))
+(defn pickf [k : int] : (fn [int] int)
+  (match (somef k)
+    (Some m) (fn [x : int] : int (+ x (m 4)))
+    (None) (fn [x : int] : int x)))
+(defn pick2 [k : int] : (fn [int] int)
+  (match (T2 (adder k) (adder 2))
+    (T2 a b) (fn [x : int] : int (+ (a x) (b x)))
+    (T0) (fn [x : int] : int x)))
+(defn main [] : int
+  (match (T2 (adder 1) (adder 2))
+    (T2 a b) (let [f (fn [x : int] : int (+ x (a 4)))] (println (+ (f 1) (b 1))))
+    (T0) (println 0))
+  (match (somef 2)
+    (Some m) (let [f (fn [x : int] : int (+ x (m 4)))] (println (f 1)))
+    (None) (println 0))
+  (let [o (somef 2)]
+    (println (use o))
+    (println (use o))
+    (match o
+      (Some m) (let [f (fn [x : int] : int (+ x (m 4)))] (println (f 1)))
+      (None) (println 0))
+    (match o (Some m) (println (m 1)) (None) (println 0)))
+  (match (somef 2)
+    (Some m) (println ((fn [x : int] : int (+ x (m 4))) 1))
+    (None) (println 0))
+  (match (somef 2)
+    (Some m) (do (println (app (fn [x : int] : int (+ x (m 4))) 1))
+                 (println (m 2)))
+    (None) (println 0))
+  (let [f (pickf 2)] (println (f 1)))
+  (let [g (pick2 1)] (println (g 1)))
+  0)

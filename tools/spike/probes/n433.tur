@@ -1,0 +1,14 @@
+;; expect: refused
+;; warns: none
+;; what it captured is a view of an element: the loop's value goes stale with
+;; it.
+(defn main [] : int
+  (let [vv (:: (vec-new) (Vec (Vec int)))]
+    (do (vec-push! vv (vec-of 1 2))
+        (let [p (vec-get vv 0)]
+          (letrec [go (fn [i : int] : (Vec int)
+                        (if (= i 0) p (go (- i 1))))]
+            (let [q (go 2)]
+              (vec-set! vv 0 (vec-of 8 9))
+              (println (vec-get q 0)))))))
+  0)

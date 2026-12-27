@@ -1,5 +1,10 @@
 # owned-unwrap-or-fresh-default-leaks
 
+> **Under `--enable=owned-sig`** (measured 2026-12-24; `owned-sig` replaces
+> `owned-containers`, decided 2026-12-23): `tools/spike/reports/owned-unwrap-or-fresh-default-leaks.0.tur` leaks 376 B with no flag, runs clean with `owned-containers` and leaks 264 B with `owned-sig` (which says TUR-W0731); `tools/spike/reports/owned-unwrap-or-fresh-default-leaks.1.tur` leaks 168 B with no flag, leaks 56 B with `owned-containers` and is refused (TUR-E0724) with `owned-sig`. Of the 5 fixtures this report names, built with `owned-sig` and none of their own flags: 1 leak, 4 are refused. **Still open**: the change of flag does not close it. Run it again with
+> `bash tools/spike/owned-reports.sh owned-unwrap-or-fresh-default-leaks`; the table for every report is in
+> [owned-signatures-spike-plan](../upcoming/owned-signatures-spike-plan.md), "Step 8, third part".
+
 Severity: low (a leak under `--enable=owned-containers`, never an early
 free). Filed 2026-12-06.
 

@@ -1,0 +1,227 @@
+;; owned-sig, step 8, eleventh part.
+;;
+;; 1. A `defdata` of one constructor with unnamed fields that holds a lambda
+;;    or a container is freed where its local's scope ends.
+;; 2. The lambda a factory returns owns the struct parameter it captured,
+;;    when every owned part of the struct is a function field.
+;;
+;; With --enable=owned-sig every function below is clean under
+;; LeakSanitizer; with no flag most of them leak.
+(defn mk0 [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+(defdata Hold (Hd int (fn [int] int)))
+(defdata One (O1 (fn [int] int)))
+(defdata Duo (T2 (fn [int] int) (fn [int] int)))
+(defdata HV (Hv (Vec int) (fn [int] int)))
+(defn useh [p : Hold] : int (match p (Hd n h) (h n)))
+(defn takeh [p : Hold] : (fn [int] int) (match p (Hd n h) h))
+(defdata PV (Pv (Vec int) (Vec int)))
+(defstruct Only [g : (fn [int] int)])
+(defstruct Two [g : (fn [int] int) n : int])
+(defstruct FF [f : (fn [int] int) g : (fn [int] int)])
+(defn wrap [o : Only] : (fn [int] int) (fn [x : int] : int ((. o g) x)))
+(defn wrap2 [o : Two] : (fn [int] int) (fn [x : int] : int (+ ((. o g) x) (. o n))))
+(defn wrapff [o : FF] : (fn [int] int) (fn [x : int] : int ((. o g) ((. o f) x))))
+(def ^mut gf : (fn [int] int) (fn [x : int] : int x))
+(defn apply1 [f : (fn [int] int) x : int] : int (f x))
+(defn useo [o : Only] : int ((. o g) 1))
+(defn p618b1-padt [f : (fn [int] int)] : int
+  (let [p (Hd 3 f)]
+    (match p (Hd n h) (h n))))
+(defn p618b1 [i : int] : int
+  (let [cl (mk0 i)]
+    (+ (p618b1-padt cl) (cl 1))))
+(defn p618b2 [i : int] : int
+  (let [p (Hd 3 (mk0 i))]
+    (match p (Hd n h) (h n))))
+(defn p618b3 [i : int] : int
+  (let [p (O1 (mk0 i))]
+    (match p (O1 h) (h 2))))
+(defn p618b4 [i : int] : int
+  (let [p (T2 (mk0 i) (fn [x : int] : int (* x i)))]
+    (match p (T2 a b) (+ (a 1) (b 2)))))
+(defn p618b5 [i : int] : int
+  (match (Hd 3 (mk0 i)) (Hd n h) (h n)))
+(defn p618b6 [i : int] : int
+  (let [p (Hd 3 (mk0 i))]
+    (+ (match p (Hd n h) (h n)) (match p (Hd n h) (h 1)))))
+(defn p619b1 [i : int] : int
+  (let [p (Hd 3 (mk0 i))
+        f (match p (Hd n h) h)]
+    (+ (f 1) (match p (Hd n h) n))))
+(defn p619b2 [i : int] : int
+  (let [v (:: (vec-new) (Vec (fn [int] int)))
+        p (Hd 3 (mk0 i))]
+    (match p (Hd n h) (vec-push! v h))
+    ((vec-get v 0) 1)))
+(defn p619b3 [i : int] : int
+  (let [p (Hd 3 (mk0 i))
+        f (takeh p)]
+    (f 1)))
+(defn p619b4 [i : int] : int
+  (let [p (Hd 3 (mk0 i))]
+    (if (> i 10)
+      ((takeh p) 1)
+      (useh p))))
+(defn p619b5 [i : int] : int
+  (let [p (Hv (vec-of i 2) (mk0 i))
+        v (match p (Hv a h) a)]
+    (vec-len v)))
+(defn p619b6-take [p : Hold] : (fn [int] int) (match p (Hd n h) h))
+(defn p619b6 [i : int] : int
+  (let [f (p619b6-take (Hd 3 (mk0 i)))]
+    (f 1)))
+(defn p620b1-mkh [i : int] : Hold (Hd i (mk0 i)))
+(defn p620b1 [i : int] : int
+  (useh (p620b1-mkh i)))
+(defn p620b2 [i : int] : int
+  (let [o (Some (Hd 3 (mk0 i)))]
+    (match o
+      (Some p) (useh p)
+      (None)   0)))
+(defn p620b3 [i : int] : int
+  (let [p (Hd 3 (mk0 i))
+        f (fn [x : int] : int (+ x (useh p)))]
+    (f 1)))
+(defn p620b4-pick [i : int f : (fn [int] int)] : int
+  (let [p (Hd i f)]
+    (if (> i 20) (return 7) 0)
+    (useh p)))
+(defn p620b4 [i : int] : int (p620b4-pick i (mk0 i)))
+(defn p620b5 [i : int] : int
+  (let [p (Hv (vec-of i 2) (mk0 i))]
+    (match p (Hv v h) (h (vec-len v)))))
+(defn p620b6 [i : int] : int
+  (let [p (Hd 3 (mk0 i))
+        q p]
+    (match q (Hd n h) (h n))))
+(defn p621b1 [i : int] : int
+  (let [p (Pv (vec-of i 2) (vec-of 3))]
+    (match p (Pv a b) (+ (vec-len a) (vec-len b)))))
+(defn p621b2 [i : int] : int
+  (let [p (Pv (vec-of i 2) (vec-of 3))
+        a (match p (Pv x y) x)]
+    (vec-len a)))
+(defn p626b1 [i : int] : int
+  (let [o (Only (mk0 i))
+        f (wrap o)]
+    (f 2)))
+(defn p626b2 [i : int] : int
+  (let [f (wrapff (FF (mk0 i) (fn [x : int] : int (* x 2))))]
+    (f 3)))
+(defn p626b3 [i : int] : int
+  (let [v (:: (vec-new) (Vec (fn [int] int)))]
+    (vec-push! v (wrap (Only (mk0 i))))
+    (set! gf (wrap2 (Two (mk0 i) 3)))
+    (+ ((vec-get v 0) 1) (gf 1))))
+(defn p626b4-maybe [c : bool o : Only] : (fn [int] int)
+  (if c (fn [x : int] : int ((. o g) x)) (mk0 1)))
+(defn p626b4 [i : int] : int
+  (let [f (p626b4-maybe (> i 10) (Only (mk0 i)))]
+    (f 2)))
+(defn p626b5-inc1 [x : int] : int (+ x 1))
+(defn p626b5 [i : int] : int
+  (let [f (wrap (Only p626b5-inc1))
+        g (wrap (Only p626b5-inc1))]
+    (+ (f i) (g 2))))
+(defn p626b6-pass [o : Only] : int
+  (let [f (wrap o)]
+    (f 3)))
+(defn p626b6 [i : int] : int (p626b6-pass (Only (mk0 i))))
+(defn p626b7-outer [i : int] : (fn [int] int) (wrap (Only (mk0 i))))
+(defn p626b7 [i : int] : int
+  (let [f (p626b7-outer i)
+        g (p626b7-outer (+ i 1))]
+    (+ (f 1) (g 1))))
+(defn p627b1 [i : int] : int
+  (let [o (Only (fn [x : int] : int (+ x i)))
+        f (wrap o)]
+    (apply1 f 10)))
+(defn p627b2 [i : int] : int
+  (let [o (Only (fn [x : int] : int (+ x i)))]
+    ((wrap o) 20)))
+(defn p627b3 [i : int] : int
+  (let [o (Two (fn [x : int] : int (* x i)) 5)
+        f (wrap2 o)]
+    (+ (f 1) (f 2))))
+(defn p627b4-wraph [p : Hold] : (fn [int] int)
+  (fn [x : int] : int (match p (Hd n h) (+ n (h x)))))
+(defn p627b4 [i : int] : int
+  (let [f (p627b4-wraph (Hd 3 (mk0 i)))]
+    (+ (f 1) (f 2))))
+(defn p627b5-mid [f : (fn [int] int)] : int
+  (let [h (wrap (Only f))]
+    (h 5)))
+(defn p627b5 [i : int] : int
+  (let [cl (mk0 i)]
+    (+ (p627b5-mid cl) (cl 1))))
+(defn p627b6 [i : int] : int
+  (let [o2 (Only (wrap (Only (mk0 i))))
+        op (Some (wrap (Only (mk0 (+ i 1)))))]
+    (+ (useo o2)
+       (match op
+         (Some f) (f 1)
+         (None)   0))))
+(defn p628b1-loc [o : Only] : int
+  (let [f (fn [x : int] : int ((. o g) x))]
+    (+ (f 1) (f 2))))
+(defn p628b1 [i : int] : int (p628b1-loc (Only (mk0 i))))
+(defn p628b2-pre [o : Only] : (fn [int] int)
+  (println ((. o g) 0))
+  (fn [x : int] : int ((. o g) x)))
+(defn p628b2 [i : int] : int
+  ((p628b2-pre (Only (mk0 i))) 2))
+(defn p628b3-pair2 [a : Only b : Two] : (fn [int] int)
+  (fn [x : int] : int (+ ((. a g) x) ((. b g) (. b n)))))
+(defn p628b3 [i : int] : int
+  ((p628b3-pair2 (Only (mk0 i)) (Two (mk0 1) 2)) 3))
+(defn p628b4 [i : int] : int
+  (let [f (wrap (Only (mk0 i)))]
+    i))
+(defn p628b5 [i : int] : int
+  (let [^mut f (wrap (Only (mk0 i)))]
+    (set! f (wrap (Only (mk0 (+ i 1)))))
+    (f 2)))
+(defn step [i : int] : int
+  (+ (p618b1 i)
+     (p618b2 i)
+     (p618b3 i)
+     (p618b4 i)
+     (p618b5 i)
+     (p618b6 i)
+     (p619b1 i)
+     (p619b2 i)
+     (p619b3 i)
+     (p619b4 i)
+     (p619b5 i)
+     (p619b6 i)
+     (p620b1 i)
+     (p620b2 i)
+     (p620b3 i)
+     (p620b4 i)
+     (p620b5 i)
+     (p620b6 i)
+     (p621b1 i)
+     (p621b2 i)
+     (p626b1 i)
+     (p626b2 i)
+     (p626b3 i)
+     (p626b4 i)
+     (p626b5 i)
+     (p626b6 i)
+     (p626b7 i)
+     (p627b1 i)
+     (p627b2 i)
+     (p627b3 i)
+     (p627b4 i)
+     (p627b5 i)
+     (p627b6 i)
+     (p628b1 i)
+     (p628b2 i)
+     (p628b3 i)
+     (p628b4 i)
+     (p628b5 i)))
+(defn run [i : int n : int acc : int] : int
+  (if (= i n) acc (run (+ i 1) n (+ acc (step i)))))
+(defn main [] : int
+  (println (run 0 30 0))
+  0)

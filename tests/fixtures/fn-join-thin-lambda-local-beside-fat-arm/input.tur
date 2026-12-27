@@ -1,0 +1,22 @@
+;; fn-join-of-thin-fn-local-and-fat-arm-jumps-into-the-box: a `match` or `if`
+;; whose arms are a fat function value (a payload a pattern bound) and an
+;; immutable local bound to a lambda that captures nothing.  The local holds
+;; a bare code pointer and nothing on its binding said so: the join did not
+;; classify it, stayed thin, and its caller jumped into the other arm's box.
+;; A SIGSEGV with no diagnostic, where the interpreter answered.  The local
+;; `g`, bound to a defn by name, was classified already and is here beside it.
+
+(defn somef [k : int] : (Option (fn [int] int)) (Some (fn [x : int] : int (+ x k))))
+(defn nonef [] : (Option (fn [int] int)) (:: (None) (Option (fn [int] int))))
+(defn add1 [x : int] : int (+ x 1))
+(defn main [] : int
+  (let [f6 (fn [x : int] : int (+ x 2))
+        g  add1]
+    (do (println ((match (somef 5) (Some m) m (None) f6) 4))
+        (println ((match (nonef) (Some m) m (None) f6) 4))
+        (println ((match (somef 5) (None) g (Some m) m) 4))
+        (println ((match (nonef) (None) g (Some m) m) 4))
+        (println ((if (> 7 0) (match (somef 6) (Some m) m (None) f6) f6) 4))
+        (let [h : (fn [int] int) (match (somef 7) (Some m) m (None) f6)]
+          (println (h 4)))
+        0)))

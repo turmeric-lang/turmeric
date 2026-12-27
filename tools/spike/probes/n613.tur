@@ -1,0 +1,16 @@
+;; expect: leak
+;; warns: TUR-W0731
+;; prints: 90
+;; A `^mut` local lambda another lambda captured: it lives in a shared cell,
+;; and assigning it frees nothing.
+(defn mk0 [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+(defn b1 [i : int] : int
+  (let [^mut g (mk0 i)
+        h      (fn [x : int] : int (g x))]
+    (set! g (mk0 2))
+    (h 1)))
+(defn run [i : int n : int acc : int] : int
+  (if (= i n) acc (run (+ i 1) n (+ acc (b1 i)))))
+(defn main [] : int
+  (println (run 0 30 0))
+  0)

@@ -1,0 +1,41 @@
+;; expect: leak
+;; warns: TUR-W0731
+;; prints: 5 5 5 5 4 4 26
+;; A local that a lambda stored in a global captured.  The global's lambda
+;; holds it, so one run of the store leaks nothing LeakSanitizer can see --
+;; and the second run frees the first lambda and not what it captured.  The
+;; capture matrix calls each case once and scored these clean; writing the
+;; "must not warn" probe for run 64 called one twice.  in-global: a function
+;; value (the lambda borrows it).  struct-in-global: a struct this pass does
+;; not track.  Both are said as "leaks when that global is assigned again".
+;; vec-in-global is not: the lambda owns a container it captures, and
+;; replacing the lambda frees it.  Flag off: the same lines, 256 B.
+(defeffect Choose [] : int)
+(defstruct Hd [f : (fn [int] int) n : int])
+(defstruct WH [x : Hd n : int])
+(def ^mut gL : (fn [int] int) (fn [x : int] : int x))
+(def ^mut gM : (fn [int] int) (fn [x : int] : int x))
+(def ^mut gV : (fn [int] int) (fn [x : int] : int x))
+(defn lenf [v : (Vec int)] : (fn [int] int) (fn [x : int] : int (+ x (vec-len v))))
+(defn mkh [k : int] : Hd (Hd (fn [x : int] : int (+ x k)) k))
+(defn in-global [] : int
+  (let [v (lenf (vec-of 8 0 6))]
+    (set! gL (fn [x : int] : int (+ x (v 1))))
+    (gL 1)))
+(defn struct-in-global [] : int
+  (let [w (WH (mkh 3) 1)]
+    (set! gM (fn [x : int] : int (+ x ((. (. w x) f) 1))))
+    (gM 1)))
+(defn vec-in-global [] : int
+  (let [v (vec-of 8 0 6)]
+    (set! gV (fn [x : int] : int (+ x (vec-len v))))
+    (gV 1)))
+(defn main [] : int
+  (println (in-global))
+  (println (in-global))
+  (println (struct-in-global))
+  (println (struct-in-global))
+  (println (vec-in-global))
+  (println (vec-in-global))
+  (println (+ (gL 5) (+ (gM 5) (gV 5))))
+  0)

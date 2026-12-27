@@ -1,0 +1,40 @@
+;; expect: clean
+;; warns: none
+;; prints: 93 0 93 0 93 4 93 0
+;; hole 34: a second name for the whole of a struct holding a lambda, in a
+;; function that performs.  There the base compiler frees such a struct's
+;; lambdas, and for a `^mut` local it gave the free to both names (flag off:
+;; a use of freed memory in case-a, case-b and case-c;
+;; docs/reported/mut-struct-with-lambda-through-generic-call-freed-twice.md).
+;; The second name now frees nothing where the first still does.  case-d is
+;; the immutable form, which the base compiler gets right: it must stay clean.
+(defeffect Ask [n : int] : int)
+(defstruct Hd [f : (fn [int] int) n : int])
+(defn mkh [k : int] : Hd (Hd (fn [x : int] : int (+ x k)) k))
+(defn ident [A] [x : A] : A x)
+(defn case-a [] : int
+  (let [^mut h8 : Hd (mkh 3)]
+    (do (println (perform (Ask 1)))
+        (let [h14 : Hd (ident (ident h8))]
+          0))))
+(defn case-b [] : int
+  (let [^mut h8 : Hd (mkh 3)]
+    (do (println (perform (Ask 1)))
+        (let [h14 : Hd (ident h8)]
+          0))))
+(defn case-c [] : int
+  (let [^mut h8 : Hd (mkh 3)]
+    (do (println (perform (Ask 1)))
+        (let [h14 : Hd (ident (ident h8))]
+          ((. h14 f) 1)))))
+(defn case-d [] : int
+  (let [h8 : Hd (mkh 3)]
+    (do (println (perform (Ask 1)))
+        (let [h14 : Hd (ident (ident h8))]
+          0))))
+(defn main [] : int
+  (println (handle (case-a) (Ask [n] r) (resume r (+ n 92))))
+  (println (handle (case-b) (Ask [n] r) (resume r (+ n 92))))
+  (println (handle (case-c) (Ask [n] r) (resume r (+ n 92))))
+  (println (handle (case-d) (Ask [n] r) (resume r (+ n 92))))
+  0)

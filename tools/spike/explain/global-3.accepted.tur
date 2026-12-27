@@ -1,0 +1,9 @@
+;; prints: 3
+(def ^mut log : (Vec int) (vec-of 1 2 3))
+(defn rotate [] : int
+  (let [n (vec-len log)]
+    (set! log (vec-of 0))
+    n))
+(defn main [] : int
+  (println (rotate))
+  0)

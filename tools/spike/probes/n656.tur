@@ -1,0 +1,35 @@
+;; expect: clean
+;; warns: none
+;; prints: 3600
+;; A callee that keeps, or only lends on, a `^fat` function parameter -- and
+;; the caller's lambda.  Each of these read freed memory with the flag
+;; (step 8, sixteenth part); the first two did before the fifteenth part too.
+;;  - `b-comp` gives its parameters a second name and returns a lambda that
+;;    captured the names: it keeps both.  Read as keeping neither, `mk1`
+;;    freed `a` while the lambda it returned still called it.
+;;  - `use` hands `run` a lambda that captured `f`: the lambda borrows `f`.
+;;    It freed `f` with its own captured data, and the caller freed it again
+;;    (`c2`), or called it again (`c3`).  With no flag `c2` and `c3` still do
+;;    (fat-handle-captured-through-alias-freed-under-other-readers).
+;;  - `div`'s call head is an `if` with a diverging arm: the box its other
+;;    arm packs was registered for a free twice.
+(defn adder [n : int] (fn [x : int] : int (+ x n)))
+(defn add1 [x : int] : int (+ x 1))
+(defn b-comp [^fat f ^fat g] (let [fv f gv g] (fn [x] (gv (fv x)))))
+(defn mk1 [n : int] (let [a (adder n)] (b-comp a add1)))
+(defn c1 [i : int] : int (let [h (mk1 i)] (h 4)))
+(defn c1b [i : int] : int (let [h (b-comp (adder i) add1)] (h 4)))
+(defn run [th : (fn [] int)] : int (th))
+(defn use [^fat f : (fn [int] int) a : int] : int (run (fn [] (f a))))
+(defn c2 [i : int] : int (use (adder i) 4))
+(defn c3 [i : int] : int (let [g (adder i)] (+ (use g 4) (use g 5))))
+(defn div [c : bool f : (fn [int] int)] : int ((if c f (panic "unreachable")) 10))
+(defn c4 [i : int] : int (let [g (adder i)] (div true g)))
+(defn main [] : int
+  (let [^mut i   0
+        ^mut acc 0]
+    (while (< i 30)
+      (set! acc (+ acc (+ (c1 i) (+ (c1b i) (+ (c2 i) (+ (c3 i) (c4 i)))))))
+      (set! i (+ i 1)))
+    (println acc))
+  0)

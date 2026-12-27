@@ -1,0 +1,12 @@
+;; expect: refused
+;; warns: none
+;; the variable moved after the loop's value was bound to a name.
+(defn eat [^own xs : (Vec int)] : int (vec-len xs))
+(defn main [] : int
+  (let [out (vec-of 1 2 3)]
+    (letrec [go (fn [i : int] : (Vec int)
+                  (if (= i 0) out (go (- i 1))))]
+      (let [q (go 2)]
+        (println (eat out))
+        (println (vec-get q 0)))))
+  0)

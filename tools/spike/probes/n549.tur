@@ -1,0 +1,25 @@
+;; expect: clean
+;; warns: none
+;; prints: 7 7
+;; Hole 35: the same, with ^borrow before the return type: the function says
+;; it holds the vector, so nothing is freed and nothing is said.
+```c
+static void *stash;
+```
+
+(defn keep [^borrow v : (Vec int)] : nil
+  ```c
+  stash = (void *)(intptr_t)v;
+  ```)
+(defn kept [] ^borrow : (Vec int)
+  ```c
+  return (__TUR_RET__)(intptr_t)stash;
+  ```)
+
+(defn main [] : int
+  (let [v : (Vec int) (vec-new)]
+    (vec-push! v 7)
+    (keep v)
+    (println (vec-get (kept) 0))
+    (println (vec-get (kept) 0))
+    0))

@@ -1,0 +1,1 @@
+a lambda with several holders at once is counted and freed by the last one, not marked never-freed

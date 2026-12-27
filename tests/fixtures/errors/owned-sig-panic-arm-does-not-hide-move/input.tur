@@ -1,0 +1,13 @@
+;; --enable=owned-sig: a panic on one arm ends that arm only. v is moved on
+;; the arm that goes on, and read after: still refused.
+(defn keep [^own v : (Vec int) rows : (Vec (Vec int))] : int
+  (vec-push! rows v)
+  1)
+(defn f [k : int rows : (Vec (Vec int))] : int
+  (let [v (vec-of 1 2)]
+    (if (= k 0) (panic "boom") (keep v rows))
+    (vec-len v)))
+(defn main [] : int
+  (let [rows (:: (vec-new) (Vec (Vec int)))]
+    (println (f 1 rows))
+    0))

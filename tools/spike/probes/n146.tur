@@ -1,0 +1,16 @@
+;; expect: refused
+;; A match binder that is a copy of a struct shares the struct's vector:
+;; it cannot outlive the sum it was read from.
+(defstruct Pos [x : int y : int])
+(defstruct Id [v : int])
+(defstruct Game [items : (Vec int) at : Pos score : int])
+(defdata Scene (Play Game (Vec int)) (Idle))
+(defdata Shape (Circle Pos (Vec int)) (Tag Id (Vec int) Pos) (Dot Pos) (Nil))
+(defdata Hold [A] (Has Pos A Id) (Gone))
+(defstruct World [scene : Scene tick : int])
+(defstruct Rs [r : (Result (Vec int) Pos) n : int])
+(defn main [] : int
+  (let [g (let [s (Play (Game (vec-of 1 2 3) (Pos 4 5) 10) (vec-of 7 8))]
+            (match s (Play g v) g (Idle) (Game (vec-new) (Pos 0 0) 0)))]
+    (println (vec-len (. g items))))
+  0)

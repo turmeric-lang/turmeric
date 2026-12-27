@@ -523,6 +523,20 @@ static const ExperimentDescriptor EXPERIMENTS[] = {
       "0.80.0",                  /* expires_at -- advisory; never blocks a release */
       XF_LIFECYCLE_PROTOTYPE,
       &g_opt_owned_containers },
+    /* owned-signatures-spike-plan: the same frees, decided the other way
+     * round.  Each function gets a summary (its value is owned, or a view of
+     * a parameter; which parameters it consumes), one walk applies the
+     * summaries form by form, and what the walk cannot place is an error
+     * (TUR-E0724), never a silent leak.  Mutually exclusive with
+     * owned-containers' analysis: with this flag on, none of elab_owned.c's
+     * decision hooks run, only its type-directed frees. */
+    { "owned-sig",
+      "spike: container ownership decided from per-function summaries, with a compile error where it cannot be placed",
+      "docs/upcoming/owned-signatures-spike-plan.md",
+      "0.74.0",                  /* introduced */
+      "0.76.0",                  /* expires_at -- advisory; never blocks a release */
+      XF_LIFECYCLE_PROTOTYPE,
+      &g_opt_owned_sig },
     /* simd GRADUATED 2026-10-30, in the 0.72 line (shipped behind the flag in
      * v0.72.1, its row labeled introduced 0.73.0, prototype, advisory
      * expires_at 0.77.0).  `(load "stdlib/simd.tur")` gives the 16-byte vector types and

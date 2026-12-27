@@ -1,0 +1,16 @@
+;; expect: clean
+;; warns: none
+;; prints: 3
+;; The rewrite the refusal names: bind the call's result, so it is not a tail
+;; call and the map is freed after it.
+(defn weigh [env : (Map int int) n : int] : int
+  (if (= n 0)
+    (map-count env)
+    (if (> n 3)
+      (+ (weigh env 0) (weigh env (- n 1)))
+      (let [env2 (map-assoc env n n)
+            r    (weigh env2 (- n 1))]
+        r))))
+(defn main [] : int
+  (println (weigh (map-new) 5))
+  0)

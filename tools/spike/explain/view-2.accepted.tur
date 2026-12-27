@@ -1,0 +1,10 @@
+;; prints: 4
+(defn first-len [a : (Vec int) n : int] : int
+  (+ (vec-len a) n))
+(defn drain [^own rows : (Vec (Vec int))] : int
+  (vec-len rows))
+(defn main [] : int
+  (let [rows (vec-of (vec-of 1 2) (vec-of 3))
+        n    (vec-len (vec-get rows 0))]
+    (println (+ n (drain rows)))
+    0))

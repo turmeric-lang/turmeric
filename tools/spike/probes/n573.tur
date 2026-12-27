@@ -1,0 +1,13 @@
+;; expect: refused
+;; As n571, with a container as the owner that is freed.
+(defeffect Ask [n : int] : int)
+(defn someo [k : int] : (Option (Vec int)) (Some (vec-of k)))
+(defn case-d [k : int] : int
+  (do (println ((let [v (someo 1)]
+                  (match v
+                    (Some q) (fn [x : int] : int (+ x k))
+                    (None)   (fn [x : int] : int (+ x 2)))) 8))
+      (perform (Ask 7))))
+(defn main [] : int
+  (println (handle (case-d 3) (Ask [n] k) (resume k (+ n 1))))
+  0)

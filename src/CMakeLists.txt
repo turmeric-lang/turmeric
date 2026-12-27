@@ -253,6 +253,7 @@ set(TUR_CORE_SOURCES
     compiler/elab_toplevel.c
     compiler/elab_reflect.c
     compiler/elab_owned.c
+    compiler/elab_ownsig.c
     compiler/mono_specs.c
     # profiling-plan C0+C1: the --timings zone timer (prof.h).
     compiler/prof.c

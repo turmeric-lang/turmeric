@@ -1,0 +1,62 @@
+;; expect: clean
+;; warns: none
+;; prints: 9 9 9 9 4 5 34 189
+;; A function value that is the value of a scope with something to free,
+;; where the effect backend lowers the function.  The free goes after the
+;; value is computed, so the value was carried past it in a local -- and
+;; the effect backend lowers no local bound to a function value that is no
+;; closure box.  The function then failed to build with the flag (an error
+;; from the effect backend, not a refusal) where the flag-off build
+;; compiles: four of the first 2,100 programs of the generator's third
+;; standing run, once run 62 had the pass free a sum of lambdas in a
+;; function that performs.  case-d and case-e failed before run 62 too (the
+;; owner is a container).  Where every tail is a lambda that captures
+;; nothing or a function's name, the frees now go before it.
+;; case-f: the function with the free does not perform; its caller does.
+(defeffect Ask [n : int] : int)
+(def ^mut gf : (fn [int] int) (fn [x : int] : int x))
+(defn somef [k : int] : (Option (fn [int] int)) (Some (fn [x : int] : int (+ x k))))
+(defn someo [k : int] : (Option (Vec int)) (Some (vec-of k)))
+(defn inc [x : int] : int (+ x 1))
+(defn dbl [x : int] : int (* x 2))
+(defn case-a [] : int
+  (let [f (match (somef 1)
+            (Some v) (fn [x : int] : int (+ x 1))
+            (None)   (fn [x : int] : int (+ x 2)))]
+    (do (println (f 8))
+        (perform (Ask 7)))))
+(defn case-b [] : int
+  (do (println ((match (somef 1)
+                  (Some v) (fn [x : int] : int (+ x 1))
+                  (None)   (fn [x : int] : int (+ x 2))) 8))
+      (perform (Ask 7))))
+(defn case-c [] : int
+  (do (println ((match (somef 1) (Some v) inc (None) dbl) 8))
+      (perform (Ask 7))))
+(defn case-d [] : int
+  (do (println ((let [v (someo 1)]
+                  (match v
+                    (Some q) (fn [x : int] : int (+ x 1))
+                    (None)   (fn [x : int] : int (+ x 2)))) 8))
+      (perform (Ask 7))))
+(defn case-e [] : int
+  (let [f (let [v (someo 1)]
+            (match v
+              (Some q) dbl
+              (None)   inc))]
+    (do (println (f 2))
+        (perform (Ask 7)))))
+(defn keeps [p : (fn [int] int) n : int] : (Vec int)
+  (do (set! gf p)
+      (println ((match (:: (None) (Option (fn [int] int)))
+                  (Some m) (fn [x : int] : int (+ x 1))
+                  (None)   (fn [x : int] : int (+ x 2))) n))
+      (vec-of 1 2 3 4)))
+(defn case-f [] : int
+  (do (println (+ (perform (Ask 0)) (vec-len (keeps (fn [x : int] : int (+ x 1)) 3))))
+      (gf 3)))
+(defn run [] : int
+  (+ (case-a) (+ (case-b) (+ (case-c) (+ (case-d) (+ (case-e) (case-f)))))))
+(defn main [] : int
+  (println (handle (run) (Ask [n] r) (resume r (+ n 30))))
+  0)

@@ -1,0 +1,10 @@
+;; --enable=owned-sig: a refusal carries a help line that says what to
+;; change, and names the `tur explain TUR-E0724 <topic>` entry with the
+;; rewrite (owned-signatures-spike-plan item 15).
+(defn main [] : int
+  (let [v    (vec-of 1 2 3)
+        rows (:: (vec-new) (Vec (Vec int)))]
+    (vec-push! rows v)
+    (println (vec-len v))
+    (println (vec-len rows))
+    0))

@@ -1,0 +1,20 @@
+;; expect: clean
+;; warns: none
+;; prints: 1464
+;; A lambda that leaves its function and is the one thing that can still
+;; reach a plain function parameter the function took over owns it: freeing
+;; the lambda frees the parameter (TUR-W0731 and a leak before). The caller is
+;; emitted in continuation style (a self tail call) and bound the lambda it
+;; hands over to a hidden local it frees later: a double free in this part's
+;; first build, which no probe had.
+(defn a2 [x : int] : int (* x 2))
+(defn mk [f : (fn [int] int)] : (fn [int] int)
+  (fn [x : int] : int (f x)))
+(defn body [i : int] : int
+  (+ ((mk (fn [x : int] : int (+ x i))) 1) ((mk a2) 1) (let [g (mk (mk (mk a2)))] (g i))
+     ((mk (if (> i 5) a2 (fn [x : int] : int (+ x i)))) 1)))
+(defn run [i : int n : int acc : int] : int
+  (if (= i n) acc (run (+ i 1) n (+ acc (body i)))))
+(defn main [] : int
+  (println (run 0 30 0))
+  0)

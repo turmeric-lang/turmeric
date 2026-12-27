@@ -96,6 +96,12 @@ void cps_color_program(Arena *a, Expr *program);
 /* owned-containers-plan: did the last cps_color_program keep owned-container
  * drops (a whole-program build with no multi-shot construct)? */
 bool cps_owned_drops_kept(void);
+/* owned-signatures-spike-plan: can the top-level item `it` resume a
+ * continuation more than once (a `^multishot` or resumable-payload handler
+ * case, a cloneable or serializable capture, `call/cc`), and does this
+ * compile see every handler (cps.c)? */
+bool cps_item_has_multishot(const Expr *it);
+bool cps_compile_is_whole_program(void);
 bool cps_program_resumes_once(void);
 
 /* CPS1.4: --dump-cps-coloring: run cps_color_program (if not already run) and

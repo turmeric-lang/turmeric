@@ -1,0 +1,51 @@
+;; expect: leak
+;; warns: none
+;; prints: 2310
+;; OPEN: the same struct where the base compiler frees nothing of it and
+;; the pass has no free of the boxed sum either; each leaks as much with
+;; no flag, and nothing says so.  Captured by a lambda that stays, a
+;; `^mut` local, the box a parameter, inside another struct, built by an
+;; `if`, the field given a second name.
+(defdata Box (B (fn [int] int)) (E))
+(defstruct M [f : (fn [int] int) b : Box n : int])
+(defn mk [g : (fn [int] int)] : Box (B g))
+(defn mkb [k : int] : Box (B (fn [x : int] : int (+ x k 1000))))
+(defn use-box [o : Box] : int (match o (B h) (h 5) (E) -1))
+(defn b1 [k : int] : int
+  (let [w (M (fn [x : int] : int (* x 2)) (B (fn [x : int] : int (+ x k))) 3)
+        g (fn [y : int] : int (+ ((.f w) y) (use-box (.b w))))]
+    (g 1)))
+(defn b2 [k : int] : int
+  (let [^mut w (M (fn [x : int] : int (* x 2)) (B (fn [x : int] : int (+ x k))) 3)]
+    (set! w (M (fn [x : int] : int (* x 3)) (B (fn [x : int] : int (- x k))) 4))
+    (+ ((.f w) 1) (match (.b w) (B h) (h 1) (E) 0))))
+(defn b3-inner [bx : Box k : int] : int
+  (let [w (M (fn [x : int] : int (* x 2)) bx 3)]
+    (+ ((.f w) 1) (match (.b w) (B h) (h 1) (E) 0))))
+(defn b3 [k : int] : int (b3-inner (B (fn [x : int] : int (+ x k))) k))
+(defstruct Out [m : M z : int])
+(defn b4 [k : int] : int
+  (let [w (Out (M (fn [x : int] : int (* x 2)) (B (fn [x : int] : int (+ x k))) 3) 1)]
+    (+ ((.f (.m w)) 1) (.z w))))
+(defn b5 [k : int] : int
+  (let [w (if (> k 5)
+            (M (fn [x : int] : int (* x 2)) (B (fn [x : int] : int (+ x k))) 3)
+            (M (fn [x : int] : int (* x 3)) (E) 4))]
+    (+ ((.f w) 1) (match (.b w) (B h) (h 1) (E) 0))))
+(defn b6 [k : int] : int
+  (let [w (M (fn [x : int] : int (* x 2)) (mk (fn [x : int] : int (+ x k 7))) 3)
+        c (.b w)]
+    (+ (use-box c) ((.f w) 1))))
+(defn run [i : int n : int acc : int] : int
+  (if (= i n)
+    acc
+    (run (+ i 1) n
+      (+ acc (b1 i)
+         (b2 i)
+         (b3 i)
+         (b4 i)
+         (b5 i)
+         (b6 i)))))
+(defn main [] : int
+  (println (run 0 30 0))
+  0)

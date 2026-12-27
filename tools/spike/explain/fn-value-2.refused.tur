@@ -1,0 +1,8 @@
+;; refused: a function whose value is a view is used as a value
+(defn first-row [rows : (Vec (Vec int))] : (Vec int)
+  (vec-get rows 0))
+(defn main [] : int
+  (let [f    first-row
+        rows (vec-of (vec-of 1 2) (vec-of 3))]
+    (println (vec-len (f rows)))
+    0))

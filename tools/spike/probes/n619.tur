@@ -1,0 +1,41 @@
+;; expect: clean
+;; warns: none
+;; prints: 2497
+;; The same with a field taken out by a `match`: into a local, a vector, a
+;; function's value, one arm of an `if`; and the container beside a lambda.
+(defn mk0 [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+(defdata Hold (Hd int (fn [int] int)))
+(defdata HV (Hv (Vec int) (fn [int] int)))
+(defn useh [p : Hold] : int (match p (Hd n h) (h n)))
+(defn takeh [p : Hold] : (fn [int] int) (match p (Hd n h) h))
+(defn b1 [i : int] : int
+  (let [p (Hd 3 (mk0 i))
+        f (match p (Hd n h) h)]
+    (+ (f 1) (match p (Hd n h) n))))
+(defn b2 [i : int] : int
+  (let [v (:: (vec-new) (Vec (fn [int] int)))
+        p (Hd 3 (mk0 i))]
+    (match p (Hd n h) (vec-push! v h))
+    ((vec-get v 0) 1)))
+(defn b3 [i : int] : int
+  (let [p (Hd 3 (mk0 i))
+        f (takeh p)]
+    (f 1)))
+(defn b4 [i : int] : int
+  (let [p (Hd 3 (mk0 i))]
+    (if (> i 10)
+      ((takeh p) 1)
+      (useh p))))
+(defn b5 [i : int] : int
+  (let [p (Hv (vec-of i 2) (mk0 i))
+        v (match p (Hv a h) a)]
+    (vec-len v)))
+(defn b6-take [p : Hold] : (fn [int] int) (match p (Hd n h) h))
+(defn b6 [i : int] : int
+  (let [f (b6-take (Hd 3 (mk0 i)))]
+    (f 1)))
+(defn run [i : int n : int acc : int] : int
+  (if (= i n) acc (run (+ i 1) n (+ acc (+ (b1 i) (b2 i) (b3 i) (b4 i) (b5 i) (b6 i))))))
+(defn main [] : int
+  (println (run 0 30 0))
+  0)

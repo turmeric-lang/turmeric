@@ -1,0 +1,18 @@
+(defstruct Box [xs : (Vec int) n : int])
+(defn wrap [v : (Vec int)] : (Result (Vec int) cstr)
+  (if (< (vec-len v) 2) (Err "small") (Ok v)))
+(defn wrapb [v : (Vec int)] : (Option Box)
+  (if (< (vec-len v) 2) (None) (Some (Box v 1))))
+(defn len-of [r : (Result (Vec int) cstr)] : int
+  (match r (Ok es) (vec-len es) (Err e) -1))
+(defn main [] : int
+  (println (len-of (wrap (vec-of 1))))
+  (println (len-of (wrap (vec-of 1 2 3))))
+  (let [^mut v (vec-of 1 2 3)]
+    (set! v (vec-of 1))
+    (println (len-of (wrap v))))
+  (let [v (vec-of 4)]
+    (println (match (wrapb v) (Some b) (vec-len (.xs b)) (None) -1)))
+  (let [v (vec-of 4 5)]
+    (println (match (wrapb v) (Some b) (vec-len (.xs b)) (None) -1)))
+  0)

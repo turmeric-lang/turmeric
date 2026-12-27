@@ -1,0 +1,12 @@
+;; expect: refused
+;; the callee calls its parameter inside a lambda it builds: the parameter is
+;; captured, not only called, so no link
+(defstruct Box [v : (Vec int)])
+(defn wrap [^own x : (Vec int)] : Box (Box x))
+(defn later [f : (fn [(Vec int)] Box) n : int] : (fn [] Box)
+  (fn [] : Box (f (vec-of n))))
+(defn main [] : int
+  (let [g (later wrap 3)
+        b (g)]
+    (println (vec-len (.v b)))
+    0))

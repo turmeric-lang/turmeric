@@ -1,0 +1,11 @@
+;; expect: refused
+;; A view of a global's field read after a store into that field: the store
+;; freed what the view looks at.
+(defstruct Bag [items : (Vec int) n : int])
+(def ^mut bag : Bag (Bag (vec-new) 0))
+(defn main [] : int
+  (set! (.items bag) (vec-of 1 2 3))
+  (let [v (. bag items)]
+    (set! (.items bag) (vec-of 4))
+    (println (vec-len v)))
+  0)

@@ -1,0 +1,11 @@
+(defn maybe [n : int] : (Option (Vec int))
+  (if (< n 0) (None) (Some (vec-of n n))))
+(defn m [n : int] : int
+  (let [^mut o (maybe n)
+        v      (unwrap-or o (vec-of 7))]
+    (set! o (None))
+    (vec-len v)))
+(defn main [] : int
+  (println (m 1))
+  (println (m -1))
+  0)

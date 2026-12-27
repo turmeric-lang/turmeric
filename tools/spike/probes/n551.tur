@@ -1,0 +1,29 @@
+;; expect: clean
+;; warns: none
+;; prints: 1 1
+;; Hole 35, the sum form with ^borrow: nothing is said.
+```c
+static void *stash;
+```
+
+(defn keep [^borrow v : (Vec int)] : nil
+  ```c
+  stash = (void *)(intptr_t)v;
+  ```)
+(defn find [] ^borrow : (Option (Vec int))
+  ```c
+  return tur_some_ptr(stash);
+  ```)
+
+(defn size [] : int
+  (match (find)
+    (Some v) (vec-len v)
+    (None)   0))
+
+(defn main [] : int
+  (let [v : (Vec int) (vec-new)]
+    (vec-push! v 7)
+    (keep v)
+    (println (size))
+    (println (size))
+    0))

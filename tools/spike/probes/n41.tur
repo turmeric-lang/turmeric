@@ -1,0 +1,13 @@
+;; expect: refused
+;; a struct that holds a lambda is stored in two vectors: its lambda would
+;; have two owners
+(defstruct ^copy Act [f : (fn [int] int) n : int])
+(defn main [] : int
+  (let [k (vec-len (vec-of 1 2 3))
+        v (:: (vec-new) (Vec Act))
+        w (:: (vec-new) (Vec Act))
+        a (Act (fn [x : int] : int (+ x k)) 2)]
+    (vec-push! v a)
+    (vec-push! w a)
+    (println (vec-len v))
+    0))

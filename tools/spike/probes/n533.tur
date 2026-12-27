@@ -1,0 +1,21 @@
+;; expect: leak
+;; warns: TUR-W0725
+;; prints: 4 2
+;; hole 31 (closed, run 60): a global struct with a function field, assigned
+;; from inside the lambda it holds.  The `set!` freed the struct it replaced,
+;; lambda and all, while that lambda was still running: a heap-use-after-free.
+;; It is now kept, as a global of a plain function value or a sum of one is,
+;; and TUR-W0725 says so.  Found by the generator (seed 13 program 275).
+(defstruct Hd [f : (fn [int] int) n : int])
+(def ^mut gh : Hd (Hd (fn [x : int] : int x) 0))
+(defn lenf [v : (Vec int)] : (fn [int] int) (fn [x : int] : int (+ x (vec-len v))))
+(defn inst [] : int
+  (let [v (vec-of 1 2 3)]
+    (do (set! gh (Hd (fn [x : int] : int (do (set! gh (Hd (lenf (vec-of 7)) 5))
+                                             (+ x (vec-len v)))) 5))
+        0)))
+(defn main [] : int
+  (inst)
+  (println ((. gh f) 1))
+  (println ((. gh f) 1))
+  0)

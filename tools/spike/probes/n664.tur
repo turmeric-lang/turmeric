@@ -1,0 +1,30 @@
+;; expect: clean
+;; warns: none
+;; prints: 465
+;; Was a use-after-free (step 8, nineteenth part), then a silent leak of 696 B,
+;; clean since the twenty-first part (1,624 B with no flag). A lambda handed to
+;; a function that stores a typeclass method's value in a global; the method's
+;; instance hands its argument back. The global owns the box, and the box the
+;; lambda.
+(defstruct TA [n : int])
+(def ^mut gf : (fn [int] int) (fn [x : int] : int x))
+(defn adder [k : int] : (fn [int] int)
+  (fn [x : int] : int (+ x k)))
+(defclass Tag [t]
+  (tagf [w : t f : (fn [int] int)] : (fn [int] int)))
+(definstance Tag [TA]
+  (tagf [w f] f))
+(defn stash [T] [(Tag T)] [w : T f : (fn [int] int)] : int
+  (do
+    (set! gf (tagf w f))
+    0))
+(defn c [i : int] : int
+  (do (stash (TA 0) (adder i)) (gf 1)))
+(defn main [] : int
+  (let [^mut i   0
+        ^mut acc 0]
+    (while (< i 30)
+      (set! acc (+ acc (c i)))
+      (set! i (+ i 1)))
+    (println acc))
+  0)

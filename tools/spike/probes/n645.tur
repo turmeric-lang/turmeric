@@ -1,0 +1,40 @@
+;; expect: leak
+;; warns: TUR-W0727
+;; prints: 4890
+;; The same box around a struct that owns a vector or a lambda, live across
+;; a `perform` a handler resumes twice: the box is freed, what the struct
+;; owns is kept for the second resume and the warning says so.
+(defstruct Pt [x : int y : int])
+(defstruct HV [n : int v : (Vec int)])
+(defstruct Hold [n : int h : (fn [int] int)])
+(defn mk0 [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+(defn idf [i : int] : int (+ i 0))
+(defeffect Ask [n : int] : int)
+(defn work [i : int] : int
+  (let [j (perform (Ask i))]
+    (+ j i)))
+(defn pts [o : (Option Pt)] : int
+  (match o
+    (Some p) (+ (. p x) (. p y))
+    (None)   0))
+(defn b1-c [i : int] : int
+  (let [o (Some (HV 3 (vec-of i 2)))]
+    (+ (work i) (match o (Some p) (+ (. p n) (vec-len (. p v))) (None) 0))))
+(defn b1 [i : int] : int
+  (handle (b1-c i)
+    (Ask [n] ^multishot k) (+ (resume k n) (resume k (+ n 1)))))
+(defn b2-c [i : int] : int
+  (let [o (Some (Hold 3 (mk0 i)))]
+    (+ (work i) (match o (Some p) ((. p h) (. p n)) (None) 0))))
+(defn b2 [i : int] : int
+  (handle (b2-c i)
+    (Ask [n] ^multishot k) (+ (resume k n) (resume k (+ n 1)))))
+(defn run [i : int n : int acc : int] : int
+  (if (= i n)
+    acc
+    (run (+ i 1) n
+      (+ acc (b1 i)
+         (b2 i)))))
+(defn main [] : int
+  (println (run 0 30 0))
+  0)

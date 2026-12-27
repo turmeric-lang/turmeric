@@ -1,0 +1,10 @@
+;; refused: a parameter a self tail call replaces with a new value is used after it was handed on
+(defn weigh [env : (Map int int) n : int] : int
+  (if (= n 0)
+    (map-count env)
+    (if (> n 3)
+      (+ (weigh env 0) (weigh env (- n 1)))
+      (weigh (map-assoc env n n) (- n 1)))))
+(defn main [] : int
+  (println (weigh (map-new) 5))
+  0)

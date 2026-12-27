@@ -1,0 +1,11 @@
+;; expect: refused
+;; bare-function global: the global's value pushed into a vector, then the global reassigned
+(def ^mut h : (fn [int] int) (fn [x : int] : int x))
+(defn mk [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+(defn main [] : int
+  (set! h (mk 1))
+  (let [fs : (Vec (fn [int] int)) (vec-new)]
+    (vec-push! fs h)
+    (set! h (mk 2))
+    (println ((vec-get fs 0) 10)))
+  0)

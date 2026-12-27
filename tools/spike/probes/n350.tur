@@ -1,0 +1,12 @@
+;; expect: refused
+;; bare-function global: one global assigned another's value, then the first reassigned
+(def ^mut h : (fn [int] int) (fn [x : int] : int x))
+(defn mk [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+(def ^mut b : (fn [int] int) (fn [x : int] : int x))
+(defn main [] : int
+  (set! b (mk 5))
+  (set! h b)
+  (set! h (mk 2))
+  (println (b 10))
+  (println (h 10))
+  0)

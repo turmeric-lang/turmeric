@@ -1,0 +1,22 @@
+;; expect: clean
+;; warns: TUR-W0727
+;; prints: 1770
+;; OPEN (a wrong warning): the result is live across a `perform` a handler
+;; resumes twice. It is freed, once.
+(defn mk0 [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+(defstruct Only [g : (fn [int] int)])
+(defn wrap [o : Only] : (fn [int] int) (fn [x : int] : int ((. o g) x)))
+(defeffect Ask [n : int] : int)
+(defn b1-work [i : int] : int
+  (let [o (Only (mk0 i))
+        f (wrap o)
+        j (perform (Ask i))]
+    (f j)))
+(defn b1 [i : int] : int
+  (handle (b1-work i)
+    (Ask [n] ^multishot k) (+ (resume k n) (resume k (+ n 1)))))
+(defn run [i : int n : int acc : int] : int
+  (if (= i n) acc (run (+ i 1) n (+ acc (b1 i)))))
+(defn main [] : int
+  (println (run 0 30 0))
+  0)

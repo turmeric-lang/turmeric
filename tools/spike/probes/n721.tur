@@ -1,0 +1,12 @@
+;; expect: clean
+;; warns: none
+;; prints: 420
+;; A generic function whose value is one of two of its arguments, handed two
+;; lambdas that calls made, and its value called on the spot: both lambdas are
+;; bound and freed (step 8, twenty-fourth part).  1,440 B before, with the
+;; flag or without; generator seeds 112 and 113.
+(defn adder [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+(defn pick [A] [c : int a : A b : A] : A (if (> c 0) a b))
+(defn fatcall [^fat f : (fn [int] int) a : int] : int (f a))
+(defn body [i : int] : int ((pick 0 (adder i) (adder 9)) 5))
+(defn main [] : int (let [^mut i 0 ^mut acc 0] (while (< i 30) (set! acc (+ acc (body i))) (set! i (+ i 1))) (println acc) 0))

@@ -1,0 +1,20 @@
+;; expect: clean
+;; warns: none
+;; prints: 104
+;; An Option whose payload is a struct holding a lambda, live across a
+;; `perform`.  The pass frees the lambda; the 16 B box the Option keeps the
+;; struct in is the base compiler's to free, and in a function that
+;; performs it did not when the constructor's argument held a call (an
+;; unwarned leak, open from run 62 until step 8's thirteenth part; see
+;; n634 and n643).  With no flag the lambda still leaks, 24 B.
+(defeffect Ask [n : int] : int)
+(defstruct Hd [f : (fn [int] int) n : int])
+(defn mkh [k : int] : Hd (Hd (fn [x : int] : int (+ x k)) k))
+(defn case-a [] : int
+  (let [o (Some (mkh 4))]
+    (match o
+      (Some h) (+ ((. h f) 1) (perform (Ask 0)))
+      (None) 0)))
+(defn main [] : int
+  (println (handle (case-a) (Ask [n] r) (resume r (+ n 99))))
+  0)

@@ -1,0 +1,13 @@
+;; expect: leak
+;; warns: TUR-W0725
+;; prints: 1
+;; a lambda that captured a view of a global assigns it, then reads the view:
+;; the replaced value is kept, with the warning, so the read is of live memory.
+(def ^mut g (vec-of 1 2 3))
+(defn main [] : int
+  (let [v g
+        f (fn [i : int] : int
+            (do (set! g (vec-of i 7))
+                (vec-get v 0)))]
+    (println (f 2)))
+  0)

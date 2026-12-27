@@ -1,0 +1,7 @@
+;; refused: the function's value is owned on one path and a view on another
+(defn pick [c : bool ^borrow v : (Vec int)] : (Vec int)
+  (if c v (vec-of 9)))
+(defn main [] : int
+  (let [v (vec-of 1 2)]
+    (println (vec-len (pick true v)))
+    0))

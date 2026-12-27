@@ -1,0 +1,59 @@
+;; expect: clean
+;; warns: none
+;; prints: 5106
+;; The closures a chained call on a curried function makes, in a function
+;; the continuation-style backend lowers (step 8, fourteenth part):
+;; `(((curried 0) i) 2)`, over a `let`, three levels, the inner one in a
+;; vector, two chains in one expression, an `if` of two heads, two calls of
+;; one head, the inner one stored in a global that is assigned.  The pass
+;; marked each "owned here"; only the direct emitter read the mark.
+(defn adder [a : int] : (fn [int] int) (fn [b : int] : int (+ a b)))
+(defn curried [k : int] : (fn [int] (fn [int] int))
+  (fn [a : int] : (fn [int] int)
+    (fn [b : int] : int (+ a b k))))
+
+(defn b1 [i : int n : int acc : int] : int
+  (if (= i n)
+    acc
+    (b1 (+ i 1) n (+ acc (((curried 0) i) 2)))))
+
+(defn b2 [i : int n : int acc : int] : int
+  (if (= i n)
+    acc
+    (b2 (+ i 1) n (+ acc (let [f (curried 0) g (f i)] (g 2))))))
+(defn b3-c3 [k : int] : (fn [int] (fn [int] (fn [int] int)))
+  (fn [a : int] : (fn [int] (fn [int] int))
+    (fn [b : int] : (fn [int] int)
+      (fn [c : int] : int (+ a (+ b (+ c k)))))))
+(defn b3 [i : int n : int acc : int] : int
+  (if (= i n)
+    acc
+    (b3 (+ i 1) n (+ acc ((((b3-c3 0) i) 1) 2)))))
+
+(defn b4 [i : int n : int acc : int] : int
+  (if (= i n)
+    acc
+    (b4 (+ i 1) n (+ acc (let [f (curried 0) g (f i) v (vec-of g)] ((vec-get v 0) 2))))))
+
+(defn b5 [i : int n : int acc : int] : int
+  (if (= i n)
+    acc
+    (b5 (+ i 1) n (+ acc (+ (((curried 0) i) 2) (((curried 1) i) 3))))))
+
+(defn b6 [i : int n : int acc : int] : int
+  (if (= i n)
+    acc
+    (b6 (+ i 1) n (+ acc (((if (> i 5) (curried 0) (curried 1)) i) 2)))))
+
+(defn b7 [i : int n : int acc : int] : int
+  (if (= i n)
+    acc
+    (b7 (+ i 1) n (+ acc (let [f (curried 0) g (f i) h (f (+ i 1))] (+ (g 2) (h 3)))))))
+(def ^mut b8-G : (fn [int] int) (adder 0))
+(defn b8 [i : int n : int acc : int] : int
+  (if (= i n)
+    acc
+    (b8 (+ i 1) n (+ acc (do (set! b8-G ((curried 0) i)) (b8-G 2))))))
+(defn main [] : int
+  (println (+ (b8 0 30 0) (+ (b7 0 30 0) (+ (b6 0 30 0) (+ (b5 0 30 0) (+ (b4 0 30 0) (+ (b3 0 30 0) (+ (b2 0 30 0) (+ (b1 0 30 0) 0)))))))))
+  0)

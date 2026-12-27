@@ -1,0 +1,28 @@
+;; expect: clean
+;; warns: none
+;; prints: 1395
+;; An `Option` of a struct that holds a lambda, in a program that has an
+;; effect handler.  The lambda was freed and the 16-byte box the `Option`
+;; keeps the struct in was not (open until step 8's thirteenth part): the
+;; constructor's argument holds a call, which is hoisted into a `let`
+;; around it, and the base compiler named no owner for the box then.
+(defn mk0 [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+(defstruct Hold [n : int h : (fn [int] int)])
+(defn useh [p : Hold] : int ((. p h) (. p n)))
+(defeffect Ask [n : int] : int)
+(defn work [i : int] : int
+  (let [j (perform (Ask i))]
+    (+ j i)))
+(defn twice [i : int] : int
+  (handle (work i)
+    (Ask [n] k) (resume k n)))
+(defn body [i : int] : int
+  (let [o (Some (Hold 3 (mk0 i)))]
+    (match o
+      (Some p) (useh p)
+      (None)   0)))
+(defn run [i : int n : int acc : int] : int
+  (if (= i n) acc (run (+ i 1) n (+ acc (+ (twice i) (body i))))))
+(defn main [] : int
+  (println (run 0 30 0))
+  0)

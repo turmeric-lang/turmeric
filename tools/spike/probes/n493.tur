@@ -1,0 +1,8 @@
+;; expect: refused
+;; a match takes a field out of a struct on every turn of a loop (review, run 59).
+(defn mk [k : int v : (Vec int)] : (fn [int] int) (fn [x : int] : int (+ x (+ k (vec-len v)))))
+(defn id1 [x : int] : int x)
+(defstruct W [o : (Option (Vec int)) n : int])
+(def ^mut g : (Vec int) (vec-new))
+(defn f [k : int] : int (let [w (W (some (vec-of 1 2)) k) ^mut i 0] (while (< i 2) (set! g (match (.o w) (Some v) v (None) (vec-new))) (set! i (+ i 1))) (vec-len g)))
+(defn main [] : int (println (f 1)) 0)

@@ -1,0 +1,19 @@
+;; expect: refused
+;; ...and a caller that reads its local after handing it to such a method
+;; is refused, through an instance that only reads the parameter too: the
+;; method's every instance owns it.
+(defstruct B [v : (Vec int)])
+(defstruct C [w : (Vec int)])
+(defclass G [a]
+  (grab [x : a] : int))
+(def ^mut keep : (Vec B) (vec-new))
+(definstance G [B]
+  (grab [x : B] : int (do (vec-push! keep x) 1)))
+(definstance G [C]
+  (grab [x : C] : int (vec-len (.w x))))
+(defn main [] : int
+  (println (grab (B (vec-of 1 2 3))))
+  (let [c (C (vec-of 1 2))]
+    (println (grab c))
+    (println (vec-len (.w c))))
+  0)

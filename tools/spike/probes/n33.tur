@@ -1,0 +1,14 @@
+;; expect: refused
+;; a lambda that captures a local vector is handed to the function's own
+;; tail call: freeing either before the call is a use-after-free, after it
+;; grows the stack
+(defn go [f : (fn [int] int) n : int acc : int] : int
+  (if (= n 0)
+    (f acc)
+    (let [v (vec-of n acc)
+          g (fn [x : int] : int (+ x (vec-get v 0)))]
+      (go g (- n 1) (f acc)))))
+(defn one [x : int] : int (+ x 1))
+(defn main [] : int
+  (println (go one 5 0))
+  0)

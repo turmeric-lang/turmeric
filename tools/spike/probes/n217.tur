@@ -1,0 +1,10 @@
+;; expect: refused
+;; Leak A (a captured ^mut cell owns its container): a callee that keeps the read in a global.
+(def ^mut keep (vec-of 0))
+(defn stash [xs : (Vec int)] : int (do (set! keep xs) 0))
+(defn t [] : int
+  (let [^mut v (vec-of 1 2) f (fn [] : int (vec-len v))]
+    (stash v)
+    (set! v (vec-of 3 4 5))
+    (+ (f) (vec-len keep))))
+(defn main [] : int (println (t)) 0)

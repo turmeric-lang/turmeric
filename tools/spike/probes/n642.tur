@@ -1,0 +1,20 @@
+;; expect: refused
+;; A second struct built of the first one's fields.
+(defdata Box (B (fn [int] int)) (E))
+(defstruct M [f : (fn [int] int) b : Box n : int])
+(defn mk [g : (fn [int] int)] : Box (B g))
+(defn mkb [k : int] : Box (B (fn [x : int] : int (+ x k 1000))))
+(defn use-box [o : Box] : int (match o (B h) (h 5) (E) -1))
+(defn b1-two [k : int] : int
+  (let [w (M (fn [x : int] : int (* x 2)) (B (fn [x : int] : int (+ x k))) 3)
+        u (M (.f w) (.b w) 9)]
+    (+ ((.f u) 1) (use-box (.b u)))))
+(defn b1 [k : int] : int (b1-two k))
+(defn run [i : int n : int acc : int] : int
+  (if (= i n)
+    acc
+    (run (+ i 1) n
+      (+ acc (b1 i)))))
+(defn main [] : int
+  (println (run 0 30 0))
+  0)

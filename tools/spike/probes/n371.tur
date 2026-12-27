@@ -1,0 +1,10 @@
+;; expect: refused
+;; the callee passes its parameter on instead of only calling it: no link
+(defstruct Box [v : (Vec int)])
+(defn wrap [^own x : (Vec int)] : Box (Box x))
+(defn apply1 [f : (fn [(Vec int)] Box) ^own v : (Vec int)] : Box (f v))
+(defn apply2 [f : (fn [(Vec int)] Box) ^own v : (Vec int)] : Box (apply1 f v))
+(defn main [] : int
+  (let [b (apply2 wrap (vec-of 1 2 3))]
+    (println (vec-len (.v b)))
+    0))

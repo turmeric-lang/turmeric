@@ -1,0 +1,6 @@
+;; expect: refused
+;; a getter that picks one of two fields is not a getter of either
+(defstruct H [xs : (Vec int) tag : (Vec int)])
+(defn pick [h : H c : bool] : (Vec int) (if c (.xs h) (.tag h)))
+(defn out [c : bool] : (Vec int) (let [o (H (vec-of 1 2) (vec-of 3))] (pick o c)))
+(defn main [] : int (println (vec-len (out true))) 0)

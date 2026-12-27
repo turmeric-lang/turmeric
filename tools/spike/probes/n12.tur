@@ -1,0 +1,16 @@
+;; expect: clean
+;; warns: none
+;; (two holders, counted and freed by the last one: n592.  Marked never-freed
+;; and warned TUR-W0726 before.)
+;; prints: 4
+;; (refused until a lambda with two holders became "never freed, and warned")
+;; a lambda stored in a vector and returned as well
+(defn both [a : (Vec (fn [int] int)) n : int] : (fn [int] int)
+  (let [f (fn [x : int] : int (+ x n))]
+    (vec-push! a f)
+    f))
+(defn main [] : int
+  (let [a (:: (vec-new) (Vec (fn [int] int)))
+        g (both a 3)]
+    (println (g 1))
+    0))

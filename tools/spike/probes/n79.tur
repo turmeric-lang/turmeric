@@ -1,0 +1,11 @@
+;; expect: refused
+;; The same through a call: the callee stores into the field while the
+;; caller holds a view of it.
+(defstruct Bag [items : (Vec int) n : int])
+(def ^mut bag : Bag (Bag (vec-new) 0))
+(defn reset! [] : int (do (set! (.items bag) (vec-of 0)) 0))
+(defn sum-with [v : (Vec int)] : int (do (reset!) (vec-len v)))
+(defn main [] : int
+  (set! (.items bag) (vec-of 1 2 3))
+  (println (sum-with (. bag items)))
+  0)

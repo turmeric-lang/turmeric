@@ -1,0 +1,15 @@
+;; expect: refused
+;; A parameter stored into another parameter is a second name for it, not a
+;; hand-over: the function has to own it, so the caller's views of it end.
+;; (The first cut of the rule said "may be kept" here: a use after free.)
+(defn put2 [^mut p : (Vec (Vec int)) v : (Vec (Vec int))] : int
+  (do (set! p v)
+      (vec-set! p 0 (vec-of 9))
+      0))
+(defn main [] : int
+  (let [o  (vec-of (vec-of 4))
+        vv (vec-of (vec-of 1 2 3))
+        x  (vec-get vv 0)]
+    (put2 o vv)
+    (println (vec-len x)))
+  0)

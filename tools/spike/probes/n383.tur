@@ -1,0 +1,12 @@
+;; expect: refused
+;; one generic body linked to a function that takes its argument and one
+;; that reads it: the call through the parameter cannot both hand the fresh
+;; vector over and free it after, so the link does not hold.
+(defn walk-n [f : (fn [(Vec int)] int) n : int] : int
+  (if (= n 0) 0 (+ (f (vec-of n)) (walk-n f (- n 1)))))
+(defn take-len [^own v : (Vec int)] : int (vec-len v))
+(defn read-len [v : (Vec int)] : int (vec-len v))
+(defn main [] : int
+  (println (walk-n take-len 3))
+  (println (walk-n read-len 3))
+  0)

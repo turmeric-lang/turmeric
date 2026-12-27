@@ -1,5 +1,10 @@
 # A closure handed out of a struct local by any route but the let's value leaks
 
+> **Under `--enable=owned-sig`** (measured 2026-12-24; `owned-sig` replaces
+> `owned-containers`, decided 2026-12-23): `tools/spike/reports/closure-sum-field-handed-out-leaks.0.tur` runs clean with no flag, runs clean with `owned-containers` and runs clean with `owned-sig`. Of the 25 fixtures this report names, built with `owned-sig` and none of their own flags: 14 run clean, 2 leak, 9 are refused. **Still open**: the change of flag does not close it. Run it again with
+> `bash tools/spike/owned-reports.sh closure-sum-field-handed-out-leaks`; the table for every report is in
+> [owned-signatures-spike-plan](../upcoming/owned-signatures-spike-plan.md), "Step 8, third part".
+
 **Severity: low (leak, 24-40 B per call).** Never a use-after-free: nothing
 frees the closure, so every copy stays valid.
 

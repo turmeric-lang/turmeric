@@ -1,0 +1,28 @@
+;; expect: leak
+;; warns: TUR-W0731
+;; prints: 960
+;; Was clean with a dangling global (step 8, twentieth part); now a leak the
+;; pass warns of, the same bytes as with no flag. A named lambda whose bare
+;; pointer a global holds past the local's scope. Ran right before the
+;; twentieth part only because the free sat after the last use of the global in
+;; the same statement; the global dangled.
+(def ^mut gp : ptr<void> (:: 0 ptr<void>))
+(defn adder [k : int] : (fn [int] int)
+  (fn [x : int] : int (+ x k)))
+(defn idp [^fat f : (fn [int] int)] : ptr<void> f)
+(defn callp [p : ptr<void> a : int] : int
+  ((:: p (fn [int] int)) a))
+(defn c [i : int] : int
+  (+ (let [g (adder i)]
+       (do
+         (set! gp (idp g))
+         (g 1)))
+     (callp gp 2)))
+(defn main [] : int
+  (let [^mut i   0
+        ^mut acc 0]
+    (while (< i 30)
+      (set! acc (+ acc (c i)))
+      (set! i (+ i 1)))
+    (println acc))
+  0)

@@ -171,8 +171,8 @@ TUR_FORCE=1                bash tests/run.sh 2>&1    # ignore the stamp cache
 - `tests/run.sh` writes its `PASS`/`FAIL` lines and summary to stdout. Every
   variable that narrows or changes a run is in
   [running-tests-guide.md](running-tests-guide.md).
-- Run every suite with a 12-minute timeout. A clean full run takes about five
-  minutes on four cores.
+- A clean full run takes about nine minutes on four cores. Let it finish;
+  there is no timeout to wrap it in.
 - A passing fixture is skipped on the next run unless something it depends on
   changed. The stamp covers the fixture's files, the `tur` binary, every file
   under `stdlib/`, and the build configuration (`CC`, `TUR_CC_FLAGS` and

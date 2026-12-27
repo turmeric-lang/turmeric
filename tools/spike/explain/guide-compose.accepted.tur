@@ -1,0 +1,12 @@
+;; prints: 12 20
+(defn compose [f : (fn [int] int) g : (fn [int] int)] : (fn [int] int)
+  (fn [x : int] : int (g (f x))))
+
+(defn demo [k : int] : int
+  (let [h (compose (fn [x : int] : int (+ x k)) (fn [x : int] : int (* x k)))]
+    (h 1)))  ; `h` is freed here, and both lambdas with it
+
+(defn main [] : int
+  (println (demo 3))
+  (println (demo 4))
+  0)

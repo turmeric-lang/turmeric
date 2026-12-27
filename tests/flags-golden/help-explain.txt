@@ -1,9 +1,12 @@
 usage:
   tur explain <TUR-E####>    print explanation for a diagnostic code
+  tur explain <TUR-E####> <topic>
+                             one entry of a code that has several
   tur explain '<snippet>'   compile a snippet and explain errors
 
 examples:
   tur explain TUR-E0042
+  tur explain TUR-E0724 moved
   tur explain '(+ 1 "x")'
 
 Try 'tur --help' for global options.

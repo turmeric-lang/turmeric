@@ -2735,8 +2735,10 @@ static bool fgo_return_unannotated(const Elab *e, const Form *f, uint32_t pi) {
         else
             break;
     }
-    if (b < n && f->as.list.items[b]->tag == F_SYM &&
-        f->as.list.items[b]->as.sym == e->sym_caret_fat)
+    while (b < n && f->as.list.items[b]->tag == F_SYM &&
+           (f->as.list.items[b]->as.sym == e->sym_caret_fat ||
+            f->as.list.items[b]->as.sym == e->sym_caret_own ||
+            f->as.list.items[b]->as.sym == e->sym_caret_borrow))
         b++;
     if (b >= n) return false;   /* no body: elab_defn reports it */
     const Form *r = f->as.list.items[b];
@@ -4376,6 +4378,12 @@ Expr *elaborate_program_session(Arena *arena, SymbolTable *st,
     /* ...and each rebuild call R1 let an owner take over a local, now that
      * every body is whole (nothing reads into that local after the call). */
     elab_owned_check_rebuild_owners(&e, items, nforms);
+    /* owned-signatures-spike-plan: the whole-program summary pass.  From
+     * here on the emitter and the CPS pass see owned-containers' frees. */
+    if (g_opt_owned_sig && !g_interpret_mode) {
+        elab_ownsig_program(&e, items, nforms);
+        g_opt_owned_containers = true;
+    }
     prof_exit(PROF_TYPECLASS);
 
     /* cps-backend-n6 cross-function resume: gated whole-program reset-wrapping.
@@ -4389,6 +4397,14 @@ Expr *elaborate_program_session(Arena *arena, SymbolTable *st,
      * now, so decide closure-field ownership again for the lets and functions
      * that read a forward reference.  Only flags the emitters read change. */
     elab_fnfield_resolve_pending(&e);
+    /* owned-signatures-spike-plan: ...except for the struct locals that pass frees. */
+    if (g_opt_owned_sig && !g_interpret_mode) elab_ownsig_finish(&e);
+    /* owned-place-drop-orphans-captured-mut-cell: which `^mut` cells no one
+     * frees are counted instead, now that every other owner of one is known. */
+    if (!g_interpret_mode) {
+        void emit_cell_count_decide(Expr **items, uint32_t n, Expr **more, uint32_t n_more);
+        emit_cell_count_decide(items, nforms, e.file_scope_defs, e.n_file_scope_defs);
+    }
 
     /* used-attr-whole-program: force-load any ^used-bearing modules that the
      * entry reaches only via a raw mangled C symbol (no `(import)`), so their

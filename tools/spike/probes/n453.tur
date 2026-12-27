@@ -1,0 +1,13 @@
+;; expect: refused
+;; warns: none
+;; the field's payload taken once per turn of a loop.
+(defstruct S [o : (Option (Vec int)) xs : (Vec int)])
+(defn main [] : int
+  (let [s (S (some (vec-of 4 1)) (vec-of 5 6 7))
+        all (:: (vec-new) (Vec (Vec int)))
+        ^mut i 0]
+    (while (< i 2)
+      (match (.o s) (Some v) (vec-push! all v) (None) nil)
+      (set! i (+ i 1)))
+    (println (vec-len all)))
+  0)

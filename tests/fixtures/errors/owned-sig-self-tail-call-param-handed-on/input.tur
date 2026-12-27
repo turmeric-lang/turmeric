@@ -1,0 +1,13 @@
+;; --enable=owned-sig: the last call hands `env` a new map, so `weigh` has
+;; to own `env` (the old map is freed before the call; a loop must not grow
+;; the stack). The sum then hands `env` to one call and reads it for the
+;; next. The refusal says why the function owns a parameter nothing marks.
+(defn weigh [env : (Map int int) n : int] : int
+  (if (= n 0)
+    (map-count env)
+    (if (> n 3)
+      (+ (weigh env 0) (weigh env (- n 1)))
+      (weigh (map-assoc env n n) (- n 1)))))
+(defn main [] : int
+  (println (weigh (map-new) 5))
+  0)

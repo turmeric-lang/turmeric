@@ -584,6 +584,7 @@ typedef struct EmitCtx {
     char    **fatbox_keys;
     bool      fatbox_keep_emitted;   /* __tur_fatbox_keep glue is in thunk_typedefs */
     bool      polybox_emitted;       /* __tur_polybox_* glue is in thunk_typedefs */
+    bool      osig_pin_emitted;      /* tur_osig_closure_pin is in thunk_typedefs */
     bool      polycopy_emitted;      /* __tur_polycopy_drop is in thunk_typedefs */
     char    **fatbox_names;
     uint32_t  n_fatbox_keys;
@@ -1358,6 +1359,12 @@ bool emit_scp_env_owned(EmitCtx *ctx, const Binding *b);
 void emit_owned_capture_release_scp(EmitCtx *ctx, Buf *out, const struct Closure *c,
                                     const Binding *cap);
 bool closure_cell_capture_can_be_owned(const Expr *lam, const Binding *cell);
+bool closure_cell_capture_can_be_counted(const Expr *lam, const Binding *cell);
+bool emit_mut_cell_counted(const Binding *cb);
+char *emit_mut_cell_release(EmitCtx *ctx, const Binding *cb, const char *x);
+char *emit_mut_cell_retain(EmitCtx *ctx, const Binding *cb, const char *x);
+void emit_counted_cell_capture_release(Buf *out, const Binding *cap);
+void emit_cell_count_decide(Expr **items, uint32_t n, Expr **more, uint32_t n_more);
 /* ...and the env drop glue's release of such a capture (emit_expr.c). */
 void emit_owned_capture_release(Buf *out, const Binding *cap);
 char *emit_dk_cell_reap(EmitCtx *ctx, const Binding *cb, const char *x);
@@ -1817,6 +1824,8 @@ const char *ensure_static_fatbox_dual(EmitCtx *ctx, const char *win_shim,
 /* Emit the no-op drop glue the static / stack fat boxes carry as their
  * header, once.  False when there is nowhere to put it. */
 bool ensure_fatbox_keep(EmitCtx *ctx);
+bool ensure_osig_pin(EmitCtx *ctx);
+bool elab_ownsig_pin_used(void);   /* elab_owned.c: the owned-sig pass wrote a tur_osig_closure_pin call */
 bool ensure_polybox(EmitCtx *ctx);
 bool ensure_polycopy(EmitCtx *ctx);
 /* catch-unwind-aggregate-return-miscompiled: per-type boxing trampoline for an
@@ -2268,6 +2277,7 @@ void emit_while_stmt(EmitCtx *ctx, Buf *body, const Expr *e);
 void emit_set_stmt(EmitCtx *ctx, Buf *body, const Expr *e);
 void emit_set_deref_stmt(EmitCtx *ctx, Buf *body, const Expr *e);
 void emit_set_field_stmt(EmitCtx *ctx, Buf *body, const Expr *e);
+const char *emit_adt_byval_field_slot_c_type(const CtorField *f);
 
 /* ------------ emit_fns.c: function-definition emission ------------ */
 bool emit_inst_result_rides_carrier(EmitCtx *ctx, const FnDef *fd, const Type *rft);

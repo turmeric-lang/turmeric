@@ -1,0 +1,35 @@
+;; expect: clean
+;; warns: none
+;; prints: 3435
+;; A `^mut` local lambda in a function called from one that is resumed twice,
+;; in a generic function, and in a lambda called twice.
+(defn mk0 [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+(defn inc1 [x : int] : int (+ x 1))
+(defeffect Ask [n : int] : int)
+(defn b1-inner [i : int] : int
+  (let [^mut g (mk0 1)]
+    (set! g (mk0 i))
+    (g 1)))
+(defn b1-work [i : int] : int
+  (let [a (perform (Ask i))]
+    (+ (b1-inner a) (b1-inner i))))
+(defn b1 [i : int] : int
+  (handle (b1-work i)
+    (Ask [n] ^multishot k) (+ (resume k n) (resume k (+ n 1)))))
+(defn b2-pickg [A] [x : A i : int] : int
+  (let [^mut g (mk0 1)]
+    (set! g (mk0 i))
+    (g 1)))
+(defn b2 [i : int] : int (+ (b2-pickg i i) (b2-pickg "s" i)))
+(defn b3 [i : int] : int
+  (let [w (fn [j : int] : int
+            (let [^mut g inc1]
+              (set! g (mk0 j))
+              (set! g (mk0 (+ j 1)))
+              (g 1)))]
+    (+ (w i) (w 2))))
+(defn run [i : int n : int acc : int] : int
+  (if (= i n) acc (run (+ i 1) n (+ acc (+ (b1 i) (b2 i) (b3 i))))))
+(defn main [] : int
+  (println (run 0 30 0))
+  0)

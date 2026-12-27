@@ -1,0 +1,75 @@
+;; owned-sig: a lambda that leaves its function and is the one thing that can
+;; still reach a function parameter the function took over owns that
+;; parameter, and frees it when it is freed itself.  Before, the parameter
+;; leaked (TUR-W0731) in every factory below.
+;;
+;; `pairs`: a parameter that travels as the {env, fn} pair, handed a lambda,
+;; a named function, another factory's value, and one arm of an `if`.
+;; `handles`: a function type with a struct argument, which travels as one
+;; handle.  `paths`: a factory frees the parameter itself on a path that
+;; makes no lambda, or that calls it and keeps nothing.  `kept`: the caller
+;; goes on using what it handed over, so the lambda is counted.
+;;
+;; `run` is emitted in continuation style (a self tail call).  That backend
+;; frees a lambda it handed to a call when the call's value dies: a double
+;; free in this rule's first build, which only a caller like this one shows.
+(defstruct ^copy D [e : int x : int])
+(def ^mut gf : (fn [int] int) (fn [x : int] : int x))
+
+(defn a2 [x : int] : int (* x 2))
+(defn mk [f : (fn [int] int)] : (fn [int] int)
+  (fn [x : int] : int (f x)))
+(defn two [f : (fn [int] int) g : (fn [int] int)] : (fn [int] int)
+  (fn [x : int] : int (g (f x))))
+(defn maybe [c : bool f : (fn [int] int)] : (fn [int] int)
+  (if c (fn [x : int] : int (f x)) a2))
+(defn stash [f : (fn [int] int) n : int] : int
+  (if (> n 27)
+    (do (set! gf f) 1)
+    (f n)))
+
+(defn count-if [n : int pred : (fn [D] bool)] : int
+  (let [^mut i 0
+        ^mut c 0]
+    (while (< i n)
+      (when (pred (D i 0)) (set! c (+ c 1)))
+      (set! i (+ i 1)))
+    c))
+(defn is3 [d : D] : bool (= (.e d) 3))
+(defn q-e [e : int] : (fn [D] bool) (fn [d : D] : bool (= (.e d) e)))
+(defn q-not [p : (fn [D] bool)] : (fn [D] bool) (fn [d : D] : bool (not (p d))))
+(defn q-and [p : (fn [D] bool) q : (fn [D] bool)] : (fn [D] bool)
+  (fn [d : D] : bool (if (p d) (q d) false)))
+
+(defn pairs [i : int] : int
+  (+ ((mk (fn [x : int] : int (+ x i))) 1)
+     ((mk a2) 1)
+     (let [g (mk (mk (mk a2)))] (g i))
+     ((mk (if (> i 5) a2 (fn [x : int] : int (+ x i)))) 1)))
+(defn handles [i : int] : int
+  (+ (count-if 10 (q-not (q-e i)))
+     (count-if 10 (q-not is3))
+     (count-if 10 (q-not (q-not (fn [d : D] : bool (> (.e d) i)))))
+     (count-if 10 (q-and (q-not (q-e i)) (fn [d : D] : bool (< (.e d) 8))))))
+(defn paths [i : int] : int
+  (+ ((maybe (> i 9) (fn [x : int] : int (+ x i))) 1)
+     (stash (fn [x : int] : int (+ x i)) i)
+     (gf 1)))
+(defn kept [i : int] : int
+  (let [f (fn [x : int] : int (+ x i))
+        g (mk f)
+        h (mk f)]
+    (+ (g 1) (h 2) ((two f f) 1) (f 2))))
+
+(defn run [i : int n : int acc : int] : int
+  (if (= i n)
+    acc
+    (run (+ i 1) n (+ acc (pairs i) (handles i) (paths i) (kept i)))))
+
+(defn main [] : int
+  (println (pairs 3))
+  (println (handles 3))
+  (println (paths 3))
+  (println (kept 3))
+  (println (run 0 30 0))
+  0)

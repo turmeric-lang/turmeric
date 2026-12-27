@@ -377,10 +377,13 @@ int usage_explain(void) {
     fprintf(stderr,
         "usage:\n"
         "  tur explain <TUR-E####>    print explanation for a diagnostic code\n"
+        "  tur explain <TUR-E####> <topic>\n"
+        "                             one entry of a code that has several\n"
         "  tur explain '<snippet>'   compile a snippet and explain errors\n"
         "\n"
         "examples:\n"
         "  tur explain TUR-E0042\n"
+        "  tur explain TUR-E0724 moved\n"
         "  tur explain '(+ 1 \"x\")'\n"
         "\n"
         "Try 'tur --help' for global options.\n");

@@ -1,0 +1,11 @@
+;; expect: refused
+;; ... and when the later function keeps its parameter, the earlier call
+;; hands the argument over: using it afterwards is refused.
+(def ^mut kept : (Vec (Vec int)) (vec-new))
+(defn first-keep [v : (Vec int)] : int
+  (do (println (later-keep v)) (vec-len v)))
+(defn later-keep [v : (Vec int)] : int
+  (do (vec-push! kept v) 1))
+(defn main [] : int
+  (println (first-keep (vec-of 1 2 3)))
+  0)

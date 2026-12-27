@@ -1,0 +1,62 @@
+;; expect: clean
+;; warns: none
+;; prints: 7 5 100 7 9 101 0 102 5
+;; A sum or a struct of lambdas in a function that may perform.  The pass
+;; left every such value to the base compiler there (run 61's limit), which
+;; frees some and not others: case-a leaked 80 B (56 B flag off), case-b
+;; 80 B, case-c 96 B with no warning (the standing failure of the second
+;; 20-seed run, seed 37 program 76), case-d 40 B.  The limit now covers only
+;; a struct that also holds an rc (probe n541), so these are the pass's to
+;; free.  case-a is also the one form where the scrutinee reaches the pass
+;; unbound: in a unit that declares an effect the constructor's argument is
+;; hoisted, so the base compiler binds no local for the match to read.
+(defeffect Ask [n : int] : int)
+(defstruct Hd [f : (fn [int] int) n : int])
+(defdata Two (T2 (fn [int] int) (fn [int] int)) (T0))
+(defn adder [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+(defn lenf [v : (Vec int)] : (fn [int] int)
+  (fn [x : int] : int (+ x (vec-len v))))
+(defn mkh [k : int] : Hd (Hd (fn [x : int] : int (+ x k)) k))
+(defn mkt [k : int] : Two (T2 (adder k) (adder 2)))
+(defn pick [A] [c : int a : A b : A] : A (if (> c 0) a b))
+(defn case-a [] : int
+  (match (Some (lenf (vec-of 8 0 6)))
+    (Some v) (let [f (fn [x : int] : int (+ x (v 1)))]
+               (do
+                 (println 7)
+                 (f 1)))
+    (None) 0))
+(defn case-b [] : int
+  (do
+    (println (perform (Ask 1)))
+    (let [o (Some (lenf (vec-of 8 0 6)))]
+      (+ (match o
+           (Some v) (let [f (fn [x : int] : int (+ x (v 1)))]
+                      (do
+                        (println 7)
+                        (f 1)))
+           (None) 0)
+        (match o (Some v) (v 1) (None) 0)))))
+(defn case-c [] : int
+  (do
+    (println (perform (Ask 2)))
+    (let [t (pick 8 (mkt 1) (mkt 2))]
+      0)))
+(defn case-d [] : int
+  (do
+    (println (perform (Ask 3)))
+    (let [w (mkh 3)]
+      (+ ((. w f) 1) ((. (mkh 0) f) 1)))))
+(defn run [k : int] : int
+  (handle
+    (if (= k 0) (case-a)
+      (if (= k 1) (case-b)
+        (if (= k 2) (case-c)
+          (case-d))))
+    (Ask [n] r) (resume r (+ n 99))))
+(defn main [] : int
+  (println (run 0))
+  (println (run 1))
+  (println (run 2))
+  (println (run 3))
+  0)

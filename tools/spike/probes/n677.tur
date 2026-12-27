@@ -1,0 +1,20 @@
+;; expect: clean
+;; warns: none
+;; prints: 930
+;; A named lambda handed to a function that hands it back, the result stored in
+;; a global, and the local read afterwards. Was a 696 B leak with TUR-W0731
+;; before step 8's twenty-first part (1,624 B with no flag).
+(defstruct TA [n : int])
+(defstruct TB [n : int])
+(def ^mut gf : (fn [int] int) (fn [x : int] : int x))
+(defn adder [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+(defn idf [f : (fn [int] int)] : (fn [int] int) f)
+(defn c [i : int] : int (let [g (adder i) h (idf g)] (do (set! gf h) (+ (g 1) (gf 1)))))
+(defn main [] : int
+  (let [^mut i   0
+        ^mut acc 0]
+    (while (< i 30)
+      (set! acc (+ acc (c i)))
+      (set! i (+ i 1)))
+    (println acc))
+  0)

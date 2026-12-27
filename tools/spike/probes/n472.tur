@@ -1,0 +1,9 @@
+;; expect: refused
+;; warns: none
+;; hole 29, through a global function value's replaced value.
+(load "stdlib/arrow.tur")
+(defstruct H [f : (fn [int] int) n : int])
+(defstruct W [a : (Option (fn [int] int)) n : int])
+(defn twice [^Arrow A] [f : A] : A (comp f f))
+(def ^mut q (fn [x : int] : int x))
+(defn main [] : int (let [k 10 g (fn [x : int] : int (+ x k))] (set! q (twice g)) (println (q 5)) (set! q (fn [x : int] : int 7)) (println (q 5)) (println (g 1))) 0)

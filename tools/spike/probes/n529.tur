@@ -1,0 +1,14 @@
+;; expect: leak
+;; warns: none
+;; prints: 8
+;; open: a field handed over while a later argument assigns the same field
+;; leaks 56 B with no warning (found while fixing hole 30, run 59; the base
+;; compiler leaks 112 B). The base compiler also reads the field after the
+;; later argument ran, so both print 8 where left-to-right gives 6. When a
+;; warning covers it, this probe fails: change `warns:`.
+(defstruct P [k : int v : (Vec int)])
+(defn own1 [^own v : (Vec int) w : int] : int (+ (vec-len v) w))
+(defn main [] : int
+  (let [^mut p (P 1 (vec-of 1))]
+    (println (own1 (.v p) (do (set! (.v p) (vec-of 9 9 9)) 5)))
+    0))
