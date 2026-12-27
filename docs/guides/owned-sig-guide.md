@@ -16,7 +16,7 @@ tags:
 > [How far to trust it](#how-far-to-trust-it); what it does not check is
 > under [What it does not check](#what-it-does-not-check). Read both before
 > relying on it. The working notes, with every measurement, are
-> [owned-signatures-spike-plan](../upcoming/owned-signatures-spike-plan.md).
+> [owned-signatures-spike-plan](https://github.com/turmeric-lang/turmeric/blob/main/docs/upcoming/owned-signatures-spike-plan.md).
 
 Without the flag, a vector, a map or a lambda's captured data is freed in
 some places and leaked in others. With it, the compiler gives each such
@@ -418,7 +418,7 @@ this was first measured). Another 33
 run leak-free and still build with a warning that says "never freed":
 the pass warns of what it does not free itself and does not know what
 the compiler still frees
-([report](../reported/owned-sig-adds-leaks-and-wrong-warnings-on-leak-checked-fixtures.md)).
+([report](https://github.com/turmeric-lang/turmeric/blob/main/docs/reported/owned-sig-adds-leaks-and-wrong-warnings-on-leak-checked-fixtures.md)).
 
 It also still leaks, with no warning, in shapes that are listed in the plan
 under "Known holes and limits": among them an owner live on a path that
@@ -430,21 +430,21 @@ sits inside another value, a struct with a function field beside a
 `defdata` of lambdas when a lambda captures it or it is a `^mut` local,
 the box an `Option` keeps a struct in when the `Option` is captured by a
 lambda, nested in another, or a struct's field
-([report](../reported/sum-payload-box-leaks-when-captured-nested-or-held.md)),
+([report](https://github.com/turmeric-lang/turmeric/blob/main/docs/reported/sum-payload-box-leaks-when-captured-nested-or-held.md)),
 a lambda a call made that is written as an argument and never a local
 (`(twice ((curried 0) i) 2)`), a lambda handed back by a function that
 performs under a handler that resumes twice, and a `^mut` local that
 holds a `defdata` of two lambdas. The closures a chained call on a
 curried function makes, `(((curried 0) a) b)`, are freed with the flag
 since 2026-12-26; with no flag they leak
-([report](../reported/curried-call-chain-intermediate-closures-leak.md)).
+([report](https://github.com/turmeric-lang/turmeric/blob/main/docs/reported/curried-call-chain-intermediate-closures-leak.md)).
 The count of leaks "with no warning" goes by file: a program that leaks
 and has any ownership warning in it counts as warned, whichever local
 the warning is for.
 
 Compile time: three nested shapes that used to multiply the checker's work
 are bounded; one constructed shape still doubles per level of nesting
-([report](../reported/owned-sig-compile-time-doubles-on-nested-failing-trials.md)).
+([report](https://github.com/turmeric-lang/turmeric/blob/main/docs/reported/owned-sig-compile-time-doubles-on-nested-failing-trials.md)).
 
 ## How far to trust it
 
@@ -530,7 +530,7 @@ pins it).
 
 ## See also
 
-- [owned-signatures-spike-plan](../upcoming/owned-signatures-spike-plan.md)
+- [owned-signatures-spike-plan](https://github.com/turmeric-lang/turmeric/blob/main/docs/upcoming/owned-signatures-spike-plan.md)
   -- the rules in full, every measurement, the open limits.
 - [gc-guide](gc-guide.md) -- how memory is managed without the flag.
 - [experimental-flags-guide](experimental-flags-guide.md) -- `--enable`,

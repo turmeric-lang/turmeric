@@ -2266,6 +2266,7 @@ static uint32_t g_n_gu_args, g_cap_gu_args;
 typedef struct { Span at; char *msg; } OGuMsg;
 static OGuMsg *g_gu_q;
 static uint32_t g_n_gu_q, g_cap_gu_q;
+static void gu_say(Span at, const char *fmt, ...) TUR_PRINTF_FMT(2, 3);
 static void gu_say(Span at, const char *fmt, ...) {
     char buf[640];
     va_list ap;
