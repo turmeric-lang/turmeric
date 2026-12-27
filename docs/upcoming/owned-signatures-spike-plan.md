@@ -1,7 +1,7 @@
 # Spike: container ownership from per-function summaries
 
 > **Status:** In progress, last measured 2026-12-27 (**step 8, third to
-> twenty-third parts: the flag made 29 of the leak gate's 526 leak-free
+> twenty-fourth parts: the flag made 29 of the leak gate's 526 leak-free
 > fixtures leak, 10 with no warning; it is 0 now, and 33 that do
 > not leak are warned that they do. The last one was a leak with
 > nothing said, counted as warned because another function of its file
@@ -47,7 +47,10 @@
 > the lambdas a `^mut` local's value holds, unless a lambda captured
 > the local or the function performs (752 probes as expected; two
 > silent leaks open since the tenth part are closed, one more fixture
-> is clean; score and lists unchanged). Open and
+> is clean; score and lists unchanged); the twenty-fourth binds the
+> lambdas handed to a generic function whose value is one of them,
+> for a reader that only calls that value (767 probes as expected; no
+> fixture's C changed; score and lists unchanged). Open and
 > next**; the one program that
 > failed to build with the flag is refused; the 18 open
 > `owned-containers` reports are measured under this flag and none is
@@ -6532,6 +6535,102 @@ fixture's snapshot moved.
 - The generator's silent leaks of seeds 109, 111, 112 and 113 (eight
   programs), all older than the twenty-first part. One of seed 112's
   two (program 92) is this part's shape and is clean now.
+
+
+### Step 8, twenty-fourth part (2026-12-27): lambdas handed to a call whose value is one of them
+
+Commit `ac2a6548`. Both of generator seed 113's silent leaks, and one
+of seed 112's two, reduce to:
+
+```turmeric
+((pick c (adder 1) (adder 2)) 5)
+```
+
+with `(defn pick [A] [c : int a : A b : A] : A (if (> c 0) a b))`.
+Both lambdas leaked, 48 B a call, with the flag or with none, and
+nothing said so. `pick`'s summary says its value is one of two
+parameters. For a vector in that place the call's value views the
+argument and whoever reads the value binds it to a hidden local
+(`viewed`, `cot_add`). A function value was given up instead.
+
+**The rule now:** a lambda a call made, handed to such a callee, is
+bound the way a container is, when the call's value is
+
+- called on the spot (the elaborator's `__call_head` local), or
+- bound by a `let` to a local that is only ever called: not captured,
+  not handed on, not stored, not assigned, not returned
+  (`let_local_only_called`).
+
+Not in a function that performs (`fn_arg_temp_ok`).
+`TUR_OSIG_NO_FN_VIEW_TEMP=1` turns the rule off.
+
+**The first version read freed memory.** It bound the arguments for
+every reader. `(let [f (pick c (adder 1) (adder 2))] (fn [x] (f x)))`
+then freed both lambdas under the lambda that had captured `f`: this
+pass follows no function value into a capture. A hand-written shape
+found it before any commit; the rule was narrowed to a reader that
+only calls, and that shape leaks as it did before (`n730`).
+
+**Measured** by the whole chain, against the commit before
+(`4fda8675`'s compiler):
+
+| Tool | Result | Before |
+|---|---|---|
+| `owned-same.sh`, 8,419 programs | 27 differ: 11 probes, 16 generated matrix programs, no fixture; 756 refused | — |
+| `owned-probes.sh`, 767 probes (`n721` to `n735` new) | 767 as expected | 752 of 752 |
+| `owned-sig-gate.sh` | 22 passed | same |
+| Owned score, 333 programs | 211 clean, 18 leak (0 silent), 104 refused, 0 unsound | same |
+| Leak gate, 552 fixtures | 504 clean, 13 leak (11 silent), 33 wrongly warned, 35 refused | same |
+| Explain / ported | 60 / 10 | same |
+| Forced-on suite under ASan, 5,003 fixtures | 4,884 pass, 96 refused, 6 wrong (2 ASan, 2 timed out), 17 snapshot | 4,883 pass, 7 wrong (3 timed out) |
+| Leak comparison, 3,661 fixtures | 2,570 clean, 899 same, 86 less, 1 more, 98 no build, 3 errors, 4 timed out | 2,569 clean, 5 timed out |
+| `tests/run.sh` / flags | 5,336 passed, 0 failed / 232 | same |
+| Generator, seed 114 | 267 built by the base compiler: 196 refused, 21 clean (1 wrongly warned), 49 leak with a warning, 1 silent leak, 0 unsound, 0 wrong | seed 113: 2 silent leaks |
+
+- **No fixture has the shape**: none's C changed, and the only moves
+  in the suite and the leak comparison are the last chain's two
+  timeouts, which did not recur (`cps-tramp-resume-deep-1m`,
+  `threads-effects-tail-resume`).
+- Four of the 16 matrix programs were run by hand: all leak less
+  than before (two are clean), print what the interpreter prints, and
+  show no memory error.
+- The generator's one silent leak (program 272, 24 B) leaks the same
+  on the twentieth part's compiler. Not read yet.
+- **47 hand-written shapes**, on the rule as committed, against the
+  commit before and the interpreter: none reads freed memory, all
+  print what the interpreter prints. 21 that leaked with nothing said
+  are clean, 6 leak less, 16 are unchanged (9 of them clean before),
+  4 are refused as before, none leaks more.
+
+**Open after this part**, each given up as before it:
+
+- `n730`: the picked lambda captured by a lambda that is returned.
+  Nothing said.
+- `n731`: handed back through a local. Nothing said.
+- `n732`: in a function that performs an effect. Nothing said.
+- `n733`: beside a lambda written in place that captures; the call's
+  lambda is freed, the written one is not. Nothing said.
+- `n735`: bound to a `^mut` local that is assigned another. Nothing
+  said.
+- `n734`: a third argument (`cot_ok` binds two) leaks, with
+  `TUR-W0731`.
+- The generator's other silent leaks, read and not fixed, each a
+  different shape: seed 109 program 286 (a lambda made in a
+  performing function), seed 111 program 63 (a `match` that yields a
+  lambda, written as an argument), program 164 (a lambda that
+  captured a vector, handed back by a function) and program 170 (a
+  lambda in a field of a fresh struct). Seed 111 program 138 is clean
+  since the twenty-third part. Seed 114 program 272 is not read.
+
+**The chain is a tool now**: `tools/spike/owned-chain.sh --out DIR
+[--old TUR] [--matrix DIR] [--seed N] [STEP...]`. It keeps a marker
+for every step that finished, so the same command run again after an
+interruption carries on with the first step that has none (this
+part's chain was killed by a container restart 13 minutes in and had
+to start over). Step names as arguments run only those; `--from STEP`
+runs that step and the rest; `--list` shows what is done. It refuses
+to carry on in a directory another compiler started, and discards a
+step under which `build/tur` changed.
 
 
 ### Roadmap

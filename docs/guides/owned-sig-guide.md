@@ -507,7 +507,13 @@ lambda inside an `Option`, a `Result`, a sum or a struct frees it
 since 2026-12-27, as a local that is not `^mut` already did; it still
 leaks when a lambda captured the local (`n718`, with a warning), in a
 function that performs an effect (`n719`, no warning), and for an
-`Option` of an `Option` (`n720`, no warning).
+`Option` of an `Option` (`n720`, no warning). Lambdas that calls made,
+handed to a generic function whose value is one of them (`(pick c
+(adder 1) (adder 2))`), are freed since 2026-12-27 where that value is
+called on the spot or bound to a local that is only ever called; they
+still leak with no warning where it is captured, handed back, bound
+to a `^mut` local, in a function that performs, or beside a lambda
+written in place (`n730` to `n733`, `n735`).
 [What it does not check](#what-it-does-not-check) names shapes nothing
 checks. The plan says what each number rests on and how to run it again.
 

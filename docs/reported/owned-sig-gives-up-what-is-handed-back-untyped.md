@@ -1,4 +1,4 @@
-# owned-sig gives up a value handed back as a bare pointer, and six shapes of a function value handed back, dropped or written as an argument still leak with nothing said
+# owned-sig gives up a value handed back as a bare pointer, and eleven shapes of a function value handed back, dropped or written as an argument still leak with nothing said
 
 > Status: open. Written 2026-12-26 with the fix that made these leaks
 > out of uses of freed memory ("Step 8, nineteenth and twentieth parts"
@@ -14,6 +14,12 @@
 > Still open: the bare-pointer rows, the silent leaks `n687` to
 > `n689`, `n695`, `n701` and `n702`, the mixed shape (`n682`, `n683`:
 > warned), the refused `if`. The numbers are in the plan's sections.
+>
+> **More fixed 2026-12-27** ("Step 8, twenty-fourth part"): lambdas
+> that calls made, handed to a generic function whose value is one of
+> them, are freed where that value is only called (probes `n721` to
+> `n729`). Five neighbours of that shape are open, with nothing said:
+> `n730` to `n733` and `n735`; a sixth is warned (`n734`).
 >
 > **A regression on the way, fixed 2026-12-27:** from the twenty-first
 > part until commit `912246d5`, a named lambda handed to a function
@@ -54,6 +60,9 @@ What is left open:
 | a named lambda handed to a function that takes it over, the value handed on, the lambda used again: `(+ (twice (idf g) 3) (g 1))` | probes `n696`, `n697` | **fixed**: clean. A regression of the twenty-first part (960 B, no warning; clean before it and with no flag) |
 | a `^mut` alias of a function parameter, assigned again and handed back | probe `n695` | leaks 120 B, **no warning** |
 | the taking call in both arms of an `if` that is a function-typed argument; a `do` as that argument whose last form is a lambda | probes `n701`, `n702` | leak 960 B and 720 B, **no warning** (1,680 B and 1,416 B with no flag) |
+| lambdas that calls made, handed to a generic function whose value is one of its arguments, `((pick c (adder 1) (adder 2)) 5)` | probes `n721` to `n729` | **fixed** (twenty-fourth part) where the value is called on the spot or bound to a local that is only called: clean (48 B a call before, with the flag or without) |
+| the same, the picked lambda captured by a returned lambda, handed back through a local, in a function that performs, beside a lambda written in place, or bound to a `^mut` local | probes `n730`, `n731`, `n732`, `n733`, `n735` | leak, **no warning**, the same or more with no flag |
+| the same with three arguments | probe `n734` | two are freed; the third leaks 24 B a call, TUR-W0731 |
 | the value of a function that hands its parameter back, thrown away | probe `n680` | **fixed** (twenty-second part): clean. A function value a statement drops is bound and freed there |
 | a function value dropped by a statement in a function that performs; a dropped partial application; a dropped block whose value is a local | probes `n687`, `n688`, `n689` | leak 720 B each, **no warning**, the same with no flag |
 | a function that hands back its function parameter on one path and a view on another (a payload, an element, a global) | probes `n682`, `n683`; `n488` | leaks 120 B and 80 B, TUR-W0731 at the path that hands the parameter back (the same bytes with nothing said before the fix; refused by its first form). The warning names the box; a fresh lambda handed there leaks with it |
@@ -95,6 +104,13 @@ follows.
   compiler frees and not a call the pass binds.
 - (Done, twenty-second part: `n680`, the unnamed box a call returns
   is freed where a statement drops it.)
+- `n730`, `n731`, `n735`: a function value is followed nowhere past a
+  call of it. Binding the arguments for these readers needs the pass
+  to follow a function-valued view into a capture, a return and an
+  assignment, as it does a container's; tried without that, `n730`
+  read freed memory.
+- `n733`: a lambda written in place is left to the base compiler,
+  which does not free one handed to a callee that returns it.
 - `n687`: the same in a function that performs needs the scope-end
   free made safe under a continuation that runs twice.
 - `n682`, `n683`: a function's value that says at run time whether
