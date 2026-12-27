@@ -4078,7 +4078,7 @@ static bool erased_fn_param(const Expr *c, uint32_t i);
 static bool g_cs_null;   /* callee_summary: the callee's value can be a null */
 static uint32_t g_cs_given;   /* ... and these arguments it may keep (they are given up) */
 static const Binding *g_pco_b;
-static bool g_pco_bad;
+static bool g_pco_fault;
 static const FnDef *g_pco_F;   /* ... the function it is a parameter of */
 static uint32_t g_pco_p;       /* ... and its position */
 static bool g_pco_lam;         /* visiting a lambda that captures it */
@@ -4098,9 +4098,9 @@ static bool pco_self_fwd(const Expr *c, uint32_t i, const Expr *a) {
            c->as.call_.n_args == g_pco_F->n_params && fb->source_fn_def == g_pco_F;
 }
 static bool pco_visit(const Expr *x, void *ud) {
-    if (!x || g_pco_bad) return false;
-    if (x->kind == EX_VAR && x->as.var.binding == g_pco_b) { g_pco_bad = true; return false; }
-    if (x->kind == EX_SET && x->as.set_.target == g_pco_b) { g_pco_bad = true; return false; }
+    if (!x || g_pco_fault) return false;
+    if (x->kind == EX_VAR && x->as.var.binding == g_pco_b) { g_pco_fault = true; return false; }
+    if (x->kind == EX_SET && x->as.set_.target == g_pco_b) { g_pco_fault = true; return false; }
     if (x->kind == EX_CLOSURE && x->as.closure_.closure) {
         const struct Closure *cl = x->as.closure_.closure;
         for (uint32_t i = 0; i < cl->n_captures; i++)
@@ -4108,7 +4108,7 @@ static bool pco_visit(const Expr *x, void *ud) {
                 /* (a lambda may hand it back to this function, and do
                  * nothing else with it: no call through it -- the lambda
                  * may run after this call is over -- and no other use) */
-                if (g_pco_lam || !cl->fn || !cl->fn->body) { g_pco_bad = true; return false; }
+                if (g_pco_lam || !cl->fn || !cl->fn->body) { g_pco_fault = true; return false; }
                 g_pco_lam = true;
                 pco_visit(cl->fn->body, ud);
                 g_pco_lam = false;
@@ -4119,7 +4119,7 @@ static bool pco_visit(const Expr *x, void *ud) {
         const Expr *h = x->as.call_.fn_expr;
         if ((!h && x->as.call_.fn_binding == g_pco_b) ||
             (h && h->kind == EX_VAR && h->as.var.binding == g_pco_b)) {
-            if (g_pco_lam) { g_pco_bad = true; return false; }
+            if (g_pco_lam) { g_pco_fault = true; return false; }
             for (uint32_t i = 0; i < x->as.call_.n_args; i++) pco_visit(x->as.call_.args[i], ud);
             return false;
         }
@@ -4137,19 +4137,19 @@ static bool pco_visit(const Expr *x, void *ud) {
     return false;
 }
 /* Does an expression mention g_pco_b at all (a variable, a call head, a
- * capture)?  Sets g_pco_bad. */
+ * capture)?  Sets g_pco_fault. */
 static bool uses_visit(const Expr *x, void *ud) {
-    if (!x || g_pco_bad) return false;
+    if (!x || g_pco_fault) return false;
     if ((x->kind == EX_VAR && x->as.var.binding == g_pco_b) ||
         (x->kind == EX_SET && x->as.set_.target == g_pco_b) ||
         (x->kind == EX_CALL && !x->as.call_.fn_expr && x->as.call_.fn_binding == g_pco_b)) {
-        g_pco_bad = true;
+        g_pco_fault = true;
         return false;
     }
     if (x->kind == EX_CLOSURE && x->as.closure_.closure) {
         const struct Closure *cl = x->as.closure_.closure;
         for (uint32_t i = 0; i < cl->n_captures; i++)
-            if (cl->captures[i] == g_pco_b) { g_pco_bad = true; return false; }
+            if (cl->captures[i] == g_pco_b) { g_pco_fault = true; return false; }
     }
     cps_visit_children(x, uses_visit, ud);
     return false;
@@ -4159,13 +4159,13 @@ static bool param_call_only(const FnDef *F, uint32_t p) {
     if (!F || !F->body || F->is_variadic || p >= F->n_params || !F->params[p] || !fn_bind(F->params[p]))
         return false;
     g_pco_b = F->params[p];
-    g_pco_bad = false;
+    g_pco_fault = false;
     g_pco_F = F;
     g_pco_p = p;
     g_pco_lam = false;
     pco_visit(F->body, NULL);
     g_pco_F = NULL;
-    return !g_pco_bad;
+    return !g_pco_fault;
 }
 static OPLink *plink(const FnDef *F, uint32_t p, bool make) {
     for (uint32_t i = 0; i < g_n_pl; i++) if (g_pl[i].F == F && g_pl[i].p == p) return &g_pl[i];
@@ -4334,7 +4334,7 @@ static bool option_like(Os *os, const Type *t) {
  * arguments like any other.  Its value is owned when every instance's is;
  * otherwise it may view any argument, or a global (*ret_g). */
 /* The class and method slot a dictionary call goes through. */
-static bool method_slot(Os *os, const Binding *fb, const TypeClass **tc, uint32_t *midx) {
+static bool method_entry(Os *os, const Binding *fb, const TypeClass **tc, uint32_t *midx) {
     if (!fb) return false;
     for (const TypeClassInstance *in = os->e->typeclass_env.instances; in; in = in->next)
         for (uint32_t i = 0; i < in->n_method_impls; i++)
@@ -4450,7 +4450,7 @@ static bool dict_join(Os *os, const Expr *c, uint8_t *ret, uint32_t *ret_params,
     if (!fb) DJ_NO("no representative");
     const TypeClass *tc = NULL;
     uint32_t midx = 0;
-    if (!method_slot(os, fb, &tc, &midx)) DJ_NO("representative is no instance method");
+    if (!method_entry(os, fb, &tc, &midx)) DJ_NO("representative is no instance method");
     bool all_owned = true, any_g = false;
     g_dj_reads = false;
     g_dj_blind = false;
@@ -4663,7 +4663,7 @@ static bool callee_summary(Os *os, const Expr *c, uint32_t *consumed, uint8_t *r
         bool rg;
         const TypeClass *tc = NULL;
         uint32_t midx = 0;
-        uint32_t own = method_slot(os, fb, &tc, &midx) ? class_own(tc, midx) : 0;
+        uint32_t own = method_entry(os, fb, &tc, &midx) ? class_own(tc, midx) : 0;
         if (dict_join(os, c, ret, ret_params, &rg)) { *consumed = own; g_cs_blind = g_dj_blind; return true; }
         *ret = R_VIEW; *ret_params = 0;
         *opaque = true;   /* some instance is not summarised: nothing is known */
@@ -5047,7 +5047,7 @@ static bool abort_visit(const Expr *c, void *ud) { (void)ud; abort_scan(c); retu
 typedef struct { FnDef *fd; bool ab; } AbFn;
 static AbFn *g_abl;
 static uint32_t g_n_abl, g_cap_abl, g_ab_gen;
-static uint32_t abl_slot(FnDef *fd) {
+static uint32_t abl_entry(FnDef *fd) {
     if (fd->osig_ab_gen == g_ab_gen && fd->osig_ab_idx < g_n_abl && g_abl[fd->osig_ab_idx].fd == fd)
         return fd->osig_ab_idx;
     if (g_n_abl == g_cap_abl) {
@@ -5072,7 +5072,7 @@ static bool body_may_abort(const Expr *e) {
     case EX_CALL:
         if (e->as.call_.fn_expr) return true;
         if (e->as.call_.fn_binding && e->as.call_.fn_binding->source_fn_def &&
-            g_abl[abl_slot(e->as.call_.fn_binding->source_fn_def)].ab)
+            g_abl[abl_entry(e->as.call_.fn_binding->source_fn_def)].ab)
             return true;
         break;
     /* (a lambda's body runs where it is called: a call through a value) */
@@ -5100,7 +5100,7 @@ static void abort_fns(void) {
     g_ab_gen++;
     g_n_abl = 0;
     if (g_abort_any || g_n_abort_effs == 0) return;
-    for (uint32_t i = 0; i < g_n_fns; i++) if (g_fns[i]->fd) (void)abl_slot(g_fns[i]->fd);
+    for (uint32_t i = 0; i < g_n_fns; i++) if (g_fns[i]->fd) (void)abl_entry(g_fns[i]->fd);
     abort_fix();
 }
 /* May a handler of `eff` not resume?  `eff` NULL: of what the call `call`
@@ -5118,8 +5118,8 @@ static bool may_abort(const Symbol *eff, const Expr *call) {
     if (!fd) return true;
     /* (a callee no walk reached, as a walk stops at its first yes: settle it) */
     bool known = fd->osig_ab_gen == g_ab_gen && fd->osig_ab_idx < g_n_abl && g_abl[fd->osig_ab_idx].fd == fd;
-    uint32_t k = abl_slot(fd);
-    if (!known) { abort_fix(); k = abl_slot(fd); }
+    uint32_t k = abl_entry(fd);
+    if (!known) { abort_fix(); k = abl_entry(fd); }
     return g_abl[k].ab;
 }
 static void warn_abort(Os *os, const Binding *b, Span sp) {
@@ -6748,7 +6748,7 @@ static inline uint64_t tk_mix(uint64_t h, uint64_t v) {
     h = (h ^ v) * 0x9E3779B97F4A7C15ull;
     return h ^ (h >> 29);
 }
-static OTrial *trial_slot(const Expr *x, uint64_t key) {
+static OTrial *trial_entry(const Expr *x, uint64_t key) {
     if (!g_cap_trials) {
         g_cap_trials = 256;
         g_trials = (OTrial *)calloc(g_cap_trials, sizeof *g_trials);
@@ -6764,10 +6764,10 @@ static void trial_put(const Expr *x, uint64_t key, uint32_t ans) {
         g_cap_trials = oc ? oc * 2 : 256;
         g_trials = (OTrial *)calloc(g_cap_trials, sizeof *g_trials);
         for (uint32_t i = 0; i < oc; i++)
-            if (old[i].used) *trial_slot(old[i].x, old[i].key) = old[i];
+            if (old[i].used) *trial_entry(old[i].x, old[i].key) = old[i];
         free(old);
     }
-    OTrial *t = trial_slot(x, key);
+    OTrial *t = trial_entry(x, key);
     if (!t->used) g_n_trials++;
     t->x = x; t->key = key; t->ans = ans; t->used = true;
 }
@@ -6903,7 +6903,7 @@ static uint32_t scope_trial(Os *os, Expr *l, uint32_t from, SCtx ctx) {
     int mode = trial_mode();
     if (!mode) return scope_trial_walk(os, l, from, ctx);
     uint64_t key = trial_key(os, l, 0x100 + (uint64_t)ctx);
-    OTrial *t = trial_slot(l, key);
+    OTrial *t = trial_entry(l, key);
     if (t->used) {
         uint32_t ans = t->ans;
         g_trial_hit++;
@@ -7313,7 +7313,7 @@ static bool match_needs_take(Os *os, Expr *x, OVal sv, SCtx ctx) {
     salt = tk_mix(salt, (uint64_t)(uintptr_t)sv.g);
     if (sv.root) salt = tk_mix(salt, tk_state(sv.root));
     uint64_t key = trial_key(os, x, salt);
-    OTrial *t = trial_slot(x, key);
+    OTrial *t = trial_entry(x, key);
     if (t->used) {
         bool ans = t->ans != 0;
         g_trial_hit++;
@@ -7507,9 +7507,9 @@ static OVal walk_kind(Os *os, Expr **slot, SCtx ctx) {
                 if (cl->captures[k] == x->as.let_.bindings[0].binding) self = true;
             if (!self && cl->fn && cl->fn->body) {
                 g_pco_b = x->as.let_.bindings[0].binding;
-                g_pco_bad = false;
+                g_pco_fault = false;
                 uses_visit(cl->fn->body, NULL);
-                self = g_pco_bad;
+                self = g_pco_fault;
             }
             if (!self) return walk_let(os, slot, ctx);
         }
@@ -9083,7 +9083,7 @@ static bool opq_visit(const Expr *x, void *ud) {
          * elements or replace a global's value under this caller */
         const TypeClass *tc = NULL;
         uint32_t midx = 0;
-        if (method_slot((Os *)ud, x->as.call_.fn_binding, &tc, &midx))
+        if (method_entry((Os *)ud, x->as.call_.fn_binding, &tc, &midx))
             for (uint32_t i = 0; i < g_n_fns; i++) {
                 OsFn *f = g_fns[i];
                 if (!f->is_method || f->tc != tc || f->midx != midx || f->opaque) continue;

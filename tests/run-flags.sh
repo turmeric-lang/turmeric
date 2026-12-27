@@ -120,7 +120,8 @@ else
     _topics=$("$TUR" explain TUR-E0724 2>/dev/null | sed -n 's/^  \([a-z][a-z-]*\)  .*/\1/p')
     _missing=""
     for _t in $_topics; do
-        "$TUR" explain TUR-E0724 "$_t" 2>/dev/null | grep -q "^Accepted:" || _missing="$_missing $_t"
+        _entry=$("$TUR" explain TUR-E0724 "$_t" 2>/dev/null || true)
+        grep -q "^Accepted:" <<< "$_entry" || _missing="$_missing $_t"
     done
     if [ -z "$_topics" ]; then
         fail "tur-explain-topic" "tur explain TUR-E0724 lists no topics"
