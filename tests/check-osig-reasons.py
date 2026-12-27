@@ -24,7 +24,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # a refusal the pass's earlier rounds do not turn into another message:
 #   - the lambda one: a lambda that takes over one captured function value
 #     and borrows another.  Since the sole-reader rule borrows the first too
-#     where the second is borrowed, five shapes tried are all accepted.
+#     where the second is borrowed, the nine shapes tried are all accepted.
 #   - the global one: a callee's discard from a global that a function walked
 #     LATER hands to unread code.  In every order tried the hand-over is
 #     known by then, and the message is the "nobody here owns" one.
