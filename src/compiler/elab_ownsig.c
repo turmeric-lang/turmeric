@@ -8306,6 +8306,14 @@ static OVal walk_kind(Os *os, Expr **slot, SCtx ctx) {
         Expr **in = x->kind == EX_FN_TO_FAT ? &x->as.fn_to_fat_.inner
                   : x->kind == EX_POLY_TO_FAT ? &x->as.poly_to_fat_.inner
                   : &x->as.poly_wrap_.inner;
+        /* A named function's box is a constant with a no-op drop header, and
+         * this pass frees what owns one: `(let [^mut g inc1] ... (set! g
+         * (mk 2)))` drops it.  gcc, with tur_closure_drop inlined (the whole
+         * preamble in one unit), follows the constant's address into that
+         * drop's free() branch -- never taken -- and reports
+         * -Wfree-nonheap-object.  Hand the box out opaque, as a type-variable
+         * slot does (expr.h, opaque_static); it emits no instruction. */
+        if (x->kind == EX_FN_TO_FAT) x->as.fn_to_fat_.opaque_static = true;
         if (!*in) goto generic;
         if (!((*in)->type.kind == TY_FN && tracked(os, &(*in)->type)) &&
             !((*in)->kind == EX_VAR && fn_bind((*in)->as.var.binding)))
