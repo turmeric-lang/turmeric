@@ -3389,6 +3389,29 @@ static const Expr *do_last(const Expr *x) {
     return x;
 }
 static bool scope_end_once(const Os *os);
+/* Is a value `x` may yield -- through a `let`, the arms of an `if` or a
+ * `match` -- made by a call of a function that has a typeclass constraint? */
+static bool head_calls_constrained(const Expr *x, int depth) {
+    for (int d = 0; x && d < 12; d++) {
+        if (x->kind == EX_LET) x = x->as.let_.body;
+        else if (x->kind == EX_POLY_WRAP && x->as.poly_wrap_.inner) x = x->as.poly_wrap_.inner;
+        else if (x->kind == EX_ASCRIBE && x->as.ascribe_.inner) x = x->as.ascribe_.inner;
+        else break;
+    }
+    if (!x || depth > 4) return false;
+    if (x->kind == EX_IF)
+        return head_calls_constrained(x->as.if_.then_, depth + 1) ||
+               head_calls_constrained(x->as.if_.else_or_null, depth + 1);
+    if (x->kind == EX_MATCH) {
+        for (uint32_t i = 0; i < x->as.match_.n_arms; i++)
+            if (head_calls_constrained(x->as.match_.arms[i].body, depth + 1)) return true;
+        return false;
+    }
+    if (x->kind != EX_CALL) return false;
+    const Binding *fb = x->as.call_.fn_binding;
+    const FnDef *fd = fb ? fb->source_fn_def : NULL;
+    return x->as.call_.dict_arg || (fd && (fd->constraints.n_constraints || fd->n_dict_clone));
+}
 static bool fn_arg_temp_ok(const Os *os, const Expr *x) {
     static int off = -1;
     if (off < 0) off = getenv("TUR_OSIG_NO_FN_ARG_TEMP") != NULL;
@@ -3397,6 +3420,18 @@ static bool fn_arg_temp_ok(const Os *os, const Expr *x) {
     /* (the scope's free is only vouched for where no continuation can run
      * the scope's end twice: scope_end_once) */
     if (!scope_end_once(os)) return false;
+    /* (and not, in a function that performs, a call of a function with a
+     * typeclass constraint: the continuation-passing backend has no
+     * lowering for a `let` bound to one -- written by hand it is refused
+     * with no flag too -- so binding it took a program that built to "this
+     * effect operation has no lowering here": six generated programs of
+     * 5,400, seeds 146 to 163, probe n754.  The argument stays unbound
+     * there, as before step 8's twenty-seventh part.
+     * TUR_OSIG_BIND_CONSTRAINED_IN_PERFORMER=1 binds it again, to see the
+     * build fail.) */
+    static int bind_c = -1;
+    if (bind_c < 0) bind_c = getenv("TUR_OSIG_BIND_CONSTRAINED_IN_PERFORMER") != NULL;
+    if (!bind_c && (os->performs || (os->cur && os->cur->performs)) && head_calls_constrained(x, 0)) return false;
     return fn_arg_made_by_call(x, 0);
 }
 /* The `match` under `x`, through the wrappers and `let`s a function-valued

@@ -425,7 +425,7 @@ the pass warns of what it does not free itself and does not know what
 the compiler still frees
 ([report](https://github.com/turmeric-lang/turmeric/blob/main/docs/reported/owned-sig-adds-leaks-and-wrong-warnings-on-leak-checked-fixtures.md)).
 
-It also still leaks, with nothing said about the leak, in 44 small programs
+It also still leaks, with nothing said about the leak, in 45 small programs
 that are kept as tests. None leaks more than the same program built with no flag.
 The
 [list](https://github.com/turmeric-lang/turmeric/blob/main/docs/reported/owned-sig-silent-leaks.md)
