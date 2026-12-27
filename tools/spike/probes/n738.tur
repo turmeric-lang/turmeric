@@ -1,10 +1,10 @@
-;; expect: leak
+;; expect: clean
 ;; warns: none
 ;; prints: 930
-;; OPEN.  The payload of an `Option` a call made, called in place, in a
-;; function that has performed an effect: the lambda is not freed, with
-;; nothing said.  720 B, the same with no flag.  With no `perform` the pass
-;; frees it.  From generated program 272 of seed 114.
+;; The payload of an `Option` a call made, called in place, in a function
+;; that has performed an effect.  Clean since step 8's twenty-seventh part
+;; (scope_end_once); it leaked 720 B before, as the flag-off build still
+;; does.  From generated program 272 of seed 114.
 (defeffect Ask [n : int] : int)
 (defn somef [k : int] : (Option (fn [int] int))
   (Some (fn [x : int] : int (+ x k))))

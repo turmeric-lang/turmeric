@@ -1905,6 +1905,18 @@ static CTerm *cps_bind_let_init(CpsB *b, const Expr *let, uint32_t idx, CVar bx,
             (pjoin->kind == EX_IF || pjoin->kind == EX_MATCH || pjoin->kind == EX_DO)) {
             u->as.letraw.sum_let = let;
             u->as.letraw.sum_let_idx = idx;
+            /* (owned-sig: a lambda the pass vouches for, whichever arm made
+             * it or took it out of a sum -- `(let [f (match o (Some m) m
+             * (None) (adder 4))] ..)`.  Delegated whole, the join has no
+             * landing pad to register it at, and the rule for a call above
+             * (cps_osig_vouched_env_freeable) saw no call: nothing freed it,
+             * probe n751.  The same exclusion as at a landing pad below.
+             * TUR_OSIG_NO_CPS_VOUCHED_JOIN=1 turns it off.) */
+            if (!u->as.letraw.reap_env && cps_osig_vouched_local(let, idx) &&
+                !cps_fn_join_owned_confined(let, idx) && !getenv("TUR_OSIG_NO_CPS_VOUCHED_JOIN")) {
+                u->as.letraw.reap_env = true;
+                u->as.letraw.reap_at_backedge = cps_closure_only_invoked(let, idx);
+            }
             break;
         }
         /* A call the backend does not delegate -- `(h3 10)`, a callee whose

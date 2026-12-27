@@ -1,7 +1,7 @@
 # owned-sig: the leaks it leaves without a warning
 
-**Summary:** with `--enable=owned-sig`, 49 probe programs leak memory and the
-build says nothing about the leak: 48 print none of the "this is kept, not
+**Summary:** with `--enable=owned-sig`, 44 probe programs leak memory and the
+build says nothing about the leak: 43 print none of the "this is kept, not
 freed" warnings, and 1 prints one that is about another function. None of
 them leaks more than the same program built with no flag.
 **Severity:** low each (a leak, never a memory error). None blocks R1 of
@@ -39,6 +39,15 @@ them leaks more than the same program built with no flag.
 > ([fat-handle-captured-through-alias-freed-under-other-readers](fat-handle-captured-through-alias-freed-under-other-readers.md),
 > shapes 4 and 5). Cut down to the leak alone, one leaks the same 24 B with
 > no flag and the other 48 B.
+>
+> **2026-12-28, twenty-seventh part:** six rows left, because their probes
+> are clean: `n687`, `n732`, `n736`, `n738`, `n739` and `n751`. All six were
+> a lambda in a function that performs an effect (or that the base compiler
+> compiles in continuation-passing form for another reason). The pass now
+> vouches for such a lambda's free where no continuation of the program can
+> run a scope's end twice, that is, where no handler in the program is
+> `^multishot`. One row added, `n753`: `n751`'s shape in a program that
+> has such a handler, which leaks as before.
 
 ## How to re-run
 
@@ -47,13 +56,13 @@ bash tools/spike/owned-leak-table.sh           # every leaking probe, both build
 bash tools/spike/owned-leak-table.sh --check   # every silent-leak probe has a row here
 ```
 
-The first prints, for each of the 181 probes that start `;; expect: leak`,
+The first prints, for each of the 176 probes that start `;; expect: leak`,
 the bytes leaked with the flag, the bytes leaked with no flag, and the
 warnings the flag-on build printed. Measured on `main` after PR #1552
 (2026-12-27): 126 warned and 50 did not; with `TUR-W0733`, 133 warn and 45
 do not (`n741` and `n742`, new, are two of the 133, and so is `n140`, whose
 warning is not about its leak); with `n746`, 133 and 46; with `n751` and
-`n752`, 133 and 48. The second is run by the `probes` step of
+`n752`, 133 and 48; after the twenty-seventh part, 133 and 43. The second is run by the `probes` step of
 `tools/spike/owned-chain.sh`; it also fails on a leaking probe with no
 `;; warns:` line, so a new leak is either warned or listed. A probe whose
 only warning is about something else says so on a
@@ -92,21 +101,16 @@ The pass frees nothing here that the base compiler did not, and says nothing.
 | `n651` | 1,440 | 1,440 | a lambda handed back by a function that performs, under a handler that resumes twice | [owned-sig-adds-leaks-and-wrong-warnings-on-leak-checked-fixtures](owned-sig-adds-leaks-and-wrong-warnings-on-leak-checked-fixtures.md) |
 | `n657` | 3,600 | 3,600 | a lambda handed to a library function whose own lambda captures the `^fat` parameter; one handed back through a generator | [owned-sig-adds-leaks-and-wrong-warnings-on-leak-checked-fixtures](owned-sig-adds-leaks-and-wrong-warnings-on-leak-checked-fixtures.md) |
 | `n659` | 48 | 48 | a lambda whose `^fat` parameter is handed back as an erased pointer | [owned-sig-adds-leaks-and-wrong-warnings-on-leak-checked-fixtures](owned-sig-adds-leaks-and-wrong-warnings-on-leak-checked-fixtures.md) |
-| `n687` | 720 | 720 | a dropped function value in a function that performs | [owned-sig-gives-up-what-is-handed-back-untyped](owned-sig-gives-up-what-is-handed-back-untyped.md) |
 | `n688` | 720 | 720 | a dropped partial application | [owned-sig-gives-up-what-is-handed-back-untyped](owned-sig-gives-up-what-is-handed-back-untyped.md) |
 | `n689` | 720 | 720 | a dropped block whose value is a local function value | [owned-sig-gives-up-what-is-handed-back-untyped](owned-sig-gives-up-what-is-handed-back-untyped.md) |
 | `n719` | 1,440 | 1,440 | a `^mut` local that holds a sum of a lambda, in a function that performs | [owned-sig-adds-leaks-and-wrong-warnings-on-leak-checked-fixtures](owned-sig-adds-leaks-and-wrong-warnings-on-leak-checked-fixtures.md) |
 | `n720` | 720 | 720 | an `Option` of an `Option` of a lambda | [owned-sig-adds-leaks-and-wrong-warnings-on-leak-checked-fixtures](owned-sig-adds-leaks-and-wrong-warnings-on-leak-checked-fixtures.md) |
 | `n730` | 1,440 | 1,440 | a lambda picked by a call and captured by a lambda that is returned | [owned-sig-gives-up-what-is-handed-back-untyped](owned-sig-gives-up-what-is-handed-back-untyped.md) |
 | `n731` | 1,440 | 1,440 | a lambda picked by a call and handed back through a local | [owned-sig-gives-up-what-is-handed-back-untyped](owned-sig-gives-up-what-is-handed-back-untyped.md) |
-| `n732` | 1,440 | 1,440 | a lambda picked by a call, in a function that performs | [owned-sig-gives-up-what-is-handed-back-untyped](owned-sig-gives-up-what-is-handed-back-untyped.md) |
 | `n735` | 2,880 | 2,880 | a lambda picked by a call and bound to a `^mut` local that is assigned another | [owned-sig-gives-up-what-is-handed-back-untyped](owned-sig-gives-up-what-is-handed-back-untyped.md) |
-| `n736` | 2,400 | 2,400 | a lambda that captured a fresh vector, handed back by a function that performs | here |
 | `n737` | 720 | 720 | a lambda in a field of a fresh struct, read as an argument | here |
-| `n738` | 720 | 720 | the payload of an `Option` a call made, called in place after a `perform` | here |
-| `n739` | 720 | 720 | a local bound to the payload of a `Some` of a lambda written in place, after a `perform` | here |
 | `n746` | 24 | 24 | a lambda a `match` takes out of a fresh `Option`, handed to a call, where another arm is a lambda written in place | here |
-| `n751` | 24 | 24 | a lambda a `match` takes out of a `^mut` `Option` local into a `let`, in a function compiled in continuation-passing form | here |
+| `n753` | 48 | 48 | a lambda a `match` takes out of a `^mut` `Option` local into a `let`, made after a `perform` under a handler that resumes twice | here |
 
 ## Less with the flag than without
 
@@ -197,39 +201,27 @@ walk a generator body as a scope, or refuse a tracked local in one.
   struct as a hidden local, as a container temporary is bound.
 - `n382`: the lambda each `cata` call makes, and a recursive tree built as an
   argument.
-- `n736`, `n738`, `n739`: a function value made in a function that performs
-  an effect. A temporary is bound for a function value only where no
-  continuation can run the scope's end twice (`fn_arg_temp_ok`); the same
-  cause as `n687` in
-  [owned-sig-gives-up-what-is-handed-back-untyped](owned-sig-gives-up-what-is-handed-back-untyped.md).
-  Direction: a drop flag on the temporary, so a second run of the scope's end
-  frees nothing.
 - `n746`: a function-valued argument is bound to a hidden local where it is
   a call, an `if` of calls, or a `match` whose arms are calls or the lambda
   the arm's pattern took out (`fn_arg_made_by_call`). A lambda written in
   place is none of those: it is a plain function pointer until the join
   boxes it. Direction: accept an arm that captures nothing, once the hidden
   local's type is known to be the boxed one on both backends.
-- `n751`, `n752`: a lambda held in a `let` local of a function the base
-  compiler compiles in continuation-passing form (`case0__cps` in the
-  emitted C). The pass decides the local owns the lambda and nothing took
-  it, and leaves the free to the base compiler, as it does for every lambda
-  local (`TUR_OSIG_TRACE`: `unfreed lambda-left-to-base`). In `n751`
-  without its `fatrun` line the function is compiled directly, the base
-  compiler frees the lambda on the pass's word
-  (`let_binding_env_freeable`), and nothing leaks; with the line, no free
-  is written. The pass does not know which form a function will take. My
-  reading, not measured: the same gap is behind the 16 "live across this
-  perform" warnings among the 33 wrong ones in
-  [owned-sig-adds-leaks-and-wrong-warnings-on-leak-checked-fixtures](owned-sig-adds-leaks-and-wrong-warnings-on-leak-checked-fixtures.md),
-  where the base compiler does free and the pass says it will not.
-  Direction: have the continuation-passing emitter free a lambda local the
-  pass marked owned and not taken, and tell the pass which locals it frees.
+- `n752`: a `^mut` lambda local put in a sum that is matched and dropped,
+  in a function that performs. One `adder` lambda is left, 24 B; which
+  rule leaves it was not looked into.
+- `n753`: a lambda local in a function that performs, in a program one of
+  whose handlers resumes twice. A scope's end there may run once per
+  resume, so the pass vouches for no free (`scope_end_once`) and leaves
+  the local to the base compiler's own rules, which free some lambdas and
+  not this one. Direction: a free registered once per value at the
+  handler's boundary (`__dk_reap_closure_once`, which a heap join's helper
+  already uses), in place of no free at all.
 
 ## Not in the list
 
 Three leaks found by the generator have no probe of their own because they
-reduce to a row above: program 191 of seed 113 is `n732`'s shape, program
+reduce to a probe: program 191 of seed 113 is `n732`'s shape, program
 63 of seed 111 is close to it (a picked lambda in a function that performs,
-never called), and program 2 of seed 113 is clean since step 8's
+never called; `n732` is clean since the twenty-seventh part), and program 2 of seed 113 is clean since step 8's
 twenty-fourth part.

@@ -1,10 +1,10 @@
-;; expect: leak
+;; expect: clean
 ;; warns: none
 ;; prints: 465
-;; A dropped function value in a function that performs: 720 B with nothing
-;; said, with the flag or without.
-;; OPEN: a temporary is bound for a function value only where no continuation
-;; can run the scope's end twice (fn_arg_temp_ok).
+;; A dropped function value in a function that performs.  Clean since step 8's
+;; twenty-seventh part: a temporary is bound for a function value where no
+;; continuation of the program can run the scope's end twice (scope_end_once).
+;; It leaked 720 B before, with the flag or without, and still does with none.
 (defstruct TA [n : int])
 (def ^mut gf : (fn [int] int) (fn [x : int] : int x))
 (defeffect Ask [n : int] : int)

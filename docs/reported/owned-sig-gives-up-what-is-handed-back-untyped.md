@@ -11,8 +11,9 @@
 > `n665` are clean), with the same shape through a plain function.
 > **More fixed 2026-12-26 and 27** ("Step 8, twenty-second part"):
 > `n678`, `n679` and `n680` are clean.
-> Still open: the bare-pointer rows, the silent leaks `n687` to
-> `n689`, `n695`, `n701` and `n702`, the mixed shape (`n682`, `n683`:
+> Still open: the bare-pointer rows, the silent leaks `n688`,
+> `n689`, `n695`, `n701` and `n702` (`n687` and `n732` are clean since
+> the twenty-seventh part, 2026-12-28), the mixed shape (`n682`, `n683`:
 > warned), the refused `if`. The numbers are in the plan's sections.
 >
 > **More fixed 2026-12-27** ("Step 8, twenty-fourth part"): lambdas
@@ -61,10 +62,12 @@ What is left open:
 | a `^mut` alias of a function parameter, assigned again and handed back | probe `n695` | leaks 120 B, **no warning** |
 | the taking call in both arms of an `if` that is a function-typed argument; a `do` as that argument whose last form is a lambda | probes `n701`, `n702` | leak 960 B and 720 B, **no warning** (1,680 B and 1,416 B with no flag) |
 | lambdas that calls made, handed to a generic function whose value is one of its arguments, `((pick c (adder 1) (adder 2)) 5)` | probes `n721` to `n729` | **fixed** (twenty-fourth part) where the value is called on the spot or bound to a local that is only called: clean (48 B a call before, with the flag or without) |
-| the same, the picked lambda captured by a returned lambda, handed back through a local, in a function that performs, beside a lambda written in place, or bound to a `^mut` local | probes `n730`, `n731`, `n732`, `n733`, `n735` | leak, **no warning**, the same or more with no flag |
+| the same, the picked lambda captured by a returned lambda, handed back through a local, beside a lambda written in place, or bound to a `^mut` local | probes `n730`, `n731`, `n733`, `n735` | leak, **no warning**, the same or more with no flag |
+| the same in a function that performs | probe `n732` | **fixed** (twenty-seventh part): clean where no handler of the program resumes twice (1,440 B before, and still with no flag) |
 | the same with three arguments | probe `n734` | two are freed; the third leaks 24 B a call, TUR-W0731 |
 | the value of a function that hands its parameter back, thrown away | probe `n680` | **fixed** (twenty-second part): clean. A function value a statement drops is bound and freed there |
-| a function value dropped by a statement in a function that performs; a dropped partial application; a dropped block whose value is a local | probes `n687`, `n688`, `n689` | leak 720 B each, **no warning**, the same with no flag |
+| a function value dropped by a statement in a function that performs | probe `n687` | **fixed** (twenty-seventh part): clean where no handler of the program resumes twice (720 B before, and still with no flag) |
+| a dropped partial application; a dropped block whose value is a local | probes `n688`, `n689` | leak 720 B each, **no warning**, the same with no flag |
 | a function that hands back its function parameter on one path and a view on another (a payload, an element, a global) | probes `n682`, `n683`; `n488` | leaks 120 B and 80 B, TUR-W0731 at the path that hands the parameter back (the same bytes with nothing said before the fix; refused by its first form). The warning names the box; a fresh lambda handed there leaks with it |
 | a lambda handed to a function that returns it as `ptr<void>` | probes `n666` to `n669` | leaks, TUR-W0731 (since the commit after the fix); two more shapes where the pointer does not outlive the lambda leak too, and were clean before |
 | a container handed to a function that returns it as `ptr<void>` | probes `n670`, `n671` | leaks, TUR-W0731 |
@@ -111,8 +114,9 @@ follows.
   read freed memory.
 - `n733`: a lambda written in place is left to the base compiler,
   which does not free one handed to a callee that returns it.
-- `n687`: the same in a function that performs needs the scope-end
-  free made safe under a continuation that runs twice.
+- `n687` is clean since the twenty-seventh part in a program none of
+  whose handlers resumes twice. Under one that does, the scope-end free
+  still has to be made safe under a continuation that runs twice.
 - `n682`, `n683`: a function's value that says at run time whether
   it is an owner (the drop flag), so the box made on one path can be
   freed by the caller. Until then the value is a view and the box

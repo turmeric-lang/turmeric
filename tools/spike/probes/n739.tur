@@ -1,11 +1,10 @@
-;; expect: leak
+;; expect: clean
 ;; warns: none
 ;; prints: 465
-;; OPEN.  A local bound to the payload of a `Some` of a lambda written in
-;; place, in a function that has performed an effect, and never called: the
-;; lambda is not freed, with nothing said.  720 B, the same with no flag.
-;; With no `perform` neither build leaks.  From generated program 286 of
-;; seed 109.
+;; A local bound to the payload of a `Some` of a lambda written in place, in
+;; a function that has performed an effect, and never called.  Clean since
+;; step 8's twenty-seventh part (scope_end_once); it leaked 720 B before, as
+;; the flag-off build still does.  From generated program 286 of seed 109.
 (defeffect Ask [n : int] : int)
 (defn u [i : int] : int
   (let [n (perform (Ask i))]

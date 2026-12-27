@@ -3388,14 +3388,15 @@ static const Expr *do_last(const Expr *x) {
     for (int d = 0; !off && x && x->kind == EX_DO && x->as.do_.n && d < 3; d++) x = x->as.do_.items[x->as.do_.n - 1];
     return x;
 }
+static bool scope_end_once(const Os *os);
 static bool fn_arg_temp_ok(const Os *os, const Expr *x) {
     static int off = -1;
     if (off < 0) off = getenv("TUR_OSIG_NO_FN_ARG_TEMP") != NULL;
     x = do_last(x);
     if (off || !x || !user_fn(os)) return false;
-    /* (not in a function that performs: the scope's free is only vouched
-     * for where no continuation can run the scope's end twice) */
-    if (os->performs || (os->cur && os->cur->performs)) return false;
+    /* (the scope's free is only vouched for where no continuation can run
+     * the scope's end twice: scope_end_once) */
+    if (!scope_end_once(os)) return false;
     return fn_arg_made_by_call(x, 0);
 }
 /* The `match` under `x`, through the wrappers and `let`s a function-valued
@@ -4949,6 +4950,21 @@ static void call_effects(Os *os, const Expr *c, bool *sets, bool *reads, bool *r
  * then what follows runs once or never, and a free there runs at most once.
  * A continuation that is never resumed leaks what it held, as before. */
 static bool g_resume_once;
+/* May the end of a scope of this function run twice?  Not in a function
+ * that performs nothing; and not in one that does when no continuation of
+ * the program can be resumed twice.  A free this pass vouches for there --
+ * a lambda local's, which the base compiler writes on this pass's word --
+ * runs once or never.  Until step 8's twenty-seventh part only the first
+ * half was asked, so a lambda local of any function that performs, or that
+ * calls a function value which might, was left to the base compiler's own
+ * rules and leaked with nothing said (probe n751, the generator's seed 138
+ * program 211).  TUR_OSIG_NO_VOUCH_RESUME_ONCE=1 puts the old test back. */
+static bool scope_end_once(const Os *os) {
+    static int off = -1;
+    if (off < 0) off = getenv("TUR_OSIG_NO_VOUCH_RESUME_ONCE") != NULL;
+    if (!(os->performs || (os->cur && os->cur->performs))) return true;
+    return g_resume_once && !off;
+}
 /* TUR-W0727: said once per name, for a name in the program's own code. */
 static const Binding **g_pinned_warned;
 static uint32_t g_n_pinned_warned, g_cap_pinned_warned;
@@ -6700,8 +6716,7 @@ static void fn_local_settle(Os *os, Binding *b) {
      * one owner this is.  One that keeps a lambda its caller also
      * holds found that lambda marked never-freed (share_fn, the
      * parameter's pin), so releasing it does nothing. */
-    b->osig_fn_vouched = b->osig_fn_fate == 1 && !b->is_mut && user_fn(os) && !os->performs &&
-                         !(os->cur && os->cur->performs);
+    b->osig_fn_vouched = b->osig_fn_fate == 1 && !b->is_mut && user_fn(os) && scope_end_once(os);
 }
 
 /* The scope of live[from..] ends after `*bodyp`: free what it still owns. */

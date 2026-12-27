@@ -1,8 +1,9 @@
-;; expect: leak
+;; expect: clean
 ;; warns: none
 ;; prints: 1059
-;; OPEN.  The twenty-fourth part's shape in a function that performs an
-;; effect: given up with nothing said.  1,440 B, the same with no flag.
+;; The twenty-fourth part's shape in a function that performs an effect.
+;; Clean since step 8's twenty-seventh part (scope_end_once); it leaked
+;; 1,440 B before, the same with no flag, and still does with none.
 (defeffect Ask [n : int] : int)
 (def ^mut gf : (fn [int] int) (fn [x : int] : int x))
 (def ^mut gc : int 0)

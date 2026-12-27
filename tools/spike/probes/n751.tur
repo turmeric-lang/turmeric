@@ -1,12 +1,13 @@
-;; expect: leak
+;; expect: clean
 ;; warns: none
 ;; prints: 13
 ;; The generator's seed 138 program 211, cut down.  `f11` takes the lambda
-;; out of the `^mut` Option, and the pass leaves a lambda local's free to
-;; the base compiler -- which writes none in a function it compiles in
-;; continuation-passing form, as it does `case0` once `fatrun` is handed a
-;; lambda here.  24 B, the same with no flag.  Without the `fatrun` line
-;; the function is compiled directly and nothing leaks, with either build.
+;; out of the `^mut` Option; `case0` is compiled in continuation-passing
+;; form once `fatrun` is handed a lambda.  Clean since step 8's
+;; twenty-seventh part: the pass vouches for the local's free where no
+;; continuation of the program can run the scope's end twice, and the
+;; continuation-passing lowering reaps a joined lambda it vouches for.  It
+;; leaked 24 B before, as the flag-off build still does.
 (defeffect Ask [n : int] : int)
 (defn adder [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
 (defn somef [k : int] : (Option (fn [int] int)) (Some (fn [x : int] : int (+ x k))))
