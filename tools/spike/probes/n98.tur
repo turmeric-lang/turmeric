@@ -1,4 +1,5 @@
 ;; expect: leak
+;; warns: none
 ;; prints: 2
 ;; ...but not through a part held behind a box (a struct that holds a
 ;; lambda): the fresh struct is left whole, and leaks.

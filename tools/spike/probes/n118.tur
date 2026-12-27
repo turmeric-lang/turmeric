@@ -1,4 +1,5 @@
 ;; expect: leak
+;; warns: TUR-W0731
 ;; prints: 3
 ;; The other way round: the lambda hands the element on, the function that
 ;; made it overwrites it.  The overwrite must free nothing.

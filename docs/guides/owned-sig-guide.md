@@ -420,8 +420,12 @@ the pass warns of what it does not free itself and does not know what
 the compiler still frees
 ([report](https://github.com/turmeric-lang/turmeric/blob/main/docs/reported/owned-sig-adds-leaks-and-wrong-warnings-on-leak-checked-fixtures.md)).
 
-It also still leaks, with no warning, in shapes that are listed in the plan
-under "Known holes and limits": among them an owner live on a path that
+It also still leaks, with no warning, in 50 small programs that are kept as
+tests. All but one leak no more than the same program built with no flag.
+The
+[list](https://github.com/turmeric-lang/turmeric/blob/main/docs/reported/owned-sig-silent-leaks.md)
+gives each one's size with the flag and without. The shapes are also in the
+plan under "Known holes and limits": among them an owner live on a path that
 ends in `panic`, a lambda moved into a local struct, an element of a
 container whose element type holds a lambda, a `^mut` local that
 holds a lambda and is assigned in a handler clause's body, and a

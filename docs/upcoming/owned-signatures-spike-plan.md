@@ -102,6 +102,11 @@
 > continues past the spike. The `owned-containers` work this was built
 > beside is to be revisited and decided on, not left behind: item 9 of
 > "What is next".
+> On `main` since 2026-12-27 (PR #1552). Decided that day: a leak with
+> nothing said that is no larger than the flag-off build's does not block
+> R1, and each is tracked in
+> [owned-sig-silent-leaks](../reported/owned-sig-silent-leaks.md) (50
+> probes; one, `n661`, leaks more with the flag and does block).
 
 ## The question
 
@@ -6638,14 +6643,25 @@ step under which `build/tur` changed.
 Four stages. Each has a bar, so that "releasable" means something that can
 be checked.
 
-**R0. Shipped behind the flag: true now.** An experiment needs only that
-the default build is unaffected. With the flag off the suite is 5,276
+**R0. Shipped behind the flag: on `main` since 2026-12-27 (PR #1552).** An
+experiment needs only that the default build is unaffected. With the flag off the suite is 5,276
 passed, 0 failed (run 59's tree). The `EXPERIMENTS[]` row says prototype,
 introduced 0.74.0, `expires_at` 0.76.0 (advisory); VERSION is 0.73.1.
 
 **R1. Opt-in beta: not met.** The bar: a user who turns the flag on gets a
 correct program, a refusal that says what to change, or a leak with a
 warning. Never a wrong answer and never a silent leak of the pass's own.
+
+**What counts as the pass's own, decided by the project owner on
+2026-12-27:** a leak with nothing said that is no larger than the same
+program's with no flag does not block R1. Every such leak is tracked in
+[owned-sig-silent-leaks](../reported/owned-sig-silent-leaks.md): 50 probe
+programs, of which 31 leak the same as with no flag, 17 less, 1 has no
+flag-off number, and 1 leaks more. That one, `n661`, is the pass's own and
+blocks R1. `bash tools/spike/owned-leak-table.sh` measures all 176 leaking
+probes with the flag and without; its `--check` (run by the chain's
+`probes` step) fails when a leaking probe says neither which warning its
+build gives nor has a row in the list.
 
 | Part of the bar | Where it stands |
 | --- | --- |

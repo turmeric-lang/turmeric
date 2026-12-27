@@ -1,4 +1,5 @@
 ;; expect: leak
+;; warns: TUR-W0731
 ;; prints: 3
 ;; a sibling operand views the container the lambda captures: the callee
 ;; could free the lambda before it reads the view

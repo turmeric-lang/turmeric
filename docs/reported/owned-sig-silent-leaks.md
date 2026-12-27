@@ -1,0 +1,186 @@
+# owned-sig: the leaks it leaves without a warning
+
+**Summary:** with `--enable=owned-sig`, 50 probe programs leak memory and the
+build prints none of the "this is kept, not freed" warnings. One of them
+leaks more than the same program built with no flag.
+**Severity:** low each (a leak, never a memory error). The one that leaks
+more with the flag (`n661`) blocks R1 of
+[owned-signatures-spike-plan](../upcoming/owned-signatures-spike-plan.md).
+
+> Status: OPEN. This is the tracking list. Decided by the project owner on
+> 2026-12-27: a leak with nothing said that is no larger than the flag-off
+> build's does not block R1 (the opt-in beta), and every such leak is listed
+> here. A row leaves this list when its probe is clean or its build warns.
+
+## How to re-run
+
+```sh
+bash tools/spike/owned-leak-table.sh           # every leaking probe, both builds
+bash tools/spike/owned-leak-table.sh --check   # every silent-leak probe has a row here
+```
+
+The first prints, for each of the 176 probes that start `;; expect: leak`,
+the bytes leaked with the flag, the bytes leaked with no flag, and the
+warnings the flag-on build printed. Measured on `main` after PR #1552
+(2026-12-27): 126 warn, 50 do not. The second is run by the `probes` step of
+`tools/spike/owned-chain.sh`; it also fails on a leaking probe with no
+`;; warns:` line, so a new leak is either warned or listed.
+
+A program counts as warned when its build prints any of the warnings. A
+warned program can still hold a second leak that nothing names; this list
+does not see those.
+
+## More with the flag than without (blocks R1)
+
+| Probe | With the flag (B) | With no flag (B) | What leaks | Also in |
+| --- | ---: | ---: | --- | --- |
+| `n661` | 2,880 | 1,440 | a `^fat` parameter given a second name, captured, and handed back typed as a bare pointer | [owned-sig-adds-leaks-and-wrong-warnings-on-leak-checked-fixtures](owned-sig-adds-leaks-and-wrong-warnings-on-leak-checked-fixtures.md) |
+
+## The same with the flag as without
+
+The pass frees nothing here that the base compiler did not, and says nothing.
+
+| Probe | With the flag (B) | With no flag (B) | What leaks | Also in |
+| --- | ---: | ---: | --- | --- |
+| `n45` | 1,120,000 | 1,120,000 | an element a shared global container discards, in a program that can start a thread (kept on purpose: another thread may be reading it) | here |
+| `n95` | 224 | 224 | a container local of a generator's body (the pass does not rewrite a generator) | here |
+| `n98` | 152 | 152 | a fresh struct that holds a lambda, when only a part of it is read | here |
+| `n105` | 144 | 144 | nodes of a `^copy` recursive type shared through a list (the type has no drop code; the guide's answer is a region) | here |
+| `n111` | 56 | 56 | a lambda the library's `comp` hands back, whose free would release the caller's own lambdas | here |
+| `n122` | 112 | 112 | a vector element handed on as a plain word (a cast to `int`) and then overwritten | here |
+| `n140` | 56 | 56 | a fresh vector handed to a function that may keep a part of it | here |
+| `n142` | 112 | 112 | a vector element a callee hands on as a plain word | here |
+| `n390` | 56 | 56 | a vector a constrained generic hands back as its own parameter, read through a cast | [owned-sig-carrier-readback-makes-caller-opaque](owned-sig-carrier-readback-makes-caller-opaque.md) |
+| `n392` | 43 | 43 | 43 B of the String runtime's own, for an opaque handle the program frees itself | here |
+| `n400` | 152 | 152 | a lambda an instance method hands to a function that stores it | here |
+| `n570` | 56 | 56 | what a function still held when a caught panic left it | here |
+| `n617` | 1,440 | 1,440 | a `^mut` local lambda in a handler clause, when it is assigned | [owned-sig-adds-leaks-and-wrong-warnings-on-leak-checked-fixtures](owned-sig-adds-leaks-and-wrong-warnings-on-leak-checked-fixtures.md) |
+| `n624` | 1,200 | 1,200 | a sum that holds a lambda, inside another such sum | [owned-sig-adds-leaks-and-wrong-warnings-on-leak-checked-fixtures](owned-sig-adds-leaks-and-wrong-warnings-on-leak-checked-fixtures.md) |
+| `n644` | 2,400 | 2,400 | an `Option`'s box that is handed back, captured, nested in another `Some`, or held in a struct's field | [sum-payload-box-leaks-when-captured-nested-or-held](sum-payload-box-leaks-when-captured-nested-or-held.md), [owned-sig-adds-leaks-and-wrong-warnings-on-leak-checked-fixtures](owned-sig-adds-leaks-and-wrong-warnings-on-leak-checked-fixtures.md) |
+| `n651` | 1,440 | 1,440 | a lambda handed back by a function that performs, under a handler that resumes twice | [owned-sig-adds-leaks-and-wrong-warnings-on-leak-checked-fixtures](owned-sig-adds-leaks-and-wrong-warnings-on-leak-checked-fixtures.md) |
+| `n657` | 3,600 | 3,600 | a lambda handed to a library function whose own lambda captures the `^fat` parameter; one handed back through a generator | [owned-sig-adds-leaks-and-wrong-warnings-on-leak-checked-fixtures](owned-sig-adds-leaks-and-wrong-warnings-on-leak-checked-fixtures.md) |
+| `n659` | 48 | 48 | a lambda whose `^fat` parameter is handed back as an erased pointer | [owned-sig-adds-leaks-and-wrong-warnings-on-leak-checked-fixtures](owned-sig-adds-leaks-and-wrong-warnings-on-leak-checked-fixtures.md) |
+| `n687` | 720 | 720 | a dropped function value in a function that performs | [owned-sig-gives-up-what-is-handed-back-untyped](owned-sig-gives-up-what-is-handed-back-untyped.md) |
+| `n688` | 720 | 720 | a dropped partial application | [owned-sig-gives-up-what-is-handed-back-untyped](owned-sig-gives-up-what-is-handed-back-untyped.md) |
+| `n689` | 720 | 720 | a dropped block whose value is a local function value | [owned-sig-gives-up-what-is-handed-back-untyped](owned-sig-gives-up-what-is-handed-back-untyped.md) |
+| `n719` | 1,440 | 1,440 | a `^mut` local that holds a sum of a lambda, in a function that performs | [owned-sig-adds-leaks-and-wrong-warnings-on-leak-checked-fixtures](owned-sig-adds-leaks-and-wrong-warnings-on-leak-checked-fixtures.md) |
+| `n720` | 720 | 720 | an `Option` of an `Option` of a lambda | [owned-sig-adds-leaks-and-wrong-warnings-on-leak-checked-fixtures](owned-sig-adds-leaks-and-wrong-warnings-on-leak-checked-fixtures.md) |
+| `n730` | 1,440 | 1,440 | a lambda picked by a call and captured by a lambda that is returned | [owned-sig-gives-up-what-is-handed-back-untyped](owned-sig-gives-up-what-is-handed-back-untyped.md) |
+| `n731` | 1,440 | 1,440 | a lambda picked by a call and handed back through a local | [owned-sig-gives-up-what-is-handed-back-untyped](owned-sig-gives-up-what-is-handed-back-untyped.md) |
+| `n732` | 1,440 | 1,440 | a lambda picked by a call, in a function that performs | [owned-sig-gives-up-what-is-handed-back-untyped](owned-sig-gives-up-what-is-handed-back-untyped.md) |
+| `n735` | 2,880 | 2,880 | a lambda picked by a call and bound to a `^mut` local that is assigned another | [owned-sig-gives-up-what-is-handed-back-untyped](owned-sig-gives-up-what-is-handed-back-untyped.md) |
+| `n736` | 2,400 | 2,400 | a lambda that captured a fresh vector, handed back by a function that performs | here |
+| `n737` | 720 | 720 | a lambda in a field of a fresh struct, read as an argument | here |
+| `n738` | 720 | 720 | the payload of an `Option` a call made, called in place after a `perform` | here |
+| `n739` | 720 | 720 | a local bound to the payload of a `Some` of a lambda written in place, after a `perform` | here |
+
+## Less with the flag than without
+
+The pass frees part of what the flag-off build leaks, and is silent about the
+rest.
+
+| Probe | With the flag (B) | With no flag (B) | What leaks | Also in |
+| --- | ---: | ---: | --- | --- |
+| `n73` | 32 | 112 | the box of a boxed sum that `match` takes apart out of a reassigned local | here |
+| `n74` | 32 | 704 | the box of a local's sum when an early `return` comes before the local's first `set!` (its containers are freed) | here |
+| `n206` | 128 | 296 | heap strings in a vector a generic function owned, one of which it handed back | here |
+| `n226` | 6 | 118 | run-time strings in vectors that a captured `^mut` cell owns (a vector owns no `cstr`) | here |
+| `n240` | 16 | 88 | a counted `^mut` cell captured by a lambda that builds lambdas, returned from a `let` in tail position | [captured-mut-cell-uncounted-shapes-leak](captured-mut-cell-uncounted-shapes-leak.md) |
+| `n242` | 16 | 40 | a counted `^mut` cell when an early `return` leaves the `let`'s body | here |
+| `n243` | 16 | 192 | strings held in `^mut` cells (the cells themselves are freed) | here |
+| `n382` | 240 | 520 | `cata` over a container carrier: the lambda each call makes, and the recursive tree built as an argument | here |
+| `n412` | 56 | 80 | a lambda that keeps an argument of its host's type variable | here |
+| `n529` | 56 | 112 | a field handed over while a later argument of the same call assigns that field | [field-argument-read-after-later-argument-assigns-it](field-argument-read-after-later-argument-assigns-it.md) |
+| `n637` | 10,656 | 12,096 | a struct holding a boxed sum that nothing frees (captured, `^mut`, a parameter's box, nested) | [owned-sig-adds-leaks-and-wrong-warnings-on-leak-checked-fixtures](owned-sig-adds-leaks-and-wrong-warnings-on-leak-checked-fixtures.md) |
+| `n655` | 4,800 | 6,960 | a lambda a call made, written as an argument, in five forms where no temporary is bound for it | [curried-call-chain-intermediate-closures-leak](curried-call-chain-intermediate-closures-leak.md), [owned-sig-adds-leaks-and-wrong-warnings-on-leak-checked-fixtures](owned-sig-adds-leaks-and-wrong-warnings-on-leak-checked-fixtures.md) |
+| `n695` | 1,440 | 2,400 | a function parameter bound to a `^mut` local that is assigned another parameter and handed back | [owned-sig-gives-up-what-is-handed-back-untyped](owned-sig-gives-up-what-is-handed-back-untyped.md) |
+| `n701` | 960 | 1,680 | a taking call in both arms of an `if` that is itself an argument | [owned-sig-gives-up-what-is-handed-back-untyped](owned-sig-gives-up-what-is-handed-back-untyped.md) |
+| `n702` | 720 | 1,416 | a `do` as a function-typed argument whose last form is a lambda written in place | [owned-sig-gives-up-what-is-handed-back-untyped](owned-sig-gives-up-what-is-handed-back-untyped.md) |
+| `n733` | 720 | 1,440 | a lambda written in place that captures, beside one a call made, both handed to a call that returns one of them | [owned-sig-gives-up-what-is-handed-back-untyped](owned-sig-gives-up-what-is-handed-back-untyped.md) |
+| `n740` | 1,680 | 5,040 | a class method's result written as an argument, where the instance is taken as opaque | here |
+
+## No flag-off number
+
+| Probe | With the flag (B) | With no flag (B) | What leaks | Also in |
+| --- | ---: | ---: | --- | --- |
+| `n582` | 24 | n/a | a handle captured by two lambdas made in a loop (the flag-off build reads freed memory here) | [fat-handle-captured-through-alias-freed-under-other-readers](fat-handle-captured-through-alias-freed-under-other-readers.md) |
+
+## The rows no other report covers
+
+"here" in the last column means this section is the row's only write-up.
+
+**Kept on purpose.** Freeing these would be wrong, so the fix is a warning or
+a different type, not a free.
+
+- `n45`: a program that can start a thread keeps what a shared global
+  container discards, because another thread may be reading it. Direction:
+  warn where the element is kept, or count the element.
+- `n105`: a `^copy` recursive type has no drop code and its subtrees are
+  shared. Direction: none in the pass; the guide's answer is a region.
+- `n111`: freeing the lambda `comp` hands back would free the caller's own
+  lambdas twice. Direction: a summary that says which captures a returned
+  lambda owns.
+- `n392`: the 43 B belong to the String runtime (`tur_string_from_bytes`);
+  the program frees the handle itself. Direction: none in the pass.
+- `n570`: a panic frees nothing on its way out. Direction: unwinding frees,
+  which is a base-compiler change.
+
+**A value that travels as a plain word.** The pass does not follow a value
+through a cast to `int` or a type-variable slot, so it gives the value up.
+
+- `n122`, `n142`: a vector element handed on as a plain word.
+- `n140`: a fresh vector handed to a function that may keep a part of it.
+- `n412`: a lambda that keeps an argument of its host's type variable.
+- Direction: the give-up is where to warn (`TUR-W0731` covers an owner given
+  up; these sites do not reach it).
+
+**Strings.** A vector or a cell owns no `cstr`, so run-time strings in it
+leak with the flag as without: `n206`, `n226`, `n243`. Direction: an owned
+string element type; not a change to this pass.
+
+**The box of a sum.** `n73` and `n74` free a reassigned local's containers
+and not the box of its sum. Direction: free the node as well, the structural
+free of the plan's item 2.
+
+**A `^mut` cell.** `n242`: an early `return` leaves the `let` that counts the
+cell without releasing it. The base compiler has the same leak
+([captured-mut-cell-uncounted-shapes-leak](captured-mut-cell-uncounted-shapes-leak.md)
+lists the shapes its count does not cover; this one is not named there).
+
+**Code the pass does not rewrite.** `n95`: a generator's body. Direction:
+walk a generator body as a scope, or refuse a tracked local in one.
+
+**A temporary nobody binds.**
+
+- `n98`, `n737`: a fresh struct that holds a lambda, read for one field. The
+  struct is not bound, so nothing frees its lambda. Direction: bind the
+  struct as a hidden local, as a container temporary is bound.
+- `n382`: the lambda each `cata` call makes, and a recursive tree built as an
+  argument.
+- `n736`, `n738`, `n739`: a function value made in a function that performs
+  an effect. A temporary is bound for a function value only where no
+  continuation can run the scope's end twice (`fn_arg_temp_ok`); the same
+  cause as `n687` in
+  [owned-sig-gives-up-what-is-handed-back-untyped](owned-sig-gives-up-what-is-handed-back-untyped.md).
+  Direction: a drop flag on the temporary, so a second run of the scope's end
+  frees nothing.
+
+**Class methods.**
+
+- `n400`: an instance method hands its function parameter to a function that
+  stores it.
+- `n740`: the pass takes an instance as opaque when a function the method
+  calls "has effects", and a call of a function parameter has them when any
+  lambda of that type in the program assigns a global the caller reads. So a
+  function that is never called can turn a freed lambda into a silent leak.
+  The trace line is `dict-opaque __inst_Tag_tagf_TA`. Direction: warn at the
+  call whose result is given up for this reason; then narrow "has effects" to
+  the lambdas that can reach the call.
+
+## Not in the list
+
+Three leaks found by the generator have no probe of their own because they
+reduce to a row above: program 191 of seed 113 is `n732`'s shape, program
+63 of seed 111 is close to it (a picked lambda in a function that performs,
+never called), and program 2 of seed 113 is clean since step 8's
+twenty-fourth part.

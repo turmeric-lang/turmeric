@@ -1,4 +1,5 @@
 ;; expect: leak
+;; warns: TUR-W0731
 ;; prints: 7
 ;; A partial application stored in a vector that is returned: the vector it
 ;; captured is given up.

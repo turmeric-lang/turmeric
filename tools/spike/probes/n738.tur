@@ -1,0 +1,27 @@
+;; expect: leak
+;; warns: none
+;; prints: 930
+;; OPEN.  The payload of an `Option` a call made, called in place, in a
+;; function that has performed an effect: the lambda is not freed, with
+;; nothing said.  720 B, the same with no flag.  With no `perform` the pass
+;; frees it.  From generated program 272 of seed 114.
+(defeffect Ask [n : int] : int)
+(defn somef [k : int] : (Option (fn [int] int))
+  (Some (fn [x : int] : int (+ x k))))
+(defn u [i : int] : int
+  (let [n (perform (Ask i))]
+    (+ n ((match (somef i)
+            (Some m) m
+            (None)   (fn [x : int] : int x))
+          1))))
+(defn body [] : int
+  (let [^mut i 0
+        ^mut s 0]
+    (while (< i 30)
+      (set! s (+ s (u i)))
+      (set! i (+ i 1)))
+    s))
+(defn main [] : int
+  (do (println (handle (body)
+                 (Ask [n] r) (resume r (+ n 1))))
+      0))

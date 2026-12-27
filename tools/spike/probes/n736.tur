@@ -1,0 +1,28 @@
+;; expect: leak
+;; warns: none
+;; prints: 90
+;; OPEN.  A lambda that captured a fresh vector, handed back by a function
+;; that performs an effect: the caller's local is only called, and neither
+;; the lambda nor the vector is freed, with nothing said.  2,400 B, the same
+;; with no flag.  With no `perform` in `u1` the pass frees both (the flag-off
+;; build leaks 1,680 B there).  From generated program 164 of seed 111.
+(defeffect Ask [n : int] : int)
+(defn lenf [v : (Vec int)] : (fn [int] int)
+  (fn [x : int] : int (+ x (vec-len v))))
+(defn u1 [i : int] : (fn [int] int)
+  (do (perform (Ask i))
+      (lenf (vec-of 1 2))))
+(defn u [i : int] : int
+  (let [g (u1 i)]
+    (g 1)))
+(defn body [] : int
+  (let [^mut i 0
+        ^mut s 0]
+    (while (< i 30)
+      (set! s (+ s (u i)))
+      (set! i (+ i 1)))
+    s))
+(defn main [] : int
+  (do (println (handle (body)
+                 (Ask [n] r) (resume r (+ n 1))))
+      0))

@@ -1,0 +1,26 @@
+;; expect: leak
+;; warns: none
+;; prints: 465
+;; OPEN.  A local bound to the payload of a `Some` of a lambda written in
+;; place, in a function that has performed an effect, and never called: the
+;; lambda is not freed, with nothing said.  720 B, the same with no flag.
+;; With no `perform` neither build leaks.  From generated program 286 of
+;; seed 109.
+(defeffect Ask [n : int] : int)
+(defn u [i : int] : int
+  (let [n (perform (Ask i))]
+    (let [f : (fn [int] int) (match (Some (fn [x : int] : int (+ x n)))
+                               (Some m) m
+                               (None)   (fn [x : int] : int x))]
+      n)))
+(defn body [] : int
+  (let [^mut i 0
+        ^mut s 0]
+    (while (< i 30)
+      (set! s (+ s (u i)))
+      (set! i (+ i 1)))
+    s))
+(defn main [] : int
+  (do (println (handle (body)
+                 (Ask [n] r) (resume r (+ n 1))))
+      0))

@@ -1,4 +1,5 @@
 ;; expect: leak
+;; warns: none
 ;; prints: 2
 ;; cata over a container carrier: the erased fmap result, cast back to
 ;; (ExprF B), is fresh (word-cast-of-fresh-call), and alg takes it over, so
