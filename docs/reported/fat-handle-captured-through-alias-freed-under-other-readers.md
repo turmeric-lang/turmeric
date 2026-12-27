@@ -75,6 +75,34 @@ clean now and pinned (`tests/fixtures/owned-sig-fat-param-kept-or-lent`,
 probe `tools/spike/probes/n656.tur`); with no flag both still read
 freed memory, which is this report.
 
+## A fourth shape: the lambda is returned, and the call is an argument (2026-12-27)
+
+Found by `tools/spike/owned-fuzz.py` (seed 138 program 211), cut down:
+
+```turmeric
+(defn adder [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+(defn fatwrap [^fat f : (fn [int] int)] : (fn [int] int)
+  (fn [x : int] : int (+ (f x) 1)))
+(defn call2 [g : (fn [int] int) k : int] : int (g k))
+(defn main [] : int
+  (println (call2 (fatwrap (adder 1)) 2))
+  0)
+```
+
+The ordinary build, no flag, no sanitizer: **segmentation fault, nothing
+printed** (exit 139). Under AddressSanitizer: heap-use-after-free in
+`tur_closure_drop`, reached from the drop of the lambda `fatwrap`
+returned; the `adder` lambda it captured was already freed. The other
+reader here is the caller, which frees the temporary `(adder 1)` itself.
+Bound to a name first (`(let [g (fatwrap (adder 1))] (g 2))`), or called
+in place (`((fatwrap (adder 1)) 2)`), the same program is clean.
+
+With `--enable=owned-sig`: prints 4, no leak.
+
+The generator's seed 137 program 175 stops on the shape already named
+above, `(fatrun (adder 4) 2)` with `fatrun` the `use` of that paragraph;
+it does so in a function with no `perform` too.
+
 ## Fix directions
 
 - Raise the use-after-consume error the comment relies on: a second

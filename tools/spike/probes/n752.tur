@@ -1,0 +1,19 @@
+;; expect: leak
+;; warns: none
+;; prints: 31
+;; The generator's seed 137 program 175, cut down.  A `^mut` lambda local
+;; is put in a sum that is matched and dropped, and handed to a generic
+;; `pick` beside the lambda the `match` yields, in a function that
+;; performs.  24 B with the flag (one `adder` lambda), 48 B with none.
+(defdata Two (T2 (fn [int] int) (fn [int] int)) (T0))
+(defeffect Ask [n : int] : int)
+(defn adder [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+(defn pick [A] [c : int a : A b : A] : A (if (> c 0) a b))
+(defn case0 [] : int
+  (let [^mut f4 : (fn [int] int) (fn [x : int] : int (+ x 3))]
+    (let [f5 : (fn [int] int) (pick 0 f4 (match (T2 f4 (adder 2))
+                                           (T2 m6 m7) (adder 5)
+                                           (T0)       (adder 2)))]
+      (do (println (perform (Ask 1)))
+          0))))
+(defn main [] : int (handle (case0) (Ask [n] r) (resume r (+ n 30))))

@@ -1,7 +1,7 @@
 # owned-sig: the leaks it leaves without a warning
 
-**Summary:** with `--enable=owned-sig`, 47 probe programs leak memory and the
-build says nothing about the leak: 46 print none of the "this is kept, not
+**Summary:** with `--enable=owned-sig`, 49 probe programs leak memory and the
+build says nothing about the leak: 48 print none of the "this is kept, not
 freed" warnings, and 1 prints one that is about another function. None of
 them leaks more than the same program built with no flag.
 **Severity:** low each (a leak, never a memory error). None blocks R1 of
@@ -29,6 +29,16 @@ them leaks more than the same program built with no flag.
 > that `match` to a hidden local and frees it (probes `n743` to `n745`,
 > clean). What is left is the `match` with a lambda written in place as an
 > arm, which leaks the same 24 B with no flag.
+>
+> **2026-12-27, the same part, after 20 more seeds:** two rows added, `n751`
+> and `n752`, cut down from the two programs of 6,000 the generator failed
+> (seed 138 program 211, seed 137 program 175). It failed them because it
+> could not compare: each leaks 24 B with the flag, nothing said, and the
+> flag-off build of the same program stops on a use of freed memory, which
+> is the base compiler's and is elsewhere in the program
+> ([fat-handle-captured-through-alias-freed-under-other-readers](fat-handle-captured-through-alias-freed-under-other-readers.md),
+> shapes 4 and 5). Cut down to the leak alone, one leaks the same 24 B with
+> no flag and the other 48 B.
 
 ## How to re-run
 
@@ -37,12 +47,13 @@ bash tools/spike/owned-leak-table.sh           # every leaking probe, both build
 bash tools/spike/owned-leak-table.sh --check   # every silent-leak probe has a row here
 ```
 
-The first prints, for each of the 179 probes that start `;; expect: leak`,
+The first prints, for each of the 181 probes that start `;; expect: leak`,
 the bytes leaked with the flag, the bytes leaked with no flag, and the
 warnings the flag-on build printed. Measured on `main` after PR #1552
 (2026-12-27): 126 warned and 50 did not; with `TUR-W0733`, 133 warn and 45
 do not (`n741` and `n742`, new, are two of the 133, and so is `n140`, whose
-warning is not about its leak); with `n746`, 133 and 46. The second is run by the `probes` step of
+warning is not about its leak); with `n746`, 133 and 46; with `n751` and
+`n752`, 133 and 48. The second is run by the `probes` step of
 `tools/spike/owned-chain.sh`; it also fails on a leaking probe with no
 `;; warns:` line, so a new leak is either warned or listed. A probe whose
 only warning is about something else says so on a
@@ -95,6 +106,7 @@ The pass frees nothing here that the base compiler did not, and says nothing.
 | `n738` | 720 | 720 | the payload of an `Option` a call made, called in place after a `perform` | here |
 | `n739` | 720 | 720 | a local bound to the payload of a `Some` of a lambda written in place, after a `perform` | here |
 | `n746` | 24 | 24 | a lambda a `match` takes out of a fresh `Option`, handed to a call, where another arm is a lambda written in place | here |
+| `n751` | 24 | 24 | a lambda a `match` takes out of a `^mut` `Option` local into a `let`, in a function compiled in continuation-passing form | here |
 
 ## Less with the flag than without
 
@@ -120,6 +132,7 @@ rest.
 | `n702` | 720 | 1,416 | a `do` as a function-typed argument whose last form is a lambda written in place | [owned-sig-gives-up-what-is-handed-back-untyped](owned-sig-gives-up-what-is-handed-back-untyped.md) |
 | `n733` | 720 | 1,440 | a lambda written in place that captures, beside one a call made, both handed to a call that returns one of them | [owned-sig-gives-up-what-is-handed-back-untyped](owned-sig-gives-up-what-is-handed-back-untyped.md) |
 | `n740` | 1,680 | 5,040 | a class method's result written as an argument, where the instance is taken as opaque | here |
+| `n752` | 24 | 48 | a `^mut` lambda local put in a sum that is matched and dropped, and handed to a generic call beside the lambda the `match` yields, in a function that performs | here |
 
 ## No flag-off number
 
@@ -197,18 +210,21 @@ walk a generator body as a scope, or refuse a tracked local in one.
   place is none of those: it is a plain function pointer until the join
   boxes it. Direction: accept an arm that captures nothing, once the hidden
   local's type is known to be the boxed one on both backends.
-
-**Class methods.**
-
-- `n400`: an instance method hands its function parameter to a function that
-  stores it.
-- `n740`: the pass takes an instance as opaque when a function the method
-  calls "has effects", and a call of a function parameter has them when any
-  lambda of that type in the program assigns a global the caller reads. So a
-  function that is never called can turn a freed lambda into a silent leak.
-  The trace line is `dict-opaque __inst_Tag_tagf_TA`. Direction: warn at the
-  call whose result is given up for this reason; then narrow "has effects" to
-  the lambdas that can reach the call.
+- `n751`, `n752`: a lambda held in a `let` local of a function the base
+  compiler compiles in continuation-passing form (`case0__cps` in the
+  emitted C). The pass decides the local owns the lambda and nothing took
+  it, and leaves the free to the base compiler, as it does for every lambda
+  local (`TUR_OSIG_TRACE`: `unfreed lambda-left-to-base`). In `n751`
+  without its `fatrun` line the function is compiled directly, the base
+  compiler frees the lambda on the pass's word
+  (`let_binding_env_freeable`), and nothing leaks; with the line, no free
+  is written. The pass does not know which form a function will take. My
+  reading, not measured: the same gap is behind the 16 "live across this
+  perform" warnings among the 33 wrong ones in
+  [owned-sig-adds-leaks-and-wrong-warnings-on-leak-checked-fixtures](owned-sig-adds-leaks-and-wrong-warnings-on-leak-checked-fixtures.md),
+  where the base compiler does free and the pass says it will not.
+  Direction: have the continuation-passing emitter free a lambda local the
+  pass marked owned and not taken, and tell the pass which locals it frees.
 
 ## Not in the list
 
