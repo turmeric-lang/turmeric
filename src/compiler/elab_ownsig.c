@@ -3340,6 +3340,28 @@ static bool fn_arg_made_by_call(const Expr *x, int depth) {
     if (x->kind == EX_IF)
         return depth < 3 && x->as.if_.else_or_null && fn_arg_made_by_call(x->as.if_.then_, depth + 1) &&
                fn_arg_made_by_call(x->as.if_.else_or_null, depth + 1);
+    /* (or a `match` whose every arm is such a call, or is a lambda the arm's
+     * own pattern took out of what was matched -- a handle, as anything a
+     * constructor holds is: `(fatrun (match (somef 6) (Some m) m (None)
+     * (adder 9)) 2)`.  Unbound, nobody freed it: the base compiler leaves
+     * it to the callee's lambda, which this pass has borrow it -- 24 B with
+     * the flag and none without, with nothing said: the generator's seed 121
+     * program 170, probes n743 to n745; step 8, twenty-sixth part.  The
+     * caller binds it only where the walk found the value owned.) */
+    static int no_match = -1;
+    if (no_match < 0) no_match = getenv("TUR_OSIG_NO_FN_ARG_MATCH") != NULL;
+    if (!no_match && x->kind == EX_MATCH) {
+        if (depth >= 3 || !x->as.match_.n_arms) return false;
+        for (uint32_t i = 0; i < x->as.match_.n_arms; i++) {
+            const Expr *b = x->as.match_.arms[i].body;
+            if (!b) return false;
+            if (b->kind == EX_VAR && b->as.var.binding && b->as.var.binding->is_match_binding &&
+                b->type.kind == TY_FN && !b->type.as.fn.cfnptr)
+                continue;
+            if (!fn_arg_made_by_call(b, depth + 1)) return false;
+        }
+        return true;
+    }
     /* (or a lambda written in place that captures, as a handle: one the
      * base compiler bound to a local of its own is a variable by now, so
      * this one it left for the callee -- a `^fat` parameter, which its
@@ -3375,6 +3397,18 @@ static bool fn_arg_temp_ok(const Os *os, const Expr *x) {
      * for where no continuation can run the scope's end twice) */
     if (os->performs || (os->cur && os->cur->performs)) return false;
     return fn_arg_made_by_call(x, 0);
+}
+/* The `match` under `x`, through the wrappers and `let`s a function-valued
+ * argument comes in; NULL if `x` is not one. */
+static const Expr *fn_arg_match(const Expr *x) {
+    for (int d = 0; x && d < 12; d++) {
+        if (x->kind == EX_POLY_WRAP && x->as.poly_wrap_.inner) x = x->as.poly_wrap_.inner;
+        else if (x->kind == EX_ASCRIBE && x->as.ascribe_.inner && type_eq(x->type, x->as.ascribe_.inner->type))
+            x = x->as.ascribe_.inner;
+        else if (x->kind == EX_LET) x = x->as.let_.body;
+        else break;
+    }
+    return x && x->kind == EX_MATCH ? x : NULL;
 }
 /* Does temp_open bind a value of `x`'s type (on a walk that binds)? */
 static bool temp_binds(Os *os, const Expr *x) {
@@ -5284,11 +5318,16 @@ static bool consuming(SCtx ctx) {
     return ctx == SX_STORE || ctx == SX_RET || ctx == SX_GIVE || ctx == SX_HAND;
 }
 /* A view of a global handed to a callee that may assign one. */
-static bool g_c_disc;   /* (the call being walked may discard a global container's elements) */
-static void garg_check(Os *os, bool c_sets, OVal v, Span sp) {
+/* (`c_disc`: the call whose argument this is may discard a global
+ * container's elements.  It was a global the call set before it walked each
+ * argument -- and the walk of an argument that is itself a call set it
+ * again, to that call's answer, so `(use (vec-get rows 0))` was never asked:
+ * accepted, and `use` read the element after its own `vec-set!` freed it.
+ * Hole 36, probes n747 to n749; step 8, twenty-sixth part.) */
+static void garg_check(Os *os, bool c_sets, bool c_disc, OVal v, Span sp) {
     if (c_sets && v.k == OM_VIEW && v.root == &g_groot)
         refuse(os, sp, "a view of a global is passed to a function that may assign a global", NULL, NULL);
-    else if (g_c_disc && v.k == OM_VIEW && v.root == &g_groot && v.deep)
+    else if (c_disc && v.k == OM_VIEW && v.root == &g_groot && v.deep)
         refuse(os, sp, "a view into a global container is passed to a function that may change one", NULL,
                NULL);
 }
@@ -5578,7 +5617,6 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
         /* (hole 21: the callee frees what it takes over, and a function
          * value's data is only freeable when it is a box) */
         if (takes && !os->dry && late == 0) osig_mark_own_slot(*as);
-        g_c_disc = c_disc;
         Binding *pr = (late_m & bit) ? place_root(*as) : NULL;
         if (((late_m & bit) != 0) != (late == 1)) continue;
         if (pr && pr->osig_gen != late_gen[i])
@@ -5718,6 +5756,11 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
             bool back_erased = !takes && !opaque && c_erased_user && (ret_params & bit);
             int why0 = g_gu_why;
             if (back_erased) g_gu_why = GU_BACK;
+            /* (asked of a `match` before the walk: the walk of one whose
+             * arm moves the lambda out of what was matched rewrites the
+             * other arms to free the rest of it, and they are no longer
+             * calls to look at) */
+            bool match_ok = fn_arg_match(*as) && fn_arg_temp_ok(os, fn_arg_match(*as));
             OVal fv = walk(os, as, takes ? SX_STORE : (opaque || back) ? SX_GIVE
                                    : ((c_given & bit) || pair_hand) ? SX_HAND : SX_ARG);
             g_gu_why = why0;
@@ -5737,8 +5780,7 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
                     !pa->as.var.binding->is_global && !pa->as.var.binding->is_param)
                     pa->as.var.binding->osig_fn_to_callee = true;
             }
-            g_c_disc = c_disc;
-            garg_check(os, c_sets, fv, (*as)->span);
+            garg_check(os, c_sets, c_disc, fv, (*as)->span);
             fly_note(fly, &n_fly, fv, (*as)->span);
             /* A lambda a call made, that this callee only calls and nobody
              * else was handed: a hidden local, whose scope frees it (see
@@ -5825,7 +5867,8 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
                 }
             }
             if (known && !takes && !opaque && !back && !res_holds && !pair_hand && !(c_given & bit) && !self_tail &&
-                !have_viewed && fv.k == OM_OWNED && n_temps < 24 && fn_arg_temp_ok(os, *fs) &&
+                !have_viewed && fv.k == OM_OWNED && n_temps < 24 &&
+                (fn_arg_temp_ok(os, *fs) || (match_ok && fn_arg_match(*fs))) &&
                 !fn_arg_later_viewed(os, c, i, n, tr_res && ret != R_OWNED && ret != R_BOT ? ret_params : 0) &&
                 order_before_can(c->as.call_.args, i, late_m, n_temps, 63)) {
                 g_fn_temp = true;
@@ -5878,7 +5921,7 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
             OVal ov = walk(os, as, SX_HAND);
             g_gu_why = why0;
             if (back_erased && ov.k == OM_OWNED && !holds_nothing(*as)) warn_arg_back(os, (*as)->span);
-            garg_check(os, c_sets, ov, (*as)->span);
+            garg_check(os, c_sets, c_disc, ov, (*as)->span);
             fly_note(fly, &n_fly, ov, (*as)->span);
             if ((c_inval & bit) && n_ival < 32 && elems_tracked(os, &(*as)->type)) ival[n_ival++] = ov;
             if ((c_inval & bit) && elems_tracked(os, &(*as)->type)) {
@@ -5889,7 +5932,7 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
         }
         if (pass_one && (ret_params & bit) && tr_res) {
             pass = walk(os, as, ctx == SX_DISCARD ? SX_USE : ctx);
-            garg_check(os, c_sets, pass, (*as)->span);
+            garg_check(os, c_sets, c_disc, pass, (*as)->span);
             if (!consuming(ctx)) fly_note(fly, &n_fly, pass, (*as)->span);
             if ((c_inval & bit) && n_ival < 32 && elems_tracked(os, &(*as)->type)) ival[n_ival++] = pass;
             if ((c_inval & bit) && elems_tracked(os, &(*as)->type)) {
@@ -5901,7 +5944,7 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
             continue;
         }
         OVal v = walk(os, as, SX_ARG);
-        garg_check(os, c_sets, v, (*as)->span);
+        garg_check(os, c_sets, c_disc, v, (*as)->span);
         fly_note(fly, &n_fly, v, (*as)->span);
         if ((c_inval & bit) && n_ival < 32 && elems_tracked(os, &(*as)->type)) ival[n_ival++] = v;
         if ((c_inval & bit) && elems_tracked(os, &(*as)->type)) {

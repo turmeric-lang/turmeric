@@ -1,0 +1,9 @@
+;; refused: one path moves a local another path's value still views
+(defn eat [^own v : (Vec int)] : int
+  (vec-len v))
+(defn main [] : int
+  (let [v (vec-of 1 2)
+        w (vec-of 3)
+        c (> (vec-len w) 5)]
+    (println (vec-len (if c (do (eat v) w) v)))
+    0))

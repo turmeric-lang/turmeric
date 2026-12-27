@@ -1,0 +1,11 @@
+;; expect: refused
+;; n747 where the function called only passes the view on, and the one it
+;; calls pops the element.
+(def ^mut rows : (Vec (Vec int)) (vec-of (vec-of 1 2) (vec-of 3)))
+(defn inner [v : (Vec int)] : int
+  (do (vec-pop! rows)
+      (vec-len v)))
+(defn use [n : int v : (Vec int)] : int (+ n (inner v)))
+(defn main [] : int
+  (println (use (vec-len rows) (vec-get rows 1)))
+  0)

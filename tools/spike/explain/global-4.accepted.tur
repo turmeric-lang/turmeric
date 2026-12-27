@@ -1,0 +1,9 @@
+;; prints: 2 1
+(def ^mut rows : (Vec (Vec int)) (vec-of (vec-of 1 2) (vec-of 3)))
+(defn use [n : int] : int
+  (do (vec-set! rows 0 (vec-of 9))
+      n))
+(defn main [] : int
+  (println (use (vec-len (vec-get rows 0))))
+  (println (vec-len (vec-get rows 0)))
+  0)

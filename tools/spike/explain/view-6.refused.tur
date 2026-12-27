@@ -1,0 +1,9 @@
+;; refused: an argument assigns a local an earlier argument hands over
+(defn mk [n : int] : (Vec int) (vec-of n n))
+(defn both [^own v : (Vec int) w : (Vec int)] : int
+  (+ (vec-len v) (vec-get w 0)))
+(defn main [] : int
+  (let [^mut v (mk 1)]
+    (println (both v (do (set! v (mk 9)) (mk 4))))
+    (println (vec-len v))
+    0))

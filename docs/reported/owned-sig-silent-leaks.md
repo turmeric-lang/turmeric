@@ -1,7 +1,7 @@
 # owned-sig: the leaks it leaves without a warning
 
-**Summary:** with `--enable=owned-sig`, 46 probe programs leak memory and the
-build says nothing about the leak: 45 print none of the "this is kept, not
+**Summary:** with `--enable=owned-sig`, 47 probe programs leak memory and the
+build says nothing about the leak: 46 print none of the "this is kept, not
 freed" warnings, and 1 prints one that is about another function. None of
 them leaks more than the same program built with no flag.
 **Severity:** low each (a leak, never a memory error). None blocks R1 of
@@ -21,6 +21,14 @@ them leaks more than the same program built with no flag.
 > "blocks R1" table below is empty. Its leak is still there (2,880 B against
 > 1,440 B) and is tracked in
 > [owned-sig-adds-leaks-and-wrong-warnings-on-leak-checked-fixtures](owned-sig-adds-leaks-and-wrong-warnings-on-leak-checked-fixtures.md).
+>
+> **2026-12-27, twenty-sixth part:** one row added, `n746`. The generator
+> found a lambda that a `match` yields, handed straight to a call, freed by
+> nobody: 24 B with the flag and none without in one shape (seed 121 program
+> 170), so it would have gone in the "blocks R1" table. The pass now binds
+> that `match` to a hidden local and frees it (probes `n743` to `n745`,
+> clean). What is left is the `match` with a lambda written in place as an
+> arm, which leaks the same 24 B with no flag.
 
 ## How to re-run
 
@@ -29,12 +37,12 @@ bash tools/spike/owned-leak-table.sh           # every leaking probe, both build
 bash tools/spike/owned-leak-table.sh --check   # every silent-leak probe has a row here
 ```
 
-The first prints, for each of the 178 probes that start `;; expect: leak`,
+The first prints, for each of the 179 probes that start `;; expect: leak`,
 the bytes leaked with the flag, the bytes leaked with no flag, and the
 warnings the flag-on build printed. Measured on `main` after PR #1552
 (2026-12-27): 126 warned and 50 did not; with `TUR-W0733`, 133 warn and 45
 do not (`n741` and `n742`, new, are two of the 133, and so is `n140`, whose
-warning is not about its leak). The second is run by the `probes` step of
+warning is not about its leak); with `n746`, 133 and 46. The second is run by the `probes` step of
 `tools/spike/owned-chain.sh`; it also fails on a leaking probe with no
 `;; warns:` line, so a new leak is either warned or listed. A probe whose
 only warning is about something else says so on a
@@ -86,6 +94,7 @@ The pass frees nothing here that the base compiler did not, and says nothing.
 | `n737` | 720 | 720 | a lambda in a field of a fresh struct, read as an argument | here |
 | `n738` | 720 | 720 | the payload of an `Option` a call made, called in place after a `perform` | here |
 | `n739` | 720 | 720 | a local bound to the payload of a `Some` of a lambda written in place, after a `perform` | here |
+| `n746` | 24 | 24 | a lambda a `match` takes out of a fresh `Option`, handed to a call, where another arm is a lambda written in place | here |
 
 ## Less with the flag than without
 
@@ -182,6 +191,12 @@ walk a generator body as a scope, or refuse a tracked local in one.
   [owned-sig-gives-up-what-is-handed-back-untyped](owned-sig-gives-up-what-is-handed-back-untyped.md).
   Direction: a drop flag on the temporary, so a second run of the scope's end
   frees nothing.
+- `n746`: a function-valued argument is bound to a hidden local where it is
+  a call, an `if` of calls, or a `match` whose arms are calls or the lambda
+  the arm's pattern took out (`fn_arg_made_by_call`). A lambda written in
+  place is none of those: it is a plain function pointer until the join
+  boxes it. Direction: accept an arm that captures nothing, once the hidden
+  local's type is known to be the boxed one on both backends.
 
 **Class methods.**
 

@@ -1,0 +1,11 @@
+;; prints: 2
+(defstruct Bag [items : (Vec int) names : (Vec int) n : int])
+(def ^mut bag : Bag (Bag (vec-new) (vec-new) 0))
+(defn names-len [] : int
+  (vec-len (. bag names)))
+(defn main [] : int
+  (set! (.names bag) (vec-of 4 5))
+  (let [n (names-len)]
+    (set! bag (Bag (vec-new) (. bag items) n)))
+  (println (. bag n))
+  0)

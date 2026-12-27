@@ -1,0 +1,8 @@
+;; refused: the value of a `match` views its temporary scrutinee
+(defdata Two (T2 (Vec int) (Vec int)))
+(defn make-two [] : Two
+  (T2 (vec-of 1) (vec-of 2 3)))
+(defn main [] : int
+  (println (vec-len (match (make-two)
+                      (T2 a b) a)))
+  0)

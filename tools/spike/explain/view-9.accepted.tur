@@ -1,0 +1,9 @@
+;; prints: 2 1
+(defstruct Box [xs : (Vec int) n : int])
+(defn main [] : int
+  (let [b (Box (vec-of 2 2) 2)
+        w (.xs b)
+        z (vec-of 3)]
+    (println (vec-len w))
+    (println (vec-len z))
+    0))

@@ -1,0 +1,8 @@
+;; refused: a view into a global container is passed to a function that may change one
+(def ^mut rows : (Vec (Vec int)) (vec-of (vec-of 1 2) (vec-of 3)))
+(defn use [v : (Vec int)] : int
+  (do (vec-set! rows 0 (vec-of 9))
+      (vec-len v)))
+(defn main [] : int
+  (println (use (vec-get rows 0)))
+  0)

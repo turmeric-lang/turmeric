@@ -1,0 +1,8 @@
+;; refused: an argument views a local another argument hands over
+(defstruct Box [xs : (Vec int) n : int])
+(defn sum-into [w : (Vec int) ^own v : (Vec int)] : int
+  (+ (vec-len w) (vec-len v)))
+(defn main [] : int
+  (let [b (Box (vec-of 3 3) 3)]
+    (println (sum-into (.xs b) (.xs b)))
+    0))

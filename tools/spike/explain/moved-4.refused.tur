@@ -1,0 +1,11 @@
+;; refused: used whole after a field was moved out of it
+(defstruct Batch [rows : (Vec int) id : int])
+(defn size [^borrow b : Batch] : int
+  (vec-len (.rows b)))
+(defn main [] : int
+  (let [b   (Batch (vec-of 1 2 3) 7)
+        all (:: (vec-new) (Vec (Vec int)))]
+    (vec-push! all (.rows b))
+    (println (size b))
+    (println (vec-len all))
+    0))

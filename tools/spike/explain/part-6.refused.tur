@@ -1,0 +1,10 @@
+;; refused: a global is taken apart while a call may read or assign a global
+(defstruct Bag [items : (Vec int) names : (Vec int) n : int])
+(def ^mut bag : Bag (Bag (vec-new) (vec-new) 0))
+(defn names-len [] : int
+  (vec-len (. bag names)))
+(defn main [] : int
+  (set! (.names bag) (vec-of 4 5))
+  (set! bag (Bag (vec-new) (. bag items) (names-len)))
+  (println (. bag n))
+  0)

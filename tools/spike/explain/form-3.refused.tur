@@ -1,0 +1,7 @@
+;; refused: an owner is moved inside a form this spike does not rewrite
+(defn eat [^own v : (Vec int)] : int
+  (vec-len v))
+(defn main [] : int
+  (let [v (vec-of 1 2)]
+    (println (unsafe (eat v)))
+    0))

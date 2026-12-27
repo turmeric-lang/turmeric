@@ -1,0 +1,11 @@
+;; prints: 3 1
+(defstruct Batch [rows : (Vec int) id : int])
+(defn size [^borrow b : Batch] : int
+  (vec-len (.rows b)))
+(defn main [] : int
+  (let [b   (Batch (vec-of 1 2 3) 7)
+        all (:: (vec-new) (Vec (Vec int)))]
+    (println (size b))
+    (vec-push! all (.rows b))
+    (println (vec-len all))
+    0))

@@ -4540,7 +4540,9 @@ static const DiagExplanation diag_explanations_[] = {
 /* Phase HKT-P5: Print the long-form explanation for `code` to `out`.
  * Returns true if an explanation was found and printed, false otherwise. */
 typedef struct { const char *why, *topic, *help; } OsigReason;
-typedef struct { const char *topic, *title, *text; } OsigTopic;
+/* (text: up to 8 parts, each under the 4095 characters C99 promises a
+ * string literal; tools/spike/owned-explain-gen.py splits them) */
+typedef struct { const char *topic, *title, *text[8]; } OsigTopic;
 #include "diag_osig.inc"
 #define N_OSIG_REASONS ((int)(sizeof osig_reasons_ / sizeof osig_reasons_[0]))
 #define N_OSIG_TOPICS  ((int)(sizeof osig_topics_ / sizeof osig_topics_[0]))
@@ -4571,7 +4573,8 @@ bool diag_explain_topic(DiagCode code, const char *topic, FILE *out) {
     }
     for (int i = 0; i < N_OSIG_TOPICS; i++)
         if (strcmp(osig_topics_[i].topic, t) == 0) {
-            fputs(osig_topics_[i].text, out);
+            for (int p = 0; p < 8 && osig_topics_[i].text[p]; p++)
+                fputs(osig_topics_[i].text[p], out);
             return true;
         }
     return false;

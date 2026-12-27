@@ -1,0 +1,9 @@
+;; refused: a function is called out of a local container a lambda may change
+(defn main [] : int
+  (let [n   3
+        fns (:: (vec-new) (Vec (fn [int] int)))]
+    (vec-push! fns (fn [x : int] : int
+                     (do (vec-set! fns 0 (fn [y : int] : int (* y n)))
+                         (+ x n))))
+    (println ((vec-get fns 0) 1))
+    0))

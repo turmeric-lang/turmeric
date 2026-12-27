@@ -205,6 +205,95 @@ MORE = {
    "Accepted: `rotate` reads the global itself, before it assigns it.")],
 }
 
+# One pair more for each message that had none (step 8, twenty-sixth part).
+# Two messages still have none, and tests/check-osig-reasons.py names them.
+for _topic, _stem, _rn, _an in [
+ ('moved', 'moved-4',
+  "Refused: `rows` moved out of `b` into `all`, and `size` is then handed\n"
+  "the whole of `b`.",
+  "Accepted: use the whole struct before a field moves out of it."),
+ ('moved', 'moved-5',
+  "Refused: `go` captured `v`, and is called after `eat` took `v`.",
+  "Accepted: call it before the move."),
+ ('moved', 'moved-6',
+  "Refused: `eat` took `v`, and the loop assigns `v`, which frees the old\n"
+  "value: on the first turn, one that is gone.",
+  "Accepted: give `v` a value again before the loop."),
+ ('view', 'view-5',
+  "Refused: `o` views the field `args`, and the first `match` moved the\n"
+  "vector out of that field.",
+  "Accepted: use the view before the move."),
+ ('view', 'view-6',
+  "Refused: `v` is handed to `both`, which takes it, and the second\n"
+  "argument assigns `v`.",
+  "Accepted: assign it after the call."),
+ ('view', 'view-7',
+  "Refused: the first argument views the field `xs`, and the second hands\n"
+  "the same field to `sum-into`, which takes it.",
+  "Accepted: read the plain value first."),
+ ('view', 'view-8',
+  "Refused: the `if` yields `v` on one path, and the other path moved `v`.",
+  "Accepted: each path yields a plain value."),
+ ('view', 'view-9',
+  "Refused: `w` is a view of the field `xs`, and `set!` would make it the\n"
+  "owner of a new vector.",
+  "Accepted: a local of its own for the new vector."),
+ ('part', 'part-4',
+  "Refused: `make-row` is written in C, which the compiler cannot read,\n"
+  "so nobody is known to own `r`, and `rows` needs an owner's value.",
+  "Accepted: `^own` before the return type says each call makes a new\n"
+  "vector."),
+ ('part', 'part-5',
+  "Refused: the store would leave one vector in two fields of `bag`.",
+  "Accepted: assign the global whole; its own parts may move into the new\n"
+  "value."),
+ ('part', 'part-6',
+  "Refused: `items` is on its way out of `bag` while `names-len` reads\n"
+  "`bag`.",
+  "Accepted: make the call first."),
+ ('outlives', 'outlives-4',
+  "Refused: each branch makes a `Box` and yields a view of its field; the\n"
+  "`Box` is freed when the branch ends.",
+  "Accepted: the `if` yields the `Box`, and `b` owns it."),
+ ('outlives', 'outlives-5',
+  "Refused: `a` is a part of what `make-two` returned, which is freed\n"
+  "once the `match` has its value.",
+  "Accepted: `t` owns it until the function ends."),
+ ('global', 'global-4',
+  "Refused: `use` is handed a view of an element of `rows`, and\n"
+  "overwrites an element of `rows`, which frees it.",
+  "Accepted: read the plain value first."),
+ ('global', 'global-5',
+  "Refused: the lambda is called out of `fns` and overwrites a slot of\n"
+  "`fns`: its own, here, so it would free itself while it runs.",
+  "Accepted: a lambda that leaves the vector alone."),
+ ('global', 'global-6',
+  "Refused: `r` views an element of `rows`, and `grow` overwrites one.",
+  "Accepted: read the plain value before the call."),
+ ('fn-value', 'fn-value-5',
+  "Refused: `c-len` is written in C, which the compiler cannot read, so it\n"
+  "may keep `v`; then `len-of` may, and `k` is `len-of` as a value.",
+  "Accepted: `^borrow` says the C code keeps nothing."),
+ ('discard', 'discard-2',
+  "Refused: `checksum` is written in C and may keep the element, so\n"
+  "nothing is known to own `rows`, and `overwrite!` discards from it.",
+  "Accepted: `^borrow` says the C code keeps nothing."),
+ ('order', 'order-2',
+  "Refused: the value of `pick` views its second argument, a new vector.\n"
+  "That has to be bound before the call -- ahead of the first argument,\n"
+  "which the program computes first.",
+  "Accepted: bind it with a `let`."),
+ ('tail', 'tail-2',
+  "Refused: `g` views `v`, so `v` would have to be freed after the tail\n"
+  "call, and then the call is no longer a loop.",
+  "Accepted: bind the call's result; the call uses the stack."),
+ ('form', 'form-3',
+  "Refused: `eat` takes `v` inside an `unsafe` form, which the pass does\n"
+  "not rewrite.",
+  "Accepted: move it outside the form."),
+]:
+    MORE.setdefault(_topic, []).append((_stem, _rn, _an))
+
 REASONS = [
  # moved
  ("used after it was moved", 'moved', "read what you need from it before the move, or move it last"),
@@ -321,9 +410,18 @@ def main():
                 body += textwrap.wrap(help_, 74, initial_indent="      ", subsequent_indent="      ")
         for l in body:
             assert len(l) <= 84, l
-        out.append('    { "%s", "%s",' % (name, title))
+        # (in parts: C99 promises a string literal of 4095 characters, and
+        # the build holds the compiler to that -- -Woverlength-strings)
+        out.append('    { "%s", "%s", {' % (name, title))
+        size, parts = 0, 1
         for l in body:
+            if size + len(l) + 1 > 3000:
+                out[-1] += ","
+                size, parts = 0, parts + 1
+            size += len(l) + 1
             out.append("      " + cstr(l))
+        assert parts <= 8, (name, parts)   # OsigTopic.text in diag.c
+        out.append("      }")
         out.append("    },")
     out.append("};")
     text = "\n".join(out) + "\n"

@@ -1,0 +1,8 @@
+;; refused: a view of a temporary leaves a branch
+(defstruct Box [xs : (Vec int) n : int])
+(defn make-box [n : int] : Box
+  (Box (vec-of n n) n))
+(defn main [] : int
+  (let [k (vec-len (vec-of 1))]
+    (println (vec-len (if (> k 0) (.xs (make-box 1)) (.xs (make-box 2)))))
+    0))

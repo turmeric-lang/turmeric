@@ -1,0 +1,8 @@
+;; refused: an owned value is assigned to a local that views another
+(defstruct Box [xs : (Vec int) n : int])
+(defn main [] : int
+  (let [b      (Box (vec-of 2 2) 2)
+        ^mut w (.xs b)]
+    (set! w (vec-of 3))
+    (println (vec-len w))
+    0))

@@ -1,0 +1,6 @@
+;; refused: a fresh value is read where the order of the operands before it cannot be kept: bind it with a let
+(defn pick [k : (Vec int) rows : (Vec (Vec int))] : (Vec int)
+  (vec-get rows (vec-len k)))
+(defn main [] : int
+  (println (vec-len (pick (vec-of 0) (vec-of (vec-of 1 2) (vec-of 3)))))
+  0)

@@ -1,0 +1,18 @@
+;; prints: 5 1
+(defn make-row [n : int] ^own : (Vec int)
+  ```c
+  int64_t *h = calloc(3, sizeof *h);   /* a vector: data, len, cap */
+  int64_t *d = calloc(4, sizeof *d);
+  d[0] = n;
+  h[0] = (int64_t)(intptr_t)d;
+  h[1] = 1;
+  h[2] = 4;
+  return (__TUR_RET__)(intptr_t)h;
+  ```)
+(defn main [] : int
+  (let [r    (make-row 5)
+        rows (:: (vec-new) (Vec (Vec int)))]
+    (println (vec-get r 0))
+    (vec-push! rows r)
+    (println (vec-len rows))
+    0))
