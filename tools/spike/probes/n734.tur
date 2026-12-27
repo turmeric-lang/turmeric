@@ -1,0 +1,21 @@
+;; expect: leak
+;; warns: TUR-W0731
+;; prints: 509
+;; A generic function whose value is one of three arguments: two are bound and
+;; freed, the third is given up with a warning (twenty-fourth part).  720 B;
+;; 2,160 B with no flag, nothing said.
+(defeffect Ask [n : int] : int)
+(def ^mut gf : (fn [int] int) (fn [x : int] : int x))
+(def ^mut gc : int 0)
+(defn bump! [] : int (do (set! gc (+ gc 1)) gc))
+(defn adder [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+(defn mk [n : int] : (Vec int) (let [v (:: (vec-new) (Vec int))] (vec-push! v n) v))
+(defn lenf [v : (Vec int)] : (fn [int] int) (fn [x : int] : int (+ x (vec-len v))))
+(defn pick [A] [c : int a : A b : A] : A (if (> c 0) a b))
+(defn pick3 [A] [c : int a : A b : A d : A] : A (if (> c 20) a (if (> c 10) b d)))
+(defn idf [f : (fn [int] int)] : (fn [int] int) f)
+(defn fatcall [^fat f : (fn [int] int) a : int] : int (f a))
+(defn twice [f : (fn [int] int) a : int] : int (f (f a)))
+(defn somef [k : int] : (Option (fn [int] int)) (Some (fn [x : int] : int (+ x k))))
+(defn body [i : int] : int ((pick3 i (adder i) (adder 9) (adder 4)) 5))
+(defn main [] : int (let [^mut i 0 ^mut acc 0] (while (< i 30) (set! acc (+ acc (body i))) (set! i (+ i 1))) (println acc) 0))

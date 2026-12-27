@@ -3229,11 +3229,15 @@ static void unstamp(Expr *x) {
 
 /* An OWNED value at `slot` becomes a hidden owner: the slot now reads it.
  * The caller wraps the reader with temp_close. */
+static bool fnv_node(const Expr *x);
 static bool cot_ok(Os *os, Expr **primary, Expr **extra) {
     uint32_t n = 0;
     if (!primary || !extra || !*extra) return false;
-    if ((*extra)->type.kind == TY_FN || lambda_struct_in_effect_fn(os, &(*extra)->type)) return false;
-    if ((*primary)->type.kind == TY_FN || lambda_struct_in_effect_fn(os, &(*primary)->type)) return false;
+    if (((*extra)->type.kind == TY_FN && !fnv_node(*extra)) || lambda_struct_in_effect_fn(os, &(*extra)->type))
+        return false;
+    if (((*primary)->type.kind == TY_FN && !fnv_node(*primary)) ||
+        lambda_struct_in_effect_fn(os, &(*primary)->type))
+        return false;
     for (uint32_t i = 0; i < g_n_cot; i++) if (g_cot[i].primary == primary) n++;
     return n < 2;
 }
@@ -3292,6 +3296,22 @@ static bool pure_path(const Expr *x, const Expr *target) {
  * for one the program named (fn_local_settle).  Set around the one
  * temp_open that asks. */
 static bool g_fn_temp;
+/* Function values a call made, written as arguments of a call whose value is
+ * one of two or more of its arguments -- `(pick c (adder 1) (adder 2))`,
+ * `pick` generic: bound as a container in that place is, by whoever reads
+ * the call's value (EXPERIMENT of step 8's twenty-fourth part;
+ * TUR_OSIG_NO_FN_VIEW_TEMP).  The nodes, so temp_binds and cot_ok know them. */
+static const Expr *g_fnv[64];
+static uint32_t g_n_fnv;
+static bool fnv_node(const Expr *x) {
+    for (uint32_t i = 0; x && i < 64 && i < g_n_fnv; i++) if (g_fnv[i] == x) return true;
+    return false;
+}
+static void fnv_add(const Expr *x) {
+    if (fnv_node(x)) return;
+    g_fnv[g_n_fnv % 64] = x;
+    g_n_fnv++;
+}
 static bool user_fn(const Os *os);
 static void fn_local_settle(Os *os, Binding *b);
 /* (the call, or the `let`s the elaborator binds its head's own call to:
@@ -3342,7 +3362,7 @@ static bool fn_arg_temp_ok(const Os *os, const Expr *x) {
 }
 /* Does temp_open bind a value of `x`'s type (on a walk that binds)? */
 static bool temp_binds(Os *os, const Expr *x) {
-    if (g_fn_temp) return true;
+    if (g_fn_temp || fnv_node(x)) return true;
     /* (a function value is not hoisted: the base compiler frees a lambda
      * it can see never leaves its expression) */
     /* (nor a value of a type with no free -- `(ExprF B)`, `B` a type
@@ -5332,6 +5352,44 @@ static bool head_box(const Expr *x) {
     return false;
 }
 
+/* The call whose value a `let` binds to a local that is only ever called:
+ * the one place a function-valued argument the call's value may be is bound
+ * for it (fn_view below).  A local that is captured, handed on, stored,
+ * assigned or returned would carry the argument past the hidden local's
+ * scope, and nothing follows a function value there: `(let [f (pick c (adder
+ * 1) (adder 2))] (fn [x] (f x)))` read freed memory when this was tried
+ * for every reader. */
+static const Expr *g_fnv_for;
+typedef struct { const Binding *b; bool bad; } FnvUse;
+static bool fnv_use_visit(const Expr *x, void *ud) {
+    FnvUse *u = (FnvUse *)ud;
+    if (!x || u->bad) return false;
+    if ((x->kind == EX_VAR && x->as.var.binding == u->b) || (x->kind == EX_SET && x->as.set_.target == u->b)) {
+        u->bad = true;
+        return false;
+    }
+    if (x->kind == EX_CLOSURE && x->as.closure_.closure) {
+        const struct Closure *cl = x->as.closure_.closure;
+        for (uint32_t i = 0; i < cl->n_captures; i++)
+            if (cl->captures[i] == u->b) { u->bad = true; return false; }
+    }
+    if (x->kind == EX_CALL && !x->as.call_.ctor) {
+        const Expr *h = x->as.call_.fn_expr;
+        if ((!h && x->as.call_.fn_binding == u->b) || (h && h->kind == EX_VAR && h->as.var.binding == u->b)) {
+            for (uint32_t i = 0; i < x->as.call_.n_args; i++) fnv_use_visit(x->as.call_.args[i], ud);
+            return false;
+        }
+    }
+    cps_visit_children(x, fnv_use_visit, ud);
+    return false;
+}
+static bool let_local_only_called(const Expr *l, uint32_t i) {
+    FnvUse u = { l->as.let_.bindings[i].binding, false };
+    if (!u.b || u.b->is_mut || u.b->is_mut_cell) return false;
+    for (uint32_t j = i + 1; j < l->as.let_.n && !u.bad; j++) fnv_use_visit(l->as.let_.bindings[j].init, &u);
+    if (!u.bad) fnv_use_visit(l->as.let_.body, &u);
+    return !u.bad;
+}
 static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
     Expr *c = *slot;
     uint32_t n = c->as.call_.n_args;
@@ -5542,7 +5600,41 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
          * value: it goes where the call's value goes, below) */
         bool fn_pass = fnish(*as) && !takes && !opaque && !(c_given & bit) && pass_one &&
                        (ret_params & bit) && tr_res;
-        if (fnish(*as) && !fn_pass) {
+        /* (a function value a call made, handed to a callee whose value is
+         * this argument or another -- `(pick c (adder 1) (adder 2))`: as a
+         * container there, the call's value views it and whoever reads the
+         * value binds it.  It was given up, with nothing said: 48 B a call,
+         * with the flag or without; generator seeds 112 and 113.  Step 8,
+         * twenty-fourth part.) */
+        bool fn_view = false;
+        {
+            static int no_fv = -1;
+            if (no_fv < 0) no_fv = getenv("TUR_OSIG_NO_FN_VIEW_TEMP") != NULL;
+            if (!no_fv && fnish(*as) && !fn_pass && known && !takes && !opaque && !(c_given & bit) && tr_res &&
+                ret == R_PARAM && (ret_params & bit) && !c_blind && !c_erased && !self_tail && i < 32 &&
+                !(linked_m & bit) && !n_temps && c == g_fnv_for && c->type.kind == TY_FN && c->type.as.fn.boxed) {
+                Expr **vs = as;
+                for (int d = 0; d < 8; d++) {
+                    Expr *w = *vs;
+                    if (w->kind == EX_POLY_WRAP && w->as.poly_wrap_.inner) vs = &w->as.poly_wrap_.inner;
+                    else if (w->kind == EX_ASCRIBE && w->as.ascribe_.inner &&
+                             type_eq(w->type, w->as.ascribe_.inner->type)) vs = &w->as.ascribe_.inner;
+                    else break;
+                }
+                bool fat0 = g_fat_dst;
+                g_fat_dst = false;
+                fn_view = (*vs)->kind == EX_CALL && fn_arg_temp_ok(os, *vs);
+                g_fat_dst = fat0;
+                if (fn_view) {
+                    fnv_add(*vs);
+                    as = vs;
+                    if (g_trace && !os->dry)
+                        fprintf(stderr, "osig: fn-arg-viewed|%s|%u\n",
+                                os->cur ? fn_name(os->cur->fd->binding) : "(top)", (unsigned)(*as)->span.line);
+                }
+            }
+        }
+        if (fnish(*as) && !fn_pass && !fn_view) {
             /* one the callee's value may hold or view otherwise, or one an
              * indirect callee takes as a plain word, is given up: what it
              * captured must outlive this scope */
@@ -5734,7 +5826,7 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
             }
             continue;
         }
-        if (!tracked(os, &(*as)->type) && !fn_pass) { (void)walk(os, as, SX_USE); continue; }
+        if (!tracked(os, &(*as)->type) && !fn_pass && !fn_view) { (void)walk(os, as, SX_USE); continue; }
         /* this pass decides who frees a tracked argument of a known callee:
          * the base compiler's own "free this fresh box once the reader has
          * returned" mark on it would make two owners */
@@ -6887,7 +6979,13 @@ static OVal walk_let(Os *os, Expr **slot, SCtx ctx) {
                 head_boxes_collect(lb->init);
             }
             n_hc = holder_cands(os, lb->init, hc, 8);
+            const Expr *fnv0 = g_fnv_for;
+            g_fnv_for = NULL;
+            if (lb->binding->type.kind == TY_FN && lb->init->kind == EX_CALL && !lb->init->as.call_.ctor &&
+                let_local_only_called(l, i))
+                g_fnv_for = lb->init;
             v = walk(os, &lb->init, SX_USE);
+            g_fnv_for = fnv0;
             if (chead) {
                 memcpy(g_head_box, hb0, sizeof hb0);
                 g_n_head_box = nhb0;

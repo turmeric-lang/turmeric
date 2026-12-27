@@ -1,0 +1,11 @@
+;; expect: leak
+;; warns: none
+;; prints: 585
+;; OPEN.  One argument a lambda written in place that captures, the other a
+;; lambda a call made: the second is freed since the twenty-fourth part, the
+;; first is not, with nothing said.  720 B; 1,440 B with no flag.
+(defn adder [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+(defn pick [A] [c : int a : A b : A] : A (if (> c 0) a b))
+(defn fatcall [^fat f : (fn [int] int) a : int] : int (f a))
+(defn body [i : int] : int ((pick 2 (fn [x : int] : int (+ x i)) (adder 9)) 5))
+(defn main [] : int (let [^mut i 0 ^mut acc 0] (while (< i 30) (set! acc (+ acc (body i))) (set! i (+ i 1))) (println acc) 0))
