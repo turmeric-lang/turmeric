@@ -1,11 +1,10 @@
-;; expect: leak
+;; expect: clean
 ;; warns: none
 ;; prints: 0 1 2 0
-;; OPEN.  A `^mut` local that holds a sum of two lambdas and is never
-;; assigned: nothing frees the two closures and nothing says so, the same
-;; with no flag (1,440 B in 30 turns).  Without `^mut` the flag frees them.
-;; Found by the generator (seed 101, programs 177 and 282); the tenth part
-;; made a `^mut` local own a lambda, not a sum that holds one.
+;; A `^mut` local that holds a sum of two lambdas and is never assigned.
+;; Clean since step 8's twenty-third part.  Before: nothing freed the two
+;; closures and nothing said so, the same with no flag (1,440 B in 30
+;; turns).  Found by the generator (seed 101, programs 177 and 282).
 (defdata Two (T2 (fn [int] int) (fn [int] int)) (T0))
 (defn adder [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
 

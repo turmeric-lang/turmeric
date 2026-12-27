@@ -1,0 +1,13 @@
+;; expect: leak
+;; warns: none
+;; prints: 435
+;; OPEN: an `Option` of an `Option` of a lambda.  720 B with nothing said,
+;; flag or not.
+(defstruct W [f : (fn [int] int) n : int])
+(def ^mut gof : (Option (fn [int] int)) (None))
+(defn adder [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+(defn callo [o : (Option (fn [int] int)) x : int] : int (match o (Some f) (f x) (None) x))
+(defn ido [o : (Option (fn [int] int))] : (Option (fn [int] int)) o)
+(defn mko [k : int] : (Option (fn [int] int)) (if (> k 3) (Some (adder k)) (None)))
+(defn c [i : int] : int (let [^mut y : (Option (Option (fn [int] int))) (Some (Some (adder i)))] (set! y (Some (None))) (match y (Some o) (callo o i) (None) 0)))
+(defn main [] : int (let [^mut i 0 ^mut acc 0] (while (< i 30) (set! acc (+ acc (c i))) (set! i (+ i 1))) (println acc)) 0)

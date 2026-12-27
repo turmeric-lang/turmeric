@@ -11187,6 +11187,15 @@ static void emit_term_inner(CE *ce, const CTerm *t) {
                     rct_lc && strcmp(rct_lc, "int64_t") == 0)
                     ce_line(ce, "%s = *(tur_tagged_t *)(intptr_t)%s(%s); /* cps->direct (any elem) */",
                             bn, fn, argv);
+                /* cps-direct-call-of-lambda-factory-into-word-binder: a
+                 * callee that returns a pointer -- `adder`, a lambda's box
+                 * as `void *` -- bound to a one-word hoist binder,
+                 * `(Some (adder (perform (Ask 2))))`.  Assigned raw it is a
+                 * -Wint-conversion: a warning under gcc 13, an error under
+                 * clang and gcc 14, so the program did not build there. */
+                else if (bct_lc && strcmp(bct_lc, "int64_t") == 0 && rct_lc && rct_lc[0] &&
+                         rct_lc[strlen(rct_lc) - 1] == '*')
+                    ce_line(ce, "%s = (int64_t)(intptr_t)%s(%s); /* cps->direct */", bn, fn, argv);
                 else
                     ce_line(ce, "%s = %s(%s); /* cps->direct */", bn, fn, argv);
             }

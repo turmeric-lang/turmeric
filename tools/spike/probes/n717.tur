@@ -1,0 +1,12 @@
+;; expect: clean
+;; warns: none
+;; prints: 361
+;; Two early `return`s around the assignment (1,224 B before, flag or not).
+(defstruct W [f : (fn [int] int) n : int])
+(def ^mut gof : (Option (fn [int] int)) (None))
+(defn adder [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+(defn callo [o : (Option (fn [int] int)) x : int] : int (match o (Some f) (f x) (None) x))
+(defn ido [o : (Option (fn [int] int))] : (Option (fn [int] int)) o)
+(defn mko [k : int] : (Option (fn [int] int)) (if (> k 3) (Some (adder k)) (None)))
+(defn c [i : int] : int (let [^mut y : (Option (fn [int] int)) (Some (adder i))] (when (> i 20) (return (callo y 1))) (set! y (Some (adder 2))) (when (> i 10) (return 5)) (callo y i)))
+(defn main [] : int (let [^mut i 0 ^mut acc 0] (while (< i 30) (set! acc (+ acc (c i))) (set! i (+ i 1))) (println acc)) 0)

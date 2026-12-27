@@ -1079,8 +1079,17 @@ static bool local_fn_leaf(Os *os, const Type *t) {
            holds_closure(t, 0) &&
            osig_type_droppable_fn(os->e, t) && !fn_field_uncovered(os, t);
 }
+/* (a `^mut` local too, EXPERIMENT of step 8's twenty-third part: one no
+ * lambda captured, in a function that performs nothing.
+ * TUR_OSIG_NO_MUT_FN_LEAF=1: as before, never.) */
+static bool mut_fn_leaf_ok(const Os *os, const Binding *b) {
+    static int off = -1;
+    if (off < 0) off = getenv("TUR_OSIG_NO_MUT_FN_LEAF") != NULL;
+    return !off && !b->is_mut_cell && !b->is_param && !b->is_borrow && os->cur && !os->cur->opaque &&
+           !os->performs && !os->cur->performs;
+}
 static bool local_frees_fns(Os *os, const Binding *b) {
-    return b && !b->is_global && !b->is_mut && local_fn_leaf(os, &b->type);
+    return b && !b->is_global && (!b->is_mut || mut_fn_leaf_ok(os, b)) && local_fn_leaf(os, &b->type);
 }
 static void frees_fns_mark(Os *os, Binding *b) {
     if (!os->dry && local_frees_fns(os, b)) b->osig_frees_fns = true;

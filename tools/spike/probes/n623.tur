@@ -1,8 +1,10 @@
-;; expect: leak
+;; expect: clean
 ;; warns: none
 ;; prints: 585
-;; OPEN: a `^mut` local of such a type is not freed, and nothing says so (the
-;; same with no flag). A struct with named fields in its place is clean.
+;; A `^mut` local of such a type.  Clean since step 8's twenty-third part: a
+;; `^mut` local no lambda captured, in a function that performs nothing, owns
+;; the lambdas its value holds.  Leaked with nothing said before, the same
+;; with no flag.
 (defn mk0 [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
 (defdata Hold (Hd int (fn [int] int)))
 (defn useh [p : Hold] : int (match p (Hd n h) (h n)))

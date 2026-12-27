@@ -1,0 +1,22 @@
+;; A function that returns a lambda, called with a `perform` as its argument,
+;; where the call's value goes into a one-word hoist binder: the payload of a
+;; constructor.  The CPS backend assigned the callee's `void *` to the
+;; `int64_t` binder with no cast: a warning under gcc 13, an error under clang
+;; and gcc 14, so this did not build there.
+(defeffect Ask [n : int] : int)
+(defn adder [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+(defn callo [o : (Option (fn [int] int)) x : int] : int
+  (match o
+    (Some f) (f x)
+    (None)   x))
+(defn bound [i : int] : int
+  (let [y : (Option (fn [int] int)) (Some (adder (perform (Ask 2))))]
+    (callo y i)))
+(defn assigned [i : int] : int
+  (let [^mut y : (Option (fn [int] int)) (None)]
+    (set! y (Some (adder (perform (Ask 3)))))
+    (callo y i)))
+(defn main [] : int
+  (println (handle (bound 1) (Ask [n] r) (resume r (+ n 12))))
+  (println (handle (assigned 1) (Ask [n] r) (resume r (+ n 12))))
+  0)
