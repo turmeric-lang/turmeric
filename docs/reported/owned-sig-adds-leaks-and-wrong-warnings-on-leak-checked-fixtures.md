@@ -43,10 +43,11 @@ leaks is the base compiler's.)
 **Defect 1: no fixture of the gate leaks with the flag only now** (tenth
 round below). **It is not closed.** Shapes that are not the gate's
 fixtures still leak with the flag and nothing said, each but the last
-as much with no flag; the probes pin them: `n617`, `n623`, `n624`,
+as much with no flag; the probes pin them: `n617`, `n624`,
 `n637`, `n644`, `n651` (a lambda handed back by a performing function
-under a handler that resumes twice), `n652` (a `^mut` local that holds
-a sum of two lambdas; generator seed 101), `n655` (a lambda a call
+under a handler that resumes twice), `n719` (a `^mut` local that holds
+an `Option` of a lambda, in a function that performs), `n720` (an
+`Option` of an `Option` of a lambda), `n655` (a lambda a call
 made, written as an argument, in the five positions the fifteenth part
 does not bind it), `n657`, `n659` and `n661` (below). The closures a chained call on a
 curried function makes were one more and are freed since 2026-12-26
@@ -337,11 +338,15 @@ leaked with the flag only are clean:
 The gate: 498 clean, 14 leak, 11 of them with no warning, 35 refused,
 32 warned though clean. One fixture outside the gate that leaked with
 the flag is clean with it
-(`fnfield-struct-captured-by-factory-result-kept`).
+(`fnfield-struct-captured-by-factory-result-kept`). Two more are
+freed since 2026-12-27: `n623` and `n652`, a `^mut` local whose value
+holds a lambda (the plan's "Step 8, twenty-third part").
 
 **Still open, found in that work, each leaking with nothing said and
 each the same or worse with no flag** (the probes pin them; none is one
-of the gate's fixtures): a `^mut` local of such a `defdata` (`n623`);
+of the gate's fixtures): a `^mut` local of such a `defdata` (`n623`;
+freed since 2026-12-27, unless a lambda captured the local, `n718`,
+or the function performs, `n719`);
 such a value inside another (`n624`); the 16-byte box of an `Option` of
 a struct that holds a lambda, in a program that has an effect handler
 (`n634`; fixed in the base compiler 2026-12-25, see defect 1 above).

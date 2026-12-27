@@ -502,7 +502,12 @@ function value handed back, dropped or written as an argument leak
 with no warning (`n688`, `n689`, `n695`, `n701`, `n702`). For two
 days a sixth did that the flag itself had introduced: a named lambda
 handed to a function that takes it over and used again afterwards
-(`n696`, `n697`; fixed 2026-12-27).
+(`n696`, `n697`; fixed 2026-12-27). A `^mut` local that holds a
+lambda inside an `Option`, a `Result`, a sum or a struct frees it
+since 2026-12-27, as a local that is not `^mut` already did; it still
+leaks when a lambda captured the local (`n718`, with a warning), in a
+function that performs an effect (`n719`, no warning), and for an
+`Option` of an `Option` (`n720`, no warning).
 [What it does not check](#what-it-does-not-check) names shapes nothing
 checks. The plan says what each number rests on and how to run it again.
 

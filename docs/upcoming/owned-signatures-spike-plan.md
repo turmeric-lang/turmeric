@@ -1,7 +1,7 @@
 # Spike: container ownership from per-function summaries
 
 > **Status:** In progress, last measured 2026-12-27 (**step 8, third to
-> twenty-second parts: the flag made 29 of the leak gate's 526 leak-free
+> twenty-third parts: the flag made 29 of the leak gate's 526 leak-free
 > fixtures leak, 10 with no warning; it is 0 now, and 33 that do
 > not leak are warned that they do. The last one was a leak with
 > nothing said, counted as warned because another function of its file
@@ -43,7 +43,11 @@
 > parameter handed back through a local, and fixes a silent leak the
 > twenty-first had introduced, which no fixture or probe had the
 > shape of (734 probes as expected; two fixtures that leaked with the
-> flag are clean; score and lists unchanged). Open and
+> flag are clean; score and lists unchanged); the twenty-third frees
+> the lambdas a `^mut` local's value holds, unless a lambda captured
+> the local or the function performs (752 probes as expected; two
+> silent leaks open since the tenth part are closed, one more fixture
+> is clean; score and lists unchanged). Open and
 > next**; the one program that
 > failed to build with the flag is refused; the 18 open
 > `owned-containers` reports are measured under this flag and none is
@@ -2806,8 +2810,8 @@ Soundness (a program this accepts may still be wrong):
   unnamed fields has a free, and the lambda a factory returns owns a
   struct of function fields it captured. Pinned as still silent: that
   local in a handler clause's body (`n617`); a `^mut` local of an
-  unnamed-field `defdata` (`n623`) and such a value nested in another
-  (`n624`); the box an `Option` keeps a struct in, when the `Option` is
+  unnamed-field `defdata` (`n623`, freed since the twenty-third part)
+  and such a value nested in another (`n624`); the box an `Option` keeps a struct in, when the `Option` is
   captured by a lambda, nested in another, a struct's field, or handed
   back by a function that performs (`n644`; `n634` and `n542`, the same
   box in a function that performs, were the base compiler's and are
@@ -2828,7 +2832,8 @@ Soundness (a program this accepts may still be wrong):
   what it leaks with no flag); a lambda handed back by a function that
   performs,
   under a handler that resumes twice (`n651`); a `^mut` local that
-  holds a sum of two lambdas (`n652`); a partial application a later
+  holds a sum of two lambdas (`n652`, freed since the twenty-third
+  part); a partial application a later
   lambda captured (main's
   `kept-partial-application-env-captured-by-lambda-leaks`, the same
   with no flag); a struct with a function
@@ -6433,6 +6438,102 @@ Measured 2026-12-27 by the whole chain against the compiler of
   programs), all older than the twenty-first part.
 
 
+### Step 8, twenty-third part (2026-12-27): a `^mut` local owns the lambdas its value holds
+
+Commit `4fda8675`. Found by reading one of the generator's silent
+leaks (seed 112, program 92), which reduces to:
+
+```turmeric
+(let [^mut y : (Option (fn [int] int)) (Some (adder i))]
+  ...)
+```
+
+Nothing freed the lambda, with the flag or with none, and nothing said
+so. The pass already freed it for a local that is not `^mut`
+(`local_frees_fns`): its structural drop frees the lambdas a sum or a
+struct holds, and a mark tells the emitter to leave them alone. A
+`^mut` local was left out, on the grounds that the base compiler may
+have freed a value an assignment replaced.
+
+**The rule now:** a `^mut` local is treated the same, when all of
+these hold (`mut_fn_leaf_ok`):
+
+- no lambda captured it (it is not a shared cell);
+- it is not a parameter and not a view;
+- the function it is in performs no effect, and is not one the pass
+  does not read.
+
+`TUR_OSIG_NO_MUT_FN_LEAF=1` turns the rule off.
+
+**A base-compiler bug found on the way, fixed in the same commit, no
+flag involved.** `(Some (adder (perform (Ask 2))))` emitted
+`int64_t x = adder(...)` for a function that returns a pointer: a
+warning under gcc 13 and an error under clang. The CPS emitter's
+direct call now casts (`src/compiler/emit_cps_ir.c`). New fixture
+`cps-direct-call-of-lambda-factory-into-word-binder`. No existing
+fixture's snapshot moved.
+
+**Measured** by the whole chain, against the commit before
+(`912246d5`):
+
+| Tool | Result | Before |
+|---|---|---|
+| `owned-same.sh`, 8,404 programs | 57 differ: 18 probes, 34 generated matrix programs, 5 fixtures; 756 refused | — |
+| `owned-probes.sh`, 752 probes (`n703` to `n720` new) | 752 as expected | 734 of 734 |
+| `owned-sig-gate.sh` | 22 passed | same |
+| Owned score, 333 programs | 211 clean, 18 leak (0 silent), 104 refused, 0 unsound | same |
+| Leak gate, 552 fixtures | 504 clean, 0 timed out, 13 leak (11 silent), 33 wrongly warned, 35 refused | 503 clean, 1 timed out |
+| Explain / ported | 60 / 10 | same |
+| Forced-on suite under ASan, 5,003 fixtures | 4,883 pass, 96 refused, 7 wrong (2 ASan, 3 timed out), 17 snapshot | 5,002 fixtures, 6 wrong (2 timed out) |
+| Leak comparison, 3,661 fixtures | 2,569 clean, 899 same, 86 less, 1 more, 98 no build, 3 errors, 5 timed out | 3,660 fixtures, 4 timed out |
+| `tests/run.sh` / flags | 5,336 passed, 0 failed / 232 | 5,335 / 232 |
+| Generator, seed 113 | 272 built by the base compiler: 186 refused, 26 clean (3 wrongly warned), 58 leak with a warning, 2 silent leaks, 0 unsound, 0 wrong | seed 112: 2 silent leaks |
+
+- **The five fixtures whose C changed:** the new one, and four that
+  hold a `^mut` sum of a lambda
+  (`mut-glued-sum-local-closure-struct-freed`,
+  `mut-glued-sum-local-closure-struct-kept`,
+  `sum-closure-local-alias-capture-mut-freed`,
+  `sum-closure-local-return-in-scope-freed`). All four pass the
+  forced-on suite under ASan. One leaked 72 B with the flag and is
+  clean (`mut-glued-sum-local-closure-struct-kept`); the other three
+  were clean and are.
+- **The forced-on suite's lists are the last chain's but for one
+  timeout**, `cps-tramp-resume-deep-1m`. Both compilers build the
+  same binary for it, byte for byte. Run alone under ASan, four runs
+  took 56 to 62 s against a 60 s limit. No new ASan report.
+- **The leak comparison's three changes:** the fixture above, less to
+  clean; the new fixture, which leaks 48 B with no flag and 24 B with
+  it (the performing function's lambda, `n719`'s shape); and
+  `threads-effects-tail-resume`, clean to timed out, which is clean
+  run alone.
+- The leak gate's one change is last chain's timeout
+  (`cps-capturing-letrec-mutual-deep`), which did not recur.
+- The generator's two silent leaks (programs 2 and 191: 24 B and
+  48 B) leak the same bytes on the twentieth part's compiler. Not
+  read yet.
+- **37 hand-written shapes**, against the commit before and no flag:
+  none reads freed memory, all print what the interpreter prints. 25
+  that leaked with nothing said are clean; five are refused as before
+  (`TUR-E0724`, a view of a `^mut` local assigned again); none leaks
+  more. Fifteen are probes now (`n703` to `n717`).
+- Two silent leaks the probes had pinned since the tenth part are
+  clean: `n623` (a `^mut` local of an unnamed-field `defdata` that
+  holds a lambda) and `n652` (a `^mut` local that holds a sum of two
+  lambdas).
+
+**Open after this part:**
+
+- `n718`: a lambda captured the `^mut` local. Leaks, with `TUR-W0731`.
+- `n719`: the same local in a function that performs an effect. Leaks
+  with nothing said.
+- `n720`: an `Option` of an `Option` of a lambda, `^mut` or not. Leaks
+  with nothing said.
+- The generator's silent leaks of seeds 109, 111, 112 and 113 (eight
+  programs), all older than the twenty-first part. One of seed 112's
+  two (program 92) is this part's shape and is clean now.
+
+
 ### Roadmap
 
 Four stages. Each has a bar, so that "releasable" means something that can
@@ -6590,8 +6691,9 @@ R1. Parity work (items 2 to 6) waits for the decision in step 5.
    temporary
    `owned-leak-sites.py` found in `owned-hkt-generic-calls-generic`
    (not re-checked since); the other
-   silent leaks the probes pin (`n617`, `n623`, `n624`, `n637`, `n644`,
-   `n651`, `n652`; `n634` and `n542` were the base compiler's and are
+   silent leaks the probes pin (`n617`, `n624`, `n637`, `n644`,
+   `n651`; `n623` and `n652` are freed since the twenty-third part;
+   `n634` and `n542` were the base compiler's and are
    fixed, **"Step 8, thirteenth part"**); the other leak
    `owned-leak-sites.py` found that no warning is for (`fac` in
    `async-captured-spawn-box-kept`) and main's kept partial
