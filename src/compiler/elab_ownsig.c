@@ -1576,9 +1576,23 @@ static bool fn_leaf_const(const Expr *x) {
     }
     return false;
 }
+/* (through a `let` to its body: an arm that is itself a `match` has its
+ * scrutinee bound by one, `(let [__sc_N (somef 6)] (match __sc_N ..))`.
+ * Stopped there, a `match` of lambdas under a `match` of lambdas -- both
+ * scrutinees owned -- was carried past the outer free in a local, which the
+ * effect backend does not lower: the program built without the flag and
+ * not with it.  The generator's seed 149 program 158, probe n755; step 8,
+ * twenty-seventh part.  TUR_OSIG_NO_FN_TAILS_THRU_LET=1 stops there again.) */
+static bool fn_tails_thru_let(void) {
+    static int off = -1;
+    if (off < 0) off = getenv("TUR_OSIG_NO_FN_TAILS_THRU_LET") != NULL;
+    return !off;
+}
 static bool fn_tails_const(const Expr *x, int depth) {
     if (!x || depth > 24) return false;
     switch (x->kind) {
+    case EX_LET:
+        return fn_tails_thru_let() && fn_tails_const(x->as.let_.body, depth + 1);
     case EX_IF:
         return x->as.if_.else_or_null && fn_tails_const(x->as.if_.then_, depth + 1) &&
                fn_tails_const(x->as.if_.else_or_null, depth + 1);
@@ -1629,6 +1643,9 @@ static void fn_tails_place(Os *os, Expr **slot, Binding **bs, uint32_t n) {
         fn_tails_place(os, &x->as.if_.else_or_null, bs, n);
         return;
     case EX_ASCRIBE: fn_tails_place(os, &x->as.ascribe_.inner, bs, n); return;
+    case EX_LET:
+        if (fn_tails_thru_let()) { fn_tails_place(os, &x->as.let_.body, bs, n); return; }
+        break;
     case EX_DO: fn_tails_place(os, &x->as.do_.items[x->as.do_.n - 1], bs, n); return;
     case EX_MATCH:
         for (uint32_t i = 0; i < x->as.match_.n_arms; i++)
