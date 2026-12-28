@@ -5283,18 +5283,31 @@ static bool may_abort(const Symbol *eff, const Expr *call) {
     if (!known) { abort_fix(); k = abl_entry(fd); }
     return g_abl[k].ab;
 }
+/* (for TUR-W0730 the value a `match` reads, which the elaborator binds to a
+ * local of its own, is a value made in place too: `(match (Some (fn ..))
+ * (Some m) (do .. (perform ..)) ..)` is freed after the `match`, so it
+ * leaks when the handler does not resume, and nothing said so -- 24 B with
+ * the flag and none without: the generator's seed 201 program 160, probe
+ * n762; step 8, twenty-eighth part.  TUR_OSIG_NO_ABORT_SCRUT_WARN) */
+static bool abort_temp_name(const Binding *b) {
+    static int off = -1;
+    if (off < 0) off = getenv("TUR_OSIG_NO_ABORT_SCRUT_WARN") != NULL;
+    return osig_temp_name(b) || (!off && b && b->name && strncmp(b->name->name, "__sc_", 5) == 0);
+}
 static void warn_abort(Os *os, const Binding *b, Span sp) {
-    if (warn_skips(os, b, sp)) return;
+    if (!g_final || os->dry || !b || !user_fn(os) || diag_file_is_stdlib(sp.file_id) ||
+        diag_file_is_stdlib(b->span.file_id) || !b->name || (b->name->name[0] == '_' && !abort_temp_name(b)))
+        return;
     for (uint32_t i = 0; i < g_n_abort_warned; i++) if (g_abort_warned[i] == b) return;
     if (g_n_abort_warned == g_cap_abort_warned) {
         g_cap_abort_warned = g_cap_abort_warned ? g_cap_abort_warned * 2 : 16;
         g_abort_warned = (const Binding **)realloc(g_abort_warned, g_cap_abort_warned * sizeof *g_abort_warned);
     }
     g_abort_warned[g_n_abort_warned++] = b;
-    if (osig_temp_name(b)) {
+    if (abort_temp_name(b)) {
         /* (two values made on one line: said once) */
         for (uint32_t i = 0; i + 1 < g_n_abort_warned; i++)
-            if (osig_temp_name(g_abort_warned[i]) && g_abort_warned[i]->span.line == b->span.line &&
+            if (abort_temp_name(g_abort_warned[i]) && g_abort_warned[i]->span.line == b->span.line &&
                 g_abort_warned[i]->span.file_id == b->span.file_id)
                 return;
         diag_emit_with_code(DIAG_WARNING, sp, TUR_W0730_LIVE_ACROSS_ABORT,
@@ -8099,7 +8112,21 @@ static OVal walk_kind(Os *os, Expr **slot, SCtx ctx) {
                 Expr *d = holds_closure(&t->type, 0) && !fn_global_free_ok(t) && !fn_bind(t)
                               ? NULL : mk_drop(os, t, x->span);
                 g_drop_replaced = 0;
-                if (d) {
+                if (d && fn_var_after_ok(x->as.set_.value)) {
+                    /* (the new value is a function-valued local nothing
+                     * assigns: it reads the same after the free of the old
+                     * one, and a hidden local bound to a function value is
+                     * one the continuation-passing backend does not lower
+                     * -- `(set! gf m10)` in an `if` arm of a function that
+                     * calls one that performs stopped building: the
+                     * generator's seed 205 program 262, probe n761; as
+                     * run_after, step 8's twenty-eighth part) */
+                    Expr *val = x->as.set_.value;
+                    Expr *items[2] = { d, x };
+                    Expr *blk = mk_do(e, items, 2, x->type, x->span);
+                    *slot = blk;
+                    gdefer_add(NULL, &blk->as.do_.items[0], mk_var(e, val->as.var.binding, x->span), t, x->span);
+                } else if (d) {
                     Expr *val = x->as.set_.value;
                     Binding *nv = mk_local(e, "n", val->type, x->span);
                     x->as.set_.value = mk_var(e, nv, x->span);
