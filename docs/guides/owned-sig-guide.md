@@ -520,9 +520,8 @@ function that performs an effect (`n719`, no warning), and for an
 handed to a generic function whose value is one of them (`(pick c
 (adder 1) (adder 2))`), are freed since 2026-12-27 where that value is
 called on the spot or bound to a local that is only ever called; they
-still leak with no warning where it is captured, handed back, bound
-to a `^mut` local, in a function that performs, or beside a lambda
-written in place (`n730` to `n733`, `n735`).
+still leak with no warning where it is captured, handed back, or bound
+to a `^mut` local (`n730`, `n731`, `n735`).
 [What it does not check](#what-it-does-not-check) names shapes nothing
 checks. The plan says what each number rests on and how to run it again.
 

@@ -1,0 +1,23 @@
+;; expect: clean
+;; warns: none
+;; prints: 5 41 5 4
+;; Two lambdas written in place that capture, handed to a generic call
+;; whose value is one of them, and that value called: both were given up
+;; with nothing said, 48 B a call with the flag or without (144 B here with
+;; no flag).  Bound ahead of the call and freed after it since step 8's
+;; twenty-eighth part -- in a plain function and in one that performs.
+;; From generated program 293 of seed 209.  TUR_OSIG_NO_FN_VIEW_LAMBDA=1
+;; for the leak.
+(defeffect Ask [n : int] : int)
+(defn pick [A] [c : int a : A b : A] : A (if (> c 0) a b))
+(defn pf [n : int] : int (perform (Ask n)))
+(defn u1 [p4 : int p5 : int] : int
+  ((pick p5 (fn [x : int] : int (+ x p4)) (fn [x : int] : int (+ x p5))) 4))
+(defn u2 [p4 : int p5 : int] : int
+  (do (println (pf 3))
+      ((pick p5 (fn [x : int] : int (+ x p4)) (fn [x : int] : int (+ x p5))) 4)))
+(defn main [] : int
+  (do (println (u1 1 2))
+      (println (handle (u2 1 2) (Ask [n] r) (resume r (+ n 38))))
+      (println (u1 2 0))
+      0))

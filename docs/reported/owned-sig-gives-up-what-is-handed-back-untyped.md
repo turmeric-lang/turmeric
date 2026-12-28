@@ -22,6 +22,14 @@
 > `n729`). Five neighbours of that shape are open, with nothing said:
 > `n730` to `n733` and `n735`; a sixth is warned (`n734`).
 >
+> **More fixed 2026-12-28** ("Step 8, twenty-seventh part" and
+> "twenty-eighth part"): `n732` (in a function that performs) and `n733`
+> (beside a lambda written in place that captures) are clean. Also
+> freed since then: the pair where the call's value is an argument of
+> a function that only calls it (`n758`, `n759`, `n760`), and two
+> capturing lambdas written in place (`n764`). Open: `n730`, `n731`,
+> `n735`.
+>
 > **A regression on the way, fixed 2026-12-27:** from the twenty-first
 > part until commit `912246d5`, a named lambda handed to a function
 > that takes it over and used again afterwards leaked 32 B a call with
@@ -62,7 +70,7 @@ What is left open:
 | a `^mut` alias of a function parameter, assigned again and handed back | probe `n695` | leaks 120 B, **no warning** |
 | the taking call in both arms of an `if` that is a function-typed argument; a `do` as that argument whose last form is a lambda | probes `n701`, `n702` | leak 960 B and 720 B, **no warning** (1,680 B and 1,416 B with no flag) |
 | lambdas that calls made, handed to a generic function whose value is one of its arguments, `((pick c (adder 1) (adder 2)) 5)` | probes `n721` to `n729` | **fixed** (twenty-fourth part) where the value is called on the spot or bound to a local that is only called: clean (48 B a call before, with the flag or without) |
-| the same, the picked lambda captured by a returned lambda, handed back through a local, beside a lambda written in place, or bound to a `^mut` local | probes `n730`, `n731`, `n733`, `n735` | leak, **no warning**, the same or more with no flag |
+| the same, the picked lambda captured by a returned lambda, handed back through a local, or bound to a `^mut` local | probes `n730`, `n731`, `n735` | leak, **no warning**, the same or more with no flag |
 | the same in a function that performs | probe `n732` | **fixed** (twenty-seventh part): clean where no handler of the program resumes twice (1,440 B before, and still with no flag) |
 | the same with three arguments | probe `n734` | two are freed; the third leaks 24 B a call, TUR-W0731 |
 | the value of a function that hands its parameter back, thrown away | probe `n680` | **fixed** (twenty-second part): clean. A function value a statement drops is bound and freed there |
@@ -112,8 +120,6 @@ follows.
   to follow a function-valued view into a capture, a return and an
   assignment, as it does a container's; tried without that, `n730`
   read freed memory.
-- `n733`: a lambda written in place is left to the base compiler,
-  which does not free one handed to a callee that returns it.
 - `n687` is clean since the twenty-seventh part in a program none of
   whose handlers resumes twice. Under one that does, the scope-end free
   still has to be made safe under a continuation that runs twice.

@@ -1,0 +1,23 @@
+;; expect: leak
+;; warns: TUR-W0731
+;; prints: 4 3
+;; Hole 38.  `v` is one of two fresh vectors, picked by a generic call, and
+;; a lambda that captures it is stored in a global.  The pass kept the
+;; vector the view names and still freed the one bound beside it at the
+;; scope's end -- the one the call picked here: the lambda then read freed
+;; memory (heap-use-after-free under ASan; with no flag both leak, 56 B).
+;; Since step 8's twenty-eighth part the owners bound beside one are given
+;; up with it: both are kept, and the build says so.  From generated
+;; program 232 of seed 217.  TUR_OSIG_NO_CO_GIVE=1 shows the memory error.
+(def ^mut gf : (fn [int] int) (fn [x : int] : int x))
+(defn pick [A] [c : int a : A b : A] : A (if (> c 0) a b))
+(defn case1 [c : int] : int
+  (let [v (pick c (vec-of 9 4) (vec-of 9 8 8))]
+    (do (set! gf (fn [x : int] : int (+ x (vec-len v))))
+        0)))
+(defn main [] : int
+  (do (case1 0)
+      (println (gf 1))
+      (case1 1)
+      (println (gf 1))
+      0))

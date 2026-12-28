@@ -2567,7 +2567,42 @@ static void warn_mut_fn_set(Os *os, const Binding *t, Span sp) {
                "that performs no effect (said once per name; `tur explain TUR-W0731`)",
            t->name->name, t->name->name);
 }
+/* Hole 38.  A call's value may view two fresh arguments -- `(pick c (vec-of
+ * 9 4) (vec-of 9 8 8))` -- and a view names one owner (OVal.root): the
+ * other is bound beside it (cot_add) and freed where it is.  Handing the
+ * view to something that keeps it gave up the named one only, so `(let [v
+ * (pick ..)] (set! gf (fn [x] (+ x (vec-len v)))))` kept the first vector
+ * and freed the second at the scope's end -- the one the lambda held when
+ * the call picked it: a use of freed memory the pass accepted (the
+ * generator's seed 217 program 232, probe n763; step 8, twenty-eighth
+ * part).  The owners bound beside one are given up with it.
+ * TUR_OSIG_NO_CO_GIVE=1 for the old behaviour. */
+typedef struct { const Binding *primary; Binding *co; } CoLink;
+static CoLink *g_colink;
+static uint32_t g_n_colink, g_cap_colink;
+static void colink_add(const Binding *primary, Binding *co) {
+    if (!primary || !co) return;
+    if (g_n_colink == g_cap_colink) {
+        g_cap_colink = g_cap_colink ? g_cap_colink * 2 : 16;
+        g_colink = (CoLink *)realloc(g_colink, g_cap_colink * sizeof *g_colink);
+    }
+    g_colink[g_n_colink].primary = primary;
+    g_colink[g_n_colink++].co = co;
+}
+static void give_x1(Os *os, OVal v, bool mark);
 static void give_x(Os *os, OVal v, bool mark) {
+    give_x1(os, v, mark);
+    static int off = -1;
+    if (off < 0) off = getenv("TUR_OSIG_NO_CO_GIVE") != NULL;
+    if (off || v.k != OM_VIEW || !v.root || v.root == &g_groot || v.root == &g_caproot) return;
+    for (uint32_t i = 0; i < g_n_colink; i++) {
+        if (g_colink[i].primary != v.root) continue;
+        OVal c = v;
+        c.root = g_colink[i].co;
+        give_x1(os, c, mark);
+    }
+}
+static void give_x1(Os *os, OVal v, bool mark) {
     if (v.k != OM_VIEW || !v.root) return;
     if (v.root == &g_groot) { if (mark) gkeep(os, v.g); return; }
     if (v.root == &g_caproot) { if (mark) os->gives_cap = true; return; }
@@ -3781,6 +3816,7 @@ static OTemp temp_open(Os *os, Expr **slot) {
         cb->osig_param_idx = 0;
         live_push(os, cb);
         os->n_temps++;
+        colink_add(t.b, cb);
         t.co_b[t.n_co++] = cb;
     }
     return t;
@@ -5803,6 +5839,15 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
                 bool fat0 = g_fat_dst;
                 g_fat_dst = false;
                 fn_view = (*vs)->kind == EX_CALL && fn_arg_temp_ok(os, *vs);
+                /* (EXPERIMENT, step 8's twenty-eighth part: or a lambda
+                 * written in place that captures -- `((pick c (fn [x] (+ x
+                 * a)) (fn [x] (+ x b))) 4)` gave both up, 48 B a call with
+                 * the flag or without: probes n760, n764.
+                 * TUR_OSIG_NO_FN_VIEW_LAMBDA) */
+                if (!fn_view && !getenv("TUR_OSIG_NO_FN_VIEW_LAMBDA") && (*vs)->kind == EX_CLOSURE &&
+                    (*vs)->type.kind == TY_FN && (*vs)->type.as.fn.boxed && (*vs)->as.closure_.closure &&
+                    (*vs)->as.closure_.closure->n_captures > 0 && user_fn(os) && scope_end_once(os))
+                    fn_view = true;
                 g_fat_dst = fat0;
                 if (fn_view) {
                     fnv_add(*vs);
@@ -7263,6 +7308,7 @@ static OVal walk_let(Os *os, Expr **slot, SCtx ctx) {
                         ct->let_init = *xs;
                         *xs = mk_var(e, ct, lb->init->span);
                         bind_role(os, ct, OV_OWNED);
+                        colink_add(t, ct);
                         os->n_temps++;
                     }
                 }
@@ -9487,6 +9533,7 @@ void elab_ownsig_program(Elab *e, Expr **items, uint32_t n_items) {
     g_n_tlx = 0;
     g_n_setdrop = 0;
     g_n_cot = 0;
+    g_n_colink = 0;
     g_resume_once = cps_compile_is_whole_program();
     for (uint32_t i = 0; i < sl.n && g_resume_once; i++)
         if (cps_item_has_multishot(*sl.v[i])) g_resume_once = false;

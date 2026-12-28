@@ -1,9 +1,10 @@
-;; expect: leak
+;; expect: clean
 ;; warns: none
 ;; prints: 585
-;; OPEN.  One argument a lambda written in place that captures, the other a
-;; lambda a call made: the second is freed since the twenty-fourth part, the
-;; first is not, with nothing said.  720 B; 1,440 B with no flag.
+;; One argument a lambda written in place that captures, the other a lambda
+;; a call made: the second is freed since the twenty-fourth part, the first
+;; since the twenty-eighth (720 B until then, with nothing said; 1,440 B
+;; with no flag).  TUR_OSIG_NO_FN_VIEW_LAMBDA=1 for the leak.
 (defn adder [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
 (defn pick [A] [c : int a : A b : A] : A (if (> c 0) a b))
 (defn fatcall [^fat f : (fn [int] int) a : int] : int (f a))

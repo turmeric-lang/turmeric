@@ -1,7 +1,7 @@
 # owned-sig: the leaks it leaves without a warning
 
-**Summary:** with `--enable=owned-sig`, 46 probe programs leak memory and the
-build says nothing about the leak: 45 print none of the "this is kept, not
+**Summary:** with `--enable=owned-sig`, 44 probe programs leak memory and the
+build says nothing about the leak: 43 print none of the "this is kept, not
 freed" warnings, and 1 prints one that is about another function. None of
 them leaks more than the same program built with no flag.
 **Severity:** low each (a leak, never a memory error). None blocks R1 of
@@ -65,7 +65,7 @@ warnings the flag-on build printed. Measured on `main` after PR #1552
 (2026-12-27): 126 warned and 50 did not; with `TUR-W0733`, 133 warn and 45
 do not (`n741` and `n742`, new, are two of the 133, and so is `n140`, whose
 warning is not about its leak); with `n746`, 133 and 46; with `n751` and
-`n752`, 133 and 48; after the twenty-seventh part, 133 and 44; with `n760`, 133 and 45. The second is run by the `probes` step of
+`n752`, 133 and 48; after the twenty-seventh part, 133 and 44; after the twenty-eighth, which frees `n733`, 43 do not. The second is run by the `probes` step of
 `tools/spike/owned-chain.sh`; it also fails on a leaking probe with no
 `;; warns:` line, so a new leak is either warned or listed. A probe whose
 only warning is about something else says so on a
@@ -138,10 +138,8 @@ rest.
 | `n695` | 1,440 | 2,400 | a function parameter bound to a `^mut` local that is assigned another parameter and handed back | [owned-sig-gives-up-what-is-handed-back-untyped](owned-sig-gives-up-what-is-handed-back-untyped.md) |
 | `n701` | 960 | 1,680 | a taking call in both arms of an `if` that is itself an argument | [owned-sig-gives-up-what-is-handed-back-untyped](owned-sig-gives-up-what-is-handed-back-untyped.md) |
 | `n702` | 720 | 1,416 | a `do` as a function-typed argument whose last form is a lambda written in place | [owned-sig-gives-up-what-is-handed-back-untyped](owned-sig-gives-up-what-is-handed-back-untyped.md) |
-| `n733` | 720 | 1,440 | a lambda written in place that captures, beside one a call made, both handed to a call that returns one of them | [owned-sig-gives-up-what-is-handed-back-untyped](owned-sig-gives-up-what-is-handed-back-untyped.md) |
 | `n740` | 1,680 | 5,040 | a class method's result written as an argument, where the instance is taken as opaque | here |
 | `n752` | 24 | 48 | a `^mut` lambda local put in a sum that is matched and dropped, and handed to a generic call beside the lambda the `match` yields, in a function that performs | here |
-| `n760` | 24 | 48 | a lambda made by a call, handed to a generic call beside a lambda written in place that captures, the call's value an argument of a function that only calls it | here |
 
 ## No flag-off number
 
@@ -227,12 +225,6 @@ walk a generator body as a scope, or refuse a tracked local in one.
   function that performs, so the program stopped building. The pass
   leaves it unbound there. Direction: fix the base refusal (the linked
   report), then remove the guard (`head_calls_constrained`).
-- `n760`: where both lambdas are made by calls the pair is bound ahead of
-  the outer call and freed after it (probes `n758`, `n759`). A lambda
-  written in place that captures is not bound there, so the pair is given
-  up. Direction: bind a capturing lambda written in place as a call's is
-  (`fn_arg_temp_ok` takes it only on its way to a `^fat` parameter of the
-  outer call, not as an argument of the inner one).
 
 ## Not in the list
 
