@@ -4,7 +4,8 @@
 > day is fixed (probe `tools/spike/probes/n755.tur`, clean). Both were
 > found 2026-12-27 by the owned-sig generator on fresh seeds (program 297
 > of seed 155, program 158 of seed 149) and both fail the same way on the
-> compiler of commit `ac2a6548` (2026-12-27), so neither came from that day's change.
+> compiler of commit `ac2a6548`, which is older than that day's change, so
+> neither came from it.
 
 **Severity: low (a program that builds without `--enable=owned-sig`
 fails to build with it; nothing wrong is run).** The error is the base

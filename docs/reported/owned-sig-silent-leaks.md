@@ -234,3 +234,21 @@ reduce to a probe: program 191 of seed 113 is `n732`'s shape, program
 63 of seed 111 is close to it (a picked lambda in a function that performs,
 never called; `n732` is clean since the twenty-seventh part), and program 2 of seed 113 is clean since step 8's
 twenty-fourth part.
+
+Ten leaks the generator found on seeds 146 to 165 (step 8, twenty-seventh
+part) are **not cut down and have no probe**. Each leaks with nothing
+said and less than the same program with no flag. `python3
+tools/spike/owned-fuzz.py --print SEED IDX` prints the program.
+
+| Seed | Program | With the flag (B) | With no flag (B) |
+| --- | --- | --- | --- |
+| 148 | 216 | 56 | 408 |
+| 149 | 123 | 32 | 744 |
+| 149 | 192 | 24 | 376 |
+| 154 | 56 | 112 | 1,408 |
+| 155 | 129 | 48 | 592 |
+| 159 | 141 | 24 | 552 |
+| 160 | 265 | 72 | 688 |
+| 161 | 221 | 24 | 656 |
+| 161 | 237 | 72 | 368 |
+| 164 | 99 | 24 | 832 |
