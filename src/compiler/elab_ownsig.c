@@ -3543,6 +3543,12 @@ static bool pre_find(Expr **xs, const Expr *target, OPre *pre) {
         break;
     case EX_GET_FIELD: kids[nk++] = &x->as.get_field_.struct_expr; break;
     case EX_ASCRIBE: kids[nk++] = &x->as.ascribe_.inner; break;
+    /* (the wrapper a function value gets on its way into a plain
+     * function-typed parameter computes nothing but what it wraps) */
+    case EX_POLY_WRAP:
+        if (x->as.poly_wrap_.inner) kids[nk++] = &x->as.poly_wrap_.inner;
+        else more = true;
+        break;
     case EX_BYVAL_CLONE: kids[nk++] = &x->as.byval_clone_.expr; break;
     case EX_MATCH: kids[nk++] = &x->as.match_.scrutinee; more = true; break;
     case EX_LET:
@@ -3804,6 +3810,10 @@ static void temp_close(Os *os, Expr **reader, OTemp t) {
     uint32_t nb = 0;
     /* (a lambda bound as a call's argument: its scope frees it) */
     if (fn_bind(t.b)) fn_local_settle(os, t.b);
+    /* (and the lambdas bound beside it: `(app (pick 5 (adder 3) (adder 4))
+     * 8)` -- probe n758) */
+    for (uint32_t c = 0; c < t.n_co; c++)
+        if (fn_bind(t.co_b[c])) fn_local_settle(os, t.co_b[c]);
     if (t.b->osig_moved == MV_NO) bs[nb++] = t.b;
     for (uint32_t c = 0; c < t.n_co; c++)
         if (t.co_b[c]->osig_moved == MV_NO) bs[nb++] = t.co_b[c];
@@ -5857,8 +5867,34 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
              * other arms to free the rest of it, and they are no longer
              * calls to look at) */
             bool match_ok = fn_arg_match(*as) && fn_arg_temp_ok(os, fn_arg_match(*as));
+            /* (an argument that is itself a call whose value is one of its
+             * own arguments -- `(app (pick 5 (adder 3) (adder 4)) 8)`:
+             * asked to have those bound, as a `let` whose local is only
+             * called asks (g_fnv_for), where this callee only reads the
+             * parameter.  Unasked they were given up with nothing said:
+             * 24 B, with the flag or without; the generator's seed 167
+             * program 39, probe n758; step 8, twenty-eighth part.
+             * TUR_OSIG_NO_FN_ARG_VIEW_TEMP) */
+            static int no_av = -1;
+            if (no_av < 0) no_av = getenv("TUR_OSIG_NO_FN_ARG_VIEW_TEMP") != NULL;
+            const Expr *fnv_in = NULL;
+            if (!no_av && known && !takes && !opaque && !back && !pair_hand && !(c_given & bit) && !self_tail &&
+                !have_viewed && !back_erased && user_fn(os)) {
+                const Expr *w = *as;
+                for (int d = 0; w && d < 8; d++) {
+                    if (w->kind == EX_POLY_WRAP && w->as.poly_wrap_.inner) w = w->as.poly_wrap_.inner;
+                    else if (w->kind == EX_ASCRIBE && w->as.ascribe_.inner &&
+                             type_eq(w->type, w->as.ascribe_.inner->type)) w = w->as.ascribe_.inner;
+                    else break;
+                }
+                if (w && w->kind == EX_CALL && !w->as.call_.ctor && w->type.kind == TY_FN && w->type.as.fn.boxed)
+                    fnv_in = w;
+            }
+            const Expr *fnv_out = g_fnv_for;
+            if (fnv_in) g_fnv_for = fnv_in;
             OVal fv = walk(os, as, takes ? SX_STORE : (opaque || back) ? SX_GIVE
                                    : ((c_given & bit) || pair_hand) ? SX_HAND : SX_ARG);
+            g_fnv_for = fnv_out;
             g_gu_why = why0;
             /* (not a function value that captures nothing: it owns nothing --
              * fixture opaque-tyvar-through-wrapper-fn hands one to its own
@@ -5984,6 +6020,21 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
                 if (g_trace && !os->dry)
                     fprintf(stderr, "osig: fn-arg-bound|%s|%u\n", os->cur ? fn_name(os->cur->fd->binding) : "(top)",
                             (unsigned)(*as)->span.line);
+            } else if (fnv_in && !res_holds && !have_viewed && fv.k == OM_VIEW && fv.temp && n_temps < 24 &&
+                       !fn_arg_later_viewed(os, c, i, n, tr_res && ret != R_OWNED && ret != R_BOT ? ret_params : 0) &&
+                       order_before_can(c->as.call_.args, i, late_m, n_temps, 63)) {
+                /* (the temporary the argument's value views: fnv_in) */
+                Expr **ts = fv.temp;
+                order_before(os, c->as.call_.args, i, late_m, ts, NULL, 0, temps, &n_temps, 63);
+                OTemp t = temp_open(os, ts);
+                temps[n_temps++] = t;
+                if (!os->dry && t.b && t.b != &g_dry_owner && t.b->type.kind == TY_FN) {
+                    t.b->type.as.fn.boxed = true;
+                    if ((*ts)->kind == EX_VAR && (*ts)->type.kind == TY_FN) (*ts)->type.as.fn.boxed = true;
+                }
+                if (g_trace && !os->dry)
+                    fprintf(stderr, "osig: fn-arg-view-bound|%s|%u\n",
+                            os->cur ? fn_name(os->cur->fd->binding) : "(top)", (unsigned)(*as)->span.line);
             }
             continue;
         }

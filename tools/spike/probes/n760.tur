@@ -1,0 +1,15 @@
+;; expect: leak
+;; warns: none
+;; prints: 10
+;; OPEN.  n759's shape where one of the two is a lambda written in place
+;; that captures: only a call's lambda is bound there (fn_arg_temp_ok), so
+;; the pair is given up as before and the made one is never freed: 24 B
+;; (48 B with no flag).
+(defn adder [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+(defn fatcall [^fat f : (fn [int] int) a : int] : int (f a))
+(defn app [f : (fn [int] int) a : int] : int (f a))
+(defn pick [A] [c : int a : A b : A] : A (if (> c 0) a b))
+(defn main [] : int
+  (let [k 2]
+    (do (println (fatcall (pick 5 (fn [x : int] : int (+ x k)) (adder 4)) 8))
+        0)))
