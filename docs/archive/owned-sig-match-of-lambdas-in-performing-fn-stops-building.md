@@ -1,17 +1,17 @@
 # owned-sig: a function-valued `match` in a function that performs can stop a program building
 
-> Status: open, one shape known (below). A second shape found the same
-> day is fixed (probe `tools/spike/probes/n755.tur`, clean). Both were
-> found 2026-12-27 by the owned-sig generator on fresh seeds (program 297
-> of seed 155, program 158 of seed 149) and both fail the same way on the
-> compiler of commit `ac2a6548`, which is older than that day's change, so
-> neither came from it.
+> Status: **RESOLVED 2026-12-28** (archived). The repro below builds with
+> `--enable=owned-sig`, prints `4` and `42`, and leaks nothing (48 B with
+> no flag): probe `tools/spike/probes/n756.tur`. The other shape found
+> with it was fixed first: probe `n755`. Both came from the
+> owned-sig generator (program 297 of seed 155, program 158 of seed 149);
+> seeds 146 to 165 have no build failure on the fixed compiler.
 
 **Severity: low (a program that builds without `--enable=owned-sig`
 fails to build with it; nothing wrong is run).** The error is the base
 compiler's, not a refusal that names the cause.
 
-## Repro (open)
+## Repro
 
 ```turmeric
 (defdata Two (T2 (fn [int] int) (fn [int] int)) (T0))
@@ -32,7 +32,7 @@ compiler's, not a refusal that names the cause.
   0)
 ```
 
-With no flag it prints `4` and `42`. With `--enable=owned-sig`:
+With no flag it prints `4` and `42`. With `--enable=owned-sig`, before the fix:
 
 ```
 error: this effect operation has no lowering here: the enclosing function
@@ -67,16 +67,16 @@ captures, written in place, the pass refuses with a message
 something to free, in a function that performs an effect"); here no tail
 is one, so nothing is said.
 
-## Fix directions
+## The fix
 
-- Refuse it with the same message: extend that test from "a tail is a
-  capturing lambda" to "the value is carried in a local and the function
-  performs".
-- Or keep the value out of a local: free the scrutinee's other payload
-  in the arm, before the arm's value, as is done for tails that capture
-  nothing (`fn_tails_place`).
+A function-valued local that nothing assigns reads the same after the
+frees as before them, so the pass writes `(do <free m15> m14)` in place
+of `(let [r m14] (do <free m15> r))`: `fn_var_after_ok` in
+`src/compiler/elab_ownsig.c`. `TUR_OSIG_NO_FN_VAR_AFTER=1` puts the
+carried local back and shows the build error on `n756`.
+`TUR_OSIG_DUMP=case2` prints the function as the pass leaves it.
 
-## The shape that is fixed
+## The other shape
 
 `(match (somef 5) (Some m6) (match (somef 6) (Some m7) (fn ..) (None)
 (fn ..)) (None) (fn ..))`, lambdas that capture nothing, both scrutinees
