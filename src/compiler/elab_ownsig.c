@@ -2199,6 +2199,14 @@ static void gdefer_settle(Os *os) {
     for (uint32_t i = 0; i < g_n_gdefer; i++) {
         OGDefer *d = &g_gdefer[i];
         if (!gkept(d->g)) { if (d->c) (void)osig_patch_elem_op(os->e, d->c); continue; }
+        if (!d->c && !d->at && d->repl) {
+            /* (the global's own assignment took its old value: hole 37) */
+            os->cur = NULL;
+            os->dry = false;
+            refuse(os, d->sp, "a global that was handed to code which may still hold it is taken by its "
+                              "own assignment", d->g, NULL);
+            continue;
+        }
         if (!d->c && !d->at) {
             /* (a callee's discard, of a global first handed on by a function
              * walked after this one) */
@@ -7990,6 +7998,19 @@ static OVal walk_kind(Os *os, Expr **slot, SCtx ctx) {
             if (st != 0 && os->g_touch != touch0)
                 refuse(os, x->span, "a global is taken apart while a call may read or assign a global", t,
                        &t->type);
+            /* (hole 37: the new value took the old one, or a part of it,
+             * and whatever took it may free it -- `(set! gk (match (. (St
+             * (None) gk) o) ..))` frees the struct once `.o` is read.  A
+             * lambda that captured a view of the global earlier then reads
+             * freed memory: the generator's seed 184 program 194, probe
+             * n757; step 8, twenty-eighth part.  A plain `(set! gk (mk 0))`
+             * there keeps the old value and says so; this cannot, the taker
+             * owns it.  Decided once every function is walked, as the kept
+             * free below is: a later function may be the one that hands the
+             * global on.  TUR_OSIG_NO_GTAKE_KEPT_REFUSAL=1 for the old
+             * behaviour.) */
+            if (st != 0 && !os->dry && !getenv("TUR_OSIG_NO_GTAKE_KEPT_REFUSAL"))
+                gdefer_add(NULL, NULL, x, t, x->span);
             /* (what is kept is said, once per global) */
             if (g_final && !(st & ST_WHOLE) && (!os->dry || os->in_generic)) {
                 if (g_threads && !t->is_thread_local) warn_kept(t, x->span, KEPT_THREADS);

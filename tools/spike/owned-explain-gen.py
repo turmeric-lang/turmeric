@@ -270,6 +270,11 @@ for _topic, _stem, _rn, _an in [
  ('global', 'global-6',
   "Refused: `r` views an element of `rows`, and `grow` overwrites one.",
   "Accepted: read the plain value before the call."),
+ ('global', 'global-7',
+  "Refused: the lambda in `shown` holds a view of `rows`. The assignment\n"
+  "hands the old `rows` to `keep-long`, which frees it when it is short.",
+  "Accepted: the lambda holds the length, a plain value, so nothing\n"
+  "else holds `rows` when the assignment takes it."),
  ('fn-value', 'fn-value-5',
   "Refused: `c-len` is written in C, which the compiler cannot read, so it\n"
   "may keep `v`; then `len-of` may, and `k` is `len-of` as a value.",
@@ -319,6 +324,7 @@ REASONS = [
  ("a value a global (or an unknown call) holds is stored where an owner is needed", 'part', "store a new value: the global or the callee keeps its own"),
  ("a store into one field of a global moves another part of the global out", 'part', "store a new value, or take the part out first"),
  ("a global is taken apart while a call may read or assign a global", 'part', "make the call first and bind its result, then take the global apart"),
+ ("a global that was handed to code which may still hold it is taken by its own assignment", 'global', "keep a plain value read from the global in place of a view of it, or assign a value that does not take the old one"),
  # kept
  ("a borrowed parameter is kept", 'kept', "write `^own` on the parameter (or drop `^borrow`); in a lambda, store a value the lambda makes"),
  ("a value a closure or an untyped call may still hold is moved", 'kept', "move it before the closure is made, or do not capture it"),

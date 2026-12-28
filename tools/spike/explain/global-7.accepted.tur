@@ -1,0 +1,13 @@
+;; prints: 1
+(def ^mut rows : (Vec int) (:: (vec-new) (Vec int)))
+(def ^mut shown : (fn [int] int) (fn [x : int] : int x))
+(defn keep-long [v : (Vec int)] : (Vec int)
+  (if (> (vec-len v) 2)
+    v
+    (vec-of 7 8 9)))
+(defn main [] : int
+  (let [n (vec-len rows)]
+    (set! shown (fn [x : int] : int (+ x n)))
+    (set! rows (keep-long rows))
+    (println (shown 1))
+    0))

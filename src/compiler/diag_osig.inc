@@ -43,6 +43,8 @@ static const OsigReason osig_reasons_[] = {
       "part", "store a new value, or take the part out first" },
     { "a global is taken apart while a call may read or assign a global",
       "part", "make the call first and bind its result, then take the global apart" },
+    { "a global that was handed to code which may still hold it is taken by its own assignment",
+      "global", "keep a plain value read from the global in place of a view of it, or assign a value that does not take the old one" },
     { "a borrowed parameter is kept",
       "kept", "write `^own` on the parameter (or drop `^borrow`); in a lambda, store a value the lambda makes" },
     { "a value a closure or an untyped call may still hold is moved",
@@ -1117,8 +1119,44 @@ static const OsigTopic osig_topics_[] = {
       "          (println n))\n"
       "        0))\n"
       "\n"
+      "Refused: the lambda in `shown` holds a view of `rows`. The assignment\n"
+      "hands the old `rows` to `keep-long`, which frees it when it is short.\n"
+      "\n"
+      "    (def ^mut rows : (Vec int) (:: (vec-new) (Vec int)))\n"
+      "    (def ^mut shown : (fn [int] int) (fn [x : int] : int x))\n"
+      "    (defn keep-long [v : (Vec int)] : (Vec int)\n"
+      "      (if (> (vec-len v) 2)\n"
+      "        v\n"
+      "        (vec-of 7 8 9)))\n"
+      "    (defn main [] : int\n"
+      "      (let [r rows]\n"
+      "        (set! shown (fn [x : int] : int (+ x (vec-len r))))\n"
+      "        (set! rows (keep-long rows))\n"
+      "        (println (shown 1))\n"
+      "        0))\n"
+      "\n"
+      "Accepted: the lambda holds the length, a plain value, so nothing\n"
+      "else holds `rows` when the assignment takes it.\n"
+      "\n"
+      "    (def ^mut rows : (Vec int) (:: (vec-new) (Vec int)))\n"
+      "    (def ^mut shown : (fn [int] int) (fn [x : int] : int x))\n"
+      "    (defn keep-long [v : (Vec int)] : (Vec int)\n"
+      "      (if (> (vec-len v) 2)\n"
+      "        v\n"
+      "        (vec-of 7 8 9)))\n"
+      "    (defn main [] : int\n"
+      "      (let [n (vec-len rows)]\n"
+      "        (set! shown (fn [x : int] : int (+ x n)))\n"
+      "        (set! rows (keep-long rows))\n"
+      "        (println (shown 1))\n"
+      "        0))\n"
+      "\n"
       "The messages of this topic, each with what to change:\n"
       "\n"
+      "  - a global that was handed to code which may still hold it is taken by\n"
+      "    its own assignment\n",
+      "      keep a plain value read from the global in place of a view of it, or\n"
+      "      assign a value that does not take the old one\n"
       "  - a view of a global is used after a global may have been assigned\n"
       "      read what you need from the global into a plain value first\n"
       "  - a view of a global is passed to a function that may assign a global\n"
