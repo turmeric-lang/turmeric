@@ -1368,6 +1368,14 @@ static void unstack(Expr *x) {
     if (k == TY_FN || k == TY_TYVAR || k == TY_PTR_VOID || k == TY_ANY || holds_closure(&x->type, 0))
         unstack_visit(x, NULL);
 }
+/* Is `x` a function-valued local that nothing assigns, read as it is? */
+static bool fn_var_after_ok(const Expr *x) {
+    static int off = -1;
+    if (off < 0) off = getenv("TUR_OSIG_NO_FN_VAR_AFTER") != NULL;
+    if (off || !x || x->kind != EX_VAR || x->type.kind != TY_FN) return false;
+    const Binding *b = x->as.var.binding;
+    return b && !b->is_mut && !b->is_mut_cell && !b->is_global && !b->source_fn_def;
+}
 /* `*slot`, then `drops`, yielding `*slot`'s value. */
 static void run_after(Os *os, Expr **slot, Expr **drops, uint32_t n) {
     Elab *e = os->e;
@@ -1388,6 +1396,18 @@ static void run_after(Os *os, Expr **slot, Expr **drops, uint32_t n) {
         items[k++] = x;
         for (uint32_t i = 0; i < n; i++) items[k++] = drops[i];
         items[k++] = nil;
+        *slot = mk_do(e, items, k, x->type, sp);
+    } else if (fn_var_after_ok(x)) {
+        /* (a function value that is a local nothing assigns reads the same
+         * after the frees as before them: no local to carry it.  The effect
+         * backend lowers no local bound to a function value that is no
+         * closure box, so the carry took a function that performs out of
+         * that backend and its program did not build -- `(T2 m14 m15) m14`
+         * with `m15` to free, as the arm of a `match` it lowers arm by arm:
+         * the generator's seed 155 program 297, probe n756; step 8,
+         * twenty-eighth part.  TUR_OSIG_NO_FN_VAR_AFTER=1 carries it again.) */
+        for (uint32_t i = 0; i < n; i++) items[k++] = drops[i];
+        items[k++] = x;
         *slot = mk_do(e, items, k, x->type, sp);
     } else {
         untail(x);
@@ -9491,6 +9511,16 @@ void elab_ownsig_program(Elab *e, Expr **items, uint32_t n_items) {
             }
         }
         analyze_fn(&os, f, true);
+        /* TUR_OSIG_DUMP=<function>: print that function's body as this pass
+         * leaves it, frees and hidden locals written in, to stderr. */
+        if (fb && fb->name && f->fd->body && getenv("TUR_OSIG_DUMP") &&
+            !strcmp(getenv("TUR_OSIG_DUMP"), fb->name->name)) {
+            Buf db;
+            buf_init(&db);
+            expr_print(&db, f->fd->body);
+            fprintf(stderr, "osig: dump %s\n%.*s\n", fb->name->name, (int)db.len, db.data ? db.data : "");
+            buf_free(&db);
+        }
         if (g_trace && fb && fb->name && (!fb->is_from_stdlib || getenv("TUR_OSIG_TRACE")[0] == '2'))
             fprintf(stderr, "osig: %-28s ret=%u params=%x consumed=%x kept=%x inval=%x part=%d%s%s%s%s%s%s%s%s\n",
                     fb->name->name, f->ret, f->ret_params, f->consumed, f->pinned, f->inval, (int)f->ret_field,

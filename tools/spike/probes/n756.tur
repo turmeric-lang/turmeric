@@ -1,0 +1,29 @@
+;; expect: clean
+;; warns: none
+;; prints: 4 42
+;; A `match` as the arm of a `match`, the inner scrutinee a constructor
+;; holding a capturing lambda written in place, in a function that performs.
+;; Each arm's value is a payload taken out, with the other payload to free.
+;; The pass carried that value past the free in a hidden local; the effect
+;; backend lowers no local bound to a function value, so the program built
+;; without the flag and not with it ("this effect operation has no lowering
+;; here").  Since step 8's twenty-eighth part a function-valued local is
+;; read after the frees with no carry (fn_var_after_ok;
+;; TUR_OSIG_NO_FN_VAR_AFTER=1 shows the error).  48 B with no flag.  From
+;; generated program 297 of seed 155.
+(defdata Two (T2 (fn [int] int) (fn [int] int)) (T0))
+(defeffect Ask [n : int] : int)
+(defn adder [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+(defn case2 [] : int
+  (let [k 3]
+    (do (let [f13 : (fn [int] int)
+              (match (T0)
+                (T2 m14 m15) m14
+                (T0) (match (T2 (fn [x : int] : int (+ x k)) (fn [x : int] : int (+ x 2)))
+                       (T2 m16 m17) m16
+                       (T0) (adder 7)))]
+          (println (f13 1)))
+        (perform (Ask 4)))))
+(defn main [] : int
+  (println (handle (case2) (Ask [n] r) (resume r (+ n 38))))
+  0)

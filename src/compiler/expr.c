@@ -152,7 +152,20 @@ void expr_print(Buf *b, const Expr *e) {
         case EX_FN:
             buf_puts(b, "<fn>"); break;
         case EX_CALL:
-            buf_puts(b, "<call>"); break;
+            /* (the callee's name and the arguments: the owned-sig pass's
+             * TUR_OSIG_DUMP reads its own rewrite back through this) */
+            buf_putc(b, '(');
+            if (e->as.call_.fn_expr) expr_print(b, e->as.call_.fn_expr);
+            else if (e->as.call_.fn_binding && e->as.call_.fn_binding->name)
+                buf_puts(b, e->as.call_.fn_binding->name->name);
+            else buf_puts(b, "<call>");
+            for (uint32_t i = 0; i < e->as.call_.n_args; i++) {
+                buf_putc(b, ' ');
+                if (e->as.call_.args[i]) expr_print(b, e->as.call_.args[i]);
+                else buf_puts(b, "<null>");
+            }
+            buf_putc(b, ')');
+            break;
         case EX_FN_DEF:
             buf_puts(b, "<fn-def>"); break;
         case EX_EXTERN_C:
@@ -599,6 +612,18 @@ void expr_print(Buf *b, const Expr *e) {
         case EX_MATCH:
             buf_puts(b, "(match ");
             expr_print(b, e->as.match_.scrutinee);
+            for (uint32_t i = 0; i < e->as.match_.n_arms; i++) {
+                const MatchPattern *mp = &e->as.match_.arms[i].pattern;
+                buf_puts(b, " [");
+                buf_puts(b, mp->ctor && mp->ctor->name ? mp->ctor->name : mp->is_wildcard ? "_" : "?");
+                for (uint32_t k = 0; k < mp->n_bindings; k++) {
+                    buf_putc(b, ' ');
+                    buf_puts(b, mp->bindings[k] && mp->bindings[k]->name ? mp->bindings[k]->name->name : "_");
+                }
+                buf_puts(b, "] ");
+                if (e->as.match_.arms[i].body) expr_print(b, e->as.match_.arms[i].body);
+                else buf_puts(b, "<null>");
+            }
             buf_putc(b, ')');
             break;
         /* IT4: Tagged union injection */
