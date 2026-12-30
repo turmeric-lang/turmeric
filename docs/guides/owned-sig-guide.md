@@ -404,7 +404,9 @@ the list to read before trusting an accepted program.
   as a raw pointer handed to `thread-spawn-fn`, is not seen.
 - **Effects.** See `TUR-W0727` and `TUR-W0730` above: a value live across a
   `perform` is kept in a program that can resume twice, and leaks when a
-  handler does not resume. The body of a `gen` is not rewritten, so a
+  handler does not resume. A lambda, or a struct or sum that owns nothing
+  but lambdas, is mostly freed all the same, once, after every resume has
+  run; `TUR-W0727` is said only of one that is not. The body of a `gen` is not rewritten, so a
   container local of a generator is never freed.
 - **`rc<T>` and `ref<T>`** are left to the existing rules.
 - **Generic code.** A generic function that owns a value of a bare type

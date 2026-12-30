@@ -99,12 +99,14 @@ the count "with no warning" in the table goes by file, so a leak in a
 file that has an unrelated warning is counted as warned: the last
 fixture fixed was one.
 
-**Still open, defect 2: 33 fixtures run leak-free and are warned that
-they leak.** The count was 19 while the score counted TUR-W0731 only;
-TUR-W0726 and TUR-W0727 say "is never freed" too (14 of the 32 carry
-TUR-W0727, most of them on a lambda local, which the pass leaves to the
-base compiler and the base compiler frees). `grep '^WARNCLEAN'` in the
-score's `results` file lists them.
+**Still open, defect 2: 23 fixtures run leak-free and are warned that
+they leak** (33 until 2026-12-30; "Fixed 2026-12-30" at the end). The
+count was 19 while the score counted TUR-W0731 only; TUR-W0726 and
+TUR-W0727 say "is never freed" too. Of the 23, 19 carry TUR-W0731 and 4
+carry TUR-W0727: a `^mut` sum local, a struct built from
+`(ident cap)`, a sum handed back by a call into a plain function, and
+an `if` of two sums of a struct. `grep '^WARNCLEAN'` in the score's
+`results` file lists them.
 
 ## 1. A leak the flag adds, with nothing said: 10 fixtures
 
@@ -354,8 +356,8 @@ such a value inside another (`n624`); the 16-byte box of an `Option` of
 a struct that holds a lambda, in a program that has an effect handler
 (`n634`; fixed in the base compiler 2026-12-25, see defect 1 above).
 And one more wrong warning: a factory's result live across a
-`perform` that a handler resumes twice gets TUR-W0727 and is freed
-(`n632`).
+`perform` that a handler resumes twice got TUR-W0727 and is freed
+(`n632`; not said since 2026-12-30).
 
 ## Fixed 2026-12-25 (tenth round): a struct's boxed sum of lambdas, which the pass had stopped the base compiler freeing
 
@@ -389,3 +391,51 @@ with none, and nothing says so.
   only knows that it frees nothing itself.
 - Keep `SCORE_SET=leak-check` in the standing checks: both defects were
   invisible to the suite, the score, the probes and the generator.
+
+
+## Fixed 2026-12-30 (eleventh round): TUR-W0727 on a lambda the base compiler frees, 10 fixtures
+
+Step 8's twenty-ninth part of the plan. TUR-W0727 ("is never freed: it
+is live across this `perform`, and a handler in this program may resume
+a continuation twice") was said of every lambda local held across a
+`perform`, and of every struct or sum that holds one. The pass frees
+none of them, so whether one leaks is whether the base compiler frees
+it, and that is decided where the function is lowered. The warning now
+waits until the program is emitted: the emitter names each local it
+registers a free for, and the warning is said for the rest.
+
+`closure-arg-to-self-handling-callee-freed`,
+`closure-in-confined-struct-multishot`, `cps-byvalue-sum-of-closures`,
+`cps-mut-cell-freed`, `cps-pure-lambda-called-from-closure`,
+`cps-rc-param-lent-across-perform`,
+`fnfield-struct-captured-by-factory-result-freed`,
+`struct-closure-sum-lent-to-reader-freed`,
+`struct-field-closure-sum-freed` and
+`sum-payload-captured-by-local-lambda-freed` build with no ownership
+warning now. Probes `n765` and `n768` (clean, no warning), `n769` (a
+sum inside a sum: leaks, still warned), `n632`.
+
+The gate: 504 run leak-free, of which 23 are warned (33 before); 13
+leak, 11 of them with no warning; 35 refused. No verdict moved but
+those ten.
+
+**The wrong warning had been hiding two leaks.** On three fixtures
+outside the gate the warning had looked right, because they leak; it
+named a lambda that is freed. What leaks there is in a `^mut` local a
+lambda captures, and nothing was said of it:
+
+- a vector in such a local, in a program where a handler resumes twice
+  (`mut-aggregate-captured-by-lambda-effects`, 112 B with the flag or
+  without). The pass called the cell the vector's owner; the emitter
+  writes no drop for an owning cell where a continuation may run twice.
+  The cell is no owner there now and TUR-W0731 names the vector. Probe
+  `n766`.
+- a lambda assigned to such a local (`mut-closure-captured-by-lambda-effects`,
+  72 B with the flag or without; the base compiler frees nothing a
+  captured cell is assigned, with or without an effect). The cell was
+  pinned across the `perform`, which hid the one warning it gets. It is
+  not pinned now and TUR-W0731 names the `^mut` local. Probe `n767`.
+
+Both still leak, as much as with no flag; both are warned.
+`effect-multishot-capturing-lambda` keeps its TUR-W0727 on the sum that
+leaks and loses the two on locals that are freed.

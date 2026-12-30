@@ -7468,8 +7468,9 @@ R1. Parity work (items 2 to 6) waits for the decision in step 5.
    `owned-leak-sites.py` found that no warning is for (`fac` in
    `async-captured-spawn-box-kept`) and main's kept partial
    application, and that check on the probes; what a
-   counted lambda captured; and the 33 wrong warnings, most on a lambda
-   local the base compiler frees (`n632` is one more); then the
+   counted lambda captured; and the wrong warnings (33; 23 since "Step
+   8, twenty-ninth part", which settled the ones on a lambda the base
+   compiler frees, `n632` among them); then the
    library's getters (item 5), nested places (item 6), the drop flag,
    and the ports (item 7).
 
