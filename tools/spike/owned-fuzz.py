@@ -402,7 +402,12 @@ class Gen:
             if k == "lit":
                 return ("lit", self.rng.randint(0, 9))
             if k == "var":
-                return ("var", self.pick_var(env, "int"))
+                # (pick_var is partly random -- it lets a moved or stale name
+                # through one time in twenty -- so the name the test above
+                # found may not be found again: seed 233 program 211 died on
+                # ("var", None).  A literal then; no other program changes.)
+                v = self.pick_var(env, "int")
+                return ("var", v) if v else ("lit", self.rng.randint(0, 9))
             if k in ("len", "sum"):
                 return (k, self.expr("V", env, d - 1))
             if k == "first":
