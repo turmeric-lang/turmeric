@@ -8553,10 +8553,12 @@ void let_binding_push_scope_frees(EmitCtx *ctx, Buf *body, const Expr *e, uint32
     char *bn = name_for_binding(ctx, b);
     Buf st; buf_init(&st);
     if (let_binding_env_freeable(e, i)) {
+        if (g_opt_owned_sig) osig_note_base_free(b);
         buf_printf(&st, "TUR_CLOSURE_DROP(%s)", bn);
     } else if (let_binding_box_freeable(e, i)) {
         buf_printf(&st, "tur_result_box_free((int64_t)(intptr_t)%s)", bn);
     } else if (let_binding_fnfld_freeable(e, i)) {
+        if (g_opt_owned_sig) osig_note_base_free(b);
         char *mn = mangle_adt_name(b->type.as.adt_.def->name);
         buf_printf(&st, "drop_fnfields_tur_adt_%s((void *)&%s)", mn, bn);
         free(mn);
@@ -8664,6 +8666,9 @@ void let_binding_push_scope_frees(EmitCtx *ctx, Buf *body, const Expr *e, uint32
         Buf r; buf_init(&r);
         int save_indent = ctx->indent;
         ctx->indent = 0;
+        /* (the whole value's lambdas: not a drop that leaves out a field
+         * handed on, or a payload a `match` took) */
+        if (g_opt_owned_sig && scp_out < 0 && !scp_sk.n) osig_note_base_free(b);
         if (scp_out >= 0)
             struct_scp_drop_walk(ctx, &r, bn, b->type, "TUR_CLOSURE_DROP(", ");", false,
                                  scp_out);
@@ -8902,6 +8907,7 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
         }
         for (uint32_t i = 0; i < e->as.let_.n; i++) {
             if (let_binding_env_freeable(e, i)) {
+                if (g_opt_owned_sig) osig_note_base_free(e->as.let_.bindings[i].binding);
                 env_free_names = (char **)realloc(env_free_names,
                                                   (n_env_free + 1) * sizeof(char *));
                 env_free_names[n_env_free++] =
@@ -9041,6 +9047,8 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
             if (let_binding_sum_closure_freeable(ctx, e, i, &d) ||
                 (scp_out = let_binding_struct_scp_handout(ctx, e, i, &d)) >= 0 ||
                 sum_scp_match_handout(ctx, e, i, &d, &sk)) {
+                if (g_opt_owned_sig && scp_out < 0 && !sk.n)
+                    osig_note_base_free(e->as.let_.bindings[i].binding);
                 scp_free_names = (char **)realloc(scp_free_names,
                     (n_scp_free + 1) * sizeof(char *));
                 scp_free_types = (Type *)realloc(scp_free_types,

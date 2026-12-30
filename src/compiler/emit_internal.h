@@ -1828,6 +1828,7 @@ bool ensure_osig_pin(EmitCtx *ctx);
 bool elab_ownsig_pin_used(void);   /* elab_owned.c: the owned-sig pass wrote a tur_osig_closure_pin call */
 /* elab_ownsig.c: the emitter registered a free of this lambda local (TUR-W0727 is then not said for it) */
 void osig_note_base_free(const struct Binding *b);
+void osig_note_base_kept(const struct Binding *b);   /* ...or lowered it with no free registered */
 bool ensure_polybox(EmitCtx *ctx);
 bool ensure_polycopy(EmitCtx *ctx);
 /* catch-unwind-aggregate-return-miscompiled: per-type boxing trampoline for an

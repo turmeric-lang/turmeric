@@ -9668,6 +9668,7 @@ static void emit_sum_let_closure_reap(CE *ce, const Expr *let, uint32_t i,
     emit_let_spine_reap(ce, let, i, bct, bn);
     emit_let_vsp_box_reap(ce, let, i, bct, bn);
     if (!emit_let_binding_sum_closure_freeable(ce->ctx, let, i)) return;
+    if (g_opt_owned_sig) osig_note_base_free(let->as.let_.bindings[i].binding);
     emit_sum_closure_payload_reap(ce->ctx, ce->out, bn, let->as.let_.bindings[i].binding->type);
     /* (a `^mut` local: its fresh stores register theirs too -- emit_set_stmt) */
     emit_scp_set_register_reap(let->as.let_.bindings[i].binding);
@@ -9687,6 +9688,7 @@ static void emit_tailcall_sum_closure_reap(CE *ce, const CTerm *t, const char *d
     emit_let_spine_reap(ce, let, i, drt, tmp);
     emit_let_vsp_box_reap(ce, let, i, drt, tmp);
     if (!emit_let_binding_sum_closure_freeable(ce->ctx, let, i)) return;
+    if (g_opt_owned_sig) osig_note_base_free(let->as.let_.bindings[i].binding);
     emit_sum_closure_payload_reap(ce->ctx, ce->out, tmp, let->as.let_.bindings[i].binding->type);
 }
 
@@ -12407,6 +12409,13 @@ static void emit_letraw(CE *ce, const CTerm *t) {
             emit_letrec_knot_end(ce->ctx, &ce->knot_saves[--ce->n_knot_saves]);
     }
     bool loop_reap_pushed = false;
+    if (g_opt_owned_sig && t->as.letraw.x.bind && !t->as.letraw.reap_env) {
+        const Expr *ke = t->as.letraw.e;
+        while (ke && ke->kind == EX_ASCRIBE) ke = ke->as.ascribe_.inner;
+        if (ke && (ke->kind == EX_CLOSURE || ke->kind == EX_POLY_WRAP || ke->kind == EX_FN_TO_FAT ||
+                   ke->kind == EX_POLY_TO_FAT))
+            osig_note_base_kept(t->as.letraw.x.bind);
+    }
     if (t->as.letraw.reap_env) {
         if (g_opt_owned_sig) osig_note_base_free(t->as.letraw.x.bind);
         /* closure-drop-glue: flag-on this env is headered (env[-1] drop-glue),
@@ -12502,6 +12511,7 @@ static void emit_fnfield_reap(CE *ce, Buf *out, CVar x, const char *bn, bool onc
     const char *bct = binder_ctype_full(ce->ctx, x.ty, x.type);
     if (!bct || strncmp(bct, "tur_adt_", 8) != 0 || strchr(bct, '*')) return;
     const CtorDef *ctor = def->ctors[0];
+    if (g_opt_owned_sig && mask == UINT32_MAX) osig_note_base_free(xb);
     const char *fn = once ? "__dk_reap_closure_once" : "__dk_reap_closure";
     for (uint32_t fi = 0; fi < ctor->n_fields; fi++) {
         const Type *ft = ctor->fields[fi].full_type;

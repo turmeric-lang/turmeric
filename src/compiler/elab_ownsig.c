@@ -5437,10 +5437,57 @@ static OPinWarn *g_epin;
 static uint32_t g_n_epin, g_cap_epin;
 static const Binding **g_bfreed;
 static uint32_t g_n_bfreed, g_cap_bfreed;
-static bool pin_fn_local(const Binding *b) {
+static bool pin_fn_local_on(void) {
     static int off = -1;
     if (off < 0) off = getenv("TUR_OSIG_NO_PIN_FN_DEFER") != NULL;
-    return !off && b && fn_bind(b) && !b->is_param && !b->is_mut && !b->is_global;
+    return !off;
+}
+static bool pin_fn_local(const Binding *b) {
+    return pin_fn_local_on() && b && fn_bind(b) && !b->is_param && !b->is_mut && !b->is_global;
+}
+/* What a type owns: 0 nothing, 1 lambdas and nothing else, -1 anything
+ * else (a container, a heap node, a type this does not read). */
+static int fn_only(Os *os, const Type *t, int depth) {
+    if (!t || depth > 4) return -1;
+    if (t->kind == TY_FN) return t->as.fn.cfnptr ? 0 : 1;
+    if (!tracked(os, t)) return 0;
+    struct AdtDef *def = NULL;
+    Type args[16];
+    uint8_t n = 0;
+    if (t->kind == TY_ADT && t->as.adt_.def) def = (struct AdtDef *)t->as.adt_.def;
+    else if (!type_extract_adt_app(t, &def, args, &n) || !def) return -1;
+    if (def->is_self_recursive || def->is_heap || def->n_ctors == 0) return -1;
+    int r = 0;
+    for (uint32_t ci = 0; ci < def->n_ctors; ci++) {
+        const CtorDef *c = def->ctors[ci];
+        if (!c) return -1;
+        for (uint32_t fi = 0; fi < c->n_fields; fi++) {
+            const CtorField *f = &c->fields[fi];
+            if (f->drop_inner_def || f->erased_adt) return -1;
+            if (!f->full_type) {
+                switch (f->kind) {
+                    case TY_NIL: case TY_BOOL: case TY_INT: case TY_FLOAT: case TY_CSTR: continue;
+                    default: return -1;
+                }
+            }
+            Type ft = n ? substitute_adt_app_type_owned(f->full_type, def, args) : *f->full_type;
+            int fc = fn_only(os, &ft, depth + 1);
+            if (n) free_struct_app_type(ft);
+            if (fc < 0) return -1;
+            r |= fc;
+        }
+    }
+    return r;
+}
+/* A struct or sum local whose owned parts are all lambdas, pinned across a
+ * `perform`: as for a lambda local, what frees those lambdas is the base
+ * compiler's -- the local's own reap, or the reap of the lambda local a
+ * constructor argument named -- and the emitter says which it wrote. */
+static bool pin_fn_holder(Os *os, const Binding *b) {
+    static int off = -1;
+    if (off < 0) off = getenv("TUR_OSIG_NO_PIN_FN_DEFER") != NULL || getenv("TUR_OSIG_NO_PIN_HOLDER_DEFER") != NULL;
+    return !off && b && !fn_bind(b) && !b->is_param && !b->is_mut && !b->is_global && !b->is_mut_cell &&
+           elab_type_is_ground(&b->type) && fn_only(os, &b->type, 0) == 1;
 }
 static void epin_add(const Binding *b, Span sp) {
     for (uint32_t i = 0; i < g_n_epin; i++) if (g_epin[i].b == b) return;
@@ -5461,12 +5508,59 @@ void osig_note_base_free(const Binding *b) {
     g_bfreed[g_n_bfreed++] = b;
     if (g_trace) fprintf(stderr, "osig: base frees '%s'\n", b->name ? b->name->name : "?");
 }
+/* (a function can be lowered twice, plainly and for a handler to run: one
+ * lowering that binds the local and registers no free of it is a leak on
+ * that path, whatever the other does) */
+static const Binding **g_bkept;
+static uint32_t g_n_bkept, g_cap_bkept;
+void osig_note_base_kept(const Binding *b) {
+    if (!g_n_epin || !b) return;
+    for (uint32_t i = 0; i < g_n_bkept; i++) if (g_bkept[i] == b) return;
+    if (g_n_bkept == g_cap_bkept) {
+        g_cap_bkept = g_cap_bkept ? g_cap_bkept * 2 : 16;
+        g_bkept = (const Binding **)realloc(g_bkept, g_cap_bkept * sizeof *g_bkept);
+    }
+    g_bkept[g_n_bkept++] = b;
+    if (g_trace) fprintf(stderr, "osig: base keeps '%s'\n", b->name ? b->name->name : "?");
+}
+static bool base_freed(const Binding *b) {
+    bool freed = false;
+    for (uint32_t k = 0; !freed && k < g_n_bfreed; k++) freed = g_bfreed[k] == b;
+    for (uint32_t k = 0; freed && k < g_n_bkept; k++) if (g_bkept[k] == b) freed = false;
+    return freed;
+}
+/* `(Holder cap 0)`: every lambda the local holds is a lambda local named as
+ * a constructor argument, and the emitter registered a free of each. */
+static bool base_freed_by_args(const Binding *b) {
+    const Expr *x = b->let_init;
+    while (x && x->kind == EX_ASCRIBE) x = x->as.ascribe_.inner;
+    if (!x || x->kind != EX_CALL || !x->as.call_.ctor) return false;
+    bool any = false;
+    for (uint32_t i = 0; i < x->as.call_.n_args; i++) {
+        const Expr *a = x->as.call_.args[i];
+        while (a && (a->kind == EX_ASCRIBE || a->kind == EX_POLY_WRAP))
+            a = a->kind == EX_ASCRIBE ? a->as.ascribe_.inner : a->as.poly_wrap_.inner;
+        if (!a) return false;
+        if (a->type.kind == TY_FN && !a->type.as.fn.cfnptr) {
+            if (a->kind != EX_VAR || !a->as.var.binding || a->as.var.binding->is_global ||
+                a->as.var.binding->is_param || !base_freed(a->as.var.binding))
+                return false;
+            any = true;
+        } else if (a->type.kind != TY_INT && a->type.kind != TY_BOOL && a->type.kind != TY_FLOAT &&
+                   a->type.kind != TY_CSTR && a->type.kind != TY_NIL) {
+            return false;
+        }
+    }
+    return any;
+}
 void elab_ownsig_emit_done(void) {
     for (uint32_t i = 0; i < g_n_epin; i++) {
-        bool freed = false;
-        for (uint32_t k = 0; !freed && k < g_n_bfreed; k++) freed = g_bfreed[k] == g_epin[i].b;
-        if (!freed) pinned_emit(g_epin[i].b, g_epin[i].sp);
+        const Binding *b = g_epin[i].b;
+        if (!base_freed(b) && !(!fn_bind(b) && base_freed_by_args(b))) pinned_emit(b, g_epin[i].sp);
     }
+    free(g_bkept);
+    g_bkept = NULL;
+    g_n_bkept = g_cap_bkept = 0;
     free(g_epin);
     g_epin = NULL;
     g_n_epin = g_cap_epin = 0;
@@ -5528,7 +5622,7 @@ static void pin_live(Os *os, Span sp, const Symbol *eff, const Expr *call) {
                 Binding *pb = os->live[i];
                 if (pin_fn_struct(os, pb)) {
                     if (!warn_skips(os, pb, sp)) pinwarn_add(pb, sp);
-                } else if (pin_fn_local(pb)) {
+                } else if (pin_fn_local(pb) || pin_fn_holder(os, pb)) {
                     if (!warn_skips(os, pb, sp)) epin_add(pb, sp);
                 } else {
                     warn_pinned(os, pb, sp);
@@ -6502,7 +6596,11 @@ void elab_ownsig_finish(Elab *e) {
         bool freed = base_fn_marks(b);
         for (uint32_t k = 0; !freed && k + 1 < g_n_ptaken; k += 2)
             freed = g_ptaken[k + 1] == b && base_fn_marks(g_ptaken[k]);
-        if (!freed) pinned_emit(b, g_pinwarn[i].sp);
+        /* (no mark of the base compiler's on it: the lambdas it holds may
+         * still be freed under the names they were bound to -- the emitter's
+         * answer, as for a lambda local) */
+        if (!freed && pin_fn_local_on()) epin_add(b, g_pinwarn[i].sp);
+        else if (!freed) pinned_emit(b, g_pinwarn[i].sp);
     }
     free(g_pinwarn);
     g_pinwarn = NULL;
@@ -9594,7 +9692,7 @@ void elab_ownsig_program(Elab *e, Expr **items, uint32_t n_items) {
     g_n_fns = 0;
     /* (warnings a unit left waiting, on a path that emitted nothing: their
      * bindings are that unit's and gone) */
-    g_n_epin = g_n_bfreed = 0;
+    g_n_epin = g_n_bfreed = g_n_bkept = 0;
     gu_reset();
     g_unk_sets = g_unk_reads = false;
     g_final = false;
