@@ -68,7 +68,10 @@
 > of them uses of freed memory the pass accepted (holes 37 and 38):
 > all fixed or warned, the fourth batch found none (796 probes as
 > expected, the silent-leak list at 44, every other number
-> unchanged). Open and
+> unchanged); the twenty-ninth takes the leak gate's wrong warnings
+> from 33 to 23 by letting the emitter say which lambdas the base
+> compiler frees, and gives two leaks the wrong warning had hidden a
+> warning that names them (801 probes). Open and
 > next**; the one program that
 > failed to build with the flag is refused; the 18 open
 > `owned-containers` reports are measured under this flag and none is
@@ -7290,6 +7293,110 @@ the leak gate, which this part did not move.
   backend lowers) turned up at two sites, `run_after` and the assignment
   of a global; a third site would fail the same way. 0 BUILD lines in
   the 12,000 programs above and 0 build failures in the forced-on suite.
+
+### Step 8, twenty-ninth part (2026-12-30): the wrong warnings, first group
+
+Asked for: start on the 33 leak-gate fixtures that run leak-free and are
+warned that they leak. They fall in three groups by what the warning
+says: 16 carry `TUR-W0727` ("live across this `perform`, and a handler
+may resume twice"), 10 say the pass has no free for a value of the type,
+7 say the value was captured or stored where nothing is freed. This part
+takes the first group. **23 are left** (19 with `TUR-W0731`, 4 with
+`TUR-W0727`).
+
+**1. Why TUR-W0727 was wrong.** It was said of every lambda local held
+across a `perform`, and of every struct or sum that holds one. The pass
+frees none of them (`mk_drop_x`: "lambda-left-to-base"), so whether one
+leaks is whether the base compiler frees it. That is decided where the
+function is lowered, from every use: `(+ t (f 1))` is reaped at the
+handler's boundary after both resumes; other shapes are not. The sixth
+part tried dropping the warning for lambda locals and put it back,
+because three fixtures then leaked with nothing said.
+
+**2. The warning waits for the emitter.** `pin_live` no longer says
+`TUR-W0727` of a lambda local, or of a struct or sum local whose owned
+parts are all lambdas (`fn_only`): it queues it (`epin_add`). The
+emitter names each local it registers a free for
+(`osig_note_base_free`): the continuation-passing emitter's reap of a
+lambda (`letraw.reap_env`), of a struct's lambda fields
+(`emit_fnfield_reap`, all fields only) and of a sum's lambda payload,
+and the direct emitter's scope-end free of each. A lowering that binds
+a lambda local and registers no free records that too
+(`osig_note_base_kept`), since a function can be lowered twice. Once
+every unit is emitted (`elab_ownsig_emit_done`, called from the driver)
+the warning is said for what is left. A struct built from named lambda
+locals, `(Holder cap 0)`, counts as freed when each of them is. A local
+in a function that is never emitted is warned as before. `tur check`
+runs the emitter, so it says the same as a build.
+`TUR_OSIG_NO_PIN_FN_DEFER=1`, `TUR_OSIG_NO_PIN_HOLDER_DEFER=1` for the
+warnings as they were.
+
+**3. What the wrong warning had been hiding.** The three fixtures the
+sixth part named do leak, and the `TUR-W0727` on them named a lambda
+that is freed. Two leaks stood behind it with nothing said of them:
+
+- `mut-aggregate-captured-by-lambda-effects`: a vector in a `^mut`
+  local a lambda captures, 112 B with the flag or without. The pass made
+  the cell the vector's owner (`cell_own`), and the emitter writes no
+  drop for an owning cell where a continuation may run twice
+  (`emit_mut_cell_box_free`: `cps_owned_drops_kept`). The cell is no
+  owner in such a program now and `TUR-W0731` names the vector. Probe
+  `n766`. `TUR_OSIG_NO_CELL_OWN_ONCE=1` for the silence.
+- `mut-closure-captured-by-lambda-effects`: a lambda assigned to a
+  `^mut` local another lambda captures, 72 B with the flag or without.
+  The base compiler frees nothing a captured cell is assigned, with or
+  without an effect. The cell was pinned across the `perform`, and a
+  pinned local with a hidden name gets no warning from either place. A
+  cell the pass has no free for is not pinned now, and the scope's end
+  says `TUR-W0731` of the `^mut` local. Probe `n767`.
+  `TUR_OSIG_NO_CELL_UNPINNED=1` for the silence.
+
+Both still leak, as much as with no flag. Both are warned, and the
+warning names what leaks. `effect-multishot-capturing-lambda` keeps the
+`TUR-W0727` on its sum inside a sum, which leaks (probe `n769`), and
+loses the two on locals that are freed.
+
+**4. Measured** on the final build:
+
+| Check | Result | Against the twenty-eighth part |
+| --- | --- | --- |
+| Leak-gate fixtures that run leak-free and are warned | **23** | 33 |
+| Leak-gate score, the rest | 504 leak-free in all, 13 leak, 11 silent, 35 refused | same |
+| Probes | 801 as expected, 0 not | 796 |
+| Gate | 22 passed, 0 failed, 1 not held | same |
+| Score, 333 owned programs | 211 clean, 18 leak, 0 silent, 104 refused, 0 unsound | same |
+| Explain examples | 104 as written, 0 not | same |
+| Forced-on suite | 4,744 pass, 98 refused, 6 wrong, 158 snapshot, 0 build failures | same, and the same fixtures in each list |
+| Leak comparison | 2,571 clean, 899 same, 86 less, 1 more, 100 not built, 3 stack overflows with the flag, 3 timeouts | one timeout fewer, one clean more |
+| `tests/run.sh` | 5,339 passed, 0 failed | same |
+| `tests/run-flags.sh` | 233 passed, 0 failed | same |
+| Generator, seeds 226 to 233 (2,400 programs) | no FAIL line; every verdict count as on the build before | |
+| Silent-leak list | 44 probes | same |
+
+The ten fixtures that left the list:
+`closure-arg-to-self-handling-callee-freed`,
+`closure-in-confined-struct-multishot`, `cps-byvalue-sum-of-closures`,
+`cps-mut-cell-freed`, `cps-pure-lambda-called-from-closure`,
+`cps-rc-param-lent-across-perform`,
+`fnfield-struct-captured-by-factory-result-freed`,
+`struct-closure-sum-lent-to-reader-freed`,
+`struct-field-closure-sum-freed`,
+`sum-payload-captured-by-local-lambda-freed`. No other verdict on the
+gate moved. Probes `n765` (six shapes of lambda local) and `n768`
+(struct, sum, struct of an `Option`) are clean with no warning; `n632`,
+a wrong warning on record, is no longer warned.
+
+**Not done.** Four fixtures keep a wrong `TUR-W0727`: a `^mut` sum local
+(`sum-closure-local-alias-capture-mut-freed`), a struct built from
+`(ident cap)` (`closure-handed-back-by-generic-call`), a sum handed
+back by a call into a function that does not itself perform
+(`cps-closure-sum-across-signature-freed`), an `if` of two sums of a
+struct (`sum-local-built-by-if-freed`); the emitter frees each by a
+route that does not report yet. The other two groups, 19 fixtures with
+`TUR-W0731`, are untouched: the same question (does the base compiler
+free it) with other answers. A wrong `TUR-W0731` of the same kind
+outside the gate: a `^mut` lambda local a lambda captures that is never
+assigned is warned and does not leak.
 
 ### Roadmap
 
