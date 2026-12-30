@@ -99,299 +99,34 @@ the count "with no warning" in the table goes by file, so a leak in a
 file that has an unrelated warning is counted as warned: the last
 fixture fixed was one.
 
-**Still open, defect 2: 23 fixtures run leak-free and are warned that
-they leak** (33 until 2026-12-30; "Fixed 2026-12-30" at the end). The
-count was 19 while the score counted TUR-W0731 only; TUR-W0726 and
-TUR-W0727 say "is never freed" too. Of the 23, 19 carry TUR-W0731 and 4
-carry TUR-W0727: a `^mut` sum local, a struct built from
-`(ident cap)`, a sum handed back by a call into a plain function, and
-an `if` of two sums of a struct. `grep '^WARNCLEAN'` in the score's
-`results` file lists them.
+**Still open, defect 2: 10 fixtures run leak-free and are warned that
+they leak** (33 until 2026-12-30, 23 after the eleventh round, 10 after
+the twelfth; both at the end). The count was 19 while the score counted
+TUR-W0731 only; TUR-W0726 and TUR-W0727 say "is never freed" too. Of the
+10, 7 carry TUR-W0731 and 3 carry TUR-W0727; the twelfth round's
+section names each. `grep '^WARNCLEAN'` in the score's `results` file
+lists them. Two more carry a wrong TUR-W0725, which the score does not
+count: `sum-local-built-by-if-freed` (`keptp`) and
+`sum-payload-captured-by-lambda-chain-freed` (`kept`), a global
+assigned once whose first value owns nothing.
 
-## 1. A leak the flag adds, with nothing said: 10 fixtures
+**Still open: two shapes leak more with the flag than with none, both
+warned, found 2026-12-30** writing the twelfth round's probes. Neither
+is a fixture; both are the same on the build of 2026-12-27.
 
-`async-fn-param-spawn-awaited`, `closure-combinator-env-released`,
-`closure-moved-into-result-struct-cps`, `httpd-mw-etag`,
-`httpd-mw-request-id`, `httpd-mw-secure-headers`, `httpd-mw-timeout`,
-`httpd-mw-trust-proxy`, `struct-closure-field-handed-out-freed`,
-`sum-local-match-init-over-call-freed`.
+| Probe | Shape | No flag | Flag | Said |
+| --- | --- | --- | --- | --- |
+| `n773` | a vector in a node of a by-value sum that holds itself, `(defdata Ch (Link (fn [int] int) (Vec int) Ch) (End))` | 56 B | 112 B | TUR-W0731 |
+| `n778` | a vector in an unascribed `(Ok v)`, a `(Result (Vec int) B)` local | 56 B | 72 B | TUR-W0731 |
 
-Every one has a function value in it. The smallest
-(`struct-closure-field-handed-out-freed`, 16 B):
-
-```turmeric
-(defstruct F [f : (fn [int] int) n : int])
-(defn get-p [h : (fn [int] int)] : (fn [int] int)
-  (let [w (F (fn [x : int] : int (h (+ x 1))) 3)] (.f w)))
-(defn main [] : int
-  (let [d (fn [x : int] : int (* x 7))]
-    (println ((get-p d) 2)))
-  0)
-```
-
-With no flag the base compiler frees `d`. With the flag the pass takes
-`d` as handed to a callee that keeps it, places no free, and says
-nothing: a function-valued local handed to a call is left out of
-TUR-W0731 on purpose, because a lambda handed to a spawn is freed by the
-spawn and the pass cannot tell the two callees apart (plan, "Run 64").
-
-The other 19 of the 29 leak with a warning (TUR-W0726 or TUR-W0727, three
-with TUR-W0731 too): `closure-arg-captured-by-factory-result-freed`,
-`closure-arg-owned-by-result-struct`, `closure-moved-and-called`,
-`closure-moved-and-called-cps`, `closure-moved-past-pure-call-cps`,
-`closure-moved-to-its-destination`, `closure-struct-partly-owned`,
-`cps-fnfield-struct-handed-back-after-perform`,
-`fn-param-boxed-into-local-holder-freed`, `fn-value-join-box-reclaimed`,
-`fnfield-struct-binder-borrowed-closure`,
-`fnfield-struct-captured-by-factory-result-freed`,
-`fnfield-struct-lent-to-performing-reader-freed`,
-`fnfield-struct-not-returned-by-generic-freed`,
-`fnfield-struct-through-generic-identity-freed`,
-`mut-cell-owned-by-its-one-lambda`,
-`mut-cell-shared-by-struct-lambdas-cps`,
-`struct-field-closure-sum-freed`,
-`sum-closure-payload-fresh-call-dropped`. A leak with a warning is inside
-the beta bar; each is still a program the flag makes leak.
-
-## 2. A warning that says "so it leaks" on a program that does not: 17 fixtures
-
-`async-shared-env-generic-capture`, `await-in-generic-capturing-lambda`,
-`byvalue-recursive-fresh-scrutinee-dropped`, `closure-env-owns-capture`,
-`closure-field-drop-glue-defdata`, `closure-in-escaping-struct-kept`,
-`closure-sum-captured-by-returned-lambda-freed`,
-`ctl-hoisted-sum-box-into-struct-field`,
-`effect-ctor-operand-hoist-box-freed`,
-`fnfield-struct-kept-by-performing-callee`,
-`generic-affine-local-dropped`, `if-arm-grounded-by-later-arm`,
-`numvec-class`, `struct-field-closure-sum-sibling-local-freed`,
-`sum-closure-recursive-local-dropped`,
-`sum-payload-captured-by-lambda-chain-freed`,
-`unascribed-result-local-node-freed`.
-
-Each builds with a TUR-W0731 and runs leak-free (the score's WARNCLEAN
-line; 0 on the 333 owned programs). Three wordings:
-
-- "the owned-sig pass has no free for a value of type tyvar" (or `Chain`,
-  `(Result Handler B)`): the base compiler frees it;
-- "a lambda that may outlive it captured it here, and a lambda does not
-  free what it captured": the base compiler's closure env does;
-- "it is stored or handed here where the owned-sig pass frees nothing":
-  the base compiler frees it there.
-
-The pass warns of what it does not free. It does not know what the base
-compiler still frees.
-
-## Fixed 2026-12-24: the base compiler's free mark taken off a value the pass does not free
-
-`(ok? (ok 1))` leaked the `Result` box with the flag and not without (16
-B a call; `result-typed-basic`, `erased-sum-box-scope-drop`,
-`return-dispatched-sum-mint-constrained-instance`,
-`sum-payload-drop-dictionary-dispatch`). The base compiler marks a fresh
-sum box handed to a reader "free after the reader". The pass took that
-mark off every tracked argument of a known callee, so that it and the
-base compiler would not both free it, and then bound and freed the value
-only when its type has a free the pass knows (`temp_binds`). An erased
-`(Result int E)` with `E` not yet fixed has none. The mark now stays
-unless the pass binds the value (`src/compiler/elab_ownsig.c`, the call
-walk). 4 of the 14 silent leaks first measured.
-
-## Fixed 2026-12-24 (second round): three causes among the 10 silent leaks
-
-- **The library's http middleware (5 fixtures, clean now).** A `^fat`
-  handle the function owns, read by one lambda: the lambda frees it, as
-  with no flag (`fat_sole_reader`, `src/compiler/elab_ownsig.c`). Probe
-  `n577`, fixture `owned-sig-fat-handle-owned-by-its-one-lambda`.
-- **A sum local whose value is a `match` over a call (the direct half of
-  `sum-local-match-init-over-call-freed`).** The emitter reads through
-  the hidden local the pass carries the value in
-  (`vsp_value_tails_fresh`, `src/compiler/emit_expr.c`). Probe `n579`,
-  fixture `owned-sig-sum-local-match-init-box-freed`. The same local in a
-  function that performs still leaks its box.
-- **A plain function parameter the function owns, captured by a lambda
-  (2 fixtures: `struct-closure-field-handed-out-freed`,
-  `closure-combinator-env-released`): still a leak, warned now.** Probe
-  `n578`. The same warning is wrong on 2 fixtures that do not leak (they
-  joined defect 2).
-
-## Fixed 2026-12-24 (third round): the last three leaks with nothing said
-
-Each was the pass taking the base compiler's free away and not freeing.
-
-- **`sum-local-match-init-over-call-freed`, the performing half.** The
-  effect backend asked its question of the pass's hidden local, never of
-  the `let` local (`src/passes/cps_ir.c`). Probe `n585`, fixture
-  `owned-sig-sum-local-match-init-box-freed-cps`.
-- **`closure-moved-into-result-struct-cps`.** A struct of lambdas bound
-  to a `handle`'s value: the pass never frees it and no longer clears
-  the base compiler's free of it (`bind_role`,
-  `src/compiler/elab_ownsig.c`; for a `handle`, an `await` or a
-  `perform` only: the same rule for any "view of nobody" freed one
-  lambda twice, which the forced-on suite caught before a commit).
-  Probes `n583`, `n587`, fixture
-  `owned-sig-struct-of-lambdas-from-handle-freed`.
-- **`async-fn-param-spawn-awaited`.** A `^fat` function parameter handed
-  bare to `async` was read as consumed; it "may be kept", as a plain
-  one is. Probe `n584`, fixture
-  `owned-sig-fat-fn-param-spawned-freed-by-caller`.
-
-## Fixed 2026-12-24 (fourth round): a struct of lambdas kept across a `perform`
-
-In a program with a handler that resumes twice, the pass never frees a
-local that is live across a `perform`; for a struct of lambdas it had
-also cleared the base compiler's free, which runs once at the handler's
-boundary. A local pinned that way, and for no other reason, keeps that
-free now (`pin_live`, `elab_ownsig_finish`, `src/compiler/elab_ownsig.c`),
-and TUR-W0727 is said for it only where the free does not stand. 8
-fixtures are clean again: `closure-arg-owned-by-result-struct`,
-`closure-moved-to-its-destination`,
-`cps-fnfield-struct-handed-back-after-perform`,
-`fnfield-struct-lent-to-performing-reader-freed`,
-`fnfield-struct-not-returned-by-generic-freed`,
-`fnfield-struct-through-generic-identity-freed`,
-`mut-cell-owned-by-its-one-lambda`,
-`mut-cell-shared-by-struct-lambdas-cps`. Probes `n588`, `n589`, fixture
-`owned-sig-struct-of-lambdas-across-multishot-perform-freed`.
-
-## Fixed 2026-12-25 (fifth round): a lambda called by name while its struct holds it
-
-`(let [cap (fn ..) h (Holder cap 1)] (cap 2) .. h)` was read as two
-holders of `cap` and marked never-freed (TUR-W0726). The call is a
-borrow of `h`'s field while `h` is still owned whole, unmoved and in
-scope (`held_live`, `src/compiler/elab_ownsig.c`). 4 fixtures are clean
-again: `closure-moved-and-called`, `closure-moved-and-called-cps`,
-`closure-moved-past-pure-call-cps`,
-`sum-closure-payload-fresh-call-dropped`. Probes `n590`, `n591`, fixture
-`owned-sig-lambda-called-by-name-while-its-struct-holds-it`.
-
-## Fixed 2026-12-25 (sixth round): the holders of a lambda that has more than one are counted
-
-A lambda with two holders at once (a struct a callee returned and the
-caller's own name; a global and a struct) was marked never-freed
-(TUR-W0726). Each store by the name now takes one more hold, the name
-keeps its own to the end of its scope, and the last holder to let go
-frees the lambda (`osig_counted`, `tur_osig_closure_retain`; plan,
-"Step 8, eighth part"). 3 fixtures that leaked with the flag only are
-clean: `closure-struct-partly-owned`, `fn-value-join-box-reclaimed`,
-`fnfield-struct-binder-borrowed-closure`. So are 2 that leak with no
-flag: `closure-move-refused`, `closure-moved-to-its-destination-kept`.
-3 fixtures lost a wrong warning. The shapes that cannot be counted keep
-the mark and the warning (probe `n593`). Probes `n592`, `n593`, fixture
-`owned-sig-lambda-holders-counted`.
-
-The count as first built had a use-after-free that no fixture of the
-leak gate showed: a counted `^fat` parameter that also left as the value
-of a function of type `ptr<void>` was freed under its reader. The
-forced-on suite found it (`vec-captureless-fat-closure-readback`,
-`vec-typed-fat-closure-readback`); such a name keeps the mark now
-(probe `n594`).
-
-## Fixed 2026-12-25 (seventh round): the lambda that leaves owns the function parameter it captured
-
-`(defn mk [f : (fn [int] int)] : (fn [int] int) (fn [x : int] : int (f x)))`:
-the factory took `f` over and nothing freed it (TUR-W0731). Where the
-lambda that leaves is the one thing that can still reach `f`, it owns
-`f` and frees it when it is freed; a path of the factory that makes no
-lambda frees `f` itself (plan, "Step 8, ninth part"). 3 fixtures that
-leaked with the flag only are clean, with no warning:
-`closure-arg-captured-by-factory-result-freed`,
-`closure-combinator-env-released`,
-`struct-closure-field-handed-out-freed`. 1 lost a wrong warning
-(`fresh-closure-nonscalar-captures`). Probes `n595` to `n604`, fixture
-`owned-sig-fn-param-taken-by-returned-lambda`.
-
-Two faults on the way, both closed before this was committed as done: a
-double free where the caller is emitted in continuation style (no probe
-had it), and, from the first fix for that, two fixtures of this gate
-that leaked 24 B each (`closure-handed-back-by-generic-call`,
-`closure-in-confined-struct-multishot`). This score found the second;
-nothing else did.
-
-**Found beside it, not from this round:** a `^mut` local that holds a
-lambda and is given another leaked with the flag (24 B a turn; 48 B
-without it) and nothing said so (probe `n605`).
-
-## Fixed 2026-12-25 (eighth round): a `^mut` local that holds a lambda
-
-Step 8's tenth part of the plan. The pass frees the lambda such a local
-held when the local is assigned, and writes its scope-end free itself.
-`n605` is clean. The gate's numbers do not move (none of its fixtures
-has the shape): 496 clean, 16 leak, 11 of them with no warning, 35
-refused, 31 warned though clean; the 3 that leak with the flag only are
-the same three. Two fixtures outside the gate that leaked with the flag
-are clean with it (`mut-closure-local-reassigned`,
-`fn-cell-capturing-closure`).
-
-**Still open from that shape:** the same local in a handler clause's
-body leaks with nothing said (probe `n617`; the same with no flag). In a
-function that performs it leaks and TUR-W0731 says so.
-
-## Fixed 2026-12-25 (ninth round): an unnamed-field constructor, and a struct of lambdas a factory's lambda captured
-
-Step 8's eleventh part of the plan. Two of the three fixtures that
-leaked with the flag only are clean:
-
-- `fn-param-boxed-into-local-holder-freed` (1,696 B before): a
-  one-constructor `defdata` with unnamed fields had no free
-  (`(let [p (Hd 3 f)] ..)`); it has one now, a `match` that binds each
-  owning field and frees it.
-- `fnfield-struct-captured-by-factory-result-freed` (144 B before): the
-  lambda a factory returns now owns the struct parameter it captured,
-  when everything the struct owns is a function field. **It keeps two
-  TUR-W0727 warnings, which are wrong now**: it is one more in defect 2
-  (32).
-
-The gate: 498 clean, 14 leak, 11 of them with no warning, 35 refused,
-32 warned though clean. One fixture outside the gate that leaked with
-the flag is clean with it
-(`fnfield-struct-captured-by-factory-result-kept`). Two more are
-freed since 2026-12-27: `n623` and `n652`, a `^mut` local whose value
-holds a lambda (the plan's "Step 8, twenty-third part").
-
-**Still open, found in that work, each leaking with nothing said and
-each the same or worse with no flag** (the probes pin them; none is one
-of the gate's fixtures): a `^mut` local of such a `defdata` (`n623`;
-freed since 2026-12-27, unless a lambda captured the local, `n718`,
-or the function performs, `n719`);
-such a value inside another (`n624`); the 16-byte box of an `Option` of
-a struct that holds a lambda, in a program that has an effect handler
-(`n634`; fixed in the base compiler 2026-12-25, see defect 1 above).
-And one more wrong warning: a factory's result live across a
-`perform` that a handler resumes twice got TUR-W0727 and is freed
-(`n632`; not said since 2026-12-30).
-
-## Fixed 2026-12-25 (tenth round): a struct's boxed sum of lambdas, which the pass had stopped the base compiler freeing
-
-Step 8's twelfth part of the plan. `struct-field-closure-sum-freed` is
-clean. **This report described it wrongly**: not "a struct live across a
-`perform`, with TUR-W0727" but three functions with no effect and no
-warning, `(let [w (M (fn ..) (B (fn ..)) 3)] ..)` over `(defstruct M [f
-: (fn [int] int) b : Box n : int])`. The warning was for another
-function of the file. The pass freed `f`, built no free for the boxed
-sum `b`, and marked the local in a way that switched off the base
-compiler's free of `b`. The mark is not set for such a struct now.
-
-The gate: 499 clean, 13 leak (all 13 with no flag too), 35 refused, 33
-warned though clean (this fixture is one more: its TUR-W0727 is wrong).
-
-**Still open from that shape** (probe `n637`): where the base compiler
-frees nothing of such a struct, the boxed sum leaks with the flag as
-with none, and nothing says so.
-
-## Fix directions
-
-- For defect 1: frees the pass does not have, for the shapes the probes
-  pin. The check that ties a warning to the function the leak came
-  through exists since 2026-12-25 (`tools/spike/owned-leak-sites.py`,
-  on a `SCORE_STACKS=1` run): of the gate's 13 leaking fixtures it names
-  one, `async-captured-spawn-box-kept`, which leaks with no flag too. It
-  is not in the standing checks yet.
-- For defect 2: ask the base compiler's own "does this local get a free"
-  (the marks it sets on the binding and its init) before saying "so it
-  leaks", or drop "so it leaks" from the three wordings where the pass
-  only knows that it frees nothing itself.
-- Keep `SCORE_SET=leak-check` in the standing checks: both defects were
-  invisible to the suite, the score, the probes and the generator.
-
+(`bash tools/spike/owned-leak-table.sh tools/spike/probes/n773.tur
+tools/spike/probes/n778.tur`. LeakSanitizer's default settings show the
+flag-off build of `n773` clean; the table runs it with no roots on the
+stack.) In both the pass has no free for the type and says so, and
+what the flag adds is the part the base compiler frees with no flag.
+Fix direction: the pass's own free for a sum it has none for today (a
+by-value sum that holds itself; a sum whose type an unfixed type
+variable is part of), or leaving the base compiler's mark on it.
 
 ## Fixed 2026-12-30 (eleventh round): TUR-W0727 on a lambda the base compiler frees, 10 fixtures
 
@@ -439,3 +174,65 @@ lambda captures, and nothing was said of it:
 Both still leak, as much as with no flag; both are warned.
 `effect-multishot-capturing-lambda` keeps its TUR-W0727 on the sum that
 leaks and loses the two on locals that are freed.
+
+## Fixed 2026-12-30 (twelfth round): TUR-W0731 on a value something else frees, 13 fixtures
+
+Step 8's thirtieth part of the plan. TUR-W0731 is said of a local the
+pass does not free. Whether that is a leak is whether something else
+frees it, and four cases had an answer the pass did not ask for:
+
+- **A value of a type variable**, in a generic function every call of
+  which binds that variable to a type that owns nothing. Every call
+  that names a generic function is read for what it binds each type
+  variable to; the warning is dropped when a call was seen and none
+  binds the variable to a type the pass tracks.
+  `generic-affine-local-dropped`, `numvec-class`,
+  `if-arm-grounded-by-later-arm`, `async-shared-env-generic-capture`,
+  `await-in-generic-capturing-lambda`. Probes `n770`, `n779` (clean, no
+  warning); `n771`, `n780` (one call binds a vector: leak, warned).
+- **A by-value sum that holds itself and owns only lambdas.** The base
+  compiler's spine drop frees it, and the emitter says where it writes
+  one. `closure-field-drop-glue-defdata`,
+  `sum-closure-recursive-local-dropped`,
+  `byvalue-recursive-fresh-scrutinee-dropped`. Probes `n772` (clean, no
+  warning), `n773` (a vector in each node: the table above).
+- **A lambda, or a struct or sum of lambdas, captured by a lambda that
+  leaves.** The base compiler makes that lambda's captured data the
+  owner, after the pass has run; the warning waits for it.
+  `closure-env-owns-capture`, `closure-in-escaping-struct-kept`,
+  `closure-sum-captured-by-returned-lambda-freed`. Probes `n774`
+  (clean, no warning), `n775`, `n776` (captured by two lambdas, by one
+  of two: leak, warned).
+- **A sum's payload box**, on a sum local pinned across a `perform`
+  (TUR-W0727) and on a sum of a type nothing fixed all of.
+  `sum-local-built-by-if-freed`, `unascribed-result-local-node-freed`.
+  Probes `n777` (clean, no warning), `n778` (the table above).
+
+The gate: 504 run leak-free, of which 10 are warned (23 before); 13
+leak, 11 of them with no warning; 35 refused. No verdict moved but
+those thirteen.
+
+**The 10 left**, each freed by a route that does not report or warned
+for a reason not looked at yet:
+
+- TUR-W0727: a `^mut` sum local
+  (`sum-closure-local-alias-capture-mut-freed`), a struct built from
+  `(ident cap)` (`closure-handed-back-by-generic-call`), a sum handed
+  back by a call and lent to another
+  (`cps-closure-sum-across-signature-freed`).
+- TUR-W0731, "a lambda that may outlive it captured it": a struct
+  parameter (`fnfield-struct-kept-by-performing-callee`), a lambda that
+  is one of a chain (`sum-payload-captured-by-lambda-chain-freed`).
+- TUR-W0731, "stored or handed here where the pass frees nothing": an
+  unnamed value built into a struct field or an effect operation's
+  argument (`ctl-hoisted-sum-box-into-struct-field`,
+  `effect-ctor-operand-hoist-box-freed`,
+  `struct-field-closure-sum-sibling-local-freed`), a struct through a
+  generic function the pass does not check
+  (`fnfield-struct-through-generic-identity-freed`).
+- TUR-W0731, "may be it or another value": `fn-value-join-in-effectful-fn`.
+
+Wrong warnings seen outside the gate and left: a sum parameter matched
+for one field and handed on; a lambda local called once and then
+captured by a lambda that leaves; an unascribed `(Ok h)` whose lambda
+is handed out (it is freed, and warned).

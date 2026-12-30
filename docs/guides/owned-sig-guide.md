@@ -406,13 +406,16 @@ the list to read before trusting an accepted program.
   `perform` is kept in a program that can resume twice, and leaks when a
   handler does not resume. A lambda, or a struct or sum that owns nothing
   but lambdas, is mostly freed all the same, once, after every resume has
-  run; `TUR-W0727` is said only of one that is not. The body of a `gen` is not rewritten, so a
-  container local of a generator is never freed.
+  run; `TUR-W0727` is said only of one that is not. The body of a `gen` is
+  not rewritten, so a container local of a generator is never freed.
 - **`rc<T>` and `ref<T>`** are left to the existing rules.
 - **Generic code.** A generic function that owns a value of a bare type
   variable is checked only when every call fills its type variables with
   plain machine words and it has no typeclass constraint. Otherwise it is
-  unread code, as above.
+  unread code, as above. A local of a type variable that the pass does not
+  free is warned (`TUR-W0731`) only when some call in the program fills
+  that variable with a type that owns something, or when the pass cannot
+  see every call (the function is used as a value, or is a method).
 - **The order of operands.** A new value read by a call is bound to a
   hidden local, evaluated before the call's other arguments. Where that
   could change what the program does, the call is refused (`order`); what
@@ -421,10 +424,10 @@ the list to read before trusting an accepted program.
 **It can make a program leak that does not leak without it, and it can
 warn of a leak that does not happen.** Of 526 ordinary programs the
 suite holds leak-free, none leaks with the flag on today (29 did when
-this was first measured). Another 33
+this was first measured). Another 10 (33 when first counted)
 run leak-free and still build with a warning that says "never freed":
-the pass warns of what it does not free itself and does not know what
-the compiler still frees
+the pass warns of what it does not free itself and does not always know
+what the compiler still frees
 ([report](https://github.com/turmeric-lang/turmeric/blob/main/docs/reported/owned-sig-adds-leaks-and-wrong-warnings-on-leak-checked-fixtures.md)).
 
 It also still leaks, with nothing said about the leak, in 45 small programs
