@@ -1,0 +1,24 @@
+;; expect: clean
+;; warns: none
+;; prints: 2 12 4
+;; A parameter of a type variable captured by a lambda that is handed on,
+;; in a constrained generic function every call of which binds that
+;; variable to a type that owns nothing (`gen-eq`, at `int`).  TUR-W0731
+;; was said of it in the "stored or handed here where the pass frees
+;; nothing" wording; n770's question -- what do the calls bind the
+;; variable to -- is asked whatever was done with the value.  `copied` is
+;; not constrained, is checked once for each type it is used at, and was
+;; never warned.  TUR_OSIG_NO_TV_QUIET=1 for the warning.
+(defstruct P [a : int b : int])
+(defn apply1 [f : (fn [int] int) x : int] : int (f x))
+(defn gid [T] [x : T] : T x)
+(defn gen-eq [T] [(Eq T)] [v : T m : int] : int
+  (apply1 (fn [y : int] : int (if (eq? v v) y 0)) m))
+(defn copied [T] [v : T k : int] : int
+  (let [body (fn [] : int (let [q (gid v)] (* k 2)))]
+    (+ (body) (body))))
+(defn main [] : int
+  (println (gen-eq 5 2))
+  (println (copied (P 1 2) 3))
+  (println (copied "s" 1))
+  0)

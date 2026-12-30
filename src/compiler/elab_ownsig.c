@@ -2682,6 +2682,8 @@ static void gu_emit(OGu *u) {
                who, b->is_mut_cell ? "its type" : "type ", b->is_mut_cell ? "" : type_name(b->type), tail);
         return;
     }
+    /* (a value of a type variable, whatever was done with it: tvq_quiet) */
+    if (b->type.kind == TY_TYVAR && g_gu_home) { g_gu_say_b = b; g_gu_say_home = g_gu_home; }
     /* (captured by a lambda that leaves: the base compiler may make that
      * lambda's captured data the owner of a lambda, or of a struct or sum
      * that owns only lambdas -- Binding.owned_by_capture, decided after this
