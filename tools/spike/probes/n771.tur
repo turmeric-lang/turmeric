@@ -1,0 +1,29 @@
+;; expect: leak
+;; warns: TUR-W0731
+;; prints: 5 3 7 4
+;; The attack on n770: the same generic functions, and one call that binds
+;; the type variable to a vector -- directly (`inner v`), and through a
+;; caller's own type variable (`outer v`).  The copy each makes leaks (112 B
+;; with the flag; 168 B with none, where the argument leaks as well), and
+;; the warning stands.
+(defclass Mk [v]
+  (mk-copy [^borrow a : v] : v)
+  (peek [^borrow a : v] : int))
+(definstance Mk [int]
+  (mk-copy [a] : int a)
+  (peek [a] : int a))
+(definstance Mk [(Vec int)]
+  (mk-copy [a] : (Vec int) (vec-of (vec-len a) 2 3))
+  (peek [a] : int (vec-len a)))
+(defn inner [V] [(Mk V)] [^borrow a : V] : int
+  (let [c (mk-copy a)]
+    (peek c)))
+(defn outer [W] [(Mk W)] [^borrow a : W] : int
+  (+ 1 (inner a)))
+(defn main [] : int
+  (let [v (vec-of 1 2)]
+    (println (inner 5))
+    (println (inner v))
+    (println (outer 6))
+    (println (outer v)))
+  0)

@@ -1,0 +1,42 @@
+;; expect: clean
+;; warns: none
+;; prints: 19 19 6 3 13
+;; A by-value sum that holds itself and owns nothing but lambdas: built in
+;; place, handed back by a call, built over a lambda local, matched where
+;; it is made, and held across a `perform` a handler resumes twice.  The
+;; pass has no free for the type; the base compiler's spine drop frees
+;; every node and each node's lambda.  TUR-W0731 ("no free for a value of
+;; type Ch") was said of each, and TUR-W0727 of the last.  Both wait for
+;; the emitter since step 8's thirtieth part, which says where it writes
+;; that drop.  TUR_OSIG_NO_SPINE_DEFER=1 for the five warnings.
+(defeffect Pick [] : int)
+(defdata Ch (Link (fn [int] int) Ch) (End))
+(defn sum-ch [^borrow c : Ch x : int] : int
+  (match c
+    (Link f t) (+ (f x) (sum-ch t x))
+    (End)      0))
+(defn mk [k : int] : Ch
+  (Link (fn [x : int] : int (+ x k))
+        (Link (fn [x : int] : int (* x k)) (End))))
+(defn across [k : int] : int
+  (let [c (mk k)
+        j (perform (Pick))]
+    (sum-ch c j)))
+(defn shapes [] : int
+  (let [k 3
+        c (Link (fn [x : int] : int (+ x k))
+                (Link (fn [x : int] : int (* x k)) (End)))]
+    (println (sum-ch c 4)))
+  (let [c (mk 4)]
+    (println (sum-ch c 3)))
+  (let [f (fn [x : int] : int (+ x 1))
+        c (Link f (End))]
+    (println (sum-ch c 5)))
+  (match (mk 2)
+    (Link f t) (println (f 1))
+    (End)      (println 0))
+  0)
+(defn main [] : int
+  (shapes)
+  (println (handle (across 2) (Pick [] ^multishot k) (+ (resume k 1) (resume k 2))))
+  0)

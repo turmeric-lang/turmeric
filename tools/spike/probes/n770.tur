@@ -1,0 +1,36 @@
+;; expect: clean
+;; warns: none
+;; prints: 5 7 -9 7 12
+;; A local typed by a type variable of a generic function, where every
+;; call binds that variable to a type that owns nothing (`int`, an opaque
+;; handle).  "The pass has no free for a value of type tyvar" was said of
+;; each, and it leaks nothing: there is nothing to free.  A constrained
+;; generic is never checked with its type variables plain, so the question
+;; is asked for the warning alone, of every call that names the function
+;; (step 8's thirtieth part).  `inner` is reached through `outer`'s own
+;; type variable.  TUR_OSIG_NO_TV_QUIET=1 for the three warnings.
+(defopaque Res :int)
+(defclass Mk [v]
+  (mk-copy [^borrow a : v] : v)
+  (peek [^borrow a : v] : int))
+(definstance Mk [int]
+  (mk-copy [a] : int a)
+  (peek [a] : int a))
+(definstance Mk [Res]
+  (mk-copy [a] : Res a)
+  (peek [a] : int (:: a int)))
+(defn inner [V] [(Mk V)] [^borrow a : V] : int
+  (let [c (mk-copy a)]
+    (peek c)))
+(defn outer [W] [(Mk W)] [^borrow a : W] : int
+  (let [d (mk-copy a)]
+    (+ (peek d) (inner a))))
+(defn pick [A] [x : A c : bool] : (Option A)
+  (if c (none) (some x)))
+(defn main [] : int
+  (println (inner 5))
+  (println (inner (:: 7 Res)))
+  (println (match (pick 7 true) (Some x) x (None) -9))
+  (println (match (pick 7 false) (Some x) x (None) -9))
+  (println (outer 6))
+  0)

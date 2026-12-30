@@ -1,0 +1,21 @@
+;; expect: leak
+;; warns: TUR-W0731
+;; prints: 6
+;; OPEN (leaks more with the flag than without, warned): the attack on
+;; n772 -- such a sum with a vector in each node.  112 B with the flag,
+;; 56 B with none (owned-leak-table.sh; LeakSanitizer's default settings
+;; show 56 B and nothing).  TUR-W0731 says "no free for a value of type
+;; Ch": the pass has none, and the vector is not one of the lambdas the
+;; base compiler's spine drop frees.  Found writing n772; the same on the
+;; build of 2026-12-27.
+(defdata Ch (Link (fn [int] int) (Vec int) Ch) (End))
+(defn run [^borrow c : Ch x : int] : int
+  (match c
+    (Link f v t) (run t (+ (vec-len v) (f x)))
+    (End)        x))
+(defn a [k : int] : int
+  (let [c (Link (fn [x : int] : int (+ x k)) (vec-of 1 2) (End))]
+    (run c 1)))
+(defn main [] : int
+  (println (a 3))
+  0)

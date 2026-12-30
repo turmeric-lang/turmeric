@@ -9590,14 +9590,29 @@ static void cps_site_clear(CE *ce, char *close) {
  * local is left alone: a `set!` may replace the value the copy records. */
 static void emit_binding_spine_reap_x(CE *ce, Buf *out, const Binding *rb, const char *ct,
                                       const char *bn, bool cps_lend_ok) {
+    /* (owned-sig: a lowering that binds a recursive by-value sum and
+     * registers no reap of its spine says so -- the other lowering of the
+     * same function may free it, and the warning must stand all the same) */
+    bool osig_cand = g_opt_owned_sig && rb && rb->type.kind == TY_ADT && rb->type.as.adt_.def &&
+                     rb->type.as.adt_.def->is_self_recursive;
     if (!rb || !(rb->drops_local_owned || rb->drops_local_owned_reaped || cps_lend_ok) ||
         rb->is_mut || rb->is_mut_cell ||
-        rb->type.kind != TY_ADT || !rb->type.as.adt_.def)
+        rb->type.kind != TY_ADT || !rb->type.as.adt_.def) {
+        if (osig_cand) osig_note_base_kept(rb);
         return;
-    if (!ct || strncmp(ct, "tur_adt_", 8) != 0 || strchr(ct, '*')) return;
+    }
+    if (!ct || strncmp(ct, "tur_adt_", 8) != 0 || strchr(ct, '*')) {
+        if (osig_cand) osig_note_base_kept(rb);
+        return;
+    }
     char *mn = mangle_adt_name(rb->type.as.adt_.def->name);
     bool same = strcmp(ct + 8, mn) == 0;
-    if (!same || !emit_own_binding_owned(ce->ctx, rb)) { free(mn); return; }
+    if (!same || !emit_own_binding_owned(ce->ctx, rb)) {
+        if (osig_cand) osig_note_base_kept(rb);
+        free(mn);
+        return;
+    }
+    if (g_opt_owned_sig) osig_note_base_free(rb);
     if (out) {
         indent_buf(out, 4);
         buf_printf(out, "TUR_REGION_NOTE_WORDS(&%s, sizeof(%s));\n", bn, ct);

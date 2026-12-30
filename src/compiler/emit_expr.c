@@ -7677,6 +7677,7 @@ void emit_owned_capture_release_scp(EmitCtx *ctx, Buf *out, const struct Closure
     if (!ctx || !cap || !cap->scp_env_lam || cap->scp_env_lam->kind != EX_CLOSURE ||
         cap->scp_env_lam->as.closure_.closure != c || !emit_scp_env_owned(ctx, cap))
         return;
+    if (g_opt_owned_sig) osig_note_base_free(cap);
     char *cf = raw_name_for_binding(cap);
     size_t n = strlen(cf) + 8;
     char *lv = (char *)malloc(n);
@@ -8426,6 +8427,7 @@ static char *let_binding_locown_type(EmitCtx *ctx, const Binding *rb) {
     if (!rb || !rb->drops_local_owned || rb->type.kind != TY_ADT ||
         !rb->type.as.adt_.def || !emit_own_binding_owned(ctx, rb))
         return NULL;
+    if (g_opt_owned_sig) osig_note_base_free(rb);
     char *rmn = mangle_adt_name(rb->type.as.adt_.def->name);
     size_t rtl = strlen(rmn) + 16;
     char *rtn = (char *)malloc(rtl);
@@ -8878,6 +8880,7 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
              * provenance). */
             if (!emit_own_binding_owned(ctx, rb))
                 continue;
+            if (g_opt_owned_sig) osig_note_base_free(rb);
             char *rmn = mangle_adt_name(rb->type.as.adt_.def->name);
             size_t rtl = strlen(rmn) + 16;
             char *rtn = (char *)malloc(rtl);

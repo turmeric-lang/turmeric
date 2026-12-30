@@ -2323,9 +2323,20 @@ static Span *g_gu_args;
 static uint32_t g_n_gu_args, g_cap_gu_args;
 /* What is said waits for the end of the pass: a program that is refused
  * gets its refusals and no word about leaks. */
-typedef struct { Span at; char *msg; } OGuMsg;
+typedef struct { Span at; char *msg; const Binding *b; const OsFn *home; bool wait; } OGuMsg;
 static OGuMsg *g_gu_q;
 static uint32_t g_n_gu_q, g_cap_gu_q;
+/* (the next thing said is of this local, of a type variable of that
+ * function: tvq_owns decides at the flush whether it is said) */
+static const Binding *g_gu_say_b;
+static const OsFn *g_gu_say_home;
+/* (... or of a local the base compiler may free: said once the program is
+ * emitted, unless the emitter registered that free -- egu_add) */
+static bool g_gu_say_wait;
+static void egu_add(const Binding *b, Span at, char *msg);
+static bool rec_fn_only(Os *os, const Type *t);
+static int fn_only(Os *os, const Type *t, int depth);
+static bool pin_fn_local_on(void);
 static void gu_say(Span at, const char *fmt, ...) TUR_PRINTF_FMT(2, 3);
 static void gu_say(Span at, const char *fmt, ...) {
     char buf[640];
@@ -2340,11 +2351,233 @@ static void gu_say(Span at, const char *fmt, ...) {
     size_t n = strlen(buf) + 1;
     char *m = (char *)malloc(n);
     memcpy(m, buf, n);
-    OGuMsg q = { at, m };
+    OGuMsg q = { at, m, g_gu_say_b, g_gu_say_home, g_gu_say_wait };
+    g_gu_say_b = NULL;
+    g_gu_say_home = NULL;
+    g_gu_say_wait = false;
     g_gu_q[g_n_gu_q++] = q;
+}
+
+/* ---- TUR-W0731 over a value of a type variable --------------------------
+ *
+ * "The pass has no free for a value of type tyvar" is true of every local
+ * typed by a type variable of a generic function, and it is a leak only
+ * where a call makes that variable a type that owns something.  `(defn
+ * use-copy [V] [(Mk V)] [^borrow a : V] : int (let [c (mk-copy a)] 1))`
+ * called at `int` and at an opaque handle leaks nothing, and was warned
+ * four times.  A constrained generic is never checked with its type
+ * variables plain (tv_can_plain_f: its dictionary clones), so the question
+ * is asked here, for the warning alone: every call of the function that
+ * names it is read for what it binds each type variable to -- a ground type,
+ * or a type variable of the caller, which is then asked the same -- and the
+ * warning is dropped when at least one call was seen and none binds the
+ * local's variable to a type this pass tracks.  A function used as a value,
+ * a method, a call whose types cannot be matched: said as before.  An
+ * associated type `(Elem V)` is reduced through the instance at each type V
+ * is bound to.  TUR_OSIG_NO_TV_QUIET=1 for the warnings as they were. */
+typedef struct { const OsFn *f; const char *tv; Type t; const OsFn *cf; const char *ctv; } OTvb;
+static OTvb *g_tvb;
+static uint32_t g_n_tvb, g_cap_tvb;
+static const OsFn **g_tvn;          /* a call of it could not be read */
+static uint32_t g_n_tvn, g_cap_tvn;
+static const TypeClassInstance **g_tvi;
+static uint32_t g_n_tvi, g_cap_tvi;
+static OsFn *g_tvq_host;
+static Os *g_tvq_os;
+static bool tv_sym_eq(const char *a, const char *b) {
+    return a == b || (a && b && strcmp(a, b) == 0);
+}
+static bool tvq_is_noisy(const OsFn *f) {
+    for (uint32_t i = 0; i < g_n_tvn; i++) if (g_tvn[i] == f) return true;
+    return false;
+}
+static void tvq_noisy(const OsFn *f) {
+    if (!f || tvq_is_noisy(f)) return;
+    if (g_n_tvn == g_cap_tvn) {
+        g_cap_tvn = g_cap_tvn ? g_cap_tvn * 2 : 16;
+        g_tvn = (const OsFn **)realloc(g_tvn, g_cap_tvn * sizeof *g_tvn);
+    }
+    g_tvn[g_n_tvn++] = f;
+}
+static void tvq_pair(const OsFn *f, const char *tv, const Type *t, const OsFn *cf, const char *ctv) {
+    if (cf == f && tv_sym_eq(tv, ctv)) return;   /* (its own, in a call of itself) */
+    for (uint32_t i = 0; i < g_n_tvb; i++) {
+        const OTvb *q = &g_tvb[i];
+        if (q->f != f || !tv_sym_eq(q->tv, tv) || q->cf != cf) continue;
+        if (cf ? tv_sym_eq(q->ctv, ctv) : type_eq(q->t, *t)) return;
+    }
+    if (g_n_tvb >= 8192) { tvq_noisy(f); return; }
+    if (g_n_tvb == g_cap_tvb) {
+        g_cap_tvb = g_cap_tvb ? g_cap_tvb * 2 : 64;
+        g_tvb = (OTvb *)realloc(g_tvb, g_cap_tvb * sizeof *g_tvb);
+    }
+    OTvb q = { f, tv, cf ? TYPE_NIL : *t, cf, ctv };
+    g_tvb[g_n_tvb++] = q;
+    if (g_trace) {
+        const char *fnm = f->fd && f->fd->binding ? fn_name(f->fd->binding) : NULL;
+        fprintf(stderr, "osig: tv-binds %s: %s := %s%s\n", fnm ? fnm : "?", tv,
+                cf ? "the caller's " : "", cf ? ctv : type_name(*t));
+    }
+}
+static void tvq_match(const OsFn *f, const Type *pt, const Type *at, int depth) {
+    if (!pt || elab_type_is_ground(pt)) return;
+    if (!at || depth > 16) { tvq_noisy(f); return; }
+    if (borrowy(pt) && borrowy(at)) {
+        tvq_match(f, pt->as.ref_borrow.target_full, at->as.ref_borrow.target_full, depth + 1);
+        return;
+    }
+    if (borrowy(pt)) { tvq_match(f, pt->as.ref_borrow.target_full, at, depth + 1); return; }
+    if (pt->kind == TY_TYVAR) {
+        /* (an associated type follows its variable) */
+        if (pt->as.tyvar_.assoc_of) return;
+        if (!pt->as.tyvar_.name) { tvq_noisy(f); return; }
+        if (at->kind == TY_TYVAR) {
+            OsFn *ch = g_tvq_host ? tv_home(g_tvq_host) : NULL;
+            if (!ch || !at->as.tyvar_.name || at->as.tyvar_.assoc_of) { tvq_noisy(f); return; }
+            tvq_pair(f, pt->as.tyvar_.name, NULL, ch, at->as.tyvar_.name);
+            return;
+        }
+        if (!elab_type_is_ground(at)) { tvq_noisy(f); return; }
+        tvq_pair(f, pt->as.tyvar_.name, at, NULL, NULL);
+        return;
+    }
+    if (pt->kind == TY_APP && at->kind == TY_APP) {
+        tvq_match(f, pt->as.app.fn, at->as.app.fn, depth + 1);
+        tvq_match(f, pt->as.app.arg, at->as.app.arg, depth + 1);
+        return;
+    }
+    tvq_noisy(f);
+}
+static bool tvq_visit(const Expr *x, void *ud);
+static void tvq_body(const FnDef *fd, void *ud) {
+    if (!fd || !fd->body) return;
+    OsFn *h0 = g_tvq_host;
+    g_tvq_host = fn_find(fd);
+    tvq_visit(fd->body, ud);
+    g_tvq_host = h0;
+}
+static bool tvq_visit(const Expr *x, void *ud) {
+    if (!x) return false;
+    if ((x->kind == EX_FN_DEF || x->kind == EX_FN) && x->as.fn_.fn) { tvq_body(x->as.fn_.fn, ud); return false; }
+    if (x->kind == EX_CLOSURE && x->as.closure_.closure && x->as.closure_.closure->fn) {
+        tvq_body(x->as.closure_.closure->fn, ud);
+        return false;
+    }
+    if (x->kind == EX_INSTANCE_DEF && x->as.instance_def_.instance) {
+        const TypeClassInstance *in = x->as.instance_def_.instance;
+        if (g_n_tvi == g_cap_tvi) {
+            g_cap_tvi = g_cap_tvi ? g_cap_tvi * 2 : 64;
+            g_tvi = (const TypeClassInstance **)realloc(g_tvi, g_cap_tvi * sizeof *g_tvi);
+        }
+        g_tvi[g_n_tvi++] = in;
+        for (uint32_t i = 0; i < in->n_method_impls; i++) tvq_body(in->method_impls[i], ud);
+        return false;
+    }
+    if (x->kind == EX_CALL && !x->as.call_.ctor) {
+        const Binding *fb = x->as.call_.fn_binding;
+        const FnDef *fd = fb && fn_has_body(fb) ? fb->source_fn_def : NULL;
+        OsFn *f = fd && fn_generic(fd) ? fn_find(fd) : NULL;
+        if (f && (x->as.call_.n_args != fd->n_params || fd->is_variadic)) {
+            tvq_noisy(f);
+        } else if (f) {
+            for (uint32_t i = 0; i < fd->n_params; i++) {
+                const Expr *a = x->as.call_.args[i];
+                if (!fd->params[i] || !a) { tvq_noisy(f); continue; }
+                tvq_match(f, &fd->params[i]->type, &a->type, 0);
+            }
+            tvq_match(f, &fd->return_type, &x->type, 0);
+        }
+    }
+    cps_visit_children(x, tvq_visit, ud);
+    return false;
+}
+static bool tvq_owns(const OsFn *h, const char *tv, const Symbol *assoc, const OsFn **seen_f,
+                     const char **seen_tv, uint32_t n_seen, bool *any) {
+    if (!h || n_seen >= 16 || tvq_is_noisy(h) || h->is_method || h->addr_taken || h->is_closure || h->opaque)
+        return true;
+    for (uint32_t i = 0; i < n_seen; i++) if (seen_f[i] == h && tv_sym_eq(seen_tv[i], tv)) return false;
+    seen_f[n_seen] = h;
+    seen_tv[n_seen] = tv;
+    for (uint32_t i = 0; i < g_n_tvb; i++) {
+        const OTvb *q = &g_tvb[i];
+        if (q->f != h || !tv_sym_eq(q->tv, tv)) continue;
+        if (q->cf) {
+            if (tvq_owns(q->cf, q->ctv, assoc, seen_f, seen_tv, n_seen + 1, any)) return true;
+            continue;
+        }
+        Type t = q->t;
+        if (assoc) {
+            bool found = false;
+            for (uint32_t k = 0; k < g_n_tvi && !found; k++) {
+                const TypeClassInstance *in = g_tvi[k];
+                const TypeClass *tc = in->typeclass;
+                if (!tc || in->n_type_args != 1 || !type_eq(in->type_args[0], q->t)) continue;
+                for (uint8_t a = 0; a < tc->n_assoc_types && a < in->n_assoc_types && !found; a++)
+                    if (tc->assoc_type_names[a] &&
+                        tv_sym_eq(tc->assoc_type_names[a]->name, assoc->name)) {
+                        t = in->assoc_types[a];
+                        found = true;
+                    }
+            }
+            if (!found) return true;
+        }
+        if (!elab_type_is_ground(&t) || tracked(g_tvq_os, &t)) return true;
+        *any = true;
+    }
+    return false;
+}
+/* Is the local `b`, of a type variable of the function `home`, a value that
+ * owns nothing at every call seen? */
+static bool tvq_quiet(const Binding *b, const OsFn *home) {
+    static int off = -1;
+    if (off < 0) off = getenv("TUR_OSIG_NO_TV_QUIET") != NULL;
+    if (off || !b || !home || b->type.kind != TY_TYVAR || !b->type.as.tyvar_.name) return false;
+    const char *tv = b->type.as.tyvar_.name;
+    const Symbol *assoc = NULL;
+    if (b->type.as.tyvar_.assoc_of) {
+        const Type *arg = b->type.as.tyvar_.assoc_arg;
+        if (!arg || arg->kind != TY_TYVAR || !arg->as.tyvar_.name || arg->as.tyvar_.assoc_of) return false;
+        assoc = b->type.as.tyvar_.assoc_of;
+        tv = arg->as.tyvar_.name;
+    }
+    const OsFn *sf[16];
+    const char *st[16];
+    bool any = false;
+    bool owns = tvq_owns(home, tv, assoc, sf, st, 0, &any);
+    if (g_trace)
+        fprintf(stderr, "osig: tv-quiet '%s' line %u: %s\n", b->name ? b->name->name : "?", (unsigned)b->span.line,
+                owns ? "a call binds its type to one that may own something, or could not be read"
+                : any ? "every call binds its type to one that owns nothing" : "no call seen");
+    return !owns && any;
+}
+static void tvq_build(Os *os, Expr ***slots, uint32_t n) {
+    g_n_tvb = g_n_tvn = g_n_tvi = 0;
+    g_tvq_os = os;
+    g_tvq_host = NULL;
+    bool need = false;
+    for (uint32_t i = 0; i < g_n_gu_q && !need; i++) need = g_gu_q[i].home != NULL;
+    if (!need) return;
+    for (uint32_t i = 0; i < n; i++) tvq_visit(*slots[i], NULL);
+    /* (a function with a dictionary-passing clone is used as a value under
+     * another name: its calls are not all seen) */
+    for (uint32_t k = 0; k < os->e->global.n; k++) {
+        const Binding *cb = os->e->global.bindings[k];
+        const FnDef *cf = cb ? cb->source_fn_def : NULL;
+        if (!cf || cf->n_dict_clone == 0) continue;
+        for (uint32_t i = 0; i < g_n_fns; i++)
+            if (g_fns[i]->fd != cf && g_fns[i]->fd->body == cf->body) tvq_noisy(g_fns[i]);
+    }
 }
 static void gu_say_flush(bool refused) {
     for (uint32_t i = 0; i < g_n_gu_q; i++) {
+        if (!refused && g_gu_q[i].home && tvq_quiet(g_gu_q[i].b, g_gu_q[i].home)) {
+            free(g_gu_q[i].msg);
+            continue;
+        }
+        if (!refused && g_gu_q[i].wait) {
+            egu_add(g_gu_q[i].b, g_gu_q[i].at, g_gu_q[i].msg);
+            continue;
+        }
         if (!refused)
             diag_emit_with_code(DIAG_WARNING, g_gu_q[i].at, TUR_W0731_LOCAL_OWNER_GIVEN_UP, "%s", g_gu_q[i].msg);
         free(g_gu_q[i].msg);
@@ -2392,6 +2625,9 @@ static const char *gu_reason(int why) {
            : "it is stored or handed here where the owned-sig pass frees nothing (a type it has no "
              "free for, inline C, a function it has not read)";
 }
+/* the function whose type variables the local being said belongs to */
+static const OsFn *g_gu_home;
+static Os *g_gu_os;
 static void gu_emit(OGu *u) {
     const Binding *b = u->b;
     /* (a hidden name is a value the reader wrote without naming it -- a
@@ -2417,10 +2653,30 @@ static void gu_emit(OGu *u) {
     const char *tail = temp ? "(said once per line; `tur explain TUR-W0731`)"
                             : "(said once per name; `tur explain TUR-W0731`)";
     if (u->noglue) {
+        if (b->type.kind == TY_TYVAR && g_gu_home) { g_gu_say_b = b; g_gu_say_home = g_gu_home; }
+        /* (a by-value sum that holds itself and owns only lambdas: the base
+         * compiler's spine drop frees all of one, where it writes it) */
+        else if (g_gu_os && !b->is_param && !b->is_mut && !b->is_global && pin_fn_local_on() &&
+                 !getenv("TUR_OSIG_NO_SPINE_DEFER") && rec_fn_only(g_gu_os, &b->type)) {
+            g_gu_say_b = b;
+            g_gu_say_wait = true;
+        }
         gu_say(b->span, "%s is not freed where its scope ends, so it leaks: the owned-sig pass has "
                         "no free for a value of %s%s %s",
                who, b->is_mut_cell ? "its type" : "type ", b->is_mut_cell ? "" : type_name(b->type), tail);
         return;
+    }
+    /* (captured by a lambda that leaves: the base compiler may make that
+     * lambda's captured data the owner of a lambda, or of a struct or sum
+     * that owns only lambdas -- Binding.owned_by_capture, decided after this
+     * pass has run (elab_fnfield_resolve_pending), or emit_scp_env_owned,
+     * decided when the glue is written, which the emitter then says.  So
+     * the warning waits for the emitter.  TUR_OSIG_NO_ENV_OWNED_QUIET=1) */
+    if ((u->why == GU_LAMBDA || u->why == GU_LEFT) && g_gu_os && !b->is_global && !b->is_param &&
+        pin_fn_local_on() && !getenv("TUR_OSIG_NO_ENV_OWNED_QUIET") &&
+        (fn_bind(b) || fn_only(g_gu_os, &b->type, 0) == 1)) {
+        g_gu_say_b = b;
+        g_gu_say_wait = true;
     }
     if (u->why == GU_KEPT) {
         gu_say(u->sp, "%s is never freed: a lambda stored in a global here captured it, or the struct "
@@ -2471,7 +2727,11 @@ static void warn_given_up(Os *os, const Binding *b, Span sp, bool noglue) {
      * into ends up held by a global's lambda is known only when the
      * function's walk is over -- gu_flush) */
     if (b->name->name[0] == '_' && !noglue && u->why == GU_HANDED) { u->wait = (const void *)os->cur; return; }
+    g_gu_home = os->cur ? tv_home(os->cur) : NULL;
+    g_gu_os = os;
     gu_emit(u);
+    g_gu_home = NULL;
+    g_gu_os = NULL;
 }
 /* The walk of `fn` is over: say what waited for it -- as held by a global's
  * lambda, if one captured something there. */
@@ -5407,7 +5667,7 @@ static bool pin_fn_struct(Os *os, const Binding *b) {
     }
     return true;
 }
-typedef struct { const Binding *b; Span sp; } OPinWarn;
+typedef struct { const Binding *b; Span sp; char *msg; } OPinWarn;
 static OPinWarn *g_pinwarn;
 static uint32_t g_n_pinwarn, g_cap_pinwarn;
 static void pinwarn_add(const Binding *b, Span sp) {
@@ -5479,6 +5739,32 @@ static int fn_only(Os *os, const Type *t, int depth) {
     }
     return r;
 }
+/* A by-value sum that holds itself, and owns nothing else but lambdas: the
+ * base compiler's spine drop (drop_localowned_<T>) frees every node of one
+ * and each node's lambda with it. */
+static bool rec_fn_only(Os *os, const Type *t) {
+    if (!t || t->kind != TY_ADT || !t->as.adt_.def) return false;
+    const AdtDef *def = t->as.adt_.def;
+    if (!def->is_self_recursive || def->is_heap || def->is_opaque || def->n_ctors == 0) return false;
+    for (uint32_t ci = 0; ci < def->n_ctors; ci++) {
+        const CtorDef *c = def->ctors[ci];
+        if (!c) return false;
+        for (uint32_t fi = 0; fi < c->n_fields; fi++) {
+            const CtorField *f = &c->fields[fi];
+            if (f->full_type && f->full_type->kind == TY_ADT && f->full_type->as.adt_.def == def) continue;
+            if (f->erased_adt == def || f->drop_inner_def == def) continue;
+            if (f->drop_inner_def || f->erased_adt) return false;
+            if (!f->full_type) {
+                switch (f->kind) {
+                    case TY_NIL: case TY_BOOL: case TY_INT: case TY_FLOAT: case TY_CSTR: continue;
+                    default: return false;
+                }
+            }
+            if (fn_only(os, f->full_type, 1) < 0) return false;
+        }
+    }
+    return true;
+}
 /* A struct or sum local whose owned parts are all lambdas, pinned across a
  * `perform`: as for a lambda local, what frees those lambdas is the base
  * compiler's -- the local's own reap, or the reap of the lambda local a
@@ -5489,15 +5775,27 @@ static bool pin_fn_holder(Os *os, const Binding *b) {
     return !off && b && !fn_bind(b) && !b->is_param && !b->is_mut && !b->is_global && !b->is_mut_cell &&
            elab_type_is_ground(&b->type) && fn_only(os, &b->type, 0) == 1;
 }
-static void epin_add(const Binding *b, Span sp) {
-    for (uint32_t i = 0; i < g_n_epin; i++) if (g_epin[i].b == b) return;
+/* ... or a by-value sum that holds itself and owns only lambdas, whose spine
+ * the emitter reaps once every resume has run. */
+static bool pin_rec_holder(Os *os, const Binding *b) {
+    return pin_fn_local_on() && !getenv("TUR_OSIG_NO_SPINE_DEFER") && b && !b->is_param && !b->is_mut &&
+           !b->is_global && !b->is_mut_cell && rec_fn_only(os, &b->type);
+}
+static void epin_add_x(const Binding *b, Span sp, char *msg) {
+    for (uint32_t i = 0; i < g_n_epin; i++)
+        if (g_epin[i].b == b && !g_epin[i].msg == !msg) { free(msg); return; }
     if (g_n_epin == g_cap_epin) {
         g_cap_epin = g_cap_epin ? g_cap_epin * 2 : 16;
         g_epin = (OPinWarn *)realloc(g_epin, g_cap_epin * sizeof *g_epin);
     }
     g_epin[g_n_epin].b = b;
+    g_epin[g_n_epin].msg = msg;
     g_epin[g_n_epin++].sp = sp;
 }
+static void epin_add(const Binding *b, Span sp) { epin_add_x(b, sp, NULL); }
+/* a TUR-W0731 that waits for the emitter: `msg` is said at `at` unless the
+ * emitter registers a free of the whole of `b` */
+static void egu_add(const Binding *b, Span at, char *msg) { epin_add_x(b, at, msg); }
 void osig_note_base_free(const Binding *b) {
     if (!g_n_epin || !b) return;
     for (uint32_t i = 0; i < g_n_bfreed; i++) if (g_bfreed[i] == b) return;
@@ -5556,6 +5854,16 @@ static bool base_freed_by_args(const Binding *b) {
 void elab_ownsig_emit_done(void) {
     for (uint32_t i = 0; i < g_n_epin; i++) {
         const Binding *b = g_epin[i].b;
+        if (g_epin[i].msg) {
+            if (g_trace && b->owned_by_capture)
+                fprintf(stderr, "osig: env-owned '%s' line %u\n", b->name ? b->name->name : "?",
+                        (unsigned)b->span.line);
+            if (!base_freed(b) && !b->owned_by_capture)
+                diag_emit_with_code(DIAG_WARNING, g_epin[i].sp, TUR_W0731_LOCAL_OWNER_GIVEN_UP, "%s",
+                                    g_epin[i].msg);
+            free(g_epin[i].msg);
+            continue;
+        }
         if (!base_freed(b) && !(!fn_bind(b) && base_freed_by_args(b))) pinned_emit(b, g_epin[i].sp);
     }
     free(g_bkept);
@@ -5622,7 +5930,7 @@ static void pin_live(Os *os, Span sp, const Symbol *eff, const Expr *call) {
                 Binding *pb = os->live[i];
                 if (pin_fn_struct(os, pb)) {
                     if (!warn_skips(os, pb, sp)) pinwarn_add(pb, sp);
-                } else if (pin_fn_local(pb) || pin_fn_holder(os, pb)) {
+                } else if (pin_fn_local(pb) || pin_fn_holder(os, pb) || pin_rec_holder(os, pb)) {
                     if (!warn_skips(os, pb, sp)) epin_add(pb, sp);
                 } else {
                     warn_pinned(os, pb, sp);
@@ -9692,6 +10000,7 @@ void elab_ownsig_program(Elab *e, Expr **items, uint32_t n_items) {
     g_n_fns = 0;
     /* (warnings a unit left waiting, on a path that emitted nothing: their
      * bindings are that unit's and gone) */
+    for (uint32_t i = 0; i < g_n_epin; i++) free(g_epin[i].msg);
     g_n_epin = g_n_bfreed = g_n_bkept = 0;
     gu_reset();
     g_unk_sets = g_unk_reads = false;
@@ -9907,8 +10216,6 @@ void elab_ownsig_program(Elab *e, Expr **items, uint32_t n_items) {
                                             "cannot own at every type it is called at" : "");
         }
     }
-    gu_say_flush(os.n_refused != 0);
-    leaf_say_flush(os.n_refused != 0);
     for (uint32_t k = 0; k < e->global.n; k++) {
         Binding *cb = e->global.bindings[k];
         FnDef *cf = cb ? cb->source_fn_def : NULL;
@@ -9916,6 +10223,9 @@ void elab_ownsig_program(Elab *e, Expr **items, uint32_t n_items) {
         for (uint32_t i = 0; i < g_n_fns; i++)
             if (cf->body == body0[i] && g_fns[i]->fd != cf) { cf->body = g_fns[i]->fd->body; break; }
     }
+    if (os.n_refused == 0) tvq_build(&os, sl.v, sl.n);
+    gu_say_flush(os.n_refused != 0);
+    leaf_say_flush(os.n_refused != 0);
     if (g_trace)
         for (uint32_t i = 0; i < g_n_fns; i++) {
             OsFn *f = g_fns[i];
