@@ -709,6 +709,7 @@ int compile_to_c(const char *path, Buf *out_c,
                 if (emit_exports_manifest(g_manifest_sink, ctx.prog) != 0) rc = 1;
                 else manifest_keep_defined(g_manifest_sink, mfrom, out_c);
             }
+            if (g_opt_owned_sig) elab_ownsig_emit_done();
             prof_exit(PROF_EMIT);
         }
     }
@@ -913,6 +914,8 @@ int compile_to_h(const char *path, Buf *out_h, const char *module_name,
                                    forced, n_forced) != 0) {
             rc = 1;
         }
+        /* (a header: no body is lowered, so every warning that waited is said) */
+        if (g_opt_owned_sig) elab_ownsig_emit_done();
         /* The unit is emitted: what its effect check published for the
          * emitter points into the arena freed below. */
         effect_check_set_separate_compilation(false);
@@ -1034,6 +1037,7 @@ int compile_to_implementation(const char *path, Buf *out_c, const char *module_n
             if (emit_exports_manifest(out_manifest, ctx.prog) != 0) rc = 1;
             else manifest_keep_defined(out_manifest, mfrom, out_c);
         }
+        if (g_opt_owned_sig) elab_ownsig_emit_done();
         /* As in compile_to_h: nothing may ask about this unit's published
          * callees once its arena is gone. */
         effect_check_set_separate_compilation(false);

@@ -5419,6 +5419,61 @@ static void pinwarn_add(const Binding *b, Span sp) {
     g_pinwarn[g_n_pinwarn].b = b;
     g_pinwarn[g_n_pinwarn++].sp = sp;
 }
+/* TUR-W0727 for a lambda local pinned across a `perform`: the emitter's
+ * answer.  This pass frees no such local and takes no free of one away
+ * (mk_drop_x: "lambda-left-to-base"), so whether it leaks is whether the
+ * base compiler frees it, and that is decided where the function is
+ * lowered (cps_ir.c: letraw.reap_env and its like), from the shape of every
+ * use -- `(+ t (f 1))` is reaped at the handler's boundary, the tail call
+ * `(f t)` is not.  The warning was said for all of them: wrong on 14 of the
+ * leak gate's fixtures and right on three others
+ * (effect-multishot-capturing-lambda and two more), which is why dropping
+ * it was tried and put back (step 8, sixth part).  It waits now until the
+ * program is emitted: the emitter names each local it registers a free for
+ * (osig_note_base_free) and elab_ownsig_emit_done says the warning for the
+ * rest.  A local in a function that is never emitted is not named, and is
+ * warned as before.  TUR_OSIG_NO_PIN_FN_DEFER=1 says it for all of them. */
+static OPinWarn *g_epin;
+static uint32_t g_n_epin, g_cap_epin;
+static const Binding **g_bfreed;
+static uint32_t g_n_bfreed, g_cap_bfreed;
+static bool pin_fn_local(const Binding *b) {
+    static int off = -1;
+    if (off < 0) off = getenv("TUR_OSIG_NO_PIN_FN_DEFER") != NULL;
+    return !off && b && fn_bind(b) && !b->is_param && !b->is_mut && !b->is_global;
+}
+static void epin_add(const Binding *b, Span sp) {
+    for (uint32_t i = 0; i < g_n_epin; i++) if (g_epin[i].b == b) return;
+    if (g_n_epin == g_cap_epin) {
+        g_cap_epin = g_cap_epin ? g_cap_epin * 2 : 16;
+        g_epin = (OPinWarn *)realloc(g_epin, g_cap_epin * sizeof *g_epin);
+    }
+    g_epin[g_n_epin].b = b;
+    g_epin[g_n_epin++].sp = sp;
+}
+void osig_note_base_free(const Binding *b) {
+    if (!g_n_epin || !b) return;
+    for (uint32_t i = 0; i < g_n_bfreed; i++) if (g_bfreed[i] == b) return;
+    if (g_n_bfreed == g_cap_bfreed) {
+        g_cap_bfreed = g_cap_bfreed ? g_cap_bfreed * 2 : 16;
+        g_bfreed = (const Binding **)realloc(g_bfreed, g_cap_bfreed * sizeof *g_bfreed);
+    }
+    g_bfreed[g_n_bfreed++] = b;
+    if (g_trace) fprintf(stderr, "osig: base frees '%s'\n", b->name ? b->name->name : "?");
+}
+void elab_ownsig_emit_done(void) {
+    for (uint32_t i = 0; i < g_n_epin; i++) {
+        bool freed = false;
+        for (uint32_t k = 0; !freed && k < g_n_bfreed; k++) freed = g_bfreed[k] == g_epin[i].b;
+        if (!freed) pinned_emit(g_epin[i].b, g_epin[i].sp);
+    }
+    free(g_epin);
+    g_epin = NULL;
+    g_n_epin = g_cap_epin = 0;
+    free(g_bfreed);
+    g_bfreed = NULL;
+    g_n_bfreed = g_cap_bfreed = 0;
+}
 static Binding **g_pinheld;
 static uint32_t g_n_pinheld, g_cap_pinheld;
 static void pinheld_add(Binding *b) {
@@ -5455,11 +5510,26 @@ static void pin_live(Os *os, Span sp, const Symbol *eff, const Expr *call) {
              * counted after all -- marked where it is bound, which a store
              * after this `perform` is still allowed under) */
             if (os->live[i]->osig_counted) { uncount(os, os->live[i], sp); continue; }
+            /* The cell of a `^mut` local a lambda captures, of a type this
+             * pass has no free for: there is no free to run twice, so there
+             * is nothing to pin, and pinning it hid the one warning it gets
+             * -- TUR-W0727 skips a hidden name, and the scope's end says
+             * nothing of a pinned local.  `(let [^mut v (vec-of 1) f (fn []
+             * (vec-len v))] (set! v (vec-of 1 2 (perform (Tick)))) (f))`
+             * leaked both vectors with nothing said about `v`; the build
+             * was warned only because TUR-W0727 named `f`, which is freed.
+             * Left alone, the scope's end says TUR-W0731 of it as it does
+             * in a program whose handlers resume once. */
+            if (os->live[i]->is_mut_cell && !osig_type_droppable(os->e, &os->live[i]->type) &&
+                !getenv("TUR_OSIG_NO_CELL_UNPINNED"))
+                continue;
             why_unfreed(os, "live-across-perform", os->live[i], sp);
             {
                 Binding *pb = os->live[i];
                 if (pin_fn_struct(os, pb)) {
                     if (!warn_skips(os, pb, sp)) pinwarn_add(pb, sp);
+                } else if (pin_fn_local(pb)) {
+                    if (!warn_skips(os, pb, sp)) epin_add(pb, sp);
                 } else {
                     warn_pinned(os, pb, sp);
                 }
@@ -6734,6 +6804,18 @@ static void cell_own(Os *os, Expr *l, uint32_t k) {
     const Expr *ca = cell_peel(ci->as.call_.args[0]);
     if (!ca || ca->kind != EX_VAR || ca->as.var.binding != v) return;
     if (!elab_type_is_ground(&v->type)) return;
+    /* Where a continuation of the program can be resumed twice the emitter
+     * writes no drop for an owning cell (emit_mut_cell_box_free:
+     * cps_owned_drops_kept), anywhere in the program: the cell is then no
+     * owner, and saying it was one left its container to leak with nothing
+     * said -- 112 B in mut-aggregate-captured-by-lambda-effects, hidden
+     * behind a TUR-W0727 that named a lambda the base compiler frees. */
+    if (!g_resume_once && !getenv("TUR_OSIG_NO_CELL_OWN_ONCE")) {
+        if (g_trace)
+            fprintf(stderr, "osig: cell-declines %s: a continuation may be resumed twice\n",
+                    v->name ? v->name->name : "?");
+        return;
+    }
     int64_t desc = osig_cell_desc(&v->type);
     if (!desc || !cell_fresh(os, bs[k - 1].init)) {
         if (g_trace)
@@ -9510,6 +9592,9 @@ void elab_ownsig_program(Elab *e, Expr **items, uint32_t n_items) {
     g_take_fn_structs = getenv("TUR_OSIG_NO_TAKE_FNSTRUCT") == NULL;
     g_uncovered_rule = getenv("TUR_OSIG_NO_UNCOVERED") == NULL;
     g_n_fns = 0;
+    /* (warnings a unit left waiting, on a path that emitted nothing: their
+     * bindings are that unit's and gone) */
+    g_n_epin = g_n_bfreed = 0;
     gu_reset();
     g_unk_sets = g_unk_reads = false;
     g_final = false;

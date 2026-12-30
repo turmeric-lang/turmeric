@@ -12408,6 +12408,7 @@ static void emit_letraw(CE *ce, const CTerm *t) {
     }
     bool loop_reap_pushed = false;
     if (t->as.letraw.reap_env) {
+        if (g_opt_owned_sig) osig_note_base_free(t->as.letraw.x.bind);
         /* closure-drop-glue: flag-on this env is headered (env[-1] drop-glue),
          * so reap it as a headered closure (kind 2 -> TUR_CLOSURE_DROP: recovers
          * the header, walks owning captures, frees the base) rather than a bare
