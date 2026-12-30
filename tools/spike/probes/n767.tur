@@ -1,0 +1,21 @@
+;; expect: leak
+;; warns: TUR-W0731
+;; prints: 31
+;; A lambda assigned to a `^mut` local another lambda captures, after a
+;; `perform` a handler resumes twice: each resume's lambda leaks, 48 B with
+;; the flag or without (the base compiler frees nothing a captured cell is
+;; assigned; 24 B with no effect at all).  The cell was pinned across the
+;; `perform`, which hid the one warning it gets: TUR-W0727 skips a hidden
+;; name and the scope's end says nothing of a pinned local, so the build
+;; was warned only by a TUR-W0727 that named `f`, which is freed.  A cell
+;; the pass has no free for is not pinned since step 8's twenty-ninth
+;; part.  TUR_OSIG_NO_CELL_UNPINNED=1 for the silence.
+(defeffect Tick [] : int)
+(defn work [] : int
+  (let [^mut g (fn [x : int] : int (+ x 1))
+        f      (fn [] : int (g 10))]
+    (set! g (let [d (perform (Tick))] (fn [x : int] : int (+ x d))))
+    (f)))
+(defn main [] : int
+  (println (handle (work) (Tick [] ^multishot k) (+ (resume k 5) (resume k 6))))
+  0)

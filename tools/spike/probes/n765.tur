@@ -1,0 +1,55 @@
+;; expect: clean
+;; warns: none
+;; prints: 13 13 19 13 19 13
+;; A lambda local held across a `perform` in a program where a handler
+;; resumes twice.  The pass frees no such local; the base compiler reaps
+;; each of these at the handler's boundary.  TUR-W0727 was said of every
+;; one ("never freed ... so it leaks"), wrongly, until step 8's
+;; twenty-ninth part: the warning waits for the emitter now, which names
+;; each lambda local it registers a free for.  Six shapes: handed to a
+;; function that calls it, through an identity, a maker's result, captured
+;; by a second lambda, handed to a function that performs, a maker's result
+;; captured.  TUR_OSIG_NO_PIN_FN_DEFER=1 for the six warnings.
+(defeffect Pick [] : int)
+(defn adder [m : int] : (fn [int] int)
+  (fn [x : int] : int (+ x m)))
+(defn app [f : (fn [int] int) x : int] : int
+  (f x))
+(defn idf [f : (fn [int] int)] : (fn [int] int)
+  f)
+(defn runp [f : (fn [int] int)] : int
+  (+ (perform (Pick)) (f 1)))
+(defn one [m : int] : int
+  (let [f (fn [x : int] : int (+ x m))
+        t (perform (Pick))]
+    (+ t (app f 1))))
+(defn two [m : int] : int
+  (let [f (fn [x : int] : int (+ x m))
+        g (idf f)
+        t (perform (Pick))]
+    (+ t (g 1))))
+(defn three [m : int] : int
+  (let [f (fn [x : int] : int (+ x m))
+        g (fn [x : int] : int (f (f x)))
+        t (perform (Pick))]
+    (+ t (g 1))))
+(defn four [m : int] : int
+  (let [f (adder m)
+        t (perform (Pick))]
+    (+ t (f 1))))
+(defn five [m : int] : int
+  (let [f (fn [x : int] : int (+ x m))]
+    (+ (runp f) (f 2))))
+(defn six [m : int] : int
+  (let [f (adder m)
+        g (fn [x : int] : int (f x))
+        t (perform (Pick))]
+    (+ t (app g 1))))
+(defn main [] : int
+  (println (handle (one 3) (Pick [] ^multishot k) (+ (resume k 1) (resume k 4))))
+  (println (handle (two 3) (Pick [] ^multishot k) (+ (resume k 1) (resume k 4))))
+  (println (handle (three 3) (Pick [] ^multishot k) (+ (resume k 1) (resume k 4))))
+  (println (handle (four 3) (Pick [] ^multishot k) (+ (resume k 1) (resume k 4))))
+  (println (handle (five 3) (Pick [] ^multishot k) (+ (resume k 1) (resume k 0))))
+  (println (handle (six 3) (Pick [] ^multishot k) (+ (resume k 1) (resume k 4))))
+  0)
