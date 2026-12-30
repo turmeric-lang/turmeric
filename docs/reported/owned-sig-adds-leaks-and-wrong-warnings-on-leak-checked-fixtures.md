@@ -221,8 +221,12 @@ for a reason not looked at yet:
   back by a call and lent to another
   (`cps-closure-sum-across-signature-freed`).
 - TUR-W0731, "a lambda that may outlive it captured it": a struct
-  parameter (`fnfield-struct-kept-by-performing-callee`), a lambda that
-  is one of a chain (`sum-payload-captured-by-lambda-chain-freed`).
+  parameter (`fnfield-struct-kept-by-performing-callee`), and a lambda
+  captured by a lambda that is stored in a global
+  (`sum-payload-captured-by-lambda-chain-freed`, `c-kept`). The second
+  is never freed and is reachable from the global when the program
+  ends, which LeakSanitizer does not count: the warning is true of it,
+  and "wrong" here only by the score's measure.
 - TUR-W0731, "stored or handed here where the pass frees nothing": an
   unnamed value built into a struct field or an effect operation's
   argument (`ctl-hoisted-sum-box-into-struct-field`,

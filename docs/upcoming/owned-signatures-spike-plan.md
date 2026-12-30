@@ -2,8 +2,9 @@
 
 > **Status:** In progress, last measured 2026-12-30 (**step 8, third to
 > twenty-fourth parts: the flag made 29 of the leak gate's 526 leak-free
-> fixtures leak, 10 with no warning; it is 0 now, and 33 that do
-> not leak are warned that they do. The last one was a leak with
+> fixtures leak, 10 with no warning; it is 0 now, and 10 that do
+> not leak are warned that they do (33 when first counted; the
+> twenty-ninth and thirtieth parts). The last one was a leak with
 > nothing said, counted as warned because another function of its file
 > had a warning. The eighth part counts the holders
 > of a lambda that has more than one, at run time, where it was marked
@@ -71,7 +72,12 @@
 > unchanged); the twenty-ninth takes the leak gate's wrong warnings
 > from 33 to 23 by letting the emitter say which lambdas the base
 > compiler frees, and gives two leaks the wrong warning had hidden a
-> warning that names them (801 probes). Open and
+> warning that names them (801 probes); the thirtieth takes them from
+> 23 to 10 by asking, for four kinds of value the pass does not free,
+> whether something else does: what every call binds a type variable
+> to, and what the emitter and the base compiler's capture rule free
+> (812 probes; two shapes that leak more with the flag than with none
+> were found on the way, both warned, both in the open report). Open and
 > next**; the one program that
 > failed to build with the flag is refused; the 18 open
 > `owned-containers` reports are measured under this flag and none is
@@ -7398,6 +7404,171 @@ free it) with other answers. A wrong `TUR-W0731` of the same kind
 outside the gate: a `^mut` lambda local a lambda captures that is never
 assigned is warned and does not leak.
 
+### Step 8, thirtieth part (2026-12-30): the wrong warnings, TUR-W0731
+
+Asked for: take what is next. That was the leak-gate fixtures that run
+leak-free and are warned by `TUR-W0731`, 19 of the 23 left. They are
+warned because the pass does not free the value. Whether it leaks is
+whether something else frees it, and there are four different answers
+to that below. **10 are left** of the 33 this work started from.
+
+**1. A value of a type variable** (5 fixtures). "The pass has no free
+for a value of type tyvar" is true of every local typed by a type
+variable of a generic function. It is a leak only where a call makes
+that variable a type that owns something. A constrained generic is
+never checked with its type variables plain (its dictionary clones
+share its body), so the question is asked for the warning alone
+(`tvq_build`, `tvq_quiet`): every call that names a generic function is
+read for what it binds each type variable to, a ground type or a type
+variable of the caller, which is then asked the same. The warning is
+dropped when at least one call was seen and none binds the local's
+variable to a type the pass tracks. An associated type, `(Elem V)`, is
+reduced through the instance at each type `V` is bound to. Said as
+before: a function used as a value, a method, a function with a
+dictionary clone, a call whose types cannot be matched, a function no
+call names. It is asked in every wording of the warning: a parameter
+a lambda captures and hands on is warned as "stored or handed here
+where the pass frees nothing", and the answer is the same. Probes
+`n770` and `n779` (clean, no warning); `n771` (one call binds a vector,
+directly and through a caller's type variable: leaks, warned) and
+`n780` (one call hands a struct that owns a vector: leaks, warned).
+`TUR_OSIG_NO_TV_QUIET=1`.
+
+**2. A by-value sum that holds itself** (3 fixtures). `(defdata Ch
+(Link (fn [int] int) Ch) (End))`: the pass builds no free for it, and
+the base compiler's spine drop (`drop_localowned_<T>`) frees every node
+and each node's lambda. Where it writes that drop is decided at
+lowering. The warning waits for the emitter, as the twenty-ninth part's
+did: `rec_fn_only` says the type owns nothing but itself and lambdas,
+the emitter says where it writes the drop (`let_binding_locown_type`,
+the direct emitter's non-tail list, `emit_binding_spine_reap_x`), and a
+continuation-passing lowering that binds such a local and reaps nothing
+says that too. `TUR-W0727` for one held across a `perform` waits the
+same way. Probes `n772` (five shapes, clean, no warning) and `n773` (a
+vector in each node: leaks, warned). `TUR_OSIG_NO_SPINE_DEFER=1`.
+
+**3. Captured by a lambda that leaves** (3 fixtures). "A lambda that
+may outlive it captured it, and a lambda does not free what it captured
+that way" is the pass's own rule. The base compiler has another: a
+lambda, or a struct or sum of lambdas, bound right before the lambda
+that captures it and named nowhere else is owned by that lambda's
+captured data (`Binding.owned_by_capture`), which is decided after the
+pass has run (`elab_fnfield_resolve_pending`), or when the glue is
+written (`emit_scp_env_owned`). The warning waits for both. Probes
+`n774` (four shapes, clean, no warning), `n775` (captured by two
+lambdas that both leave: leaks, warned) and `n776` (captured by one of
+two: leaks, warned). `TUR_OSIG_NO_ENV_OWNED_QUIET=1`.
+
+**4. A sum's box** (1 fixture, and one `TUR-W0727`). A sum local whose
+only owned part is the box its struct payload is kept in, pinned across
+a `perform`; and a sum local of a type nothing fixed all of, an
+unascribed `(Ok x)`, in a function that is not generic. The emitter now
+says where it frees or reaps such a box and whether with the payload's
+lambdas (`osig_note_base_box_free`: counted as the whole value when the
+type holds no lambda, or the free runs the payload's glue). Probes
+`n777` (clean, no warning) and `n778` (a vector in such a sum: leaks,
+warned). `TUR_OSIG_NO_OPEN_SUM_DEFER=1`.
+
+**Found writing the attacks, each on the build of 2026-12-27 too, each
+warned.** Two leak more with the flag than without, by
+`owned-leak-table.sh`: a vector in a node of a by-value sum that holds
+itself (`n773`, 112 B against 56 B) and a vector in an unascribed
+`(Ok v)` (`n778`, 72 B against 56 B). Both are in
+[owned-sig-adds-leaks-and-wrong-warnings-on-leak-checked-fixtures](../reported/owned-sig-adds-leaks-and-wrong-warnings-on-leak-checked-fixtures.md).
+LeakSanitizer's default settings show the flag-off build of `n773` and
+of `n775` clean; the table's settings (no roots on the stack) show 56 B
+and 24 B.
+
+**Measured** on the final build:
+
+| Check | Result | Against the twenty-ninth part |
+| --- | --- | --- |
+| Leak-gate fixtures that run leak-free and are warned | **10** | 23 |
+| Leak-gate score, the rest | 504 leak-free in all, 13 leak, 11 silent, 35 refused | same |
+| Probes | 812 as expected, 0 not | 801 |
+| Gate | 22 passed, 0 failed, 1 not held | same |
+| Score, 333 owned programs | 211 clean, 18 leak, 0 silent, 104 refused, 0 unsound | same |
+| Explain examples | 104 as written, 0 not | same |
+| Forced-on suite | 4,743 pass, 98 refused, 7 wrong, 158 snapshot, 0 build failures | one more timeout (below); every other list the same |
+| Leak comparison | 2,570 clean, 899 same, 86 less, 1 more, 100 not built, 3 stack overflows with the flag, 4 timeouts | one more timeout (below); every other row the same |
+| `tests/run.sh` | 5,339 passed, 0 failed | same |
+| `tests/run-flags.sh` | 233 passed, 0 failed | same |
+| Generator, seeds 226 to 233 (2,400 programs) | no FAIL line; every verdict count as on the build before | |
+| Silent-leak list | 44 probes | same |
+
+**Timeouts, not verdicts.** The machine ran slower through this chain
+than through the last, and four long-running fixtures crossed a limit
+they had been under. Each was checked:
+
+- The leak-gate score gave `TIMEOUT` to `cps-capturing-letrec-mutual-deep`
+  on one run and to it and `cps-capturing-letrec-loop-deep` on the
+  next. Their binaries are byte-identical to the ones the twenty-ninth
+  part's run scored clean, and alone they run 37 s and 45 s, clean. The
+  score's limit was 60 s for a program run four at a time; it is
+  `SCORE_RUN_LIMIT` now, 180 s, and the third run is the row above.
+- The forced-on suite's seventh "wrong" is `cps-tramp-resume-deep-1m`,
+  `timed out (>60s)`. Built the same way and run alone it takes 36 s
+  and prints what is expected. The other two timeouts are the two
+  fixtures above, as before.
+- The leak comparison's fourth timeout is
+  `cps-tramp-resume-multicase-500k`, at its 30 s limit; it was clean in
+  the last run. Alone it runs 27 s with the flag and 29 s with none,
+  and leaks nothing either way.
+
+The thirteen fixtures that left the list:
+`async-shared-env-generic-capture`,
+`await-in-generic-capturing-lambda`,
+`byvalue-recursive-fresh-scrutinee-dropped`,
+`closure-env-owns-capture`, `closure-field-drop-glue-defdata`,
+`closure-in-escaping-struct-kept`,
+`closure-sum-captured-by-returned-lambda-freed`,
+`generic-affine-local-dropped`, `if-arm-grounded-by-later-arm`,
+`numvec-class`, `sum-closure-recursive-local-dropped`,
+`sum-local-built-by-if-freed`, `unascribed-result-local-node-freed`.
+No other verdict on the gate moved.
+
+**Limits of the four answers.** The type-variable question sees only
+calls that name the function. "The emitter frees it" is one note for a
+local, from whichever lowering of its function writes a free; a
+lowering that writes none says so for a lambda local and for a spine
+drop, and for nothing else, so for a sum's box a free in one lowering
+can hide a missing one in the other. `owned_by_capture` is trusted as a
+whole free for a type that owns only lambdas. The attacks above are
+the checks of each; none found a leak with nothing said.
+
+**Not done: 10 fixtures.** Each is freed by a route that does not
+report, or is warned for a reason not looked at yet:
+
+- `TUR-W0727`: a `^mut` sum local
+  (`sum-closure-local-alias-capture-mut-freed`; the emitter's report is
+  for the value it was made with, and a `set!` replaces it), a struct
+  built from `(ident cap)` (`closure-handed-back-by-generic-call`), a
+  sum handed back by a call and lent to another
+  (`cps-closure-sum-across-signature-freed`: the free is of the
+  argument's temporary).
+- `TUR-W0731`: a struct parameter a lambda captures
+  (`fnfield-struct-kept-by-performing-callee`), a lambda captured by a
+  lambda that is stored in a global
+  (`sum-payload-captured-by-lambda-chain-freed`: never freed, and
+  reachable from the global at exit, which LeakSanitizer does not
+  count, so the warning is true of it), an unnamed
+  value built into a struct field or an effect operation's argument
+  (`ctl-hoisted-sum-box-into-struct-field`,
+  `effect-ctor-operand-hoist-box-freed`,
+  `struct-field-closure-sum-sibling-local-freed`), a value that may be
+  one of two (`fn-value-join-in-effectful-fn`), and a struct through a
+  generic function the pass does not check
+  (`fnfield-struct-through-generic-identity-freed`).
+- `TUR-W0725`, which the score does not count, on a global that is
+  assigned once (`sum-local-built-by-if-freed`,
+  `sum-payload-captured-by-lambda-chain-freed`): "the old value leaks"
+  of a first value that owns nothing.
+
+Wrong warnings outside the gate, seen on the way and left: a sum
+parameter matched for one field and handed on, a lambda local called
+once and then captured by a lambda that leaves, an unascribed `(Ok h)`
+whose lambda is handed out.
+
 ### Roadmap
 
 Four stages. Each has a bar, so that "releasable" means something that can
@@ -7430,7 +7601,7 @@ build gives nor has a row in the list.
 | no wrong answer | none of the pass's known since run 59: 420 probes compare their output with the flag-off build's, the suite has no new wrong answer, 20,100 generated programs have none of the pass's. Fifteen of those programs print a wrong answer or crash with the flag on because the base compiler does (four open reports). Not proved: what is order-free is decided by form |
 | no use of freed memory | **not met.** Step 8's twenty-eighth part ran four batches of 20 new seeds, 6,000 programs each: the first and the third each found a use of freed memory the pass accepted (holes 37 and 38, both older than that part, both closed: `n757`, `n763`), the second found none, and the fourth, on the final build, found none. Earlier: the generator's bar was met once (run 63) and was not met on the build of the twenty-seventh part as written: step 8's twenty-sixth part ran 20 new seeds, 6,000 programs, with no use of freed memory and no wrong answer of the pass's, and two FAIL lines for a silent 24 B leak whose flag-off build reads freed memory (cut down: no larger than with no flag; **decided 2026-12-28: they do not block, and are tracked**). Step 8's twenty-seventh part freed one of the two and ran 20 more seeds, 6,000 programs: no use of freed memory, no wrong answer and no silent-leak FAIL; one FAIL line, a program that does not build with the flag (the row below). Run 63: 0 in 8,100 generated programs on one build, 6,000 of them from 20 seeds nothing had run before; 0 in 333 owned programs and 576 probes; in the suite under ASan, of 3 reports at run 63, 2 are not the pass's and 1 was the flag's (`inline-c-tur-ret-heap-result`, inline C that returns a map it still holds: right with no flag; this row said "not the pass's" until step 7), **closed by hole 35**: the fixture passes with the flag forced on. The generator and the matrices write no inline C, so their counts say nothing about it; 0 that the flag causes in the 2,052 programs of run 62's matrices. It is not proved: each of the first two runs of 6,000 found one (holes 32 and 34, closed), hole 34 was only half closed until run 62, and every change to the pass since has needed the run again |
 | a program that builds without the flag builds with it, or is refused | **no shape known that fails; not proven** (step 8, twenty-eighth part: the shape the twenty-seventh part left is fixed, [owned-sig-match-of-lambdas-in-performing-fn-stops-building](../archive/owned-sig-match-of-lambdas-in-performing-fn-stops-building.md), and so is a second site of the same cause that 6,000 new programs found, `n761`; then 0 BUILD lines in 12,000 generated programs, 6,000 of them new, and 0 build failures in the forced-on suite. The cause is a hidden local bound to a function value in a function the continuation-passing backend lowers; a third site would fail the same way). Before that (step 8, third part): the one shape that failed with the effect backend's error is a refusal with a rewrite. 0 build failures in the 4,950 ordinary fixtures, the 547 of the leak gate, the 333 owned programs and 8,400 generated programs. The pass cannot ask the effect backend in advance, so another free that takes a function out of what that backend lowers would fail the same way |
-| every leak of the pass's own warns | **met on the leak gate's fixtures, not proven** (step 8, third to eighteenth parts): of 526 fixtures the gate holds leak-free, none leaks with the flag (29, 10 of them with none, when first measured). **The count of "with no warning" is per file**: a leaking program with any ownership warning in it counts as warned, and the last fixture to leak with the flag only was a silent leak counted as warned for that reason (twelfth part); since that part `owned-leak-sites.py` checks, by function, that a leaked allocation came through a function with a warning: read one by one (thirteenth part), 1 of the gate's 2 warned leaks and 1 of the 17 leaking owned programs have a leak no warning is for, each the same with no flag (a lambda a call returned, captured by a second local lambda; an unnamed temporary handed to a generic's copy). Known and open against this row, each leaking with nothing said: a struct with a function field beside a boxed sum of lambdas, where the base compiler frees nothing of it (`n637`, six shapes); a `^mut` local lambda assigned in a handler clause's body (probe `n617`; outside a clause it is freed since the tenth part); a `^mut` local of a one-constructor `defdata` with unnamed fields (`n623`) and such a value inside another (`n624`); the box an `Option` keeps a struct in, when the `Option` is captured by a lambda, nested, a struct's field, or handed back by a function that performs (`n644`; in other shapes it was the base compiler's leak and is fixed, thirteenth part); a lambda a call made, written as an argument, where the fifteenth part does not bind it (`n655`, five shapes; where the callee only calls it, `n650`, it is freed since that part, and the closures of a chained call on a curried function, main's report `curried-call-chain-intermediate-closures-leak`, since the fourteenth); a lambda a generic callee hands back through a generator (`n657`'s second half); a `^fat` parameter handed back as a bare pointer (`n659`); a lambda handed back by a performing function under a handler that resumes twice (`n651`); a `^mut` local that holds a sum of two lambdas (`n652`, generator seed 101's two); a partial application a later lambda captured (main's `kept-partial-application-env-captured-by-lambda-leaks`); 2 of generator seed 96's programs, 1 of seed 97's, 1 of seed 98's, 2 of seed 99's, 2 of seed 100's, 4 of seed 102's, 2 of seed 104's and 1 of seed 105's. Each leaks as much or more with no flag. **Outside the gate that is measured now and not yet so**: `owned-leak-compare.sh` compares the two over the whole suite ("Step 8, seventeenth and eighteenth parts"); of 3,659 fixtures 4 leaked more with the flag than with none, 1 does now (`mut-container-sum-captured-by-lambda`, 128 B more, with a warning), and one shape that is not a fixture does with nothing said (`n661`: a returned lambda typed as a bare pointer, 2,880 B against 1,440 B). The other way round is not met: 33 that do not leak are warned that they do ([report](../reported/owned-sig-adds-leaks-and-wrong-warnings-on-leak-checked-fixtures.md)). Before that measurement this row read: **met for the owned programs, not met for function values** (run 64): 0 of the 17 leaking owned programs has no warning (2 before), and the score now counts it (SILENT). In run 62's matrices 228 of the 673 leaking programs have no warning (655 before); 223 of those leak no more than the flag-off build, 5 are the pass's own (a function-typed parameter a lambda that left had captured). Named and open: the five classes under "Run 64", `n529`, `n542`. A new warning can be wrong: none is on 961 clean matrix programs, 208 clean owned programs and the probes; four were on the way there, one of which only the generator caught ("Run 64") |
+| every leak of the pass's own warns | **met on the leak gate's fixtures, not proven** (step 8, third to eighteenth parts): of 526 fixtures the gate holds leak-free, none leaks with the flag (29, 10 of them with none, when first measured). **The count of "with no warning" is per file**: a leaking program with any ownership warning in it counts as warned, and the last fixture to leak with the flag only was a silent leak counted as warned for that reason (twelfth part); since that part `owned-leak-sites.py` checks, by function, that a leaked allocation came through a function with a warning: read one by one (thirteenth part), 1 of the gate's 2 warned leaks and 1 of the 17 leaking owned programs have a leak no warning is for, each the same with no flag (a lambda a call returned, captured by a second local lambda; an unnamed temporary handed to a generic's copy). Known and open against this row, each leaking with nothing said: a struct with a function field beside a boxed sum of lambdas, where the base compiler frees nothing of it (`n637`, six shapes); a `^mut` local lambda assigned in a handler clause's body (probe `n617`; outside a clause it is freed since the tenth part); a `^mut` local of a one-constructor `defdata` with unnamed fields (`n623`) and such a value inside another (`n624`); the box an `Option` keeps a struct in, when the `Option` is captured by a lambda, nested, a struct's field, or handed back by a function that performs (`n644`; in other shapes it was the base compiler's leak and is fixed, thirteenth part); a lambda a call made, written as an argument, where the fifteenth part does not bind it (`n655`, five shapes; where the callee only calls it, `n650`, it is freed since that part, and the closures of a chained call on a curried function, main's report `curried-call-chain-intermediate-closures-leak`, since the fourteenth); a lambda a generic callee hands back through a generator (`n657`'s second half); a `^fat` parameter handed back as a bare pointer (`n659`); a lambda handed back by a performing function under a handler that resumes twice (`n651`); a `^mut` local that holds a sum of two lambdas (`n652`, generator seed 101's two); a partial application a later lambda captured (main's `kept-partial-application-env-captured-by-lambda-leaks`); 2 of generator seed 96's programs, 1 of seed 97's, 1 of seed 98's, 2 of seed 99's, 2 of seed 100's, 4 of seed 102's, 2 of seed 104's and 1 of seed 105's. Each leaks as much or more with no flag. **Outside the gate that is measured now and not yet so**: `owned-leak-compare.sh` compares the two over the whole suite ("Step 8, seventeenth and eighteenth parts"); of 3,659 fixtures 4 leaked more with the flag than with none, 1 does now (`mut-container-sum-captured-by-lambda`, 128 B more, with a warning), and one shape that is not a fixture does with nothing said (`n661`: a returned lambda typed as a bare pointer, 2,880 B against 1,440 B). The other way round is not met: 10 that do not leak are warned that they do (33 until the twenty-ninth part, 23 until the thirtieth; [report](../reported/owned-sig-adds-leaks-and-wrong-warnings-on-leak-checked-fixtures.md)). Before that measurement this row read: **met for the owned programs, not met for function values** (run 64): 0 of the 17 leaking owned programs has no warning (2 before), and the score now counts it (SILENT). In run 62's matrices 228 of the 673 leaking programs have no warning (655 before); 223 of those leak no more than the flag-off build, 5 are the pass's own (a function-typed parameter a lambda that left had captured). Named and open: the five classes under "Run 64", `n529`, `n542`. A new warning can be wrong: none is on 961 clean matrix programs, 208 clean owned programs and the probes; four were on the way there, one of which only the generator caught ("Run 64") |
 | a refusal says what to change | **met for the common reasons, in part for the rest** (step 7): all 48 messages print a help line and name a `tur explain TUR-E0724 <topic>` entry; 26 messages, which are 764 of the 851 refusals in the known refused programs, have a refused program and a rewrite that is tested clean; 22 share their topic's entry with no pair of their own, 8 of them with no program known that triggers them. Hole 35 added two messages, each with a tested pair, and step 8's first part one, which took over the `tail` pair: 51 messages, 28 with a pair of their own. **Step 8, twenty-sixth part: 52 messages, 50 with a tested pair of their own**; Docs lint fails when a message has none and names the two that do not, for which no program that prints them has been found |
 | compile time is bounded | **met for every shape found, not proven** (step 6): the three nestings of finding 4 take under 0.5 s at depth 16; one shape constructed to defeat the fix doubles per level (2.5 s at depth 12), and nothing in the fixtures, probes or matrices has it |
 | what is not checked is written for users | **met** (step 7): `docs/guides/owned-sig-guide.md`, "What it does not check" and "How far to trust it" |
@@ -7577,7 +7748,9 @@ R1. Parity work (items 2 to 6) waits for the decision in step 5.
    application, and that check on the probes; what a
    counted lambda captured; and the wrong warnings (33; 23 since "Step
    8, twenty-ninth part", which settled the ones on a lambda the base
-   compiler frees, `n632` among them); then the
+   compiler frees, `n632` among them; 10 since "Step 8, thirtieth
+   part", which names each); the two shapes that leak more with the
+   flag than with none (`n773`, `n778`); then the
    library's getters (item 5), nested places (item 6), the drop flag,
    and the ports (item 7).
 
