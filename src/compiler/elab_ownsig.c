@@ -2337,6 +2337,7 @@ static void egu_add(const Binding *b, Span at, char *msg);
 static bool rec_fn_only(Os *os, const Type *t);
 static int fn_only(Os *os, const Type *t, int depth);
 static bool pin_fn_local_on(void);
+static bool g_fno_open_tv;
 static void gu_say(Span at, const char *fmt, ...) TUR_PRINTF_FMT(2, 3);
 static void gu_say(Span at, const char *fmt, ...) {
     char buf[640];
@@ -2660,6 +2661,21 @@ static void gu_emit(OGu *u) {
                  !getenv("TUR_OSIG_NO_SPINE_DEFER") && rec_fn_only(g_gu_os, &b->type)) {
             g_gu_say_b = b;
             g_gu_say_wait = true;
+        }
+        /* (a sum whose type nothing fixed all of -- `(let [r (Ok k)] ..)`, a
+         * `(Result int B)` -- in a function that is not generic: a heap node,
+         * a boxed payload, and that payload's lambdas, which the base
+         * compiler frees where it can.  TUR_OSIG_NO_OPEN_SUM_DEFER=1) */
+        else if (g_gu_os && !b->is_param && !b->is_mut && !b->is_global && pin_fn_local_on() &&
+                 !getenv("TUR_OSIG_NO_OPEN_SUM_DEFER") && b->type.kind == TY_APP &&
+                 !elab_type_is_ground(&b->type) && g_gu_home && !fn_generic(g_gu_home->fd)) {
+            g_fno_open_tv = true;
+            int fo = fn_only(g_gu_os, &b->type, 0);
+            g_fno_open_tv = false;
+            if (fo >= 0) {
+                g_gu_say_b = b;
+                g_gu_say_wait = true;
+            }
         }
         gu_say(b->span, "%s is not freed where its scope ends, so it leaks: the owned-sig pass has "
                         "no free for a value of %s%s %s",
@@ -5707,9 +5723,13 @@ static bool pin_fn_local(const Binding *b) {
 }
 /* What a type owns: 0 nothing, 1 lambdas and nothing else, -1 anything
  * else (a container, a heap node, a type this does not read). */
+/* (a type variable no parameter of the function fixes -- the `B` of an
+ * unascribed `(Ok x)` in a function that is not generic -- stands for no
+ * value) */
 static int fn_only(Os *os, const Type *t, int depth) {
     if (!t || depth > 4) return -1;
     if (t->kind == TY_FN) return t->as.fn.cfnptr ? 0 : 1;
+    if (t->kind == TY_TYVAR && g_fno_open_tv) return 0;
     if (!tracked(os, t)) return 0;
     struct AdtDef *def = NULL;
     Type args[16];
@@ -5772,8 +5792,10 @@ static bool rec_fn_only(Os *os, const Type *t) {
 static bool pin_fn_holder(Os *os, const Binding *b) {
     static int off = -1;
     if (off < 0) off = getenv("TUR_OSIG_NO_PIN_FN_DEFER") != NULL || getenv("TUR_OSIG_NO_PIN_HOLDER_DEFER") != NULL;
+    /* (0: a sum whose payload is a struct kept in a box, `(Option Pt)`: all
+     * it owns is that box, which the base compiler frees or reaps) */
     return !off && b && !fn_bind(b) && !b->is_param && !b->is_mut && !b->is_global && !b->is_mut_cell &&
-           elab_type_is_ground(&b->type) && fn_only(os, &b->type, 0) == 1;
+           elab_type_is_ground(&b->type) && fn_only(os, &b->type, 0) >= 0;
 }
 /* ... or a by-value sum that holds itself and owns only lambdas, whose spine
  * the emitter reaps once every resume has run. */
@@ -5805,6 +5827,10 @@ void osig_note_base_free(const Binding *b) {
     }
     g_bfreed[g_n_bfreed++] = b;
     if (g_trace) fprintf(stderr, "osig: base frees '%s'\n", b->name ? b->name->name : "?");
+}
+void osig_note_base_box_free(const Binding *b, bool glue) {
+    if (!g_n_epin || !b) return;
+    if (glue || !holds_closure(&b->type, 0)) osig_note_base_free(b);
 }
 /* (a function can be lowered twice, plainly and for a handler to run: one
  * lowering that binds the local and registers no free of it is a leak on

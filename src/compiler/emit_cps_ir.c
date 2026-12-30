@@ -9666,6 +9666,9 @@ static void emit_let_vsp_box_reap(CE *ce, const Expr *let, uint32_t i, const cha
     }
     int saved = ce->ctx->indent;
     ce->ctx->indent = ce->indent;
+    if (g_opt_owned_sig)
+        osig_note_base_box_free(let->as.let_.bindings[i].binding,
+                                emit_let_binding_vsp_glue_reapable(ce->ctx, let, i, ct));
     /* sum-local-of-closure-struct-leaks: a payload struct that owns closures
      * is released through its glue. */
     if (emit_let_binding_vsp_glue_reapable(ce->ctx, let, i, ct))

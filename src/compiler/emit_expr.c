@@ -8558,6 +8558,7 @@ void let_binding_push_scope_frees(EmitCtx *ctx, Buf *body, const Expr *e, uint32
         if (g_opt_owned_sig) osig_note_base_free(b);
         buf_printf(&st, "TUR_CLOSURE_DROP(%s)", bn);
     } else if (let_binding_box_freeable(e, i)) {
+        if (g_opt_owned_sig) osig_note_base_box_free(b, false);
         buf_printf(&st, "tur_result_box_free((int64_t)(intptr_t)%s)", bn);
     } else if (let_binding_fnfld_freeable(e, i)) {
         if (g_opt_owned_sig) osig_note_base_free(b);
@@ -8611,10 +8612,12 @@ void let_binding_push_scope_frees(EmitCtx *ctx, Buf *body, const Expr *e, uint32
         ctx->indent = 0;
         if (sum) {
             g_vsp_free_glue = let_binding_sum_box_glue(ctx, e, i, d);
+            if (g_opt_owned_sig) osig_note_base_box_free(b, g_vsp_free_glue);
             emit_carrier_sum_free(ctx, &r, bn, b->type);
             g_vsp_free_glue = false;
         } else {
             g_vsp_free_glue = vsp_mut_set ? mut_glue : let_binding_vsp_glue(ctx, e, i, d);
+            if (g_opt_owned_sig && !vsp_mut_set) osig_note_base_box_free(b, g_vsp_free_glue);
             /* (generic-sum-wide-struct-box-has-no-owner: the box
              * let_binding_vsp_box_freeable counted) */
             g_vsp_wide_box = !vsp_mut_set;
@@ -8933,6 +8936,7 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
                                                   (n_box_free + 1) * sizeof(char *));
                 box_free_names[n_box_free++] =
                     name_for_binding(ctx, e->as.let_.bindings[i].binding);
+                if (g_opt_owned_sig) osig_note_base_box_free(e->as.let_.bindings[i].binding, false);
             } else if (emit_let_binding_ccont_owned(e, i)) {
                 ccont_free_names = (char **)realloc(ccont_free_names,
                                                     (n_ccont_free + 1) * sizeof(char *));
@@ -9007,6 +9011,7 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
                 sum_free_names[n_sum_free] = name_for_binding(ctx, b);
                 sum_free_types[n_sum_free] = b->type;
                 sum_free_glue[n_sum_free] = let_binding_sum_box_glue(ctx, e, i, &d);
+                if (g_opt_owned_sig) osig_note_base_box_free(b, sum_free_glue[n_sum_free]);
                 n_sum_free++;
             }
             bool vsp_mut_set = false;
@@ -9032,6 +9037,7 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
                 vsp_free_types[n_vsp_free] = b->type;
                 vsp_free_glue[n_vsp_free] =
                     vsp_mut_set ? mut_glue : let_binding_vsp_glue(ctx, e, i, &d);
+                if (g_opt_owned_sig && !vsp_mut_set) osig_note_base_box_free(b, vsp_free_glue[n_vsp_free]);
                 n_vsp_free++;
             } else if (tmp && let_binding_vsp_box_handout(ctx, e, i, &d,
                                                           emit_localvar_lookup_ctype(tmp))) {
@@ -9096,6 +9102,7 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
             vsp_free_names[n_vsp_free] = name_for_binding(ctx, b);
             vsp_free_types[n_vsp_free] = b->type;
             vsp_free_glue[n_vsp_free] = let_binding_vsp_glue(ctx, e, i, &d);
+            if (g_opt_owned_sig) osig_note_base_box_free(b, vsp_free_glue[n_vsp_free]);
             n_vsp_free++;
         } else if (d.plain && !knot && let_binding_sum_closure_freeable(ctx, e, i, &d)) {
             /* sum-closure-payload-never-dropped item 6: a body that `return`s
