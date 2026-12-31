@@ -117,26 +117,12 @@ here as wrong. They are not: the warning is about the assignment, and
 each fixture runs its assignment once. Run three times, the same
 assignment leaks 32 B, with the flag or without (probe `n792`).
 
-**Still open: one shape leaks more with the flag than with none,
-warned.** Two were found 2026-12-30 writing the twelfth round's
-probes; the second is fixed (below, fifteenth round). Not a fixture;
-the same on the build of 2026-12-27.
-
-| Probe | Shape | No flag | Flag | Said |
-| --- | --- | --- | --- | --- |
-| `n773` | a vector in a node of a by-value sum that holds itself, `(defdata Ch (Link (fn [int] int) (Vec int) Ch) (End))` | 56 B | 112 B | TUR-W0731 |
-
-(`bash tools/spike/owned-leak-table.sh tools/spike/probes/n773.tur`.
-LeakSanitizer's default settings show the flag-off build clean; the
-table runs it with no roots on the stack.) The pass has no free for the
-type and says so. What the flag adds is the nodes: with no flag the sum
-is a by-value struct whose tail boxes the base compiler's spine drop
-frees; with the flag a sum that holds a container is a heap node
-(`ctor_Ch_Link` mallocs), which only the pass frees, and the pass has
-no free for a sum that holds both a lambda and a container. Fix
-direction: the pass's own free for such a sum. Leaving the base
-compiler's mark on it, the fix for the other shape, does not apply:
-there is no base free for the node form.
+**No shape is known to leak more with the flag than with none and be
+warned, since 2026-12-31** (not yet measured on the chain). Two were
+found 2026-12-30 writing the twelfth round's probes, `n773` (112 B
+against 56 B) and `n778` (72 B against 56 B); both are fixed (below,
+fifteenth round) and leak 56 B either way. The fixture that still leaks
+more is in the list above (`mut-container-sum-captured-by-lambda`).
 
 ## Fixed 2026-12-30 (eleventh round): TUR-W0727 on a lambda the base compiler frees, 10 fixtures
 
@@ -250,7 +236,10 @@ for a reason not looked at yet:
 Wrong warnings seen outside the gate and left: a sum parameter matched
 for one field and handed on; a lambda local called once and then
 captured by a lambda that leaves; an unascribed `(Ok h)` whose lambda
-is handed out (it is freed, and warned).
+is handed out (it is freed, and warned). A fourth since the fifteenth
+round: an owned parameter of a self-holding sum with a lambda and a
+vector in a node, matched and its vector handed to a function that
+keeps it (`n797`: 0 B either way, and warned that it leaks).
 
 ## Fixed 2026-12-31 (thirteenth round): the last three wrong TUR-W0727
 
@@ -368,8 +357,8 @@ either: each is about an assignment the fixture runs once, and the old
 value does leak when it runs again (probe `n792`: three times, 32 B
 with the flag or without).
 
-Still wrong and open: the three shapes outside the gate listed under
-the twelfth round.
+Still wrong and open: the shapes outside the gate listed under the
+twelfth round.
 
 Found on the way, both the base compiler's and both in
 [owned-sig-silent-leaks](owned-sig-silent-leaks.md): `n785`, a struct
@@ -422,5 +411,49 @@ All four that build are still warned (TUR-W0731, "no free for a value
 of type ..."), which is true: the vector leaks, with the flag or
 without.
 
-Not fixed: `n773` (above). Its nodes are heap nodes only with the flag,
-so there is no base free to keep.
+`n773` is not the same defect: its nodes are heap nodes only with the
+flag, so there is no base free to keep. It is fixed by the next item.
+
+### The other shape: a self-holding sum with a lambda and a container (`n773`)
+
+Not yet measured on the chain.
+
+```turmeric
+(defdata Ch (Link (fn [int] int) (Vec int) Ch) (End))
+```
+
+With no flag `Ch` is stored by value, and the base compiler's spine
+drop frees its tail boxes and its lambdas; nothing owns the vector.
+With the flag a sum that holds a container was kept as a heap node
+(`adt_sr1_sum_candidate`, `src/compiler/types.c`), because the pass
+frees such nodes. It has no free for this one: its structural free
+stops at a type that holds itself, and its walk of a sum's nodes frees
+no lambda. So every node leaked, with the flag only.
+
+Such a sum is left to the base compiler now
+(`osig_sum_left_to_base`): stored by value, its spine freed as with no
+flag, and a container a `match` takes out of it is no other name for
+it (`box_uses_confined`, `src/compiler/emit_core.c`). Not when
+`--enable=owned-containers` is on as well. `TUR_OSIG_NO_SUM_LEFT_TO_BASE=1`
+turns it off.
+
+| Probe | Shape | No flag | Flag | Flag, rule off | Said |
+| --- | --- | --- | --- | --- | --- |
+| `n773` | a chain of one link, lent | 56 B | 56 B | 112 B | TUR-W0731 |
+| `n797` | an owned parameter matched, its vector handed to a keeper | 0 B | 0 B | 144 B | TUR-W0731, **wrong now** |
+| `n798` | built by a recursive function, lent three times | 336 B | 336 B | 672 B | TUR-W0731 |
+| `n799` | kept in a `^mut` global that grows | 0 B | 0 B | 0 B | nothing |
+| `n800` | the vector taken out by a match and handed back | 160 B | 48 B | 112 B | TUR-W0731 |
+| `n801` | a tree, its lambdas capturing a vector | 784 B | 392 B | 1,512 B | TUR-W0731 |
+| `n802` | across a `perform` resumed twice | 56 B | 56 B | 144 B | TUR-W0727 |
+| `n803` | the lambda taken out and called after the chain is gone | 160 B | 160 B | 224 B | TUR-W0731 |
+| `n804` | the local is one of two chains | 168 B | 168 B | 400 B | TUR-W0731 |
+| `n805` | captured by a lambda called twice, then handed to a taker | 224 B | 224 B | 512 B | TUR-W0731 |
+
+Each prints the same with the flag and with none. Six of the ten
+leaked more with the flag before the rule; none does now.
+
+Left wrong: `n797`. The base compiler frees the nodes and lambdas, the
+global holds the vectors, and the pass still says the parameter leaks,
+because it has no free for the type. The warning is true of the other
+nine wherever bytes are left (the vectors).

@@ -1,13 +1,15 @@
 ;; expect: leak
 ;; warns: TUR-W0731
 ;; prints: 6
-;; OPEN (leaks more with the flag than without, warned): the attack on
-;; n772 -- such a sum with a vector in each node.  112 B with the flag,
-;; 56 B with none (owned-leak-table.sh; LeakSanitizer's default settings
-;; show 56 B and nothing).  TUR-W0731 says "no free for a value of type
-;; Ch": the pass has none, and the vector is not one of the lambdas the
-;; base compiler's spine drop frees.  Found writing n772; the same on the
-;; build of 2026-12-27.
+;; The attack on n772 -- such a sum with a vector in each node.  56 B
+;; with the flag and with none (owned-leak-table.sh; LeakSanitizer's
+;; default settings show nothing): the vector.  It was 112 B with the flag
+;; until 2026-12-31: with the flag a sum that holds a container was a heap
+;; node, and the pass has no free for one that holds itself and a lambda,
+;; so the nodes leaked too.  Such a sum is left to the base compiler now,
+;; stored by value and its spine freed as with no flag
+;; (TUR_OSIG_NO_SUM_LEFT_TO_BASE=1 gives the old 112 B).  TUR-W0731 says
+;; "no free for a value of type Ch", and stands: nothing frees the vector.
 (defdata Ch (Link (fn [int] int) (Vec int) Ch) (End))
 (defn run [^borrow c : Ch x : int] : int
   (match c

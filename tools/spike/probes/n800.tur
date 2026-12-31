@@ -1,0 +1,18 @@
+;; expect: leak
+;; warns: TUR-W0731
+;; prints: 6 12
+;; The attack on n773's fix: the vector is taken out by a match and
+;; handed back.  48 B with the flag, 160 B with none; 112 B with the flag
+;; and TUR_OSIG_NO_SUM_LEFT_TO_BASE=1.
+(defdata Ch (Link (fn [int] int) (Vec int) Ch) (End))
+(defn first-vec [c : Ch] : (Vec int)
+  (match c
+    (Link f v t) v
+    (End)        (vec-of 0)))
+(defn a [k : int] : int
+  (let [v (first-vec (Link (fn [x : int] : int (+ x k)) (vec-of k 2 3) (End)))]
+    (+ (vec-len v) (vec-get v 0))))
+(defn main [] : int
+  (println (a 3))
+  (println (a 9))
+  0)

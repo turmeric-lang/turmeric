@@ -1,0 +1,20 @@
+;; expect: leak
+;; warns: TUR-W0731
+;; prints: 10 8
+;; The attack on n773's fix: the local is one of two chains.  168 B with
+;; the flag and with none; 400 B with the flag and
+;; TUR_OSIG_NO_SUM_LEFT_TO_BASE=1.
+(defdata Ch (Link (fn [int] int) (Vec int) Ch) (End))
+(defn run [^borrow c : Ch x : int] : int
+  (match c
+    (Link f v t) (run t (+ (vec-len v) (f x)))
+    (End)        x))
+(defn a [k : int] : int
+  (let [c (if (> k 3)
+            (Link (fn [x : int] : int (+ x k)) (vec-of 1 2) (End))
+            (Link (fn [x : int] : int (* x k)) (vec-of 1 2 3) (Link (fn [x : int] : int x) (vec-of 4) (End))))]
+    (run c 2)))
+(defn main [] : int
+  (println (a 3))
+  (println (a 4))
+  0)
