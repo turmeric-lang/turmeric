@@ -5,9 +5,9 @@
 > fixtures leak, 10 with no warning; it is 0 now, and 4 that do
 > not leak are warned that they do (33 when first counted; the
 > twenty-ninth to thirty-second parts), each of a value a global holds
-> to the end, which is true of the value. Of the two shapes outside the
-> suites that leaked more with the flag than with none, both warned, one
-> is fixed (the thirty-third part) and one is open (`n773`). The last one was a leak with
+> to the end, which is true of the value. The two shapes outside the
+> suites that leaked more with the flag than with none, both warned, are
+> fixed (the thirty-third part). The last one was a leak with
 > nothing said, counted as warned because another function of its file
 > had a warning. The eighth part counts the holders
 > of a lambda that has more than one, at run time, where it was marked
@@ -7805,12 +7805,12 @@ thirty-first part's.
   than with no flag, and warned.
 - `n785` and `n790` are the base compiler's.
 
-### Step 8, thirty-third part (2026-12-31): one of the two leaks the flag added
+### Step 8, thirty-third part (2026-12-31): the two leaks the flag added
 
 The thirty-second part left two shapes that leak more with the flag
 than with none, both warned: `n773` (112 B against 56 B) and `n778`
-(72 B against 56 B). This part fixes `n778` and finds why `n773` is a
-different defect.
+(72 B against 56 B). This part fixes both; they turned out to be two
+defects, fixed in two builds, each measured.
 
 **1. The node of a sum local the pass has no free for (`n778`).**
 
@@ -7851,11 +7851,48 @@ int) (Vec int) Ch) (End))` is a by-value struct with no flag, whose
 tail boxes the base compiler's spine drop frees. With the flag a sum
 that holds a container is a heap node (`ctor_Ch_Link` mallocs), which
 only the pass frees, and the pass has no free for a sum that holds
-both a lambda and a container. So there is no base free to keep: the
-fix is a free in the pass for that kind of sum, with the rules for who
-owns the lambda. Not done.
+both a lambda and a container. So there is no base free to keep. A
+free in the pass for that kind of sum, with the rules for who owns the
+lambda, is one fix; item 3 is the other.
 
-Probes, 4 new (`n793` to `n796`) and `n778` rewritten:
+**3. A self-holding sum with a lambda and a container is left to the
+base compiler (`n773`, fixed after all).** Item 2 said what a fix
+needs; the smaller one is to not make the node at all. With the flag a
+sum that holds a container was kept as a heap node
+(`adt_sr1_sum_candidate`, `src/compiler/types.c`) because the pass
+frees such nodes. For one that holds itself and has a lambda in a
+constructor the pass has no free, so `osig_sum_left_to_base` now
+answers for it as with no flag: stored by value, its spine freed by
+`drop_localowned_<T>`. The alias rule in `box_uses_confined`
+(`src/compiler/emit_core.c`) follows it: a container a `match` takes
+out of such a sum is no other name for the sum, as with no flag. Not
+when `--enable=owned-containers` is on as well (asked of the experiment
+registry, because the pass turns `g_opt_owned_containers` on for its
+helpers and for the emitter). `TUR_OSIG_NO_SUM_LEFT_TO_BASE=1` turns it
+off.
+
+Probes, 9 new (`n797` to `n805`) and `n773` rewritten. Each prints the
+same with the flag and with none:
+
+| Probe | Shape | Flag (B) | No flag (B) | Flag, rule off (B) | Said |
+| --- | --- | --- | --- | --- | --- |
+| `n773` | a chain of one link, lent | 56 | 56 | 112 | `TUR-W0731` |
+| `n797` | an owned parameter matched, its vector handed to a keeper | 0 | 0 | 144 | `TUR-W0731`: **wrong now** |
+| `n798` | built by a recursive function, lent three times | 336 | 336 | 672 | `TUR-W0731` |
+| `n799` | kept in a `^mut` global that grows | 0 | 0 | 0 | nothing |
+| `n800` | the vector taken out by a match and handed back | 48 | 160 | 112 | `TUR-W0731` |
+| `n801` | a tree, its lambdas capturing a vector | 392 | 784 | 1,512 | `TUR-W0731` |
+| `n802` | across a `perform` resumed twice | 56 | 56 | 144 | `TUR-W0727` |
+| `n803` | the lambda taken out and called after the chain is gone | 160 | 160 | 224 | `TUR-W0731` |
+| `n804` | the local is one of two chains | 168 | 168 | 400 | `TUR-W0731` |
+| `n805` | captured by a lambda called twice, then handed to a taker | 224 | 224 | 512 | `TUR-W0731` |
+
+Six of the ten leaked more with the flag before the rule; none does
+now. `n797` is a new wrong warning: the base compiler frees the nodes
+and lambdas, a global holds the vectors, and the pass still says the
+parameter leaks, because it has no free for the type.
+
+Probes for item 1, 4 new (`n793` to `n796`) and `n778` rewritten:
 
 | Probe | Shape | Flag (B) | No flag (B) | Flag, fix off (B) | Said |
 | --- | --- | --- | --- | --- | --- |
@@ -7865,12 +7902,12 @@ Probes, 4 new (`n793` to `n796`) and `n778` rewritten:
 | `n795` | the arm lends the vector to a function, twice | 112 | 112 | 144 | `TUR-W0731` |
 | `n796` | the arm hands the vector to a function that keeps it | refused, as before | 0 | refused | |
 
-**Measured** on the final build:
+**Measured** on the final build, `bab7cd92` (items 1 and 3):
 
 | Check | Result | Against the thirty-second part |
 | --- | --- | --- |
 | Leak-gate score | 505 leak-free, 4 of them warned, 13 leak, 11 silent, 34 refused, 0 timeouts | same, fixture by fixture |
-| Probes | 828 as expected, 0 not | 824: the 4 new ones |
+| Probes | 837 as expected, 0 not | 824: the 13 new ones |
 | Gate | 22 passed, 0 failed, 1 not held | same |
 | Score, 333 owned programs | 211 clean, 18 leak, 0 silent, 104 refused, 0 unsound | same |
 | Explain examples | 104 as written, 0 not | same |
@@ -7881,17 +7918,22 @@ Probes, 4 new (`n793` to `n796`) and `n778` rewritten:
 | Generator, seed 1 and seeds 226 to 233 (2,700 programs) | no FAIL line; every verdict count as on the build before | |
 | Silent-leak list | 46 probes, in step | same |
 
-The chain ran on `479d5b00` in four chunks, one after another, the
-compiler's checksum checked after each. The second chunk (the
-forced-on suite) was run twice: the first run filled the session's
-disk and reported 1,019 build failures for lack of space; old scratch
-output was deleted and the chunk run again, which is the row above.
-No fixture moves: the shape is one the suites do not hold, and the
-numbers that change are the probes' (`n778`, `n793` to `n795`).
+The chain ran twice, each time in four chunks, one after another, the
+compiler's checksum checked after each: on `479d5b00` (item 1 alone)
+and on `bab7cd92` (items 1 and 3). Every row above is the same on
+both, but for the probe count (828 on the first). On the first build
+the second chunk (the forced-on suite) was run twice: its first run
+filled the session's disk and reported 1,019 build failures for lack
+of space; old scratch output was deleted and the chunk run again.
+No fixture moves in either build: neither shape is one the suites
+hold, and the numbers that change are the probes'.
 
 **Not done.**
 
-- `n773`, the one leak the flag still adds with a warning (item 2).
+- `n797`, the wrong warning item 3 leaves.
+- A free in the pass for a self-holding sum with a lambda and a
+  container, which would also free the vectors the ten probes of item 3
+  leave (with the flag and with none).
 - The 4 leak-gate fixtures still warned are warned of a value a global
   holds to the end. Whether that should be said, and whether the score
   should count it, is not decided.
@@ -8084,9 +8126,9 @@ R1. Parity work (items 2 to 6) waits for the decision in step 5.
    compiler frees, `n632` among them; 10 since "Step 8, thirtieth
    part"; 8 since "Step 8, thirty-first part"; 4 since "Step 8,
    thirty-second part", all true of a value a global holds, with three
-   wrong shapes outside the gate left); the one shape that leaks more
-   with the flag than with none and is warned (`n773`; the other,
-   `n778`, is fixed in "Step 8, thirty-third part"); then the
+   wrong shapes outside the gate left, and a fourth, `n797`, since
+   "Step 8, thirty-third part", which fixed the two shapes that leaked
+   more with the flag than with none and were warned); then the
    library's getters (item 5), nested places (item 6), the drop flag,
    and the ports (item 7).
 

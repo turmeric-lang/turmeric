@@ -548,8 +548,12 @@ one still does, with a warning: `mut-container-sum-captured-by-lambda`,
 warning: a function that gives its `^fat` parameter a second name and
 returns, typed as a bare pointer (`ptr<void>`), a lambda whose inner
 lambda captured the name (2,880 B against 1,440 B in the probe that
-pins it). And one does with a warning: a `defdata` that holds itself
-and has both a lambda and a vector in a node (112 B against 56 B).
+pins it).
+
+A `defdata` that holds itself and has both a lambda and a container in
+a constructor is left to the base compiler: it is stored and freed as
+it is without the flag, and its containers have no owner, which the
+pass says with TUR-W0731.
 
 ## See also
 

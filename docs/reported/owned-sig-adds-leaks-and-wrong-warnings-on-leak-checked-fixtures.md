@@ -118,7 +118,7 @@ each fixture runs its assignment once. Run three times, the same
 assignment leaks 32 B, with the flag or without (probe `n792`).
 
 **No shape is known to leak more with the flag than with none and be
-warned, since 2026-12-31** (not yet measured on the chain). Two were
+warned, since 2026-12-31.** Two were
 found 2026-12-30 writing the twelfth round's probes, `n773` (112 B
 against 56 B) and `n778` (72 B against 56 B); both are fixed (below,
 fifteenth round) and leak 56 B either way. The fixture that still leaks
@@ -416,7 +416,8 @@ flag, so there is no base free to keep. It is fixed by the next item.
 
 ### The other shape: a self-holding sum with a lambda and a container (`n773`)
 
-Not yet measured on the chain.
+Measured on `bab7cd92`: every suite number is as on the build before,
+837 probes as expected.
 
 ```turmeric
 (defdata Ch (Link (fn [int] int) (Vec int) Ch) (End))
