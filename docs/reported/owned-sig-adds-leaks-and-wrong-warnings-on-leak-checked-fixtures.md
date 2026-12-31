@@ -99,15 +99,15 @@ the count "with no warning" in the table goes by file, so a leak in a
 file that has an unrelated warning is counted as warned: the last
 fixture fixed was one.
 
-**Still open, defect 2: 10 fixtures run leak-free and are warned that
+**Still open, defect 2: 8 fixtures run leak-free and are warned that
 they leak** (33 until 2026-12-30, 23 after the eleventh round, 10 after
-the twelfth; both at the end). The count was 19 while the score counted
-TUR-W0731 only; TUR-W0726 and TUR-W0727 say "is never freed" too. Of the
-10, 7 carry TUR-W0731 and 3 carry TUR-W0727; the twelfth round's
-section names each. `grep '^WARNCLEAN'` in the score's `results` file
-lists them. Two more carry a wrong TUR-W0725, which the score does not
-count: `sum-local-built-by-if-freed` (`keptp`) and
-`sum-payload-captured-by-lambda-chain-freed` (`kept`), a global
+the twelfth, 8 after the thirteenth; all at the end). The count was 19
+while the score counted TUR-W0731 only; TUR-W0726 and TUR-W0727 say "is
+never freed" too. Of the 8, 7 carry TUR-W0731 and 1 carries TUR-W0726;
+the thirteenth round's section names each. `grep '^WARNCLEAN'` in the
+score's `results` file lists them. Two more carry a wrong TUR-W0725,
+which the score does not count: `sum-local-built-by-if-freed` (`keptp`)
+and `sum-payload-captured-by-lambda-chain-freed` (`kept`), a global
 assigned once whose first value owns nothing.
 
 **Still open: two shapes leak more with the flag than with none, both
@@ -212,7 +212,8 @@ The gate: 504 run leak-free, of which 10 are warned (23 before); 13
 leak, 11 of them with no warning; 35 refused. No verdict moved but
 those thirteen.
 
-**The 10 left**, each freed by a route that does not report or warned
+**The 10 left** (as of that round; the thirteenth round below settles
+the three TUR-W0727), each freed by a route that does not report or warned
 for a reason not looked at yet:
 
 - TUR-W0727: a `^mut` sum local
@@ -240,3 +241,55 @@ Wrong warnings seen outside the gate and left: a sum parameter matched
 for one field and handed on; a lambda local called once and then
 captured by a lambda that leaves; an unascribed `(Ok h)` whose lambda
 is handed out (it is freed, and warned).
+
+## Fixed 2026-12-31 (thirteenth round): the last three wrong TUR-W0727
+
+Step 8's thirty-first part of the plan. Three fixtures kept a TUR-W0727
+on a sum or struct of lambdas that is held across a `perform` and
+freed by the base compiler, by a route that did not report:
+
+- `cps-closure-sum-across-signature-freed`: a sum a performing callee
+  hands back, `(let [o (mkp k)] (use o))`. Its lambda is reaped in the
+  join the result is delivered to; the emitter says so now.
+- `closure-handed-back-by-generic-call`: `(Holder (ident cap) 0)`. A
+  call that only hands its argument back leaves the lambda its local's,
+  and the rule for `(Holder cap 0)` (every lambda in the struct is a
+  lambda local the emitter frees) now looks through such a call.
+- `sum-closure-local-alias-capture-mut-freed`: a `^mut` sum of lambdas.
+  The emitter registers a reap of the first value only where every
+  `set!` stores a new one, whose reap that store registers; the warning
+  waits for that. Not a `^mut` struct: nothing reaps what a `set!` of
+  one stores, and it stays warned.
+
+Probes `n781` (clean, no warning) and `n782` (a `^mut` struct assigned
+after the `perform`, and a hand-back call with two lambdas: 112 B with
+the flag or without, warned).
+
+The gate: 504 run leak-free, of which 8 are warned (10 before); 13
+leak, 11 of them with no warning; 35 refused. No verdict moved but
+`cps-closure-sum-across-signature-freed` and
+`sum-closure-local-alias-capture-mut-freed`.
+`closure-handed-back-by-generic-call` lost its TUR-W0727 and stays on
+the list for a TUR-W0726 that is true of what it names: `f` in
+`stores` is put in a global by `(stash f)` and is never freed; it is
+reachable from that global when the program ends, which LeakSanitizer
+does not count.
+
+**The 8 left.** Two are warned of a value a global holds to the end,
+true of the value and "wrong" only by the score's measure:
+`closure-handed-back-by-generic-call` (TUR-W0726, above) and
+`sum-payload-captured-by-lambda-chain-freed` (TUR-W0731, `c-kept`). Six
+are wrong, all TUR-W0731:
+
+- "a lambda that may outlive it captured it": a struct parameter
+  (`fnfield-struct-kept-by-performing-callee`).
+- "stored or handed here where the pass frees nothing": an unnamed
+  value built into a struct field or an effect operation's argument
+  (`ctl-hoisted-sum-box-into-struct-field`,
+  `effect-ctor-operand-hoist-box-freed`), a sum of lambdas stored into
+  a struct field beside another local
+  (`struct-field-closure-sum-sibling-local-freed`), a struct through a
+  generic function the pass does not check
+  (`fnfield-struct-through-generic-identity-freed`).
+- "may be it or another value": two lambda parameters joined by an
+  `if` (`fn-value-join-in-effectful-fn`).

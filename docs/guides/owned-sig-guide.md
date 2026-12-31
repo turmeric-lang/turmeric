@@ -424,7 +424,7 @@ the list to read before trusting an accepted program.
 **It can make a program leak that does not leak without it, and it can
 warn of a leak that does not happen.** Of 526 ordinary programs the
 suite holds leak-free, none leaks with the flag on today (29 did when
-this was first measured). Another 10 (33 when first counted)
+this was first measured). Another 8 (33 when first counted)
 run leak-free and still build with a warning that says "never freed":
 the pass warns of what it does not free itself and does not always know
 what the compiler still frees
