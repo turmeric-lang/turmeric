@@ -233,7 +233,11 @@ for a reason not looked at yet:
   (`fnfield-struct-through-generic-identity-freed`).
 - TUR-W0731, "may be it or another value": `fn-value-join-in-effectful-fn`.
 
-Wrong warnings outside the gate: none is known. The last one found,
+Wrong warnings outside the gate: none is identified, which is not
+"there is none": of 6,000 new generated programs (seeds 246 to 265,
+2026-12-31) 33 run leak-free and are warned, and they have not been
+read one by one (the plan's "Step 8, thirty-fourth part" counts them by
+message). The last one found,
 `n819` (a sum of a lambda named as a constructor argument of the next
 local, a struct, which the function hands back: 0 B with the flag and
 with none, and warned that it "leaks unless the code it went to frees

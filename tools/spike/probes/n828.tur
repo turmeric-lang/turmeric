@@ -1,0 +1,28 @@
+;; expect: leak
+;; warns: none
+;; prints: 9 82
+;; OPEN.  The generator's seed 252 program 186, cut down.  A lambda a call
+;; made, written as an argument, in a function that performs: n655's
+;; fourth form, alone.  24 B with the flag, nothing said; 136 B with no
+;; flag.  Outside a function that performs the pass binds and frees it.
+;; The generator failed the whole program because its flag-off build
+;; reads freed memory elsewhere, so it had nothing to compare with.
+(defeffect Ask [n : int] : int)
+(defn mk [n : int] : (Vec int)
+  (let [v (:: (vec-new) (Vec int))]
+    (let [^mut i 0]
+      (while (< i n)
+        (vec-push! v i)
+        (set! i (+ i 1))))
+    v))
+(defn ident [A] [x : A] : A x)
+(defn fatcall [^fat f : (fn [int] int) a : int] : int (f a))
+(defn u2 [p5 : (Vec int)] : (fn [int] int)
+  (let [b8 (mk 2)]
+    (fn [x : int] : int (+ x (vec-len (mk 0))))))
+(defn case0 [] : int
+  (do (println (fatcall (u2 (mk 4)) 9))
+      (perform (Ask 1))))
+(defn main [] : int
+  (println (handle (case0) (Ask [n] r) (+ n 81)))
+  0)

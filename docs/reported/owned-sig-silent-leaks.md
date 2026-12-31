@@ -1,7 +1,7 @@
 # owned-sig: the leaks it leaves without a warning
 
-**Summary:** with `--enable=owned-sig`, 46 probe programs leak memory and the
-build says nothing about the leak: 45 print none of the "this is kept, not
+**Summary:** with `--enable=owned-sig`, 48 probe programs leak memory and the
+build says nothing about the leak: 47 print none of the "this is kept, not
 freed" warnings, and 1 prints one that is about another function. None of
 them leaks more than the same program built with no flag.
 **Severity:** low each (a leak, never a memory error). None blocks R1 of
@@ -39,6 +39,17 @@ them leaks more than the same program built with no flag.
 > ([fat-handle-captured-through-alias-freed-under-other-readers](fat-handle-captured-through-alias-freed-under-other-readers.md),
 > shapes 4 and 5). Cut down to the leak alone, one leaks the same 24 B with
 > no flag and the other 48 B.
+>
+> **2026-12-31, thirty-fourth part, after 20 more seeds (246 to 265):** two
+> rows added, `n827` and `n828`, cut down from the two programs of 6,000
+> the generator failed (seed 247 program 179, seed 252 program 186). As on
+> 2026-12-27 it failed them because it could not compare: each leaks 24 B
+> with the flag, nothing said, and the flag-off build of the same program
+> stops on a use of freed memory elsewhere in it (the same base-compiler
+> report: the thunk `fatrun` makes drops a handle that is already freed).
+> Cut down to the leak alone, one leaks 48 B with no flag and the other
+> 136 B. Neither is a new shape: `n827` is `n746` in a function that
+> performs, and `n828` is the fourth form of `n655` alone.
 >
 > **2026-12-28, twenty-seventh part:** six rows left, because their probes
 > are clean: `n687`, `n732`, `n736`, `n738`, `n739` and `n751`. All six were
@@ -158,6 +169,8 @@ rest.
 | `n740` | 1,680 | 5,040 | a class method's result written as an argument, where the instance is taken as opaque | here |
 | `n790` | 32 | 56 | the box the base compiler makes around a function parameter, in one arm of a `match` that a called-only local is bound to, where the other arm is a lambda taken out of an `Option` parameter (the base compiler's; the 24 B less is the caller's lambda, which the pass no longer gives up) | here |
 | `n752` | 24 | 48 | a `^mut` lambda local put in a sum that is matched and dropped, and handed to a generic call beside the lambda the `match` yields, in a function that performs | here |
+| `n827` | 24 | 48 | a lambda a `match` takes out of a fresh sum of two lambdas, handed to a call, where another arm is a lambda written in place, in a function that performs (`n746` is the shape in a function that does not) | here |
+| `n828` | 24 | 136 | a lambda a call made, written as an argument, in a function that performs (the fourth form of `n655`, alone) | [owned-sig-adds-leaks-and-wrong-warnings-on-leak-checked-fixtures](owned-sig-adds-leaks-and-wrong-warnings-on-leak-checked-fixtures.md) |
 
 ## No flag-off number
 

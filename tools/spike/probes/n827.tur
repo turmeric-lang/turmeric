@@ -1,0 +1,22 @@
+;; expect: leak
+;; warns: none
+;; prints: 9 84
+;; OPEN.  The generator's seed 247 program 179, cut down.  A lambda a
+;; `match` takes out of a fresh sum of two lambdas, handed to a call,
+;; where another arm is a lambda written in place, in a function that
+;; performs.  24 B with the flag, nothing said; 48 B with no flag.  n746
+;; is the shape in a function that does not perform (24 B either way).
+;; The generator failed the whole program because its flag-off build
+;; reads freed memory elsewhere, so it had nothing to compare with.
+(defdata Two (T2 (fn [int] int) (fn [int] int)) (T0))
+(defeffect Ask [n : int] : int)
+(defn fatcall [^fat f : (fn [int] int) a : int] : int (f a))
+(defn u0 [k : int] : int
+  (do (println (fatcall (match (T2 (fn [x : int] : int (+ x k)) (fn [x : int] : int (* x k)))
+                          (T2 m2 m3) m2
+                          (T0)       (fn [x : int] : int x))
+                 6))
+      (perform (Ask k))))
+(defn main [] : int
+  (println (handle (u0 3) (Ask [n] r) (+ n 81)))
+  0)
