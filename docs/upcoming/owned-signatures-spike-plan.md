@@ -1,6 +1,6 @@
 # Spike: container ownership from per-function summaries
 
-> **Status:** In progress, last measured 2026-12-30 (**step 8, third to
+> **Status:** In progress, last measured 2026-12-31 (**step 8, third to
 > twenty-fourth parts: the flag made 29 of the leak gate's 526 leak-free
 > fixtures leak, 10 with no warning; it is 0 now, and 4 that do
 > not leak are warned that they do (33 when first counted; the
