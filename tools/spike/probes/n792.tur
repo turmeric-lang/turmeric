@@ -1,0 +1,22 @@
+;; expect: leak
+;; warns: TUR-W0725
+;; prints: 1 1 1 46
+;; A global assigned a sum that owns a box, three times.  TUR-W0725 says
+;; the old value is not freed when the global is reassigned, and it is
+;; not: 32 B, with the flag or without.  The leak-gate fixtures
+;; sum-local-built-by-if-freed (`keptp`) and
+;; sum-payload-captured-by-lambda-chain-freed (`kept`) carry the same
+;; warning and run leak-free because each runs its assignment once; they
+;; were listed as wrongly warned until step 8's thirty-second part.  The
+;; warning is about the assignment, not about that run.
+(defstruct Pt [x : int y : int])
+(def ^mut keptp (:: (None) (Option Pt)))
+(defn k2 [c : bool k : int] : int
+  (let [s (if c (Some (Pt k 2)) (None))]
+    (do (set! keptp s) 1)))
+(defn main [] : int
+  (println (k2 true 44))
+  (println (k2 true 45))
+  (println (k2 true 46))
+  (println (match keptp (Some p) (. p x) (None) 0))
+  0)

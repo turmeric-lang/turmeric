@@ -110,10 +110,12 @@ global still reaches at exit. 3 carry TUR-W0731 and 1 carries
 TUR-W0726; the fourteenth round's section names each. No fixture of
 the gate is left with a warning about a value that is freed.
 `grep '^WARNCLEAN'` in the score's `results` file lists them. Two more
-carry a wrong TUR-W0725,
-which the score does not count: `sum-local-built-by-if-freed` (`keptp`)
-and `sum-payload-captured-by-lambda-chain-freed` (`kept`), a global
-assigned once whose first value owns nothing.
+carry a TUR-W0725 ("not freed when it is reassigned"), which the score
+does not count: `sum-local-built-by-if-freed` (`keptp`) and
+`sum-payload-captured-by-lambda-chain-freed` (`kept`). They were listed
+here as wrong. They are not: the warning is about the assignment, and
+each fixture runs its assignment once. Run three times, the same
+assignment leaks 32 B, with the flag or without (probe `n792`).
 
 **Still open: two shapes leak more with the flag than with none, both
 warned, found 2026-12-30** writing the twelfth round's probes. Neither
@@ -356,11 +358,15 @@ Whether a warning should be said of a value a global holds to the end
 is a question about the wording and about the score's measure, not
 about a free. Not decided.
 
-Still wrong and open: the two TUR-W0725 the score does not count
+The two TUR-W0725 the score does not count
 (`sum-local-built-by-if-freed` `keptp`,
-`sum-payload-captured-by-lambda-chain-freed` `kept`: a global assigned
-once whose first value owns nothing), and the three shapes outside the
-gate listed under the twelfth round.
+`sum-payload-captured-by-lambda-chain-freed` `kept`) are not wrong
+either: each is about an assignment the fixture runs once, and the old
+value does leak when it runs again (probe `n792`: three times, 32 B
+with the flag or without).
+
+Still wrong and open: the three shapes outside the gate listed under
+the twelfth round.
 
 Found on the way, both the base compiler's and both in
 [owned-sig-silent-leaks](owned-sig-silent-leaks.md): `n785`, a struct
