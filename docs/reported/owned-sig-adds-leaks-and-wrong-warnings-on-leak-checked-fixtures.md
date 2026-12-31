@@ -237,8 +237,7 @@ Wrong warnings outside the gate: none is known. The last one found,
 `n819` (a sum of a lambda named as a constructor argument of the next
 local, a struct, which the function hands back: 0 B with the flag and
 with none, and warned that it "leaks unless the code it went to frees
-it"), has a fix that is not yet measured on the chain; see the last
-section.
+it"), is fixed; see the last section.
 
 Three were listed here from the twelfth round. An unascribed `(Ok h)`
 whose lambda is handed out is fixed in the fifteenth (`n811`, below).
@@ -537,7 +536,8 @@ the gate left since the twelfth round.
 
 ### A struct of a sum of a lambda that a function hands back (`n819`)
 
-Not yet measured on the chain.
+Measured on `4d8a85fd`: every suite number and every per-fixture list
+is as on `9841acfe`, 858 probes as expected.
 
 ```turmeric
 (defn out [k : int] : V

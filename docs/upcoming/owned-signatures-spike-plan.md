@@ -7,9 +7,9 @@
 > twenty-ninth to thirty-second parts), each of a value a global holds
 > to the end, which is true of the value. The two shapes outside the
 > suites that leaked more with the flag than with none, both warned, are
-> fixed (the thirty-third part), and so are two warnings outside the
-> suites on programs that leak nothing; one such warning is known and
-> open, `n819` (the thirty-fourth part). The last one was a leak with
+> fixed (the thirty-third part), and so are three warnings outside the
+> suites on programs that leak nothing; no such warning is known now
+> (the thirty-fourth part). The last one was a leak with
 > nothing said, counted as warned because another function of its file
 > had a warning. The eighth part counts the holders
 > of a lambda that has more than one, at run time, where it was marked
@@ -7949,7 +7949,7 @@ hold, and the numbers that change are the probes'.
 
 The thirty-third part left four warnings on programs outside the
 suites that were listed as wrong. Two are fixed, two were measured
-again and are true, and one more was found and is open.
+again and are true, and one more was found and fixed.
 
 1. **An arm whose constructor holds nothing spends a sum left to the
    base compiler (`n797`).** `n797` leaks nothing and its parameter was
@@ -8008,21 +8008,49 @@ their warnings stand and they leave the list:
 `n818` is written from the description, the program of the thirtieth
 part not having been kept; `n817` is that part's program.
 
-**Found and open: `n819`.** Every attack program kept from the
-thirtieth to thirty-third parts was measured again
-(`owned-leak-table.sh`). Three are warned and leak nothing. Two are of
-a value a global holds to the end, which the list below already has.
-The third is new: a sum of a lambda named as a constructor argument of
-the next local, a struct, which the function hands back. 0 B either
-way, and `o` is warned ("leaks unless the code it went to frees it").
+4. **A struct handed back by a function whose every caller drops it
+   (`n819`).** Every attack program kept from the thirtieth to
+   thirty-third parts was measured again (`owned-leak-table.sh`). Three
+   are warned and leak nothing. Two are of a value a global holds to
+   the end, which the list below already has. The third was new: a sum
+   of a lambda named as a constructor argument of the next local, a
+   struct, which the function hands back. 0 B either way, and `o` was
+   warned ("leaks unless the code it went to frees it"), which is all
+   the pass could say of one function. It asks the whole program now
+   (`hout_note`, `hout_resolve`). The warning is dropped when the `let`
+   that binds the struct is the function's value and its own value is
+   the struct's name; every use of the function in the program is a
+   call bound by a `let` to a local that is never assigned; and the
+   emitter reports, for each such local, that it wrote the drop of its
+   sum fields. `TUR_OSIG_NO_HOLDER_OUT=1` turns it off.
 
-**Measured** on `9841acfe` (items 1 to 3; `n817` to `n819` were added
-after the chain and run alone):
+   A first version asked only the first of the three. It dropped the
+   warning on two programs that leak (`n821`, `n822`), which the
+   attacks showed before it was pushed.
+
+   Limit: a function only code outside the program calls (a shared
+   library's export) has no call the pass sees, and keeps the warning.
+
+| Probe | Shape | Flag (B) | No flag (B) | Said |
+| --- | --- | --- | --- | --- |
+| `n819` | item 4, one caller | 0 | 0 | nothing |
+| `n820` | two callers that keep the struct in a local, one called three times | 0 | 0 | nothing |
+| `n825` | a call inside a lambda that reads one number of the struct | 0 | 0 | nothing |
+| `n821` | a caller throws the struct away; another reads a number through the call | 40 | 40 | `TUR-W0731` |
+| `n822` | the struct goes out through a second function; the last caller takes the lambda | 72 | 72 | `TUR-W0731` |
+| `n823` | the struct is the value on one path only; a holder that is not the value | 96 | 96 | `TUR-W0731` |
+| `n824` | the function is named as a value | 40 | 40 | `TUR-W0731` |
+| `n826` | the caller puts the struct in a global, three times | 96 | 96 | `TUR-W0725` and `TUR-W0731` |
+
+**Measured** twice, the chain in four chunks each time and generator
+seeds 226 to 233: on `9841acfe` (items 1 to 3) and on `4d8a85fd` (all
+four). Every row is the same on both but the probe count (848 on the
+first):
 
 | Check | Result | Against the thirty-third part |
 | --- | --- | --- |
 | Leak-gate score | 505 leak-free, 4 of them warned, 13 leak, 11 silent, 34 refused, 0 timeouts | same, fixture by fixture |
-| Probes | 848 as expected, 0 not | 837: the 11 new ones |
+| Probes | 858 as expected, 0 not | 837: the 21 new ones |
 | Gate | 22 passed, 0 failed, 1 not held | same |
 | Score, 333 owned programs | 211 clean, 18 leak, 0 silent, 104 refused, 0 unsound | same |
 | Explain examples | 104 as written, 0 not | same |
@@ -8055,7 +8083,6 @@ They have not been run again on a machine of the earlier speed.
 
 **Not done.**
 
-- `n819`, the wrong warning found here.
 - A free in the pass for a self-holding sum with a lambda and a
   container, which would also free the vectors the probes of the
   thirty-third part's item 3 leave (with the flag and with none).
@@ -8251,8 +8278,8 @@ R1. Parity work (items 2 to 6) waits for the decision in step 5.
    "Step 8, thirty-third part", which fixed the two shapes that leaked
    more with the flag than with none and were warned; "Step 8,
    thirty-fourth part" fixed `n797` and one of the three, measured the
-   other two again and found them true, and left one wrong warning it
-   found, `n819`); then the
+   other two again and found them true, and found and fixed one more,
+   `n819`); then the
    library's getters (item 5), nested places (item 6), the drop flag,
    and the ports (item 7).
 
