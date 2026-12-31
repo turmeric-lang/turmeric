@@ -13281,6 +13281,8 @@ static void emit_lifted(CE *ce, const char *name, LHMode mode,
         if (x_let && emit_let_binding_vsp_box_reapable(ce->ctx, x_let, x_let_idx, xcty)) {
             int saved_ind = ce->ctx->indent;
             ce->ctx->indent = 4;
+            if (g_opt_owned_sig)
+                osig_note_base_box_free(x_let->as.let_.bindings[x_let_idx].binding, false);
             emit_vsp_payload_reap_let(ce->ctx, &tmp, xname,
                                       x_let->as.let_.bindings[x_let_idx].binding->type);
             ce->ctx->indent = saved_ind;
@@ -13297,6 +13299,7 @@ static void emit_lifted(CE *ce, const char *name, LHMode mode,
             emit_let_binding_sum_closure_freeable(ce->ctx, x_let, x_let_idx)) {
             int saved_ind = ce->ctx->indent;
             ce->ctx->indent = 4;
+            if (g_opt_owned_sig) osig_note_base_free(x_let->as.let_.bindings[x_let_idx].binding);
             (void)emit_sum_closure_payload_reap_once(
                 ce->ctx, &tmp, xname, x_let->as.let_.bindings[x_let_idx].binding->type);
             ce->ctx->indent = saved_ind;

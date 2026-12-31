@@ -1,0 +1,49 @@
+;; expect: clean
+;; warns: none
+;; prints: 24 7 9 -1
+;; Three locals held across a `perform` a handler resumes twice, each a
+;; sum or struct of lambdas the pass pins and the base compiler frees by a
+;; route that did not say so:
+;;   run-use, run-opt  a sum a performing callee hands back: its lambda is
+;;                     reaped where the result is delivered
+;;   chooser           `(Holder (ident cap) 0)`: a call that only hands its
+;;                     argument back leaves the lambda its local's
+;;   c-mut             a `^mut` sum every `set!` of which stores a new
+;;                     value: each store registers a reap of its own
+;; TUR-W0727 was said of each.  Since step 8's thirty-first part the
+;; emitter reports the first, and the wait for it covers the other two.
+;; TUR_OSIG_NO_PIN_HOLDER_DEFER=1, TUR_OSIG_NO_HANDBACK_ARG=1,
+;; TUR_OSIG_NO_PIN_MUT_SUM_DEFER=1 for the warnings.
+(defeffect Ask [] : int)
+(defeffect Pick [] : bool)
+(defdata Box (B (fn [int] int)) (E))
+(defstruct Holder [run : (fn [int] int) tag : int])
+(defn ident [T] [x : T] : T x)
+(defn mk [k : int] : Box (B (fn [x : int] : int (- x k))))
+(defn mkp [k : int] : Box
+  (let [j (perform (Ask))]
+    (if (> j 0) (B (fn [x : int] : int (+ x k j))) (E))))
+(defn use [o : Box] : int
+  (let [j (perform (Ask))]
+    (match o (B h) (h j) (E) -1)))
+(defn run-use [k : int] : int (let [o (mkp k)] (use o)))
+(defn run-opt [k : int] : int
+  (let [o (mkp k)
+        j (perform (Ask))]
+    (match o (B h) (h j) (E) -1)))
+(defn chooser [k : int] : int
+  (let [cap (fn [x : int] : int (+ x k))
+        h   (Holder (ident (ident cap)) 0)]
+    (if (perform (Pick)) ((.run h) 1) ((.run h) 2))))
+(defn c-mut [k : int] : int
+  (let [^mut o (B (fn [x : int] : int (+ x k)))
+        j (perform (Ask))]
+    (set! o (B (fn [x : int] : int (* x k j))))
+    (set! o (mk j))
+    (match o (B h) (h 1) (E) 0)))
+(defn main [] : int
+  (println (handle (run-use 3) (Ask [] ^multishot k) (+ (resume k 1) (resume k 2))))
+  (println (handle (run-opt 3) (Ask [] k) (resume k 2)))
+  (println (handle (chooser 3) (Pick [] ^multishot k) (+ (resume k true) (resume k false))))
+  (println (handle (c-mut 3) (Ask [] ^multishot k) (+ (resume k 1) (resume k 2))))
+  0)

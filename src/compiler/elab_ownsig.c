@@ -5796,8 +5796,17 @@ static bool pin_fn_holder(Os *os, const Binding *b) {
     if (off < 0) off = getenv("TUR_OSIG_NO_PIN_FN_DEFER") != NULL || getenv("TUR_OSIG_NO_PIN_HOLDER_DEFER") != NULL;
     /* (0: a sum whose payload is a struct kept in a box, `(Option Pt)`: all
      * it owns is that box, which the base compiler frees or reaps) */
-    return !off && b && !fn_bind(b) && !b->is_param && !b->is_mut && !b->is_global && !b->is_mut_cell &&
-           elab_type_is_ground(&b->type) && fn_only(os, &b->type, 0) >= 0;
+    if (off || !b || fn_bind(b) || b->is_param || b->is_global || b->is_mut_cell ||
+        !elab_type_is_ground(&b->type) || fn_only(os, &b->type, 0) < 0)
+        return false;
+    /* (a `^mut` sum of lambdas no lambda captures: the emitter registers a
+     * reap of the value it is made with only where every `set!` of it
+     * stores a new value, whose reap that store registers --
+     * emit_let_binding_sum_closure_freeable, emit_scp_set_register_reap.
+     * TUR_OSIG_NO_PIN_MUT_SUM_DEFER=1) */
+    if (b->is_mut)
+        return elab_type_is_closure_sum(&b->type) && !getenv("TUR_OSIG_NO_PIN_MUT_SUM_DEFER");
+    return true;
 }
 /* ... or a by-value sum that holds itself and owns only lambdas, whose spine
  * the emitter reaps once every resume has run. */
@@ -5856,7 +5865,11 @@ static bool base_freed(const Binding *b) {
     return freed;
 }
 /* `(Holder cap 0)`: every lambda the local holds is a lambda local named as
- * a constructor argument, and the emitter registered a free of each. */
+ * a constructor argument, and the emitter registered a free of each.
+ * `(Holder (ident cap) 0)` too: a call that only hands an argument back
+ * (call_hands_back_arg) leaves the lambda its local's, and the emitter
+ * frees it there.  TUR_OSIG_NO_HANDBACK_ARG=1 for that half. */
+bool call_hands_back_arg(const Expr *c, uint32_t *idx); /* emit_core.c */
 static bool base_freed_by_args(const Binding *b) {
     const Expr *x = b->let_init;
     while (x && x->kind == EX_ASCRIBE) x = x->as.ascribe_.inner;
@@ -5864,8 +5877,15 @@ static bool base_freed_by_args(const Binding *b) {
     bool any = false;
     for (uint32_t i = 0; i < x->as.call_.n_args; i++) {
         const Expr *a = x->as.call_.args[i];
-        while (a && (a->kind == EX_ASCRIBE || a->kind == EX_POLY_WRAP))
-            a = a->kind == EX_ASCRIBE ? a->as.ascribe_.inner : a->as.poly_wrap_.inner;
+        for (int hop = 0; a && hop < 8; hop++) {
+            uint32_t hi = 0;
+            if (a->kind == EX_ASCRIBE) a = a->as.ascribe_.inner;
+            else if (a->kind == EX_POLY_WRAP) a = a->as.poly_wrap_.inner;
+            else if (a->kind == EX_CALL && a->type.kind == TY_FN && call_hands_back_arg(a, &hi) &&
+                     hi < a->as.call_.n_args && !getenv("TUR_OSIG_NO_HANDBACK_ARG"))
+                a = a->as.call_.args[hi];
+            else break;
+        }
         if (!a) return false;
         if (a->type.kind == TY_FN && !a->type.as.fn.cfnptr) {
             if (a->kind != EX_VAR || !a->as.var.binding || a->as.var.binding->is_global ||
