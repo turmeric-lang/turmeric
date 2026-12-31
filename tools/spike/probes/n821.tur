@@ -1,0 +1,21 @@
+;; expect: leak
+;; warns: TUR-W0731
+;; prints: 4 4 5 3
+;; The attack on n819's fix: one caller throws the struct away and one
+;; reads a number through the call.  40 B with the flag and with none, and
+;; the warning on `o` stays (a first version of the fix dropped it).
+(defdata Box (B (fn [int] int)) (E))
+(defstruct V [b : Box n : int])
+(defn out [k : int] : V
+  (let [o (B (fn [x : int] : int (* x k)))
+        w (V o 3)]
+    (println k)
+    w))
+(defn drop-it [k : int] : int
+  (do (out k) k))
+(defn num [k : int] : int
+  (. (out k) n))
+(defn main [] : int
+  (println (drop-it 4))
+  (println (num 5))
+  0)

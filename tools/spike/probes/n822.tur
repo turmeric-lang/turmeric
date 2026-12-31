@@ -1,0 +1,29 @@
+;; expect: leak
+;; warns: TUR-W0731
+;; prints: 90
+;; The attack on n819's fix: the struct goes out through a second
+;; function, and the last caller takes the lambda out.  72 B with the flag
+;; and with none, and the warning on `o` stays (a first version of the fix
+;; dropped it).
+(defdata Box (B (fn [int] int)) (E))
+(defstruct V [b : Box n : int])
+(defn out [k : int] : V
+  (let [o (B (fn [x : int] : int (* x k)))
+        w (V o 3)]
+    w))
+(defn out2 [k : int] : V
+  (let [v (out (+ k 1))]
+    v))
+(defn pick [k : int] : (fn [int] int)
+  (let [v (out2 k)]
+    (match (. v b)
+      (B h) h
+      (E)   (fn [x : int] : int x))))
+(defn go [i : int acc : int] : int
+  (if (= i 0)
+    acc
+    (let [g (pick i)]
+      (go (- i 1) (+ acc (g 10))))))
+(defn main [] : int
+  (println (go 3 0))
+  0)

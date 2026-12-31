@@ -233,10 +233,12 @@ for a reason not looked at yet:
   (`fnfield-struct-through-generic-identity-freed`).
 - TUR-W0731, "may be it or another value": `fn-value-join-in-effectful-fn`.
 
-Wrong warnings outside the gate: **one is known and open, `n819`** (a
-sum of a lambda named as a constructor argument of the next local, a
-struct, which the function hands back: 0 B with the flag and with none,
-and warned that it "leaks unless the code it went to frees it").
+Wrong warnings outside the gate: none is known. The last one found,
+`n819` (a sum of a lambda named as a constructor argument of the next
+local, a struct, which the function hands back: 0 B with the flag and
+with none, and warned that it "leaks unless the code it went to frees
+it"), has a fix that is not yet measured on the chain; see the last
+section.
 
 Three were listed here from the twelfth round. An unascribed `(Ok h)`
 whose lambda is handed out is fixed in the fifteenth (`n811`, below).
@@ -532,3 +534,49 @@ the gate left since the twelfth round.
 | `n814` | an `Option` built `Some`, in a function called three times | 72 B | 0 B | nothing |
 | `n815` | built `Err`; `Ok` is the arm that cannot run | 48 B | 0 B | nothing (warned with the rule off) |
 | `n816` | a second local of the same name; a local that is one of two constructors | 144 B | 144 B | TUR-W0731, twice, both true |
+
+### A struct of a sum of a lambda that a function hands back (`n819`)
+
+Not yet measured on the chain.
+
+```turmeric
+(defn out [k : int] : V
+  (let [o (B (fn [x : int] : int (* x k)))
+        w (V o 3)]
+    w))
+```
+
+`o` goes into the struct `w`, and `w` is the function's value. Where
+the caller binds the call to a local, the base compiler's drop of that
+local frees the lambda: 0 B. The pass said `o` "leaks unless the code
+it went to frees it", which is all it could say of one function.
+
+It now asks the whole program. The warning is dropped when all of
+these hold (`hout_note`, `hout_resolve`, `src/compiler/elab_ownsig.c`):
+
+- the `let` that binds the struct is the function's value, and the
+  `let`'s own value is the struct's name;
+- every use of the function anywhere in the program is a call bound by
+  a `let` to a local that is never assigned (the function is never
+  named as a value, and no call's value is thrown away, read through,
+  stored or handed on);
+- the emitter reports, for each of those locals, that it wrote the
+  drop of its sum fields.
+
+`TUR_OSIG_NO_HOLDER_OUT=1` turns it off. A first version asked only
+the first of the three and dropped the warning on two programs that
+leak (`n821`, `n822`); it was not pushed.
+
+| Probe | Shape | No flag | Flag | Said |
+| --- | --- | --- | --- | --- |
+| `n819` | the shape above, one caller | 0 B | 0 B | nothing |
+| `n820` | two callers that keep the struct in a local, one called three times | 0 B | 0 B | nothing |
+| `n825` | a call inside a lambda that reads one number of the struct | 0 B | 0 B | nothing |
+| `n821` | a caller throws the struct away; another reads a number through the call | 40 B | 40 B | TUR-W0731 |
+| `n822` | the struct goes out through a second function; the last caller takes the lambda | 72 B | 72 B | TUR-W0731 |
+| `n823` | the struct is the value on one path only; a holder that is not the value | 96 B | 96 B | TUR-W0731 |
+| `n824` | the function is named as a value | 40 B | 40 B | TUR-W0731 |
+| `n826` | the caller puts the struct in a global, three times | 96 B | 96 B | TUR-W0725 and TUR-W0731 |
+
+Limit: a function that only code outside the program calls (a shared
+library's export) has no call the pass sees, and keeps the warning.

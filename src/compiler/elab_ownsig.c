@@ -5899,6 +5899,78 @@ static void clink_note(const Expr *init, const Binding *holder) {
         g_clink[g_n_clink++].holder = holder;
     }
 }
+/* The holders that are their function's value: the `let` that binds one is
+ * in result position and its body is the holder's name, so every path out
+ * of it hands the holder, and what was stored into it, to the caller.
+ * TUR_OSIG_NO_HOLDER_OUT=1: as before. */
+typedef struct {
+    const Binding *holder, *fn;       /* the holder, and the function it is the value of */
+    const Binding *res[8];            /* the locals a call to `fn` is bound to */
+    uint32_t n_res, calls, let_calls, refs;
+    bool bad;
+} OHout;
+static OHout *g_hout;
+static uint32_t g_n_hout, g_cap_hout;
+/* (the expression a body's value is: through `do` and ascription) */
+static const Expr *tail_of(const Expr *t) {
+    for (int hop = 0; t && hop < 16; hop++) {
+        if (t->kind == EX_ASCRIBE) t = t->as.ascribe_.inner;
+        else if (t->kind == EX_DO && t->as.do_.n) t = t->as.do_.items[t->as.do_.n - 1];
+        else break;
+    }
+    return t;
+}
+static void hout_note(const Expr *let, const Binding *holder, const Binding *fn) {
+    const Expr *t = tail_of(let->as.let_.body);
+    if (!t || t->kind != EX_VAR || t->as.var.binding != holder || !fn || getenv("TUR_OSIG_NO_HOLDER_OUT")) return;
+    for (uint32_t k = 0; k < g_n_hout; k++) if (g_hout[k].holder == holder) return;
+    if (g_n_hout == g_cap_hout) {
+        g_cap_hout = g_cap_hout ? g_cap_hout * 2 : 16;
+        g_hout = (OHout *)realloc(g_hout, g_cap_hout * sizeof *g_hout);
+    }
+    memset(&g_hout[g_n_hout], 0, sizeof g_hout[0]);
+    g_hout[g_n_hout].holder = holder;
+    g_hout[g_n_hout++].fn = fn;
+}
+/* Every use of the function: a call bound by a `let` to a local that is
+ * never assigned is one the emitter can answer for (it says whether it
+ * wrote that local's drop); any other use -- a call whose value is thrown
+ * away, read through, stored or handed on, the function named as a value --
+ * is not, and the warning stands. */
+static bool hout_visit(const Expr *x, void *ud) {
+    OHout *h = (OHout *)ud;
+    if (!x) return false;
+    if (x->kind == EX_VAR && x->as.var.binding == h->fn) h->refs++;
+    if (x->kind == EX_CALL && x->as.call_.fn_binding == h->fn) h->calls++;
+    if (x->kind == EX_CLOSURE && x->as.closure_.closure)
+        for (uint32_t i = 0; i < x->as.closure_.closure->n_captures; i++)
+            if (x->as.closure_.closure->captures[i] == h->fn) h->bad = true;
+    if (x->kind == EX_LET)
+        for (uint32_t i = 0; i < x->as.let_.n; i++) {
+            const Expr *in = x->as.let_.bindings[i].init;
+            const Binding *lb = x->as.let_.bindings[i].binding;
+            while (in && in->kind == EX_ASCRIBE) in = in->as.ascribe_.inner;
+            if (!in || in->kind != EX_CALL || in->as.call_.fn_binding != h->fn) continue;
+            h->let_calls++;
+            if (!lb || lb->is_mut || lb->is_mut_cell || h->n_res == 8) h->bad = true;
+            else h->res[h->n_res++] = lb;
+        }
+    cps_visit_children(x, hout_visit, ud);
+    return false;
+}
+static void hout_resolve(Expr **items, uint32_t n_items) {
+    for (uint32_t k = 0; k < g_n_hout; k++) {
+        OHout *h = &g_hout[k];
+        for (uint32_t i = 0; i < g_n_fns; i++)
+            if (g_fns[i]->fd && g_fns[i]->fd->body) (void)hout_visit(g_fns[i]->fd->body, h);
+        for (uint32_t i = 0; i < n_items; i++)
+            if (items[i] && items[i]->kind != EX_FN_DEF) (void)hout_visit(items[i], h);
+        if (g_trace)
+            fprintf(stderr, "osig: holder-out '%s' of %s: calls=%u let=%u refs=%u bad=%d\n",
+                    h->holder->name ? h->holder->name->name : "?", fn_name(h->fn), h->calls, h->let_calls,
+                    h->refs, (int)h->bad);
+    }
+}
 static const Binding *clink_holder(const Binding *arg) {
     for (uint32_t k = 0; k < g_n_clink; k++) if (g_clink[k].arg == arg) return g_clink[k].holder;
     return NULL;
@@ -6021,6 +6093,20 @@ void elab_ownsig_emit_done(void) {
             bool via_freed = false;
             for (uint32_t k = 0; via && !via_freed && k < g_n_bhand; k++) via_freed = g_bhand[k] == via;
             for (uint32_t k = 0; via_freed && k < g_n_bkept; k++) if (g_bkept[k] == via) via_freed = false;
+            for (uint32_t k = 0; via && !via_freed && k < g_n_hout; k++) {
+                const OHout *h = &g_hout[k];
+                if (h->holder != via || h->bad || h->refs || !h->calls || h->calls != h->let_calls ||
+                    h->n_res != h->calls)
+                    continue;
+                bool all = true;
+                for (uint32_t r = 0; all && r < h->n_res; r++) {
+                    bool hand = false;
+                    for (uint32_t q = 0; !hand && q < g_n_bhand; q++) hand = g_bhand[q] == h->res[r];
+                    for (uint32_t q = 0; hand && q < g_n_bkept; q++) if (g_bkept[q] == h->res[r]) hand = false;
+                    all = hand;
+                }
+                via_freed = all;
+            }
             if (!base_freed(b) && !b->owned_by_capture && !via_freed)
                 diag_emit_with_code(DIAG_WARNING, g_epin[i].sp, TUR_W0731_LOCAL_OWNER_GIVEN_UP, "%s",
                                     g_epin[i].msg);
@@ -7944,7 +8030,12 @@ static OVal walk_let(Os *os, Expr **slot, SCtx ctx) {
         if (lb->init && !lb->binding->let_init && lb->binding->name &&
             strncmp(lb->binding->name->name, "__papc", 6) == 0)
             lb->binding->let_init = lb->init;
-        if (lb->init && g_final && !os->dry && !lb->binding->is_mut) clink_note(lb->init, lb->binding);
+        if (lb->init && g_final && !os->dry && !lb->binding->is_mut) {
+            clink_note(lb->init, lb->binding);
+            if (l->kind == EX_LET && os->cur && os->cur->fd && !os->cur->is_closure && !os->cur->is_method &&
+                tail_of(os->cur->fd->body) == l)
+                hout_note(l, lb->binding, os->cur->fd->binding);
+        }
         Binding *hc[8];
         uint32_t n_hc = 0;
         if (lb->init) {
@@ -10348,6 +10439,7 @@ void elab_ownsig_program(Elab *e, Expr **items, uint32_t n_items) {
      * bindings are that unit's and gone) */
     for (uint32_t i = 0; i < g_n_epin; i++) free(g_epin[i].msg);
     g_n_epin = g_n_bfreed = g_n_bkept = g_n_bhand = g_n_clink = 0;
+    g_n_hout = 0;
     g_n_lamtaken = 0;
     gu_reset();
     g_unk_sets = g_unk_reads = false;
@@ -10571,6 +10663,7 @@ void elab_ownsig_program(Elab *e, Expr **items, uint32_t n_items) {
             if (cf->body == body0[i] && g_fns[i]->fd != cf) { cf->body = g_fns[i]->fd->body; break; }
     }
     if (os.n_refused == 0) tvq_build(&os, sl.v, sl.n);
+    hout_resolve(items, n_items);
     gu_say_flush(os.n_refused != 0);
     leaf_say_flush(os.n_refused != 0);
     if (g_trace)
