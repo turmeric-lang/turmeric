@@ -1,0 +1,18 @@
+;; expect: clean
+;; warns: TUR-W0731
+;; prints: 6
+;; OPEN (a wrong warning).  A sum of a lambda named as a constructor
+;; argument of the next local, a struct, which the function hands back.
+;; 0 B with the flag and with none: the caller's drop of the struct frees
+;; the lambda.  The pass still says `o` "leaks unless the code it went to
+;; frees it".  n783 is the twin where the struct stays in the function.
+(defdata Box (B (fn [int] int)) (E))
+(defstruct V [b : Box n : int])
+(defn out [k : int] : V
+  (let [o (B (fn [x : int] : int (* x k)))
+        w (V o 3)]
+    w))
+(defn main [] : int
+  (let [v (out 3)]
+    (println (match (.b v) (B h) (h 2) (E) 0)))
+  0)

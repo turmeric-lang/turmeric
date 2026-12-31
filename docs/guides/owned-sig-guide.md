@@ -555,6 +555,11 @@ a constructor is left to the base compiler: it is stored and freed as
 it is without the flag, and its containers have no owner, which the
 pass says with TUR-W0731.
 
+A `match` on a local that is bound to a constructor call and never
+assigned, `(let [r (Ok x)] (match r ..))`, owes no free in the arms of
+the other constructors: they cannot run, and the pass reads them as
+dead code.
+
 ## See also
 
 - [owned-signatures-spike-plan](https://github.com/turmeric-lang/turmeric/blob/main/docs/upcoming/owned-signatures-spike-plan.md)

@@ -233,13 +233,19 @@ for a reason not looked at yet:
   (`fnfield-struct-through-generic-identity-freed`).
 - TUR-W0731, "may be it or another value": `fn-value-join-in-effectful-fn`.
 
-Wrong warnings seen outside the gate and left: a sum parameter matched
-for one field and handed on; a lambda local called once and then
-captured by a lambda that leaves; an unascribed `(Ok h)` whose lambda
-is handed out (it is freed, and warned). The third is fixed in the
-fifteenth round (`n811`, below); the first two are open, and have no
-probe yet. (A fourth, which the fifteenth round's second fix made, is
-fixed in the same round: `n797`.)
+Wrong warnings outside the gate: **one is known and open, `n819`** (a
+sum of a lambda named as a constructor argument of the next local, a
+struct, which the function hands back: 0 B with the flag and with none,
+and warned that it "leaks unless the code it went to frees it").
+
+Three were listed here from the twelfth round. An unascribed `(Ok h)`
+whose lambda is handed out is fixed in the fifteenth (`n811`, below).
+The other two were measured again on 2026-12-31 and leak, as much with
+the flag as with none, so their warnings are true: a sum parameter
+matched for one field and handed on (`n817`, 24 B) and a lambda local
+called once and then captured by a lambda that leaves (`n818`, 48 B).
+A fourth, which the fifteenth round's second fix made, is fixed in the
+same round (`n797`).
 
 ## Fixed 2026-12-31 (thirteenth round): the last three wrong TUR-W0727
 
@@ -459,7 +465,10 @@ vectors).
 
 ### The wrong warning that fix made (`n797`)
 
-Not yet measured on the chain. With the sum stored by value, `n797`
+Measured on `9841acfe` with the next section's two rules: every suite
+number is as on the build before but for timeouts on a slower machine
+(the plan's "Step 8, thirty-fourth part" has the table and the
+evidence), 848 probes as expected. With the sum stored by value, `n797`
 leaks nothing, and the pass still said its parameter leaks. The
 warning came from the `(End)` arm of a `match` that takes: the arm
 that takes the link's parts spends the parameter, the `(End)` arm did
@@ -484,7 +493,7 @@ it was moved"; hence the end.)
 
 ### An unascribed `(Ok h)` whose lambda leaves (`n811`, `n812`)
 
-Not yet measured on the chain. One of the three wrong warnings outside
+Measured on `9841acfe`, as above. One of the three wrong warnings outside
 the gate left since the twelfth round.
 
 ```turmeric

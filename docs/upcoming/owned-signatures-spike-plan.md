@@ -7,7 +7,9 @@
 > twenty-ninth to thirty-second parts), each of a value a global holds
 > to the end, which is true of the value. The two shapes outside the
 > suites that leaked more with the flag than with none, both warned, are
-> fixed (the thirty-third part). The last one was a leak with
+> fixed (the thirty-third part), and so are two warnings outside the
+> suites on programs that leak nothing; one such warning is known and
+> open, `n819` (the thirty-fourth part). The last one was a leak with
 > nothing said, counted as warned because another function of its file
 > had a warning. The eighth part counts the holders
 > of a lambda that has more than one, at run time, where it was marked
@@ -7943,6 +7945,125 @@ hold, and the numbers that change are the probes'.
   h)` whose lambda is handed out.
 - `n787`, `n785` and `n790`, as in the thirty-second part.
 
+### Step 8, thirty-fourth part (2026-12-31): wrong warnings outside the gate
+
+The thirty-third part left four warnings on programs outside the
+suites that were listed as wrong. Two are fixed, two were measured
+again and are true, and one more was found and is open.
+
+1. **An arm whose constructor holds nothing spends a sum left to the
+   base compiler (`n797`).** `n797` leaks nothing and its parameter was
+   warned ("no free for a value of type Ch"). In a `match` that takes,
+   the arm that takes the link's parts spends the parameter and the
+   `(End)` arm did not, so a free was owed there and the pass has none
+   for the type. Nothing of a by-value sum is left in an arm whose
+   constructor holds nothing, so that arm spends the scrutinee, at its
+   end (`match_arms`, `src/compiler/elab_ownsig.c`): its own
+   constructor has no fields or only numbers, or it is a wildcard and
+   every constructor no unguarded arm before it names is such a one.
+   It applies only to a sum `osig_sum_left_to_base` names.
+   `TUR_OSIG_NO_EMPTY_ARM_SPENT=1` turns it off. Spent at the arm's
+   start, an arm that reads the scrutinee again was refused ("used
+   after it was moved", `n806`).
+2. **An arm for a constructor a local cannot be is unreachable
+   (`n811`).** `(let [r (Ok (Handler k (fn ..)))] (match r (Ok h) (. h
+   f) (Err e) ..))` leaks nothing with the flag and `r` was warned. The
+   warning came from the `(Err e)` arm, which never runs. A `match` on
+   a local that is not `^mut`, not a parameter, not a global, and bound
+   to a constructor call walks the other constructors' arms as dead
+   code (`match_arms`). `TUR_OSIG_NO_KNOWN_CTOR=1` turns it off.
+3. **A sum whose lambdas a `match` took out (`n812`).** Where the
+   lambda is stored in a global instead, the base compiler frees the
+   node and the payload's box at the scope's end and reports that free
+   as one that leaves the lambda (`osig_note_base_box_free(b, false)`),
+   which did not count as a free of the whole. When every arm of a
+   taking `match` either took the payload or binds nothing the pass
+   tracks, that report counts (`lamtaken`).
+   `TUR_OSIG_NO_LAM_TAKEN=1` turns it off.
+
+| Probe | Shape | Flag (B) | No flag (B) | Said |
+| --- | --- | --- | --- | --- |
+| `n797` | item 1 | 0 | 0 | nothing |
+| `n806` | the empty arm reads the scrutinee again | 0 | 0 | nothing |
+| `n807` | a constructor that holds a number; a wildcard over constructors that hold nothing | 0 | 0 | nothing |
+| `n808` | the wildcard covers a constructor that holds two vectors | 112 | 112 | `TUR-W0731` |
+| `n809` | the arm that takes is guarded, so the wildcard sees a link too | 56 | 56 | `TUR-W0731` |
+| `n810` | a local, matched where it was built, three times | 0 | 0 | nothing |
+| `n811` | item 2 | 0 | 24 | nothing |
+| `n812` | item 3 | 0 | 24 | nothing |
+| `n813` | the arm that cannot run hands a parameter to a keeper; in a twin it is the arm that runs | 0 | 56 | nothing |
+| `n814` | an `Option` built `Some`, in a function called three times | 0 | 72 | nothing |
+| `n815` | built `Err`; `Ok` is the arm that cannot run | 0 | 48 | nothing (warned with item 2 off) |
+| `n816` | a second local of the same name; a local that is one of two constructors | 144 | 144 | `TUR-W0731`, twice, both true |
+
+**Measured again, and true.** The other two shapes listed as wrong
+since the thirtieth part leak, as much with the flag as with none, so
+their warnings stand and they leave the list:
+
+| Probe | Shape | Flag (B) | No flag (B) | Said |
+| --- | --- | --- | --- | --- |
+| `n817` | a sum parameter matched for one field, which is handed on | 24 | 24 | `TUR-W0731` |
+| `n818` | a lambda local called once, then captured by a lambda that leaves | 48 | 48 | `TUR-W0731` |
+
+`n818` is written from the description, the program of the thirtieth
+part not having been kept; `n817` is that part's program.
+
+**Found and open: `n819`.** Every attack program kept from the
+thirtieth to thirty-third parts was measured again
+(`owned-leak-table.sh`). Three are warned and leak nothing. Two are of
+a value a global holds to the end, which the list below already has.
+The third is new: a sum of a lambda named as a constructor argument of
+the next local, a struct, which the function hands back. 0 B either
+way, and `o` is warned ("leaks unless the code it went to frees it").
+
+**Measured** on `9841acfe` (items 1 to 3; `n817` to `n819` were added
+after the chain and run alone):
+
+| Check | Result | Against the thirty-third part |
+| --- | --- | --- |
+| Leak-gate score | 505 leak-free, 4 of them warned, 13 leak, 11 silent, 34 refused, 0 timeouts | same, fixture by fixture |
+| Probes | 848 as expected, 0 not | 837: the 11 new ones |
+| Gate | 22 passed, 0 failed, 1 not held | same |
+| Score, 333 owned programs | 211 clean, 18 leak, 0 silent, 104 refused, 0 unsound | same |
+| Explain examples | 104 as written, 0 not | same |
+| Forced-on suite | 4,743 pass, 97 refused, 8 wrong, 158 snapshot, 0 build failures | 2 more timeouts (below); every other list the same |
+| Leak comparison | 2,570 clean, 899 same, 86 less, 1 more, 99 not built, 3 stack overflows with the flag, 5 timeouts | 2 more timeouts (below); every other row the same |
+| `tests/run.sh` | 5,339 passed, 0 failed | same |
+| `tests/run-flags.sh` | 233 passed, 0 failed | same |
+| Generator, seed 1 and seeds 226 to 233 (2,700 programs) | no FAIL line; every verdict count as on the build before | |
+| Silent-leak list | 46 probes, in step | same |
+
+**The added timeouts are the machine's.** The session's machine was
+replaced between the two measurements (its uptime was under two hours
+when the forced-on suite ran), and the new one is slower: the
+forced-on suite took 1,587 s against 958 s, the leak comparison 3,376 s
+against about 2,200 s. Three fixtures that passed before timed out:
+`cps-tramp-resume-deep-1m` and `cps-tramp-resume-multicase-500k` in
+the forced-on suite (60 s limit), and `cps-tramp-resume-multicase-500k`
+and `threads-effects-tail-resume` in the leak comparison (30 s limit).
+What says it is not the change:
+
+- The C the compiler writes for each of the three is byte for byte the
+  same with the three switches of this part set.
+- `cps-tramp-resume-deep-1m`, built the way the forced-on suite builds
+  it (ASan, `-O1`) and run alone on the idle machine, takes 82 s with
+  the flag and 107 s with none.
+- Run alone, twice, the way the forced-on suite runs them, both time
+  out again, and so do the two that timed out on every earlier build.
+
+They have not been run again on a machine of the earlier speed.
+
+**Not done.**
+
+- `n819`, the wrong warning found here.
+- A free in the pass for a self-holding sum with a lambda and a
+  container, which would also free the vectors the probes of the
+  thirty-third part's item 3 leave (with the flag and with none).
+- The 4 leak-gate fixtures still warned are warned of a value a global
+  holds to the end. Whether that should be said, and whether the score
+  should count it, is not decided.
+- `n787`, `n785` and `n790`, as in the thirty-second part.
+
 ### Roadmap
 
 Four stages. Each has a bar, so that "releasable" means something that can
@@ -8128,7 +8249,10 @@ R1. Parity work (items 2 to 6) waits for the decision in step 5.
    thirty-second part", all true of a value a global holds, with three
    wrong shapes outside the gate left, and a fourth, `n797`, since
    "Step 8, thirty-third part", which fixed the two shapes that leaked
-   more with the flag than with none and were warned); then the
+   more with the flag than with none and were warned; "Step 8,
+   thirty-fourth part" fixed `n797` and one of the three, measured the
+   other two again and found them true, and left one wrong warning it
+   found, `n819`); then the
    library's getters (item 5), nested places (item 6), the drop flag,
    and the ports (item 7).
 
