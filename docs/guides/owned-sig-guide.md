@@ -153,6 +153,13 @@ Its value is a view, so a caller may lend one `o` to it twice. The box
 it makes around `d` then has no owner and leaks, and `TUR-W0731` says
 so at that path.
 
+A local bound to one of two function parameters, `(let [h (if c f g)]
+(h 10))`, leaves both with the caller as long as the local is only ever
+called. If the local is handed back or captured by a lambda, the
+function takes both parameters over and frees neither, and `TUR-W0731`
+says so of each; stored in a container, it is refused. Pick in the
+caller instead.
+
 A function that is handed a function and returns a lambda built over it
 takes the function over, and the lambda it returns frees it:
 
@@ -424,13 +431,15 @@ the list to read before trusting an accepted program.
 **It can make a program leak that does not leak without it, and it can
 warn of a leak that does not happen.** Of 526 ordinary programs the
 suite holds leak-free, none leaks with the flag on today (29 did when
-this was first measured). Another 8 (33 when first counted)
-run leak-free and still build with a warning that says "never freed":
+this was first measured). Another 4 (33 when first counted)
+run leak-free and still build with a warning that says "never freed".
+In all 4 the warning is about a value a global holds until the program
+ends, which is never freed but is not counted as a leak; elsewhere
 the pass warns of what it does not free itself and does not always know
 what the compiler still frees
 ([report](https://github.com/turmeric-lang/turmeric/blob/main/docs/reported/owned-sig-adds-leaks-and-wrong-warnings-on-leak-checked-fixtures.md)).
 
-It also still leaks, with nothing said about the leak, in 45 small programs
+It also still leaks, with nothing said about the leak, in 46 small programs
 that are kept as tests. None leaks more than the same program built with no flag.
 The
 [list](https://github.com/turmeric-lang/turmeric/blob/main/docs/reported/owned-sig-silent-leaks.md)

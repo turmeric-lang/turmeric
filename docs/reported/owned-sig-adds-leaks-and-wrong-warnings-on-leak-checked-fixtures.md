@@ -99,13 +99,18 @@ the count "with no warning" in the table goes by file, so a leak in a
 file that has an unrelated warning is counted as warned: the last
 fixture fixed was one.
 
-**Still open, defect 2: 8 fixtures run leak-free and are warned that
+**Still open, defect 2: 4 fixtures run leak-free and are warned that
 they leak** (33 until 2026-12-30, 23 after the eleventh round, 10 after
-the twelfth, 8 after the thirteenth; all at the end). The count was 19
-while the score counted TUR-W0731 only; TUR-W0726 and TUR-W0727 say "is
-never freed" too. Of the 8, 7 carry TUR-W0731 and 1 carries TUR-W0726;
-the thirteenth round's section names each. `grep '^WARNCLEAN'` in the
-score's `results` file lists them. Two more carry a wrong TUR-W0725,
+the twelfth, 8 after the thirteenth, 4 after the fourteenth; all at the
+end). The count was 19 while the score counted TUR-W0731 only;
+TUR-W0726 and TUR-W0727 say "is never freed" too. **All 4 are warned of
+a value a global holds to the end of the program, which is true of the
+value**: it is never freed, and LeakSanitizer does not count what a
+global still reaches at exit. 3 carry TUR-W0731 and 1 carries
+TUR-W0726; the fourteenth round's section names each. No fixture of
+the gate is left with a warning about a value that is freed.
+`grep '^WARNCLEAN'` in the score's `results` file lists them. Two more
+carry a wrong TUR-W0725,
 which the score does not count: `sum-local-built-by-if-freed` (`keptp`)
 and `sum-payload-captured-by-lambda-chain-freed` (`kept`), a global
 assigned once whose first value owns nothing.
@@ -296,3 +301,71 @@ TUR-W0731:
   (`fnfield-struct-through-generic-identity-freed`).
 - "may be it or another value": two lambda parameters joined by an
   `if` (`fn-value-join-in-effectful-fn`).
+
+## Fixed 2026-12-31 (fourteenth round): the last wrong TUR-W0731 on the gate, and one that was not wrong
+
+Four fixtures left the list; one more turned out to be warned of
+something true. `SCORE_SET=leak-check bash tools/spike/owned-score.sh
+--enable=owned-sig`: 505 run leak-free (504), 4 of them warned (8), 13
+leak, 11 of them with no warning, 34 refused (35).
+
+- **A value stored into a struct field, which the struct's own drop
+  frees** (three fixtures; "stored or handed here where the owned-sig
+  pass frees nothing"). The pass does not follow a value through a
+  constructor, so it said the value had no owner. The warning waits for
+  the emitter now, which says where it writes the free:
+  - a sum of lambdas named as a constructor argument of the next local,
+    `(let [o (B (fn ..)) w (V o 3)] ..)`: the drop of `w` walks its
+    sum-of-lambdas fields, or hands one out as the `let`'s value and
+    drops the rest (`struct-field-closure-sum-sibling-local-freed`);
+  - the box of a constructor's operand that a unit with a `defeffect`
+    binds out ahead of it, `(G (ok k) 7)`: freed where the constructor
+    copies it out (`ctl-hoisted-sum-box-into-struct-field`,
+    `effect-ctor-operand-hoist-box-freed`). The same program with no
+    `defeffect` was never warned.
+
+  Probes `n783` (clean, no warning) and `n784` (the struct is put in a
+  global; a struct of a lambda, not a sum, goes into the struct: 96 B
+  with the flag or without, TUR-W0731 stands).
+- **`fn-value-join-in-effectful-fn` was not a wrong warning.** Its
+  function binds a local to one of two function parameters, `(let [h
+  (if c f g)] (h 10))`. The pass joined the two as "one of two", gave
+  both up, and so took both over from the caller and freed neither.
+  The fixture passes named functions, so nothing leaked; with a caller
+  that passes a lambda it leaked 48 B a call that the build with no
+  flag does not leak. Fixed, not quietened: a local that is only ever
+  called owns the box around either parameter (and in a generic
+  function, where there is no box, gives neither parameter up). Probes
+  `n786` and `n789` (clean, no warning, 0 B both ways); `n787`, `n788`
+  and `n791` (the local handed back, captured, stored, or with a branch
+  that is a local assigned before the call: warned or refused as
+  before, never more bytes than with no flag). `n418`, the recorded
+  refusal of a parameter joined with a lambda, builds and is clean, and
+  so is the fixture `fn-value-join-in-effectful-fn-fat`.
+
+**The 4 left, all true of the value:**
+
+| Fixture | Warning | The value | What keeps it |
+| --- | --- | --- | --- |
+| `closure-handed-back-by-generic-call` | TUR-W0726 | `f` in `stores` | `(stash f)` puts it in a global |
+| `fnfield-struct-kept-by-performing-callee` | TUR-W0731 | `o`, a struct of a lambda | a lambda that captured it is kept; the fixture's header says nothing frees it |
+| `fnfield-struct-through-generic-identity-freed` | TUR-W0731 | `o` in `kept` | `keep-id` pushes it into a global vector (listed as wrong until this round; it is not) |
+| `sum-payload-captured-by-lambda-chain-freed` | TUR-W0731 | `f` in `c-kept` | a lambda that captured it is stored in a global |
+
+Whether a warning should be said of a value a global holds to the end
+is a question about the wording and about the score's measure, not
+about a free. Not decided.
+
+Still wrong and open: the two TUR-W0725 the score does not count
+(`sum-local-built-by-if-freed` `keptp`,
+`sum-payload-captured-by-lambda-chain-freed` `kept`: a global assigned
+once whose first value owns nothing), and the three shapes outside the
+gate listed under the twelfth round.
+
+Found on the way, both the base compiler's and both in
+[owned-sig-silent-leaks](owned-sig-silent-leaks.md): `n785`, a struct
+field that is a sum whose payload is a struct of a lambda (56 B with
+the flag or without; also in
+[sum-local-of-closure-struct-leaks](sum-local-of-closure-struct-leaks.md)),
+and `n790`, the box around a parameter on one path of a called-only
+local (32 B, against 56 B with no flag).
