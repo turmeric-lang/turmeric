@@ -6160,6 +6160,63 @@ static void head_boxes_collect(const Expr *x) {
     default: return;
     }
 }
+/* The `if`s and `match`es whose value a local that is only ever called may
+ * be (walk_let), and the one being joined now.  Where two branches of one
+ * are different parameters this function borrows, written plain as they
+ * are in a generic function, `(let [h (if c f g)] (h x))`, the value is a
+ * view of one of two that only the calls read, and a parameter outlives
+ * them: neither is given up for it.  (With a box around each, in a
+ * function that is not generic, the box is the local's: head_box.) */
+#define CALLED_JOINS 16
+static const Expr *g_called_join[CALLED_JOINS];
+static uint32_t g_n_called_join;
+static const Expr *g_join_x;
+static void called_joins_collect(const Expr *x, int depth) {
+    if (!x || depth > 16 || g_n_called_join == CALLED_JOINS) return;
+    switch (x->kind) {
+    case EX_IF:
+        g_called_join[g_n_called_join++] = x;
+        called_joins_collect(x->as.if_.then_, depth + 1);
+        called_joins_collect(x->as.if_.else_or_null, depth + 1);
+        return;
+    case EX_MATCH:
+        g_called_join[g_n_called_join++] = x;
+        for (uint32_t i = 0; i < x->as.match_.n_arms; i++)
+            called_joins_collect(x->as.match_.arms[i].body, depth + 1);
+        return;
+    case EX_ASCRIBE: called_joins_collect(x->as.ascribe_.inner, depth + 1); return;
+    default: return;
+    }
+}
+static bool called_join_borrowed(const Binding *r) {
+    return !r || (r->osig_param_idx && !r->is_mut && !r->is_global && r != &g_groot && r != &g_caproot);
+}
+/* Every value `x` may be is a box around a parameter this walk borrows, a
+ * lambda written there, or a named function: the three a called-only local
+ * can own outright (walk_let).  Anything else -- a local, a field, a
+ * parameter this function takes over -- is a view on its path, and a value
+ * owned on one path and a view on another is refused. */
+static bool called_local_tails_ok(const Expr *x, int depth) {
+    if (!x || depth > 16) return false;
+    switch (x->kind) {
+    case EX_POLY_TO_FAT: {
+        const Expr *in = x->as.poly_to_fat_.inner;
+        return in && in->kind == EX_VAR && in->as.var.binding && in->as.var.binding->osig_param_idx &&
+               !in->as.var.binding->is_mut;
+    }
+    case EX_CLOSURE: return true;
+    case EX_FN_TO_FAT: return x->as.fn_to_fat_.static_ok && !x->as.fn_to_fat_.inner_is_fat;
+    case EX_IF:
+        return x->as.if_.else_or_null && called_local_tails_ok(x->as.if_.then_, depth + 1) &&
+               called_local_tails_ok(x->as.if_.else_or_null, depth + 1);
+    case EX_ASCRIBE: return called_local_tails_ok(x->as.ascribe_.inner, depth + 1);
+    case EX_MATCH:
+        for (uint32_t i = 0; i < x->as.match_.n_arms; i++)
+            if (!called_local_tails_ok(x->as.match_.arms[i].body, depth + 1)) return false;
+        return x->as.match_.n_arms != 0;
+    default: return false;
+    }
+}
 static bool head_box(const Expr *x) {
     for (uint32_t i = 0; i < g_n_head_box; i++) if (g_head_box[i] == x) return true;
     return false;
@@ -7854,6 +7911,29 @@ static OVal walk_let(Os *os, Expr **slot, SCtx ctx) {
             /* (a call's head, bound out by the elaborator: called once, in
              * the body, and dropped there -- elab_call_head_expr_inner) */
             bool chead = lb->binding->name && strncmp(lb->binding->name->name, "__call_head", 11) == 0;
+            /* (and a local the program names that is only ever called,
+             * `(let [h (if c f g)] (h 10))`: the box around either
+             * parameter is the local's, freed where its scope ends, and
+             * frees only itself.  Without this the two parameters were
+             * joined as a view of one of two, which gives both up: the
+             * function took both over and freed neither, 48 B a call that
+             * the flag-off build does not leak when a caller passes a
+             * lambda (probe n786).  Only where every branch is such a
+             * parameter, a lambda written there or a named function
+             * (called_local_tails_ok).  TUR_OSIG_NO_CALLED_LOCAL_BOX=1) */
+            if (!chead && lb->binding->type.kind == TY_FN && !lb->binding->type.as.fn.cfnptr &&
+                !lb->binding->is_poly_fn && (lb->init->kind == EX_IF || lb->init->kind == EX_MATCH) &&
+                called_local_tails_ok(lb->init, 0) && let_local_only_called(l, i) &&
+                !getenv("TUR_OSIG_NO_CALLED_LOCAL_BOX"))
+                chead = true;
+            const Expr *cj0[CALLED_JOINS];
+            uint32_t ncj0 = g_n_called_join;
+            memcpy(cj0, g_called_join, sizeof cj0);
+            g_n_called_join = 0;
+            if (fn_bind(lb->binding) && !lb->binding->is_mut && !lb->binding->is_mut_cell &&
+                (lb->init->kind == EX_IF || lb->init->kind == EX_MATCH) && let_local_only_called(l, i) &&
+                !getenv("TUR_OSIG_NO_CALLED_LOCAL_JOIN"))
+                called_joins_collect(lb->init, 0);
             const Expr *hb0[HEAD_BOXES];
             uint32_t nhb0 = g_n_head_box;
             if (chead) {
@@ -7869,6 +7949,8 @@ static OVal walk_let(Os *os, Expr **slot, SCtx ctx) {
                 g_fnv_for = lb->init;
             v = walk(os, &lb->init, SX_USE);
             g_fnv_for = fnv0;
+            memcpy(g_called_join, cj0, sizeof cj0);
+            g_n_called_join = ncj0;
             if (chead) {
                 memcpy(g_head_box, hb0, sizeof hb0);
                 g_n_head_box = nhb0;
@@ -8045,7 +8127,14 @@ static OVal join_val(Os *os, OVal a, OVal b, bool a_dead, bool b_dead, Span sp, 
             refuse(os, sp, "a view of a temporary leaves a branch", NULL, ty);
             a.temp = NULL;
         }
-        if (a.root != b.root) {
+        bool called = false;
+        for (uint32_t i = 0; !called && g_join_x && i < g_n_called_join; i++)
+            called = g_called_join[i] == g_join_x;
+        if (a.root != b.root && called && !a.temp && !b.temp && !a.g && !b.g &&
+            called_join_borrowed(a.root) && called_join_borrowed(b.root)) {
+            a.root = NULL;
+            a.whole = false;
+        } else if (a.root != b.root) {
             /* a view of one of two: neither is freed here */
             g_give_span = sp;
             g_gu_why = GU_EITHER;
@@ -8144,7 +8233,11 @@ static OVal match_arms(Os *os, Expr *x, OVal sv, bool take, bool boxed, SCtx ctx
         arms[i].v = a;
         if (!os->dead) {
             if (!have) { r = a; have = true; }
-            else if (!consuming(ctx)) r = join_val(os, r, a, false, false, x->span, &x->type);
+            else if (!consuming(ctx)) {
+                g_join_x = x;
+                r = join_val(os, r, a, false, false, x->span, &x->type);
+                g_join_x = NULL;
+            }
             else if (r.k != OM_OWNED) r = a;
             all_dead = false;
         }
@@ -8567,7 +8660,10 @@ static OVal walk_kind(Os *os, Expr **slot, SCtx ctx) {
         if (!has_else) return OV_NONE;
         if (td && ed) { OVal bot = { OM_BOT, NULL, false, NULL, 0, false, false, NULL }; return bot; }
         if (consuming(ctx)) return td ? b : ed ? a : (a.k == OM_OWNED ? a : b);
-        return join_val(os, a, b, td, ed, x->span, &x->type);
+        g_join_x = x;
+        OVal jv = join_val(os, a, b, td, ed, x->span, &x->type);
+        g_join_x = NULL;
+        return jv;
     }
     case EX_WHILE: {
         /* once dry: a move of an outer owner in one turn is a use after a

@@ -1,7 +1,7 @@
 # owned-sig: the leaks it leaves without a warning
 
-**Summary:** with `--enable=owned-sig`, 45 probe programs leak memory and the
-build says nothing about the leak: 44 print none of the "this is kept, not
+**Summary:** with `--enable=owned-sig`, 46 probe programs leak memory and the
+build says nothing about the leak: 45 print none of the "this is kept, not
 freed" warnings, and 1 prints one that is about another function. None of
 them leaks more than the same program built with no flag.
 **Severity:** low each (a leak, never a memory error). None blocks R1 of
@@ -58,6 +58,15 @@ them leaks more than the same program built with no flag.
 > of a lambda leaks the sum's box and the lambda, 56 B with the flag or
 > without. It is the base compiler's, and the pass says nothing of it with
 > the new rule switched off too.
+>
+> **The same part, later:** one row added, `n790`. A local that is only
+> ever called and is one of two function parameters is no longer a reason
+> to give both parameters up (probes `n786`, `n789`). Where one arm is a
+> lambda taken out of an `Option` parameter and the other a plain
+> parameter, that stops the caller's lambda leaking (24 B) and the warning
+> that was about it, and leaves the base compiler's own leak with nothing
+> said: the 32 B box it makes around the parameter on that path, which
+> leaks with no flag too.
 
 ## How to re-run
 
@@ -72,7 +81,7 @@ warnings the flag-on build printed. Measured on `main` after PR #1552
 (2026-12-27): 126 warned and 50 did not; with `TUR-W0733`, 133 warn and 45
 do not (`n741` and `n742`, new, are two of the 133, and so is `n140`, whose
 warning is not about its leak); with `n746`, 133 and 46; with `n751` and
-`n752`, 133 and 48; after the twenty-seventh part, 133 and 44; after the twenty-eighth, which frees `n733`, 43 do not; after the thirty-second (2026-12-31), which adds `n785`, 44 do not. The second is run by the `probes` step of
+`n752`, 133 and 48; after the twenty-seventh part, 133 and 44; after the twenty-eighth, which frees `n733`, 43 do not; after the thirty-second (2026-12-31), which adds `n785` and `n790`, 45 do not. The second is run by the `probes` step of
 `tools/spike/owned-chain.sh`; it also fails on a leaking probe with no
 `;; warns:` line, so a new leak is either warned or listed. A probe whose
 only warning is about something else says so on a
@@ -147,6 +156,7 @@ rest.
 | `n701` | 960 | 1,680 | a taking call in both arms of an `if` that is itself an argument | [owned-sig-gives-up-what-is-handed-back-untyped](owned-sig-gives-up-what-is-handed-back-untyped.md) |
 | `n702` | 720 | 1,416 | a `do` as a function-typed argument whose last form is a lambda written in place | [owned-sig-gives-up-what-is-handed-back-untyped](owned-sig-gives-up-what-is-handed-back-untyped.md) |
 | `n740` | 1,680 | 5,040 | a class method's result written as an argument, where the instance is taken as opaque | here |
+| `n790` | 32 | 56 | the box the base compiler makes around a function parameter, in one arm of a `match` that a called-only local is bound to, where the other arm is a lambda taken out of an `Option` parameter (the base compiler's; the 24 B less is the caller's lambda, which the pass no longer gives up) | here |
 | `n752` | 24 | 48 | a `^mut` lambda local put in a sum that is matched and dropped, and handed to a generic call beside the lambda the `match` yields, in a function that performs | here |
 
 ## No flag-off number
@@ -233,6 +243,16 @@ walk a generator body as a scope, or refuse a tracked local in one.
   function that performs, so the program stopped building. The pass
   leaves it unbound there. Direction: fix the base refusal (the linked
   report), then remove the guard (`head_calls_constrained`).
+
+**A local that is a box on one path only.** `n790`:
+`(let [h (match o (Some f2) f2 (None) g)] (h 1))`, where `o` is an `Option`
+of a lambda and `g` a function, both parameters. On the `(None)` path the
+base compiler makes a 32 B box around `g` for `h`; on the other `h` is the
+lambda inside `o`, which is the caller's. Nothing frees the box, with the
+flag or without. The pass owns such a box where every path makes one
+(`n786`); here it would have to free `h` on one path only. Direction: a
+drop of `h` at the end of its scope that is conditional on the path, or a
+box on both paths.
 
 ## Not in the list
 
