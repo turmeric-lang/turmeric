@@ -5,7 +5,9 @@
 > fixtures leak, 10 with no warning; it is 0 now, and 4 that do
 > not leak are warned that they do (33 when first counted; the
 > twenty-ninth to thirty-second parts), each of a value a global holds
-> to the end, which is true of the value. The last one was a leak with
+> to the end, which is true of the value. Of the two shapes outside the
+> suites that leaked more with the flag than with none, both warned, one
+> is fixed (the thirty-third part) and one is open (`n773`). The last one was a leak with
 > nothing said, counted as warned because another function of its file
 > had a warning. The eighth part counts the holders
 > of a lambda that has more than one, at run time, where it was marked
@@ -7803,6 +7805,102 @@ thirty-first part's.
   than with no flag, and warned.
 - `n785` and `n790` are the base compiler's.
 
+### Step 8, thirty-third part (2026-12-31): one of the two leaks the flag added
+
+The thirty-second part left two shapes that leak more with the flag
+than with none, both warned: `n773` (112 B against 56 B) and `n778`
+(72 B against 56 B). This part fixes `n778` and finds why `n773` is a
+different defect.
+
+**1. The node of a sum local the pass has no free for (`n778`).**
+
+```turmeric
+(defn u-vec [k : int] : int
+  (let [r (Ok (vec-of k 2 3))]
+    (match r (Ok v) (vec-len v) (Err e) 0)))
+```
+
+With no flag the base compiler frees `r`'s node where its scope ends
+and leaves the vector (56 B). With the flag the node leaked too (72 B).
+Two facts met:
+
+- After the pass, the emitter runs with the `owned-containers` setting
+  on (`elab_toplevel.c`, "from here on the emitter and the CPS pass see
+  owned-containers' frees"). Under that setting
+  `let_binding_sum_box_freeable` asks a stricter question of a sum that
+  holds a container, because "the owned analysis frees it itself, in
+  the arm that takes from it". That question answered "escapes", so no
+  free was written, and with nothing due after the call the function
+  became a tail call of `vec-len`.
+- The pass has no free for `r`. Its type, `(Result (Vec int) B)`, has
+  an unfixed type variable, and the pass says so (`TUR-W0731`, "no free
+  for a value of type ...").
+
+The pass now records each local it has no free for where its scope
+ends (`noglue_add`, read through `osig_local_has_no_free`), and for
+those `let_binding_sum_box_freeable` asks the question it asks with no
+flag. `TUR_OSIG_NO_NOGLUE_BASE_FREE=1` turns that off.
+
+It is sound because the pass takes no part out of such a local: an arm
+that hands the vector to something that keeps it is refused ("a part
+of a local is stored where an owner is needed"), as it was (`n796`).
+The warning stays, and is true: the vector leaks either way.
+
+**2. `n773` is not the same defect.** `(defdata Ch (Link (fn [int]
+int) (Vec int) Ch) (End))` is a by-value struct with no flag, whose
+tail boxes the base compiler's spine drop frees. With the flag a sum
+that holds a container is a heap node (`ctor_Ch_Link` mallocs), which
+only the pass frees, and the pass has no free for a sum that holds
+both a lambda and a container. So there is no base free to keep: the
+fix is a free in the pass for that kind of sum, with the rules for who
+owns the lambda. Not done.
+
+Probes, 4 new (`n793` to `n796`) and `n778` rewritten:
+
+| Probe | Shape | Flag (B) | No flag (B) | Flag, fix off (B) | Said |
+| --- | --- | --- | --- | --- | --- |
+| `n778` | item 1 | 56 | 56 | 72 | `TUR-W0731` |
+| `n793` | the Err side, three times | 168 | 168 | 216 | `TUR-W0731` |
+| `n794` | a struct that holds a vector, in an unascribed `(Ok h)`, twice | 112 | 112 | 176 | `TUR-W0731` |
+| `n795` | the arm lends the vector to a function, twice | 112 | 112 | 144 | `TUR-W0731` |
+| `n796` | the arm hands the vector to a function that keeps it | refused, as before | 0 | refused | |
+
+**Measured** on the final build:
+
+| Check | Result | Against the thirty-second part |
+| --- | --- | --- |
+| Leak-gate score | 505 leak-free, 4 of them warned, 13 leak, 11 silent, 34 refused, 0 timeouts | same, fixture by fixture |
+| Probes | 828 as expected, 0 not | 824: the 4 new ones |
+| Gate | 22 passed, 0 failed, 1 not held | same |
+| Score, 333 owned programs | 211 clean, 18 leak, 0 silent, 104 refused, 0 unsound | same |
+| Explain examples | 104 as written, 0 not | same |
+| Forced-on suite | 4,745 pass, 97 refused, 6 wrong, 158 snapshot, 0 build failures | every list the same |
+| Leak comparison | 2,572 clean, 899 same, 86 less, 1 more, 99 not built, 3 stack overflows with the flag, 3 timeouts | `cps-tramp-resume-multicase-500k` timed out then and is clean now; every other row the same |
+| `tests/run.sh` | 5,339 passed, 0 failed | same |
+| `tests/run-flags.sh` | 233 passed, 0 failed | same |
+| Generator, seed 1 and seeds 226 to 233 (2,700 programs) | no FAIL line; every verdict count as on the build before | |
+| Silent-leak list | 46 probes, in step | same |
+
+The chain ran on `479d5b00` in four chunks, one after another, the
+compiler's checksum checked after each. The second chunk (the
+forced-on suite) was run twice: the first run filled the session's
+disk and reported 1,019 build failures for lack of space; old scratch
+output was deleted and the chunk run again, which is the row above.
+No fixture moves: the shape is one the suites do not hold, and the
+numbers that change are the probes' (`n778`, `n793` to `n795`).
+
+**Not done.**
+
+- `n773`, the one leak the flag still adds with a warning (item 2).
+- The 4 leak-gate fixtures still warned are warned of a value a global
+  holds to the end. Whether that should be said, and whether the score
+  should count it, is not decided.
+- Wrong warnings outside the gate, from the thirtieth part: a sum
+  parameter matched for one field and handed on, a lambda local called
+  once and then captured by a lambda that leaves, an unascribed `(Ok
+  h)` whose lambda is handed out.
+- `n787`, `n785` and `n790`, as in the thirty-second part.
+
 ### Roadmap
 
 Four stages. Each has a bar, so that "releasable" means something that can
@@ -7986,8 +8084,9 @@ R1. Parity work (items 2 to 6) waits for the decision in step 5.
    compiler frees, `n632` among them; 10 since "Step 8, thirtieth
    part"; 8 since "Step 8, thirty-first part"; 4 since "Step 8,
    thirty-second part", all true of a value a global holds, with three
-   wrong shapes outside the gate left); the two shapes that leak more with the
-   flag than with none (`n773`, `n778`); then the
+   wrong shapes outside the gate left); the one shape that leaks more
+   with the flag than with none and is warned (`n773`; the other,
+   `n778`, is fixed in "Step 8, thirty-third part"); then the
    library's getters (item 5), nested places (item 6), the drop flag,
    and the ports (item 7).
 

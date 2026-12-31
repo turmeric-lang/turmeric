@@ -382,7 +382,10 @@ local (32 B, against 56 B with no flag).
 ## Fixed 2026-12-31 (fifteenth round): the node of an unascribed `(Ok v)` of a vector
 
 One of the two shapes that leaked more with the flag than with none
-(`n778`: 72 B against 56 B). Not yet measured on the chain.
+(`n778`: 72 B against 56 B). Measured on `479d5b00`: every suite number
+is as on the build before (leak gate 505 leak-free, 4 warned, 13 leak,
+11 silent, 34 refused; forced-on suite 4,745 pass, 97 refused, 6 wrong;
+`tests/run.sh` 5,339 passed), and the probes below are what moved.
 
 ```turmeric
 (defn u-vec [k : int] : int
