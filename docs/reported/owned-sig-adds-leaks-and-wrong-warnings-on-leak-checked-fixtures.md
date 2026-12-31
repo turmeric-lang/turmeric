@@ -236,8 +236,10 @@ for a reason not looked at yet:
 Wrong warnings seen outside the gate and left: a sum parameter matched
 for one field and handed on; a lambda local called once and then
 captured by a lambda that leaves; an unascribed `(Ok h)` whose lambda
-is handed out (it is freed, and warned). (A fourth, which the
-fifteenth round's second fix made, is fixed in the same round: `n797`.)
+is handed out (it is freed, and warned). The third is fixed in the
+fifteenth round (`n811`, below); the first two are open, and have no
+probe yet. (A fourth, which the fifteenth round's second fix made, is
+fixed in the same round: `n797`.)
 
 ## Fixed 2026-12-31 (thirteenth round): the last three wrong TUR-W0727
 
@@ -479,3 +481,45 @@ holds nothing. `TUR_OSIG_NO_EMPTY_ARM_SPENT=1` turns it off.
 
 (Spending the scrutinee at the arm's start refused `n806`, "used after
 it was moved"; hence the end.)
+
+### An unascribed `(Ok h)` whose lambda leaves (`n811`, `n812`)
+
+Not yet measured on the chain. One of the three wrong warnings outside
+the gate left since the twelfth round.
+
+```turmeric
+(defn u-ret [k : int] : (fn [int] int)
+  (let [r (Ok (Handler k (fn [x : int] : int (+ x k))))]
+    (match r
+      (Ok h)  (. h f)
+      (Err e) (fn [x : int] : int x))))
+```
+
+0 B with the flag, and `r` was warned ("no free for a value of type
+(Result Handler B)"). Two rules, one for each way the shape is written:
+
+- **An arm for a constructor the local cannot be.** The warning came
+  from the `(Err e)` arm: the `(Ok h)` arm takes the payload and frees
+  the node, the other arm does not, so a free was owed there. But `r`
+  is bound to `(Ok ..)` and never assigned, so that arm never runs. A
+  `match` on a local that is not `^mut`, not a parameter, and bound to a
+  constructor call treats the other constructors' arms as unreachable
+  (`match_arms`, `src/compiler/elab_ownsig.c`).
+  `TUR_OSIG_NO_KNOWN_CTOR=1` turns it off.
+- **A sum whose lambdas a `match` took out.** Where the lambda is
+  stored in a global instead (`n812`), the base compiler frees the node
+  and the payload's box at the scope's end and reports that free as one
+  that leaves the lambda, which did not count as a free of the whole.
+  When every arm of a taking `match` either took the payload or binds
+  nothing the pass tracks, the node and the box are all that is left,
+  and that report counts (`lamtaken`). `TUR_OSIG_NO_LAM_TAKEN=1` turns
+  it off.
+
+| Probe | Shape | No flag | Flag | Said |
+| --- | --- | --- | --- | --- |
+| `n811` | the shape above | 24 B | 0 B | nothing |
+| `n812` | the lambda is stored in a global | 24 B | 0 B | nothing |
+| `n813` | the arm that cannot run hands a parameter to a keeper; in a twin it is the arm that runs | 56 B | 0 B | nothing |
+| `n814` | an `Option` built `Some`, in a function called three times | 72 B | 0 B | nothing |
+| `n815` | built `Err`; `Ok` is the arm that cannot run | 48 B | 0 B | nothing (warned with the rule off) |
+| `n816` | a second local of the same name; a local that is one of two constructors | 144 B | 144 B | TUR-W0731, twice, both true |

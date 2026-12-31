@@ -1,0 +1,19 @@
+;; expect: clean
+;; warns: none
+;; prints: 5
+;; An unascribed `(Ok h)` of a struct of a lambda, whose lambda is handed
+;; out as the function's value.  0 B with the flag (24 B with none).  It
+;; was warned (TUR-W0731, "no free for a value of type (Result Handler
+;; B)") until 2026-12-31, wrongly: the warning came from the `(Err e)`
+;; arm, which never runs -- `r` is bound to `(Ok ..)` and never assigned.
+;; Such an arm is unreachable to the pass now (TUR_OSIG_NO_KNOWN_CTOR=1
+;; gives the warning back).
+(defstruct Handler [n : int f : (fn [int] int)])
+(defn u-ret [k : int] : (fn [int] int)
+  (let [r (Ok (Handler k (fn [x : int] : int (+ x k))))]
+    (match r
+      (Ok h) (. h f)
+      (Err e) (fn [x : int] : int x))))
+(defn main [] : int
+  (let [g (u-ret 4)] (println (g 1)))
+  0)

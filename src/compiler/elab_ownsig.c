@@ -5928,9 +5928,29 @@ void osig_note_base_free(const Binding *b) {
     g_bfreed[g_n_bfreed++] = b;
     if (g_trace) fprintf(stderr, "osig: base frees '%s'\n", b->name ? b->name->name : "?");
 }
+/* The sum locals a `match` took every lambda out of: each arm either took
+ * the payload (the arm's binders own it, and this pass frees or hands on
+ * what they hold) or binds nothing this pass tracks.  What is left of such
+ * a local is its node and its payload's box, so the base compiler's free of
+ * those, written without the lambdas' release, is a free of all of it.
+ * TUR_OSIG_NO_LAM_TAKEN=1: as before. */
+static const Binding **g_lamtaken;
+static uint32_t g_n_lamtaken, g_cap_lamtaken;
+static void lamtaken_add(const Binding *b) {
+    for (uint32_t i = 0; i < g_n_lamtaken; i++) if (g_lamtaken[i] == b) return;
+    if (g_n_lamtaken == g_cap_lamtaken) {
+        g_cap_lamtaken = g_cap_lamtaken ? g_cap_lamtaken * 2 : 16;
+        g_lamtaken = (const Binding **)realloc(g_lamtaken, g_cap_lamtaken * sizeof *g_lamtaken);
+    }
+    g_lamtaken[g_n_lamtaken++] = b;
+}
+static bool lamtaken(const Binding *b) {
+    for (uint32_t i = 0; i < g_n_lamtaken; i++) if (g_lamtaken[i] == b) return true;
+    return false;
+}
 void osig_note_base_box_free(const Binding *b, bool glue) {
     if (!g_n_epin || !b) return;
-    if (glue || !holds_closure(&b->type, 0)) osig_note_base_free(b);
+    if (glue || !holds_closure(&b->type, 0) || lamtaken(b)) osig_note_base_free(b);
 }
 /* (a function can be lowered twice, plainly and for a handler to run: one
  * lowering that binds the local and registers no free of it is a leak on
@@ -8198,6 +8218,7 @@ static bool arm_binds_all(Os *os, const MatchArm *arm) {
 /* The arms of the match `x` over the value `sv`.  `take`: the scrutinee is an
  * owner this match spends -- an arm's binders own what they bind, and the
  * node it sat in (`boxed`) is freed after the arm. */
+static bool g_match_noglue;   /* walk_match to match_arms: the scrutinee is a sum with no free */
 /* A constructor that holds nothing to free: no fields, or plain numbers. */
 static bool ctor_holds_nothing(const CtorDef *c) {
     if (!c) return false;
@@ -8236,6 +8257,24 @@ static OVal match_arms(Os *os, Expr *x, OVal sv, bool take, bool boxed, SCtx ctx
      * spent there, as it is in an arm that took its parts, so no free is
      * owed and none is said to be missing (probe n797).
      * TUR_OSIG_NO_EMPTY_ARM_SPENT=1: as before. */
+    /* The scrutinee is a local that is never assigned and was bound to a
+     * constructor call, `(let [r (Ok ..)] (match r ..))`: an arm for another
+     * constructor never runs, so no free is owed on it and none is said to
+     * be missing there.  TUR_OSIG_NO_KNOWN_CTOR=1: as before. */
+    const CtorDef *known = NULL;
+    {
+        const Expr *sx = x->as.match_.scrutinee;
+        while (sx && sx->kind == EX_ASCRIBE) sx = sx->as.ascribe_.inner;
+        const Binding *sb = sx && sx->kind == EX_VAR ? sx->as.var.binding : NULL;
+        const Expr *in = sb && !sb->is_mut && !sb->is_mut_cell && !sb->is_global && !sb->is_param
+                             ? sb->let_init : NULL;
+        while (in && in->kind == EX_ASCRIBE) in = in->as.ascribe_.inner;
+        if (in && in->kind == EX_CALL && in->as.call_.ctor && !getenv("TUR_OSIG_NO_KNOWN_CTOR"))
+            known = in->as.call_.ctor;
+    }
+    bool m_noglue = g_match_noglue;
+    bool lam_all = take && m_noglue && sv.k == OM_VIEW && sv.root && sv.root != &g_dry_owner &&
+                   !getenv("TUR_OSIG_NO_LAM_TAKEN");
     const Type *msty = x->as.match_.scrutinee ? &x->as.match_.scrutinee->type : NULL;
     bool base_sum = take && msty && msty->kind == TY_ADT && osig_sum_left_to_base(msty->as.adt_.def) &&
                     !getenv("TUR_OSIG_NO_EMPTY_ARM_SPENT");
@@ -8249,6 +8288,8 @@ static OVal match_arms(Os *os, Expr *x, OVal sv, bool take, bool boxed, SCtx ctx
         MatchArm *arm = &x->as.match_.arms[i];
         restore(os, before, n);
         os->dead = dead0;
+        if (known && arm->pattern.ctor && arm->pattern.ctor != known && arm->pattern.ctor->name != known->name)
+            os->dead = true;
         uint32_t live_arm = os->n_live;
         bool takes = take && arm_binds_all(os, arm);
         bool took = false;
@@ -8281,6 +8322,17 @@ static OVal match_arms(Os *os, Expr *x, OVal sv, bool take, bool boxed, SCtx ctx
         }
         /* this arm's binders own the payload: the scrutinee is spent */
         if (took) { st_set(sv.root, ST_WHOLE); if (sv.root != &g_dry_owner) frees_fns_mark(os, sv.root); }
+        else if (lam_all) {
+            /* (an arm that took nothing: it must bind nothing tracked) */
+            if (arm->pattern.is_var || arm->pattern.var_binding || arm->pattern.is_wildcard ||
+                arm->pattern.is_literal || !arm->pattern.ctor)
+                lam_all = false;
+            for (uint32_t j = 0; lam_all && j < arm->pattern.n_bindings; j++) {
+                const Binding *pb = arm->pattern.bindings[j];
+                if (pb && (tracked(os, &pb->type) || pb->type.kind == TY_FN || holds_closure(&pb->type, 0)))
+                    lam_all = false;
+            }
+        }
         if (arm->guard) (void)walk(os, &arm->guard, SX_USE);
         OVal a = walk(os, &arm->body, ctx);
         a = scope_value(os, live_arm, a, x->span, &x->type);
@@ -8311,6 +8363,7 @@ static OVal match_arms(Os *os, Expr *x, OVal sv, bool take, bool boxed, SCtx ctx
         }
     }
     join_arms(os, arms, k, n, x->span);
+    if (lam_all && k && !os->dry && g_final) lamtaken_add(sv.root);
     for (uint32_t i = 0; i < k; i++) free(arms[i].st);
     free(arms);
     free(before);
@@ -8424,7 +8477,10 @@ static OVal walk_match(Os *os, Expr **slot, SCtx ctx) {
         take = true;
     }
     if (g_trace && g_final && noglue) fprintf(stderr, "osig: noglue-match line %u take=%d\n", (unsigned)x->span.line, take);
+    bool mng0 = g_match_noglue;
+    g_match_noglue = noglue;
     OVal r = match_arms(os, x, sv, take, boxed, ctx);
+    g_match_noglue = mng0;
     if (have_tmp) {
         if (r.k == OM_VIEW && r.root == tmp.b && tmp.b != &g_dry_owner) {
             refuse(os, x->span, "the value of a `match` views its temporary scrutinee", NULL, &x->type);
@@ -10292,6 +10348,7 @@ void elab_ownsig_program(Elab *e, Expr **items, uint32_t n_items) {
      * bindings are that unit's and gone) */
     for (uint32_t i = 0; i < g_n_epin; i++) free(g_epin[i].msg);
     g_n_epin = g_n_bfreed = g_n_bkept = g_n_bhand = g_n_clink = 0;
+    g_n_lamtaken = 0;
     gu_reset();
     g_unk_sets = g_unk_reads = false;
     g_final = false;

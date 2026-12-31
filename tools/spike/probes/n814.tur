@@ -1,0 +1,19 @@
+;; expect: clean
+;; warns: none
+;; prints: 36
+;; The attack on n811's fix: an Option built `Some`, in a function called
+;; three times.  0 B with the flag, 72 B with none.
+(defstruct Handler [n : int f : (fn [int] int)])
+(defn pick [k : int] : (fn [int] int)
+  (let [o (Some (Handler k (fn [x : int] : int (+ x k))))]
+    (match o
+      (Some h) (. h f)
+      (None)   (fn [x : int] : int x))))
+(defn go [i : int acc : int] : int
+  (if (= i 0)
+    acc
+    (let [g (pick i)]
+      (go (- i 1) (+ acc (g 10))))))
+(defn main [] : int
+  (println (go 3 0))
+  0)
