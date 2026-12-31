@@ -1,0 +1,26 @@
+;; expect: clean
+;; warns: none
+;; prints: 15 3
+;; The attack on n797's fix: a local, matched in the function that built
+;; it, three times.
+(defdata Ch (Link (fn [int] int) (Vec int) Ch) (End))
+(def keep (:: (vec-new) (Vec (Vec int))))
+(defn stash [v : (Vec int)] : int
+  (let [n (vec-len v)]
+    (vec-push! keep v)
+    n))
+(defn eat [c : Ch x : int] : int
+  (match c
+    (Link f v t) (eat t (+ (stash v) (f x)))
+    (End)        x))
+(defn a [k : int] : int
+  (let [c (Link (fn [x : int] : int (+ x k)) (vec-of k 2) (End))]
+    (match c
+      (Link f v t) (+ (stash v) (+ (f 1) (eat t 0)))
+      (End)        0)))
+(defn go [i : int acc : int] : int
+  (if (= i 0) acc (go (- i 1) (+ acc (a i)))))
+(defn main [] : int
+  (println (go 3 0))
+  (println (vec-len keep))
+  0)

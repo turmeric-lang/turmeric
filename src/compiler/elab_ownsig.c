@@ -8198,8 +8198,47 @@ static bool arm_binds_all(Os *os, const MatchArm *arm) {
 /* The arms of the match `x` over the value `sv`.  `take`: the scrutinee is an
  * owner this match spends -- an arm's binders own what they bind, and the
  * node it sat in (`boxed`) is freed after the arm. */
+/* A constructor that holds nothing to free: no fields, or plain numbers. */
+static bool ctor_holds_nothing(const CtorDef *c) {
+    if (!c) return false;
+    for (uint32_t i = 0; i < c->n_fields; i++) {
+        const CtorField *f = &c->fields[i];
+        if (f->full_type || f->erased_adt || f->drop_inner_def) return false;
+        if (f->kind != TY_INT && f->kind != TY_BOOL && f->kind != TY_FLOAT) return false;
+    }
+    return true;
+}
+/* Does arm `i` of the match `x` only see values that hold nothing: its
+ * constructor does, or it is a wildcard and so does every constructor no
+ * unguarded arm before it names? */
+static bool arm_holds_nothing(const Expr *x, uint32_t i) {
+    const MatchArm *arm = &x->as.match_.arms[i];
+    const MatchPattern *p = &arm->pattern;
+    if (p->is_var || p->var_binding || p->is_literal) return false;
+    if (p->ctor) return ctor_holds_nothing(p->ctor);
+    if (!p->is_wildcard) return false;
+    const Type *t = &x->as.match_.scrutinee->type;
+    const AdtDef *d = t->kind == TY_ADT ? t->as.adt_.def : NULL;
+    if (!d) return false;
+    for (uint32_t ci = 0; ci < d->n_ctors; ci++) {
+        bool named = false;
+        for (uint32_t j = 0; j < i && !named; j++)
+            named = x->as.match_.arms[j].pattern.ctor == d->ctors[ci] && !x->as.match_.arms[j].guard;
+        if (!named && !ctor_holds_nothing(d->ctors[ci])) return false;
+    }
+    return true;
+}
 static OVal match_arms(Os *os, Expr *x, OVal sv, bool take, bool boxed, SCtx ctx) {
     uint32_t n = os->n_live;
+    /* A sum left to the base compiler (osig_sum_left_to_base: stored by
+     * value, no node of its own): in an arm of a taking match whose
+     * constructor holds nothing, nothing of the scrutinee is left.  It is
+     * spent there, as it is in an arm that took its parts, so no free is
+     * owed and none is said to be missing (probe n797).
+     * TUR_OSIG_NO_EMPTY_ARM_SPENT=1: as before. */
+    const Type *msty = x->as.match_.scrutinee ? &x->as.match_.scrutinee->type : NULL;
+    bool base_sum = take && msty && msty->kind == TY_ADT && osig_sum_left_to_base(msty->as.adt_.def) &&
+                    !getenv("TUR_OSIG_NO_EMPTY_ARM_SPENT");
     uint32_t k = x->as.match_.n_arms;
     uint32_t *before = snap(os);
     bool dead0 = os->dead;
@@ -8246,6 +8285,11 @@ static OVal match_arms(Os *os, Expr *x, OVal sv, bool take, bool boxed, SCtx ctx
         OVal a = walk(os, &arm->body, ctx);
         a = scope_value(os, live_arm, a, x->span, &x->type);
         scope_end(os, live_arm, &arm->body, x->span);
+        /* (at the arm's end, not its start: the arm may still read the
+         * scrutinee, `(End) (size c)`) */
+        if (base_sum && !took && sv.root && !os->dead && st_get(sv.root) == 0 &&
+            arm_holds_nothing(x, i))
+            st_set(sv.root, ST_WHOLE);
         if (took && boxed && !os->dry && !os->dead && sv.root != &g_dry_owner) {
             sv.root->osig_shell = true;
             place_drops(os, &arm->body, &sv.root, 1);

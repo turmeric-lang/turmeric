@@ -1,12 +1,14 @@
 ;; expect: clean
-;; warns: TUR-W0731
+;; warns: none
 ;; prints: 21 2 9
-;; OPEN (a wrong warning): the attack on n773's fix -- an owned parameter
-;; of such a sum is matched and its vector handed to a function that
-;; keeps it in a global.  0 B with the flag and with none; 144 B with the
-;; flag and TUR_OSIG_NO_SUM_LEFT_TO_BASE=1, where the warning was true.
-;; The base compiler frees the nodes and the lambdas now, the global
-;; holds the vectors, and the pass still says 'c' leaks.
+;; The attack on n773's fix -- an owned parameter of such a sum is
+;; matched and its vector handed to a function that keeps it in a global.
+;; 0 B with the flag and with none.  It was warned (TUR-W0731, "no free
+;; for a value of type Ch") from the fix until the next build, wrongly:
+;; the base compiler frees the nodes and the lambdas and the global holds
+;; the vectors.  The warning came from the `(End)` arm, where nothing of
+;; the value is left; such an arm spends the value now
+;; (TUR_OSIG_NO_EMPTY_ARM_SPENT=1 gives the warning back).
 (defdata Ch (Link (fn [int] int) (Vec int) Ch) (End))
 (def keep (:: (vec-new) (Vec (Vec int))))
 (defn stash [v : (Vec int)] : int

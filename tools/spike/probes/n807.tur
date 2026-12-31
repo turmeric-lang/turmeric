@@ -1,0 +1,25 @@
+;; expect: clean
+;; warns: none
+;; prints: 11 8 2
+;; The attack on n797's fix: a constructor that holds a number, and a
+;; wildcard arm that covers only constructors that hold nothing.
+(defdata Ch (Link (fn [int] int) (Vec int) Ch) (Num int) (End))
+(def keep (:: (vec-new) (Vec (Vec int))))
+(defn stash [v : (Vec int)] : int
+  (let [n (vec-len v)]
+    (vec-push! keep v)
+    n))
+(defn eat [c : Ch x : int] : int
+  (match c
+    (Link f v t) (eat t (+ (stash v) (f x)))
+    (Num n)      (+ x n)
+    (End)        x))
+(defn eat2 [c : Ch x : int] : int
+  (match c
+    (Link f v t) (eat2 t (+ (stash v) (f x)))
+    _            x))
+(defn main [] : int
+  (println (eat (Link (fn [x : int] : int (+ x 3)) (vec-of 3 2) (Num 5)) 1))
+  (println (eat2 (Link (fn [x : int] : int (+ x 4)) (vec-of 3 2 1) (End)) 1))
+  (println (vec-len keep))
+  0)

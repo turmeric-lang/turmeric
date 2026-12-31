@@ -236,10 +236,8 @@ for a reason not looked at yet:
 Wrong warnings seen outside the gate and left: a sum parameter matched
 for one field and handed on; a lambda local called once and then
 captured by a lambda that leaves; an unascribed `(Ok h)` whose lambda
-is handed out (it is freed, and warned). A fourth since the fifteenth
-round: an owned parameter of a self-holding sum with a lambda and a
-vector in a node, matched and its vector handed to a function that
-keeps it (`n797`: 0 B either way, and warned that it leaks).
+is handed out (it is freed, and warned). (A fourth, which the
+fifteenth round's second fix made, is fixed in the same round: `n797`.)
 
 ## Fixed 2026-12-31 (thirteenth round): the last three wrong TUR-W0727
 
@@ -441,7 +439,7 @@ turns it off.
 | Probe | Shape | No flag | Flag | Flag, rule off | Said |
 | --- | --- | --- | --- | --- | --- |
 | `n773` | a chain of one link, lent | 56 B | 56 B | 112 B | TUR-W0731 |
-| `n797` | an owned parameter matched, its vector handed to a keeper | 0 B | 0 B | 144 B | TUR-W0731, **wrong now** |
+| `n797` | an owned parameter matched, its vector handed to a keeper | 0 B | 0 B | 144 B | nothing (wrongly warned by this fix alone; see below) |
 | `n798` | built by a recursive function, lent three times | 336 B | 336 B | 672 B | TUR-W0731 |
 | `n799` | kept in a `^mut` global that grows | 0 B | 0 B | 0 B | nothing |
 | `n800` | the vector taken out by a match and handed back | 160 B | 48 B | 112 B | TUR-W0731 |
@@ -454,7 +452,30 @@ turns it off.
 Each prints the same with the flag and with none. Six of the ten
 leaked more with the flag before the rule; none does now.
 
-Left wrong: `n797`. The base compiler frees the nodes and lambdas, the
-global holds the vectors, and the pass still says the parameter leaks,
-because it has no free for the type. The warning is true of the other
-nine wherever bytes are left (the vectors).
+The warning is true of the others wherever bytes are left (the
+vectors).
+
+### The wrong warning that fix made (`n797`)
+
+Not yet measured on the chain. With the sum stored by value, `n797`
+leaks nothing, and the pass still said its parameter leaks. The
+warning came from the `(End)` arm of a `match` that takes: the arm
+that takes the link's parts spends the parameter, the `(End)` arm did
+not, so a free was owed there and the pass has none. But an arm whose
+constructor holds nothing leaves nothing of a by-value sum. Such an arm
+spends the scrutinee now, at its end (`match_arms`,
+`src/compiler/elab_ownsig.c`): its own constructor holds nothing, or it
+is a wildcard and every constructor no unguarded arm before it names
+holds nothing. `TUR_OSIG_NO_EMPTY_ARM_SPENT=1` turns it off.
+
+| Probe | Shape | No flag | Flag | Said |
+| --- | --- | --- | --- | --- |
+| `n797` | the shape above | 0 B | 0 B | nothing |
+| `n806` | the empty arm reads the scrutinee again | 0 B | 0 B | nothing |
+| `n807` | a constructor that holds a number; a wildcard over constructors that hold nothing | 0 B | 0 B | nothing |
+| `n808` | the wildcard covers a constructor that holds two vectors | 112 B | 112 B | TUR-W0731 |
+| `n809` | the arm that takes is guarded, so the wildcard sees a link too | 56 B | 56 B | TUR-W0731 |
+| `n810` | a local, matched where it was built, three times | 0 B | 0 B | nothing |
+
+(Spending the scrutinee at the arm's start refused `n806`, "used after
+it was moved"; hence the end.)
