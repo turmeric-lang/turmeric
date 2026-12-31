@@ -275,14 +275,17 @@ the list for a TUR-W0726 that is true of what it names: `f` in
 reachable from that global when the program ends, which LeakSanitizer
 does not count.
 
-**The 8 left.** Two are warned of a value a global holds to the end,
-true of the value and "wrong" only by the score's measure:
-`closure-handed-back-by-generic-call` (TUR-W0726, above) and
-`sum-payload-captured-by-lambda-chain-freed` (TUR-W0731, `c-kept`). Six
-are wrong, all TUR-W0731:
+**The 8 left.** Three are warned of a value a global holds to the
+end, true of the value and "wrong" only by the score's measure (it is
+never freed, and reachable from the global when the program ends,
+which LeakSanitizer does not count):
+`closure-handed-back-by-generic-call` (TUR-W0726, above),
+`sum-payload-captured-by-lambda-chain-freed` (TUR-W0731, `c-kept`) and
+`fnfield-struct-kept-by-performing-callee` (TUR-W0731: `cap-perf`
+stores a lambda that captured its struct parameter in a global; the
+fixture's own header says nothing frees it). Five are wrong, all
+TUR-W0731:
 
-- "a lambda that may outlive it captured it": a struct parameter
-  (`fnfield-struct-kept-by-performing-callee`).
 - "stored or handed here where the pass frees nothing": an unnamed
   value built into a struct field or an effect operation's argument
   (`ctl-hoisted-sum-box-into-struct-field`,
