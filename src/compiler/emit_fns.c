@@ -2481,6 +2481,7 @@ static void emit_tail(EmitCtx *ctx, Buf *body, const Expr *fn_e, FnDef *fd,
                     emit_ovf_decl(ctx, body, b);
                     char *iv = emit_value(ctx, body, e->as.let_.bindings[i].init);
                     char *hoist_src = emit_let_hoist_mark_take(e, iv);
+                    if (g_opt_owned_sig && hoist_src) osig_note_base_free(b);
                     LetBindDecl d;
                     iv = emit_let_binding_decl(ctx, body, e, i, bn, iv, &d);
                     emit_let_hoist_mark_give(hoist_src, bn);

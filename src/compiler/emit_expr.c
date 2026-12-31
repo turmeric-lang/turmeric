@@ -8674,6 +8674,7 @@ void let_binding_push_scope_frees(EmitCtx *ctx, Buf *body, const Expr *e, uint32
         /* (the whole value's lambdas: not a drop that leaves out a field
          * handed on, or a payload a `match` took) */
         if (g_opt_owned_sig && scp_out < 0 && !scp_sk.n) osig_note_base_free(b);
+        if (g_opt_owned_sig && !scp_sk.n) osig_note_base_sum_fields(b);
         if (scp_out >= 0)
             struct_scp_drop_walk(ctx, &r, bn, b->type, "TUR_CLOSURE_DROP(", ");", false,
                                  scp_out);
@@ -8997,6 +8998,9 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
          * binder copies the element out of the box and frees it there --
          * `(. (:: (vec-pop! v) Pos) x)` hoisted. */
         char *hoist_src = emit_let_hoist_mark_take(e, iv);
+        /* (owned-sig: the box of a hoisted operand is freed where it is read
+         * back by value -- here, or by the constructor the mark goes to) */
+        if (g_opt_owned_sig && hoist_src) osig_note_base_free(e->as.let_.bindings[i].binding);
         LetBindDecl d;
         iv = emit_let_binding_decl(ctx, body, e, i, bn, iv, &d);
         emit_let_hoist_mark_give(hoist_src, bn);
@@ -9058,6 +9062,8 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
                 sum_scp_match_handout(ctx, e, i, &d, &sk)) {
                 if (g_opt_owned_sig && scp_out < 0 && !sk.n)
                     osig_note_base_free(e->as.let_.bindings[i].binding);
+                if (g_opt_owned_sig && !sk.n)
+                    osig_note_base_sum_fields(e->as.let_.bindings[i].binding);
                 scp_free_names = (char **)realloc(scp_free_names,
                     (n_scp_free + 1) * sizeof(char *));
                 scp_free_types = (Type *)realloc(scp_free_types,

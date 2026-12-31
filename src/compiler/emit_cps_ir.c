@@ -9687,6 +9687,7 @@ static void emit_sum_let_closure_reap(CE *ce, const Expr *let, uint32_t i,
     emit_let_vsp_box_reap(ce, let, i, bct, bn);
     if (!emit_let_binding_sum_closure_freeable(ce->ctx, let, i)) return;
     if (g_opt_owned_sig) osig_note_base_free(let->as.let_.bindings[i].binding);
+    if (g_opt_owned_sig) osig_note_base_sum_fields(let->as.let_.bindings[i].binding);
     emit_sum_closure_payload_reap(ce->ctx, ce->out, bn, let->as.let_.bindings[i].binding->type);
     /* (a `^mut` local: its fresh stores register theirs too -- emit_set_stmt) */
     emit_scp_set_register_reap(let->as.let_.bindings[i].binding);
@@ -9707,6 +9708,7 @@ static void emit_tailcall_sum_closure_reap(CE *ce, const CTerm *t, const char *d
     emit_let_vsp_box_reap(ce, let, i, drt, tmp);
     if (!emit_let_binding_sum_closure_freeable(ce->ctx, let, i)) return;
     if (g_opt_owned_sig) osig_note_base_free(let->as.let_.bindings[i].binding);
+    if (g_opt_owned_sig) osig_note_base_sum_fields(let->as.let_.bindings[i].binding);
     emit_sum_closure_payload_reap(ce->ctx, ce->out, tmp, let->as.let_.bindings[i].binding->type);
 }
 
@@ -11248,6 +11250,7 @@ static void emit_term_inner(CE *ce, const CTerm *t) {
                     emit_call_result_is_owned_carrier(ce->ctx, t->as.letcall.call_expr,
                                                       "int64_t")) {
                     emit_owned_carrier_mark(bn);
+                    if (g_opt_owned_sig) osig_note_base_free(t->as.letcall.x.bind);
                     if (emit_call_takes_nested_sum_elem(ce->ctx, t->as.letcall.call_expr))
                         emit_owned_carrier_byval_mark(bn);
                 }
@@ -12408,6 +12411,7 @@ static void emit_letraw(CE *ce, const CTerm *t) {
             hoist_consumed_inline(t->as.letraw.body)) {
             emit_owned_carrier_clear(rhs);
             emit_owned_carrier_mark(bn);
+            if (g_opt_owned_sig) osig_note_base_free(t->as.letraw.x.bind);
         }
     }
     /* reap_env (cps_closure_env_freeable): a leaf-admitted, provably non-escaping
@@ -13300,6 +13304,7 @@ static void emit_lifted(CE *ce, const char *name, LHMode mode,
             int saved_ind = ce->ctx->indent;
             ce->ctx->indent = 4;
             if (g_opt_owned_sig) osig_note_base_free(x_let->as.let_.bindings[x_let_idx].binding);
+            if (g_opt_owned_sig) osig_note_base_sum_fields(x_let->as.let_.bindings[x_let_idx].binding);
             (void)emit_sum_closure_payload_reap_once(
                 ce->ctx, &tmp, xname, x_let->as.let_.bindings[x_let_idx].binding->type);
             ce->ctx->indent = saved_ind;

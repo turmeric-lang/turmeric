@@ -2334,6 +2334,7 @@ static const OsFn *g_gu_say_home;
  * emitted, unless the emitter registered that free -- egu_add) */
 static bool g_gu_say_wait;
 static void egu_add(const Binding *b, Span at, char *msg);
+static const Binding *clink_holder(const Binding *arg);
 static bool rec_fn_only(Os *os, const Type *t);
 static int fn_only(Os *os, const Type *t, int depth);
 static bool pin_fn_local_on(void);
@@ -2704,6 +2705,25 @@ static void gu_emit(OGu *u) {
     /* (what code this pass has not read does with a value is not known:
      * said as "unless") */
     if (u->why == GU_HANDED) {
+        /* (the box of a constructor's operand that an effect-declaring
+         * unit binds out ahead of it, `(G (ok k) 7)`: the base compiler
+         * frees it where the constructor reads it back, and says so --
+         * emit_let_hoist_mark_take.  With no hoist nothing is said of that
+         * operand at all.  TUR_OSIG_NO_HOIST_DEFER=1) */
+        if (b->name && strncmp(b->name->name, "__ctlhoist_", 11) == 0 && !b->is_global &&
+            pin_fn_local_on() && !getenv("TUR_OSIG_NO_HOIST_DEFER")) {
+            g_gu_say_b = b;
+            g_gu_say_wait = true;
+        }
+        /* (a sum or struct of lambdas named as a constructor argument of
+         * the next local's value: that local's drop -- clink_note.
+         * TUR_OSIG_NO_CTOR_ARG_DEFER=1) */
+        else if (g_gu_os && !b->is_param && !b->is_mut && !b->is_global && pin_fn_local_on() &&
+                 !getenv("TUR_OSIG_NO_CTOR_ARG_DEFER") && clink_holder(b) &&
+                 elab_type_is_closure_sum(&b->type) && fn_only(g_gu_os, &b->type, 0) == 1) {
+            g_gu_say_b = b;
+            g_gu_say_wait = true;
+        }
         gu_say(u->sp, "%s is not freed where its scope ends: %s, so it leaks unless the code it went "
                       "to frees it %s", who, gu_reason(u->why), tail);
         return;
@@ -5826,6 +5846,51 @@ static void epin_add_x(const Binding *b, Span sp, char *msg) {
     g_epin[g_n_epin++].sp = sp;
 }
 static void epin_add(const Binding *b, Span sp) { epin_add_x(b, sp, NULL); }
+/* `(let [o (B (fn ..)) w (V o 3)] ..)`: a local named as a constructor
+ * argument of the next local's value.  The pass does not follow a value
+ * through a constructor; the base compiler's drop of `w` walks every field
+ * that is a sum of lambdas (struct_scp_let_freeable), or hands one out as
+ * the let's value and drops the rest, and says so
+ * (osig_note_base_sum_fields). */
+typedef struct { const Binding *arg, *holder; } OCtorLink;
+static OCtorLink *g_clink;
+static uint32_t g_n_clink, g_cap_clink;
+static void clink_note(const Expr *init, const Binding *holder) {
+    while (init && init->kind == EX_ASCRIBE) init = init->as.ascribe_.inner;
+    if (!init || init->kind != EX_CALL || !init->as.call_.ctor || init->as.call_.fn_expr) return;
+    for (uint32_t i = 0; i < init->as.call_.n_args; i++) {
+        const Expr *a = init->as.call_.args[i];
+        while (a && a->kind == EX_ASCRIBE) a = a->as.ascribe_.inner;
+        if (!a || a->kind != EX_VAR || !a->as.var.binding) continue;
+        const Binding *ab = a->as.var.binding;
+        if (ab->is_global || ab->is_param || ab->is_mut || ab == holder) continue;
+        bool seen = false;
+        for (uint32_t k = 0; !seen && k < g_n_clink; k++) seen = g_clink[k].arg == ab;
+        if (seen) continue;
+        if (g_n_clink == g_cap_clink) {
+            g_cap_clink = g_cap_clink ? g_cap_clink * 2 : 16;
+            g_clink = (OCtorLink *)realloc(g_clink, g_cap_clink * sizeof *g_clink);
+        }
+        g_clink[g_n_clink].arg = ab;
+        g_clink[g_n_clink++].holder = holder;
+    }
+}
+static const Binding *clink_holder(const Binding *arg) {
+    for (uint32_t k = 0; k < g_n_clink; k++) if (g_clink[k].arg == arg) return g_clink[k].holder;
+    return NULL;
+}
+static const Binding **g_bhand;
+static uint32_t g_n_bhand, g_cap_bhand;
+void osig_note_base_sum_fields(const Binding *b) {
+    if (!g_n_epin || !b) return;
+    for (uint32_t i = 0; i < g_n_bhand; i++) if (g_bhand[i] == b) return;
+    if (g_n_bhand == g_cap_bhand) {
+        g_cap_bhand = g_cap_bhand ? g_cap_bhand * 2 : 16;
+        g_bhand = (const Binding **)realloc(g_bhand, g_cap_bhand * sizeof *g_bhand);
+    }
+    g_bhand[g_n_bhand++] = b;
+    if (g_trace) fprintf(stderr, "osig: base frees the sum fields of '%s'\n", b->name ? b->name->name : "?");
+}
 /* a TUR-W0731 that waits for the emitter: `msg` is said at `at` unless the
  * emitter registers a free of the whole of `b` */
 static void egu_add(const Binding *b, Span at, char *msg) { epin_add_x(b, at, msg); }
@@ -5906,7 +5971,13 @@ void elab_ownsig_emit_done(void) {
             if (g_trace && b->owned_by_capture)
                 fprintf(stderr, "osig: env-owned '%s' line %u\n", b->name ? b->name->name : "?",
                         (unsigned)b->span.line);
-            if (!base_freed(b) && !b->owned_by_capture)
+            /* (stored into the struct the next local holds: that local's
+             * drop, whole or with one field handed out) */
+            const Binding *via = clink_holder(b);
+            bool via_freed = false;
+            for (uint32_t k = 0; via && !via_freed && k < g_n_bhand; k++) via_freed = g_bhand[k] == via;
+            for (uint32_t k = 0; via_freed && k < g_n_bkept; k++) if (g_bkept[k] == via) via_freed = false;
+            if (!base_freed(b) && !b->owned_by_capture && !via_freed)
                 diag_emit_with_code(DIAG_WARNING, g_epin[i].sp, TUR_W0731_LOCAL_OWNER_GIVEN_UP, "%s",
                                     g_epin[i].msg);
             free(g_epin[i].msg);
@@ -5923,6 +5994,12 @@ void elab_ownsig_emit_done(void) {
     free(g_bfreed);
     g_bfreed = NULL;
     g_n_bfreed = g_cap_bfreed = 0;
+    free(g_bhand);
+    g_bhand = NULL;
+    g_n_bhand = g_cap_bhand = 0;
+    free(g_clink);
+    g_clink = NULL;
+    g_n_clink = g_cap_clink = 0;
 }
 static Binding **g_pinheld;
 static uint32_t g_n_pinheld, g_cap_pinheld;
@@ -7766,6 +7843,7 @@ static OVal walk_let(Os *os, Expr **slot, SCtx ctx) {
         if (lb->init && !lb->binding->let_init && lb->binding->name &&
             strncmp(lb->binding->name->name, "__papc", 6) == 0)
             lb->binding->let_init = lb->init;
+        if (lb->init && g_final && !os->dry && !lb->binding->is_mut) clink_note(lb->init, lb->binding);
         Binding *hc[8];
         uint32_t n_hc = 0;
         if (lb->init) {
@@ -10049,7 +10127,7 @@ void elab_ownsig_program(Elab *e, Expr **items, uint32_t n_items) {
     /* (warnings a unit left waiting, on a path that emitted nothing: their
      * bindings are that unit's and gone) */
     for (uint32_t i = 0; i < g_n_epin; i++) free(g_epin[i].msg);
-    g_n_epin = g_n_bfreed = g_n_bkept = 0;
+    g_n_epin = g_n_bfreed = g_n_bkept = g_n_bhand = g_n_clink = 0;
     gu_reset();
     g_unk_sets = g_unk_reads = false;
     g_final = false;

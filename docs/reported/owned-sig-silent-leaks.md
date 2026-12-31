@@ -1,7 +1,7 @@
 # owned-sig: the leaks it leaves without a warning
 
-**Summary:** with `--enable=owned-sig`, 44 probe programs leak memory and the
-build says nothing about the leak: 43 print none of the "this is kept, not
+**Summary:** with `--enable=owned-sig`, 45 probe programs leak memory and the
+build says nothing about the leak: 44 print none of the "this is kept, not
 freed" warnings, and 1 prints one that is about another function. None of
 them leaks more than the same program built with no flag.
 **Severity:** low each (a leak, never a memory error). None blocks R1 of
@@ -52,6 +52,13 @@ them leaks more than the same program built with no flag.
 > bind in a function that performs because the base compiler cannot build
 > the `let`.
 
+> **2026-12-31, thirty-second part:** one row added, `n785`. Found
+> attacking the rule that lets a value stored into a struct field wait for
+> the struct's drop: a struct field that is a sum whose payload is a struct
+> of a lambda leaks the sum's box and the lambda, 56 B with the flag or
+> without. It is the base compiler's, and the pass says nothing of it with
+> the new rule switched off too.
+
 ## How to re-run
 
 ```sh
@@ -65,7 +72,7 @@ warnings the flag-on build printed. Measured on `main` after PR #1552
 (2026-12-27): 126 warned and 50 did not; with `TUR-W0733`, 133 warn and 45
 do not (`n741` and `n742`, new, are two of the 133, and so is `n140`, whose
 warning is not about its leak); with `n746`, 133 and 46; with `n751` and
-`n752`, 133 and 48; after the twenty-seventh part, 133 and 44; after the twenty-eighth, which frees `n733`, 43 do not. The second is run by the `probes` step of
+`n752`, 133 and 48; after the twenty-seventh part, 133 and 44; after the twenty-eighth, which frees `n733`, 43 do not; after the thirty-second (2026-12-31), which adds `n785`, 44 do not. The second is run by the `probes` step of
 `tools/spike/owned-chain.sh`; it also fails on a leaking probe with no
 `;; warns:` line, so a new leak is either warned or listed. A probe whose
 only warning is about something else says so on a
@@ -114,6 +121,7 @@ The pass frees nothing here that the base compiler did not, and says nothing.
 | `n737` | 720 | 720 | a lambda in a field of a fresh struct, read as an argument | here |
 | `n746` | 24 | 24 | a lambda a `match` takes out of a fresh `Option`, handed to a call, where another arm is a lambda written in place | here |
 | `n753` | 48 | 48 | a lambda a `match` takes out of a `^mut` `Option` local into a `let`, made after a `perform` under a handler that resumes twice | here |
+| `n785` | 56 | 56 | a struct field that is a sum whose payload is a struct of a lambda (the base compiler's: the same sum as a `let` local alone is freed) | [sum-local-of-closure-struct-leaks](sum-local-of-closure-struct-leaks.md) |
 | `n754` | 56 | 56 | a lambda made by a call of a function with a typeclass constraint (two instances), handed to a call, in a function that performs | [cps-let-of-constrained-generic-call-in-performing-fn-refused](cps-let-of-constrained-generic-call-in-performing-fn-refused.md) |
 
 ## Less with the flag than without

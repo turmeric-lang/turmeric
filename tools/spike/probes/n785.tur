@@ -1,0 +1,20 @@
+;; expect: leak
+;; warns: none
+;; prints: 4
+;; OPEN (the base compiler's, nothing said): a struct field that is a sum
+;; whose payload is a struct of a lambda.  The sum's box and the lambda
+;; leak, 56 B with the flag and 56 B with none; the same on the build of
+;; 2026-12-27, and with the sum written in place as the constructor's
+;; argument.  The same sum as a `let` local alone is freed (0 B).  Found
+;; attacking n783: the pass says nothing of `x`, with
+;; TUR_OSIG_NO_CTOR_ARG_DEFER=1 too.  sum-local-of-closure-struct-leaks.
+(defstruct Holder [run : (fn [int] int) tag : int])
+(defdata HB (HH Holder) (HE))
+(defstruct O3 [x : HB n : int])
+(defn f3 [k : int] : int
+  (let [x (HH (Holder (fn [x : int] : int (+ x k)) 1))
+        w (O3 x 2)]
+    (match (.x w) (HH h) ((.run h) 1) (HE) 0)))
+(defn main [] : int
+  (println (f3 3))
+  0)

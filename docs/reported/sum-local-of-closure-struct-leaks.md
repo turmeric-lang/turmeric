@@ -90,6 +90,15 @@ owned-containers-plan P7.
 >   `h`: the sum's box and the struct's closure (40 B per call). An identity
 >   that hands the sum back, `(idb (mk 2))`, the same. Both decline rather
 >   than free (`generic-sum-closure-struct-payload-kept`).
+> - such a sum as a field of a struct local (found 2026-12-31):
+>   `(defstruct O3 [x : HB n : int])` with `(defdata HB (HH Holder) (HE))`,
+>   `(let [x (HH (Holder (fn ..) 1)) w (O3 x 2)] (match (.x w) ..))`, and the
+>   same with the sum written in place as the constructor's argument. The
+>   sum's box and the lambda, 56 B per construction, with or without
+>   `--enable=owned-sig`; the same sum as a `let` local alone is freed. The
+>   struct's drop walks a field that is a sum of lambdas
+>   (`struct_scp_let_freeable`), not one whose payload is a struct that
+>   holds them. Repro: `tools/spike/probes/n785.tur`.
 >
 > **Fixed 2026-12-14: `(defdata Slot (Full Handler))` in a performing
 > function.** The CPS backend evicted the function, so the program did not
