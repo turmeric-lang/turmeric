@@ -5153,8 +5153,13 @@ static bool let_binding_sum_box_freeable(EmitCtx *ctx, const Expr *e,
      * the box of: the drop frees nothing a binder holds.  Under
      * owned-containers a sum holding a container is a node the owned
      * analysis frees itself, in the arm that takes from it. */
+    /* owned-sig turns that setting on for the emitter, for the locals its
+     * pass frees.  One it has no free for (osig_local_has_no_free: a sum
+     * whose type an unfixed type variable is part of) it frees no part of,
+     * so the node has the owner it has with no flag: this drop. */
     bool (*esc)(const Expr *, const Binding *) =
         (!g_opt_owned_containers ||
+         (g_opt_owned_sig && osig_local_has_no_free(b)) ||
          !carrier_holds_container(emit_resolve_type(ctx, b->type), 0))
             ? vsp_box_binding_escapes : sum_box_binding_escapes;
     if (esc(e->as.let_.body, b)) return false;

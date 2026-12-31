@@ -117,23 +117,26 @@ here as wrong. They are not: the warning is about the assignment, and
 each fixture runs its assignment once. Run three times, the same
 assignment leaks 32 B, with the flag or without (probe `n792`).
 
-**Still open: two shapes leak more with the flag than with none, both
-warned, found 2026-12-30** writing the twelfth round's probes. Neither
-is a fixture; both are the same on the build of 2026-12-27.
+**Still open: one shape leaks more with the flag than with none,
+warned.** Two were found 2026-12-30 writing the twelfth round's
+probes; the second is fixed (below, fifteenth round). Not a fixture;
+the same on the build of 2026-12-27.
 
 | Probe | Shape | No flag | Flag | Said |
 | --- | --- | --- | --- | --- |
 | `n773` | a vector in a node of a by-value sum that holds itself, `(defdata Ch (Link (fn [int] int) (Vec int) Ch) (End))` | 56 B | 112 B | TUR-W0731 |
-| `n778` | a vector in an unascribed `(Ok v)`, a `(Result (Vec int) B)` local | 56 B | 72 B | TUR-W0731 |
 
-(`bash tools/spike/owned-leak-table.sh tools/spike/probes/n773.tur
-tools/spike/probes/n778.tur`. LeakSanitizer's default settings show the
-flag-off build of `n773` clean; the table runs it with no roots on the
-stack.) In both the pass has no free for the type and says so, and
-what the flag adds is the part the base compiler frees with no flag.
-Fix direction: the pass's own free for a sum it has none for today (a
-by-value sum that holds itself; a sum whose type an unfixed type
-variable is part of), or leaving the base compiler's mark on it.
+(`bash tools/spike/owned-leak-table.sh tools/spike/probes/n773.tur`.
+LeakSanitizer's default settings show the flag-off build clean; the
+table runs it with no roots on the stack.) The pass has no free for the
+type and says so. What the flag adds is the nodes: with no flag the sum
+is a by-value struct whose tail boxes the base compiler's spine drop
+frees; with the flag a sum that holds a container is a heap node
+(`ctor_Ch_Link` mallocs), which only the pass frees, and the pass has
+no free for a sum that holds both a lambda and a container. Fix
+direction: the pass's own free for such a sum. Leaving the base
+compiler's mark on it, the fix for the other shape, does not apply:
+there is no base free for the node form.
 
 ## Fixed 2026-12-30 (eleventh round): TUR-W0727 on a lambda the base compiler frees, 10 fixtures
 
@@ -375,3 +378,46 @@ the flag or without; also in
 [sum-local-of-closure-struct-leaks](sum-local-of-closure-struct-leaks.md)),
 and `n790`, the box around a parameter on one path of a called-only
 local (32 B, against 56 B with no flag).
+
+## Fixed 2026-12-31 (fifteenth round): the node of an unascribed `(Ok v)` of a vector
+
+One of the two shapes that leaked more with the flag than with none
+(`n778`: 72 B against 56 B). Not yet measured on the chain.
+
+```turmeric
+(defn u-vec [k : int] : int
+  (let [r (Ok (vec-of k 2 3))]
+    (match r (Ok v) (vec-len v) (Err e) 0)))
+```
+
+With no flag the base compiler frees `r`'s node where its scope ends
+and leaves the vector. With the flag the emitter runs with the old
+`owned-containers` setting on, under which a sum that holds a container
+is "a node the owned analysis frees itself", so it asked its stricter
+question of `r`, answered that `r` escapes, and wrote no free; the
+function also became a tail call of `vec-len`, with nothing after it.
+The pass, for its part, has no free for `r`: its type, `(Result (Vec
+int) B)`, has an unfixed type variable. So nobody freed the node.
+
+The pass now records each local it has no free for
+(`osig_local_has_no_free`), and for those the emitter asks the question
+it asks with no flag (`let_binding_sum_box_freeable`,
+`src/compiler/emit_expr.c`). `TUR_OSIG_NO_NOGLUE_BASE_FREE=1` turns it
+off. That is sound because the pass takes no part out of such a local:
+an arm that hands the vector to something that keeps it is refused, as
+it was (`n796`).
+
+| Probe | Shape | No flag | Flag | Flag, fix off |
+| --- | --- | --- | --- | --- |
+| `n778` | the shape above | 56 B | 56 B | 72 B |
+| `n793` | the Err side, three times | 168 B | 168 B | 216 B |
+| `n794` | a struct that holds a vector, in an unascribed `(Ok h)`, twice | 112 B | 112 B | 176 B |
+| `n795` | the arm lends the vector to a function, twice | 112 B | 112 B | 144 B |
+| `n796` | the arm hands the vector to a function that keeps it | 0 B | refused | refused |
+
+All four that build are still warned (TUR-W0731, "no free for a value
+of type ..."), which is true: the vector leaks, with the flag or
+without.
+
+Not fixed: `n773` (above). Its nodes are heap nodes only with the flag,
+so there is no base free to keep.

@@ -827,6 +827,7 @@ static void refuse(Os *os, Span sp, const char *why, const Binding *b, const Typ
 
 static void why_unfreed(Os *os, const char *why, const Binding *b, Span sp);
 static void warn_given_up(Os *os, const Binding *b, Span sp, bool noglue);
+static void noglue_add(const Binding *b);
 static void pinheld_add(Binding *b);
 static void pdropped_add(Binding *b);
 static void ptaken_add(Binding *b, Binding *root);
@@ -1311,6 +1312,7 @@ static Expr *mk_drop_x(Os *os, Binding *b, Span sp) {
     if (!osig_type_droppable(e, &b->type)) {
         os->n_leak_nodrop++;
         why_unfreed(os, "no-glue", b, sp);
+        if (!os->dry && g_final && !b->is_param && !b->is_global && !b->is_mut) noglue_add(b);
         warn_given_up(os, b, sp, true);
         return NULL;
     }
@@ -2586,10 +2588,32 @@ static void gu_say_flush(bool refused) {
     }
     g_n_gu_q = 0;
 }
+/* The locals the pass would have freed where their scope ends and has no
+ * free for (a sum whose type an unfixed type variable is part of): it frees
+ * no part of one, so the base compiler's own free of such a local's node
+ * stands as it does with no flag (emit_expr.c, let_binding_sum_box_freeable). */
+static const Binding **g_noglue;
+static uint32_t g_n_noglue, g_cap_noglue;
+static void noglue_add(const Binding *b) {
+    for (uint32_t i = 0; i < g_n_noglue; i++) if (g_noglue[i] == b) return;
+    if (g_n_noglue == g_cap_noglue) {
+        g_cap_noglue = g_cap_noglue ? g_cap_noglue * 2 : 16;
+        g_noglue = (const Binding **)realloc(g_noglue, g_cap_noglue * sizeof *g_noglue);
+    }
+    g_noglue[g_n_noglue++] = b;
+}
+bool osig_local_has_no_free(const Binding *b) {
+    static int off = -1;
+    if (off < 0) off = getenv("TUR_OSIG_NO_NOGLUE_BASE_FREE") != NULL;
+    if (off || !b) return false;
+    for (uint32_t i = 0; i < g_n_noglue; i++) if (g_noglue[i] == b) return true;
+    return false;
+}
 static void leaf_say_flush(bool refused);
 static void gu_reset(void) {
     gu_say_flush(true);
     leaf_say_flush(true);
+    g_n_noglue = 0;
     g_n_gu = 0;
     g_n_cell_owned = 0;
     g_n_gu_args = 0;

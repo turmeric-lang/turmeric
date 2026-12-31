@@ -1,0 +1,15 @@
+;; expect: leak
+;; warns: TUR-W0731
+;; prints: 6 12
+;; The attack on n778's fix: the arm lends the vector to a function.
+;; 112 B with the flag and with none (two vectors); 144 B with the flag
+;; and TUR_OSIG_NO_NOGLUE_BASE_FREE=1.
+(defn total [v : (Vec int)] : int
+  (+ (vec-get v 0) (vec-len v)))
+(defn u-vec [k : int] : int
+  (let [r (Ok (vec-of k 2 3))]
+    (match r (Ok v) (total v) (Err e) 0)))
+(defn main [] : int
+  (println (u-vec 3))
+  (println (u-vec 9))
+  0)

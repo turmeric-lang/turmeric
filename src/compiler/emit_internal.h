@@ -1834,7 +1834,10 @@ void osig_note_base_kept(const struct Binding *b);
 void osig_note_base_box_free(const struct Binding *b, bool glue);
 /* (... of every sum-of-lambdas field of a struct local: its drop walks
  * them all, or one goes out as the let's value and the rest are dropped) */
-void osig_note_base_sum_fields(const struct Binding *b);   /* ...or lowered it with no free registered */
+void osig_note_base_sum_fields(const struct Binding *b);
+/* (asked by the emitter: a local the pass has no free for and frees no part
+ * of -- the base compiler's free of its node is the only one) */
+bool osig_local_has_no_free(const struct Binding *b);   /* ...or lowered it with no free registered */
 bool ensure_polybox(EmitCtx *ctx);
 bool ensure_polycopy(EmitCtx *ctx);
 /* catch-unwind-aggregate-return-miscompiled: per-type boxing trampoline for an

@@ -1,13 +1,15 @@
 ;; expect: leak
 ;; warns: TUR-W0731
 ;; prints: 3
-;; OPEN (leaks more with the flag than without, warned): the attack on
-;; n777 -- an unascribed `(Ok v)` of a vector.  72 B with the flag, 56 B
-;; with none (owned-leak-table.sh): the vector either way, and with the
-;; flag the node as well.  TUR-W0731 says "no free for a value of type
-;; (Result (Vec int) B)", and stands: a vector is not something the base
-;; compiler's free of the node reaches.  Found writing n777; the same on
-;; the build of 2026-12-27.
+;; The attack on n777 -- an unascribed `(Ok v)` of a vector.  56 B with
+;; the flag and with none (owned-leak-table.sh): the vector.  It was 72 B
+;; with the flag until 2026-12-31: the node leaked as well, because the
+;; flag turned the base compiler's free of the node off for a sum that
+;; holds a container, and the pass has no free for this one (its type has
+;; an unfixed type variable).  The base compiler's free now stands for
+;; such a local (TUR_OSIG_NO_NOGLUE_BASE_FREE=1 gives the old 72 B).
+;; TUR-W0731 says "no free for a value of type (Result (Vec int) B)", and
+;; stands: the vector still leaks.
 (defn u-vec [k : int] : int
   (let [r (Ok (vec-of k 2 3))]
     (match r (Ok v) (vec-len v) (Err e) 0)))
