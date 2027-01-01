@@ -23904,6 +23904,14 @@ static int emit_program_inner(Buf *out, const Expr *program) {
                 buf_free(&glue_decls);
                 if (drops.len) {
                     buf_puts(&file, "static void __tur_tl_block_free(void *p) {\n");
+                    /* A key destructor is not called with NULL by POSIX, but
+                     * winpthreads goes by "was set", not by the value: the
+                     * reset to NULL at the end of this function (tl_reset,
+                     * the owned-sig exit hooks) made it call this again with
+                     * NULL, and the first `b->` read crashed.  Seen as the
+                     * first two ^thread-local programs to run under owned-sig
+                     * on Windows printing nothing (PR #1557). */
+                    buf_puts(&file, "    if (!p) return;\n");
                     buf_puts(&file, "    TurTLBlock *b = (TurTLBlock *)p;\n");
                     buf_write(&file, drops.data, drops.len);
                     if (tl_reset) buf_puts(&file, "    pthread_setspecific(__tur_tl_key, NULL);\n");

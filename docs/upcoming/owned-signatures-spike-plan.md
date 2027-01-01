@@ -8304,6 +8304,17 @@ decision hooks ran during elaboration and moved things this pass then
 refused. Every compile now starts with the switch off
 (`elab_toplevel.c`). A REPL turn had the same fault.
 
+**A second fault, found by CI on Windows.** No `^thread-local` program
+had run under this flag on Windows before the port. Two printed nothing
+there (`owned-global-thread-local-sums`, `-cstruct-sums`; both pass on
+Linux). The thread-exit function this pass's exit hooks use
+(`__tur_tl_block_free`) sets the thread's block back to NULL when it is
+done. POSIX never calls a key's destructor with NULL; winpthreads goes
+by "was set" and not by the value, called it again with NULL, and the
+first read through the block crashed. The function now returns at once
+on NULL (`emit_module.c`). Not run on Windows from here: CI on the pull
+request is the check.
+
 **Tools.** `owned-old-errors.sh` is gone: the 178 programs it ran are
 fixtures of `tests/run.sh` now, and the 22 that run leak-free are under
 `tests/run-leak-check.sh`, which fails on a use of freed memory.
