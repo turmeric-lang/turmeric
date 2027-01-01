@@ -485,7 +485,7 @@ refused where it is written, since 2027-01-01:
 
 Before that date the pass accepted 17 such programs, and each read freed
 memory
-([report](https://github.com/turmeric-lang/turmeric/blob/main/docs/reported/owned-sig-accepts-programs-that-read-freed-memory.md)).
+([report](https://github.com/turmeric-lang/turmeric/blob/main/docs/archive/owned-sig-accepts-programs-that-read-freed-memory.md)).
 They were found by running the error fixtures of the older flag,
 `owned-containers`, under this one for the first time, which is a reason
 to read the tables below as what was measured and no more.

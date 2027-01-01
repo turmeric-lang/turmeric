@@ -13,7 +13,7 @@
 #
 # One line per fixture: name, verdict with owned-sig, verdict with no flag.
 # A fixture that is UNSOUND with owned-sig and not with no flag is a hole
-# of the pass.  docs/reported/owned-sig-accepts-programs-that-read-freed-memory.md
+# of the pass.  docs/archive/owned-sig-accepts-programs-that-read-freed-memory.md
 #
 # JOBS=N (default 4).  Needs ./build/tur and build/src/libturi.a.
 set -u
