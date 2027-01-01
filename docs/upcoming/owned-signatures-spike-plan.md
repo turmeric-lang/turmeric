@@ -8339,14 +8339,12 @@ experimental-flags and error-handling guides name this flag.
 
 **Left of R2, none of it started:**
 
-1. **Delete the code.** `elab_owned.c` is 37,500 lines: this flag's
-   type-directed frees and helpers, and the old flag's analysis, which
-   nothing can reach now that every compile starts with the switch off.
-   `g_opt_owned_containers` is read at about 150 places in 14 files; each
-   is either "during elaboration" (always false now, dead) or "at emit"
-   (true exactly when this flag is on). Then `TUR-E0719`, `TUR-E0720` and
-   `TUR-E0722` and their `tur explain` entries, if nothing else reports
-   them.
+1. **Delete the code.** Started: see the thirty-eighth part, below, for
+   what is deleted and what is left. (This item said the old flag's
+   analysis could not be reached once every compile starts with the switch
+   off. That was wrong: this pass turns the switch on around the free
+   calls it builds, and elaborating those calls ran 31 of the old flag's
+   67 entry points.)
 2. **Archive [owned-containers-plan](owned-containers-plan.md)** when the
    code is gone; its status line says what is left.
 3. **The fixtures' comments still speak of the old flag** and its error
@@ -8359,6 +8357,101 @@ experimental-flags and error-handling guides name this flag.
    was the old flag's own defect and is archived: the flag is gone.)
 5. **The 27 programs the old flag refused and this one accepts** have
    each been run (no memory error) and not each been read.
+
+### Step 8, thirty-eighth part (2027-01-01): the old flag's hooks are deleted
+
+The second half of "remove `owned-containers`": its code. Not all of it;
+what is left is listed at the end.
+
+**The thirty-seventh part was wrong about one thing.** It said, and PR
+#1557's description said, that the old flag's analysis could not run any
+more. It could. This pass turns `g_opt_owned_containers` on around the
+free calls it builds (`osig_build_drop` and about 20 more entry points in
+`elab_owned.c`), and those calls are elaborated like any other
+call, through `elab_call`, with the switch on. Measured on a build with a
+counter in each of the old flag's 67 entry points, over `tests/run.sh` and
+the 880 probes: **31 were entered with the switch on, 36 never were.**
+
+**So the deletion was done by measurement, not by reading.**
+
+1. Every read of the switch during elaboration, and the first test of
+   each old entry point, was replaced by a constant `false`.
+2. The compiler built that way and the one on `main` each emitted C for
+   4,888 programs (every positive fixture, 4,008, with its own flags plus
+   `--enable=owned-sig`, and the 880 probes). **4,870 were the same byte
+   for byte; 18 differed**, in the C only: one extra `{ }` scope around a
+   free. One of the 25 sites caused all 18: the merge of a `let` whose
+   whole body is another `let`, which the old flag added and which this
+   pass's free code has come to depend on. That site reads the switch as
+   before and stays. With it restored, 4,888 of 4,888 are the same: the C,
+   the diagnostics and the exit code.
+3. With the hooks off, the compiler's own unused-function warning named
+   what nothing calls. That was deleted, and again until it named nothing
+   (13 rounds), then the 42 entry points that were empty by then and
+   their 65 call sites, then what only those had used in the other
+   elaborator files.
+4. The same 4,888 programs again on the result: **all the same as
+   `main`'s.**
+
+| | Before | After |
+| --- | --- | --- |
+| `elab_owned.c` | 37,563 lines | 24,279 lines |
+| the nine files touched | | 13,973 lines deleted, 211 added |
+| reads of `g_opt_owned_containers` | about 150, in 14 files | 81, in 8 files |
+
+Gone with the hooks: the ordering of a program's definitions by "owns
+something", the `set!`, `let` and `match` rewrites of a "place", the check
+of what a `^own` parameter is given (27 of the 36 places that reported
+`TUR-E0719`), the scope-exit walk. `TUR-E0719`, `TUR-E0720` and
+`TUR-E0722` still have report sites in code that is left.
+
+**One thing changed that the 4,888 cannot show is harmless by
+construction.** Eighteen of the deleted entry points recorded the name of
+the function being elaborated (`g_ov_cur_fn`) before they tested the
+switch, so they did it with the flag off too; code that is left compares
+against that name. Entry points that are left still set it. The 4,888
+programs and the suites below show no difference; that is evidence, not
+proof.
+
+**What is left of the old flag, not started:**
+
+1. **What only the deleted hooks filled in.** 40 fields of `Binding` and
+   `Expr` (`owned_place_id`, `owned_place_kind`, `owned_init`,
+   `owned_alias_of`, the `owned_tco_*` fields and 35 more) have no code
+   left that writes them. 280 places read one: 226 in `elab_owned.c`, 45
+   in the emitter, 2 in the continuation-passing pass, 7 in two headers.
+   Each read is a
+   constant now and the code under it is dead. Deleting it is the same
+   method again: replace the read by its constant, compare the 4,888,
+   sweep.
+2. **The switch itself.** Of the 81 places that name it, 65 are in
+   `elab_owned.c`, most of them this pass's entry points turning it on
+   and back off; the rest are the emitter and the type classifiers asking
+   "is ownership on". It could become a flag of this
+   pass's own with a name that says so.
+3. **`elab_owned.c` is still the wrong home** for what this pass uses of
+   it (the type questions, the drop builders, the per-function facts).
+   Moving them is a rename, not a deletion.
+4. The error codes, when nothing reports them.
+5. **48 comments still name a deleted function** (`elab_owned_named_loop`,
+   `elab_owned_place_rewrite_call` and others), as the reason for code
+   that is left. The reason each gives is history now.
+
+**Measured, on the final build.**
+
+| Check | Result |
+| --- | --- |
+| C, diagnostics and exit code for 4,888 programs, against `main`'s | 4,888 the same, 0 differ |
+| `tests/run.sh` | 5342 passed, 0 failed |
+| `tests/run-flags.sh` | 233 passed, 0 failed |
+| `tests/run-leak-check.sh` | 781 passed, 0 failed, 36 known-open (as before) |
+| `tests/run-turi.sh` | 3875 passed, 0 failed, 1398 skipped of 5273 |
+| `tests/run-jit.sh`, the 324 fixtures named `owned*`, `mut-*`, `sum-local*`, `thread-local*` | 324 passed, 0 failed |
+| `owned-probes.sh`, 880 probes | 880 as their headers say, 0 not; leak table 48 rows, in step |
+
+Not run: the forced-on suite (`owned-suite.sh`). The first row compares
+the same programs with the flag forced on, as emitted C; it does not run
+them.
 
 ### Roadmap
 
@@ -8432,8 +8525,8 @@ The runs recorded in this plan are its history and are not a bar.
 
 **R2. One ownership flag (item 9). Decided 2026-12-23: this flag
 replaces `owned-containers`. The flag and its fixtures went on 2027-01-01
-(thirty-seventh part, above); its code in `elab_owned.c` is still to
-delete.** 212 clean, 17 leak, 104 refused of 333 (208 and 108 until step 8),
+(thirty-seventh part, above); its hooks into the elaborator the same day
+(thirty-eighth part), and what only they filled in is still to delete.** 212 clean, 17 leak, 104 refused of 333 (208 and 108 until step 8),
 against `owned-containers`' 304 clean, 29 leak and no refusals on the same
 programs. Parity by adding rules is not the goal and cannot be: 74 of the
 108 are refusals by design, and the other 34 are the whole of what rules

@@ -8,11 +8,21 @@
 > tools). What was done on 2027-01-01: the 511 fixtures that enabled the
 > flag run under `owned-sig` (256 as programs, 238 as error fixtures that
 > pin its refusal, 17 dropped as copies of fixtures `owned-sig` already
-> had). **What is left: the code.** `elab_owned.c` still holds this plan's
-> analysis beside the type-directed frees `owned-sig` uses; nothing can
-> reach the analysis now, and it is deleted once the shared helpers are
-> moved out. This plan moves to `docs/archive/` then, not before: P8
-> below is not done and will not be. What follows is
+> had). **The flag's hooks into the elaborator are deleted too** (same
+> day, second change): the refusals, the scope-exit walk and the place
+> rewrites, 13,300 of `elab_owned.c`'s 37,600 lines, with the compiler's
+> output for 4,888 programs byte-for-byte the same before and after. An
+> earlier version of this line said nothing could reach that analysis once
+> the flag was gone; that was wrong, and
+> [owned-signatures-spike-plan](owned-signatures-spike-plan.md), "Step 8,
+> thirty-eighth part", has what was measured. **What is left: what only
+> the deleted hooks filled in.** 40 fields (the old flag's "places", a
+> `^mut` global that owned its value, among them) have no code left that
+> writes them, and the 280 places that read one, 226 of them in
+> `elab_owned.c` and the rest in the emitter and the continuation-passing
+> pass, are dead and not yet deleted. This plan moves to `docs/archive/`
+> when that is gone, not before: P8 below is not done and will not be.
+> What follows is
 > the state when work stopped on 2026-12-17 (written 2026-12-09, last
 > touched by PR #1548 on 2026-12-22). P1-P7 are built behind
 > `--enable=owned-containers` (prototype). `Vec`, `MutableMap`, `Map` and
