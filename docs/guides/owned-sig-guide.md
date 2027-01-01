@@ -471,6 +471,26 @@ are bounded; one constructed shape still doubles per level of nesting
 
 ## How far to trust it
 
+**Known to be unsound, found 2027-01-01: the pass does not check
+aliasing.** It accepts, with no error and no warning, a program in which
+one container is reachable by two names across a call, and the program
+then reads freed memory:
+
+- a container handed to a call together with a lambda that replaces or
+  pops one of its elements, where the callee holds a read of an element
+  while it calls the lambda;
+- one container handed for two parameters of a function that reads
+  through one and pops through the other;
+- a global handed to a function that also changes the global by name;
+- a read of an element held across an installed handler or another
+  function value.
+
+17 such programs are listed in the
+[report](https://github.com/turmeric-lang/turmeric/blob/main/docs/reported/owned-sig-accepts-programs-that-read-freed-memory.md).
+Each is correct with no flag. Until it is fixed, do not rely on this flag
+for a program that passes a container of containers together with code
+that can change it. The tables below did not measure these programs.
+
 Measured on 2026-12-26, on the Debug build with AddressSanitizer and
 LeakSanitizer:
 
