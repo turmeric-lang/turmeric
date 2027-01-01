@@ -18,8 +18,8 @@
 > 2027-01-01). The same day, `owned-containers`' 178 error fixtures were
 > run under this flag for the first time: 17 built and read freed memory.
 > Thirty-sixth part: all 17 are refused (aliasing rules at every call),
-> the probes, the 333 owned programs and the leak gate's fixtures are
-> where they were, and the forced-on suite has not run on that build.
+> and the probes, the 333 owned programs, the leak gate's fixtures and
+> the suite with the flag forced on are where they were.
 > Removing `owned-containers` comes after that.**
 
 ## The question
@@ -8176,13 +8176,15 @@ each with a tested pair under `tools/spike/explain/` (`discard-3` to
 
 | Check | Before | After |
 | --- | --- | --- |
-| `owned-old-errors.sh`, 178 programs | 134 refused, 27 no memory error, **17 read freed memory** | 152 refused, 26 no memory error (22 clean, 4 leak), **0 read freed memory** |
-| probes | 864 as their headers say | 878 as their headers say (14 new, `n833` to `n846`; `n206` now carries TUR-W0733) |
+| `owned-old-errors.sh`, 178 programs | 134 refused, 27 no memory error, **17 read freed memory** | 151 refused, 27 no memory error (22 clean, 5 leak), **0 read freed memory** |
+| probes | 864 as their headers say | 880 as their headers say (16 new, `n833` to `n848`; `n206` now carries TUR-W0733) |
 | gate | 22 passed, 1 not held | the same |
 | the 333 owned programs | 211 clean, 18 leak, 104 refused, 0 unsound | the same |
 | the 552 leak-gate fixtures | 505 clean, 13 leak, 11 silent, 4 warned clean, 34 refused, 0 unsound | the same |
 | example pairs | 106 as written | 114 as written |
-| silent-leak list | 48 rows | 47 (`n206` off it) |
+| silent-leak list | 48 rows | 48 (`n206` off it, `n848` on) |
+| the suite with the flag forced on | 4743 pass, 97 refused, 8 wrong, of 5006 | 4763 pass, 96 refused, the same 8 wrong, of 5025 (the 19 new fixtures, and `generic-map-assoc-sig-tyvar-value` builds now, not checked, TUR-W0733) |
+| `tests/run.sh`, `tests/run-flags.sh` (on the first cut) | | 5358 passed, 0 failed; 233 passed, 0 failed |
 
 On the way there the rules refused six legal programs among the 333, and
 each was a rule too wide, narrowed: two fields of one struct are two
@@ -8191,9 +8193,29 @@ store (`vec-push!`, `vec-set-o!`, ...) does not call the function value it
 stores; and a global of type `(Option Pos)`, read whole, is a copy the
 global's `set!` keeps (TUR-W0725), as before.
 
-**Not measured on this build:** the suite with the flag forced on, the
-leak compare against no flag, `tests/run.sh` and `tests/run-flags.sh`.
-The generator was not run (no seed runs until the project owner asks).
+**The first cut was wrong twice, and the forced-on suite is what said
+so.** Commit 399cb561 was pushed with the probes, the gate, the 333 and
+the 178 all as above, and the suite with the flag forced on not yet run.
+Run afterwards, it had two changes:
+
+- `generic-map-assoc-sig-tyvar-value`, refused before, **built and read
+  freed memory.** Change 5 followed the cast round a read back to the
+  container only when the container had a name; `(map-get (map-assoc
+  (map-new) 1 x) 1)` reads a fresh map, which is freed when the read
+  returns, and the element was still a view of nobody. Such a read is
+  refused now, "a part of a temporary is kept" (`n847`).
+- `sum-passthrough-param-not-dropped`, which built, **was refused.**
+  Change 6 made a `(Result Pt int)` handed back by a lambda a view. A
+  value of such a type is a view only as a deep read out of a container
+  that has a root (`n848`).
+
+Both were in the pushed commit for about two hours; the pull request said
+not to merge it. The numbers in the table are from the build with both
+fixed.
+
+**Not measured on this build at the time of writing:** the leak compare
+against no flag. The generator was not run (no seed runs until the
+project owner asks).
 
 **Not proved, and what this says about the rest.** "No use of freed
 memory is known" was this plan's statement for weeks, and it stood only
@@ -8218,9 +8240,8 @@ freed memory, which that decision did not know of; they are refused now
 (thirty-sixth part, above). Whether R1 stands is the owner's to say
 again.** Nothing known reads freed memory. Nothing is proved, and the 17
 were found by running a corpus that had never been run, so "none known"
-is worth what the corpora are worth. Open and tracked: the forced-on
-suite has not run on the build with the new rules; rewrite pairs for 22
-refusal messages; the 47 silent leaks no larger than with no flag; the 9
+is worth what the corpora are worth. Open and tracked: rewrite pairs for 22
+refusal messages; the 48 silent leaks no larger than with no flag; the 9
 wrong warnings and `n832`. The bar: a user who turns the flag on gets a
 correct program, a refusal that says what to change, or a leak with a
 warning. Never a wrong answer and never a silent leak of the pass's own.
@@ -8233,12 +8254,11 @@ nothing known open, and none is proved.
 **Leaks in generated programs are a separate thread of work, decided by
 the project owner on 2027-01-01: not now, and not on this track.** What
 the generator has found and nobody has fixed stays tracked where it is:
-the 47 silent leaks no larger than with no flag
+the 48 silent leaks no larger than with no flag
 ([owned-sig-silent-leaks](../reported/owned-sig-silent-leaks.md)), and
 the 9 wrong warnings and `n832`
 ([report](../reported/owned-sig-adds-leaks-and-wrong-warnings-on-leak-checked-fixtures.md)).
-This track goes on to the forced-on suite on the build with the aliasing
-rules, then R2.
+This track goes on to R2.
 
 **What counts as the pass's own, decided by the project owner on
 2026-12-27:** a leak with nothing said that is no larger than the same
@@ -8267,7 +8287,7 @@ The runs recorded in this plan are its history and are not a bar.
 | Part of the bar | Where it stands |
 | --- | --- |
 | no wrong answer | none of the pass's known since run 59: 420 probes compare their output with the flag-off build's, the suite has no new wrong answer, 20,100 generated programs have none of the pass's. Fifteen of those programs print a wrong answer or crash with the flag on because the base compiler does (four open reports). Not proved: what is order-free is decided by form |
-| no use of freed memory | **none known since the thirty-sixth part; not proved.** On 2027-01-01 the 178 error fixtures of `owned-containers` were run under this flag for the first time: 17 built and read freed memory ([report](../reported/owned-sig-accepts-programs-that-read-freed-memory.md)). All 17 are refused now, with the shapes found by varying them (`n833` to `n846`); `tools/spike/owned-old-errors.sh` exits 1 if one comes back. The forced-on suite has not run on that build. The seed bar this row also carried was removed from R1 on 2027-01-01 (above). The record of the generator's runs: Step 8's thirty-fourth part ran 20 new seeds (246 to 265), 6,000 programs, on the build of its four rules: no use of freed memory, no wrong answer, no build failure and no timeout with the flag; two FAIL lines, each a silent 24 B leak in a program whose flag-off build reads freed memory, both cut down, both smaller than with no flag, both tracked (`n827`, `n828`). Step 8's twenty-eighth part ran four batches of 20 new seeds, 6,000 programs each: the first and the third each found a use of freed memory the pass accepted (holes 37 and 38, both older than that part, both closed: `n757`, `n763`), the second found none, and the fourth, on the final build, found none. Earlier: the generator's bar was met once (run 63) and was not met on the build of the twenty-seventh part as written: step 8's twenty-sixth part ran 20 new seeds, 6,000 programs, with no use of freed memory and no wrong answer of the pass's, and two FAIL lines for a silent 24 B leak whose flag-off build reads freed memory (cut down: no larger than with no flag; **decided 2026-12-28: they do not block, and are tracked**). Step 8's twenty-seventh part freed one of the two and ran 20 more seeds, 6,000 programs: no use of freed memory, no wrong answer and no silent-leak FAIL; one FAIL line, a program that does not build with the flag (the row below). Run 63: 0 in 8,100 generated programs on one build, 6,000 of them from 20 seeds nothing had run before; 0 in 333 owned programs and 576 probes; in the suite under ASan, of 3 reports at run 63, 2 are not the pass's and 1 was the flag's (`inline-c-tur-ret-heap-result`, inline C that returns a map it still holds: right with no flag; this row said "not the pass's" until step 7), **closed by hole 35**: the fixture passes with the flag forced on. The generator and the matrices write no inline C, so their counts say nothing about it; 0 that the flag causes in the 2,052 programs of run 62's matrices. It is not proved: each of the first two runs of 6,000 found one (holes 32 and 34, closed), hole 34 was only half closed until run 62, and until 2027-01-01 every change to the pass needed the run again |
+| no use of freed memory | **none known since the thirty-sixth part; not proved.** On 2027-01-01 the 178 error fixtures of `owned-containers` were run under this flag for the first time: 17 built and read freed memory ([report](../reported/owned-sig-accepts-programs-that-read-freed-memory.md)). All 17 are refused now, with the shapes found by varying them (`n833` to `n846`); `tools/spike/owned-old-errors.sh` exits 1 if one comes back. The first cut of the fix itself made one refused program read freed memory, which the forced-on suite caught and the next commit fixed. The seed bar this row also carried was removed from R1 on 2027-01-01 (above). The record of the generator's runs: Step 8's thirty-fourth part ran 20 new seeds (246 to 265), 6,000 programs, on the build of its four rules: no use of freed memory, no wrong answer, no build failure and no timeout with the flag; two FAIL lines, each a silent 24 B leak in a program whose flag-off build reads freed memory, both cut down, both smaller than with no flag, both tracked (`n827`, `n828`). Step 8's twenty-eighth part ran four batches of 20 new seeds, 6,000 programs each: the first and the third each found a use of freed memory the pass accepted (holes 37 and 38, both older than that part, both closed: `n757`, `n763`), the second found none, and the fourth, on the final build, found none. Earlier: the generator's bar was met once (run 63) and was not met on the build of the twenty-seventh part as written: step 8's twenty-sixth part ran 20 new seeds, 6,000 programs, with no use of freed memory and no wrong answer of the pass's, and two FAIL lines for a silent 24 B leak whose flag-off build reads freed memory (cut down: no larger than with no flag; **decided 2026-12-28: they do not block, and are tracked**). Step 8's twenty-seventh part freed one of the two and ran 20 more seeds, 6,000 programs: no use of freed memory, no wrong answer and no silent-leak FAIL; one FAIL line, a program that does not build with the flag (the row below). Run 63: 0 in 8,100 generated programs on one build, 6,000 of them from 20 seeds nothing had run before; 0 in 333 owned programs and 576 probes; in the suite under ASan, of 3 reports at run 63, 2 are not the pass's and 1 was the flag's (`inline-c-tur-ret-heap-result`, inline C that returns a map it still holds: right with no flag; this row said "not the pass's" until step 7), **closed by hole 35**: the fixture passes with the flag forced on. The generator and the matrices write no inline C, so their counts say nothing about it; 0 that the flag causes in the 2,052 programs of run 62's matrices. It is not proved: each of the first two runs of 6,000 found one (holes 32 and 34, closed), hole 34 was only half closed until run 62, and until 2027-01-01 every change to the pass needed the run again |
 | a program that builds without the flag builds with it, or is refused | **no shape known that fails; not proven** (step 8, twenty-eighth part: the shape the twenty-seventh part left is fixed, [owned-sig-match-of-lambdas-in-performing-fn-stops-building](../archive/owned-sig-match-of-lambdas-in-performing-fn-stops-building.md), and so is a second site of the same cause that 6,000 new programs found, `n761`; then 0 BUILD lines in 12,000 generated programs, 6,000 of them new, and 0 build failures in the forced-on suite. The cause is a hidden local bound to a function value in a function the continuation-passing backend lowers; a third site would fail the same way). Before that (step 8, third part): the one shape that failed with the effect backend's error is a refusal with a rewrite. 0 build failures in the 4,950 ordinary fixtures, the 547 of the leak gate, the 333 owned programs and 8,400 generated programs. The pass cannot ask the effect backend in advance, so another free that takes a function out of what that backend lowers would fail the same way |
 | every leak of the pass's own warns | **met on the leak gate's fixtures, not proven** (step 8, third to eighteenth parts): of 526 fixtures the gate holds leak-free, none leaks with the flag (29, 10 of them with none, when first measured). **The count of "with no warning" is per file**: a leaking program with any ownership warning in it counts as warned, and the last fixture to leak with the flag only was a silent leak counted as warned for that reason (twelfth part); since that part `owned-leak-sites.py` checks, by function, that a leaked allocation came through a function with a warning: read one by one (thirteenth part), 1 of the gate's 2 warned leaks and 1 of the 17 leaking owned programs have a leak no warning is for, each the same with no flag (a lambda a call returned, captured by a second local lambda; an unnamed temporary handed to a generic's copy). Known and open against this row, each leaking with nothing said: a struct with a function field beside a boxed sum of lambdas, where the base compiler frees nothing of it (`n637`, six shapes); a `^mut` local lambda assigned in a handler clause's body (probe `n617`; outside a clause it is freed since the tenth part); a `^mut` local of a one-constructor `defdata` with unnamed fields (`n623`) and such a value inside another (`n624`); the box an `Option` keeps a struct in, when the `Option` is captured by a lambda, nested, a struct's field, or handed back by a function that performs (`n644`; in other shapes it was the base compiler's leak and is fixed, thirteenth part); a lambda a call made, written as an argument, where the fifteenth part does not bind it (`n655`, five shapes; where the callee only calls it, `n650`, it is freed since that part, and the closures of a chained call on a curried function, main's report `curried-call-chain-intermediate-closures-leak`, since the fourteenth); a lambda a generic callee hands back through a generator (`n657`'s second half); a `^fat` parameter handed back as a bare pointer (`n659`); a lambda handed back by a performing function under a handler that resumes twice (`n651`); a `^mut` local that holds a sum of two lambdas (`n652`, generator seed 101's two); a partial application a later lambda captured (main's `kept-partial-application-env-captured-by-lambda-leaks`); 2 of generator seed 96's programs, 1 of seed 97's, 1 of seed 98's, 2 of seed 99's, 2 of seed 100's, 4 of seed 102's, 2 of seed 104's and 1 of seed 105's. Each leaks as much or more with no flag. **Outside the gate that is measured now and not yet so**: `owned-leak-compare.sh` compares the two over the whole suite ("Step 8, seventeenth and eighteenth parts"); of 3,659 fixtures 4 leaked more with the flag than with none, 1 does now (`mut-container-sum-captured-by-lambda`, 128 B more, with a warning), and one shape that is not a fixture does with nothing said (`n661`: a returned lambda typed as a bare pointer, 2,880 B against 1,440 B). The other way round, on the gate's fixtures: 4 that do not leak are warned that they do (33 until the twenty-ninth part, 23 until the thirtieth, 10 until the thirty-first, 8 until the thirty-second), and all 4 are warned of a value a global keeps to the end, which is true of it, so no fixture of the gate is left warned about a value that is freed; outside the gate the thirty-fourth part fixed three, found two of the listed ones true, and pinned all of them as probes, and the thirty-fifth part read the 33 of 6,000 new generated programs that run leak-free and are warned: 9 of their 63 warnings are wrong and open, 8 on a `match` arm that can never run (`n830`, `n831`) and 1 that says a global leaks if a continuation is not resumed (`n829`); [report](../reported/owned-sig-adds-leaks-and-wrong-warnings-on-leak-checked-fixtures.md)). Before that measurement this row read: **met for the owned programs, not met for function values** (run 64): 0 of the 17 leaking owned programs has no warning (2 before), and the score now counts it (SILENT). In run 62's matrices 228 of the 673 leaking programs have no warning (655 before); 223 of those leak no more than the flag-off build, 5 are the pass's own (a function-typed parameter a lambda that left had captured). Named and open: the five classes under "Run 64", `n529`, `n542`. A new warning can be wrong: none is on 961 clean matrix programs, 208 clean owned programs and the probes; four were on the way there, one of which only the generator caught ("Run 64") |
 | a refusal says what to change | **met for the common reasons, in part for the rest** (step 7): all 48 messages print a help line and name a `tur explain TUR-E0724 <topic>` entry; 26 messages, which are 764 of the 851 refusals in the known refused programs, have a refused program and a rewrite that is tested clean; 22 share their topic's entry with no pair of their own, 8 of them with no program known that triggers them. Hole 35 added two messages, each with a tested pair, and step 8's first part one, which took over the `tail` pair: 51 messages, 28 with a pair of their own. **Step 8, twenty-sixth part: 52 messages, 50 with a tested pair of their own**; Docs lint fails when a message has none and names the two that do not, for which no program that prints them has been found |

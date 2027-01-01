@@ -3,10 +3,11 @@
 > **Status:** Open, filed 2027-01-01. **All 17 are refused since the same
 > day** (thirty-sixth part of the plan's step 8), and so are two more
 > faults found while varying them. `bash tools/spike/owned-old-errors.sh`
-> exits 0: 152 refused, 26 with no memory error, 0 read freed memory.
-> **Still to do before this report is closed:** the suite with the flag
-> forced on has not run on the fixed build. It stays here until that has
-> run and been read.
+> exits 0: 151 refused, 27 with no memory error, 0 read freed memory.
+> The suite with the flag forced on has run on the fixed build: the same
+> 8 wrong programs as before the fix, none new. **Still to do before this
+> report is closed:** the leak compare against no flag has not finished on
+> the fixed build.
 >
 > Found while preparing to remove `owned-containers`: its error fixtures
 > had never been run under `owned-sig`. "17" below is the count on the day
@@ -149,8 +150,15 @@ the first two rows above), which `tests/run.sh` runs; probes `n833` to
 178 reads freed memory under the flag and not without it.
 
 **What it cost:** nothing measured. The 333 owned programs are 211 clean,
-18 leak, 104 refused, as before; the 552 leak-gate fixtures and the other
-864 probes are as before, except `n206`, which gained a TUR-W0733.
+18 leak, 104 refused, as before; the other 864 probes are as before,
+except `n206`, which gained a TUR-W0733; the suite with the flag forced
+on has the same 8 wrong programs and one refusal fewer.
+
+**The first cut of the fix was itself wrong.** Pushed before the forced-on
+suite had run, it made `generic-map-assoc-sig-tyvar-value`, refused until
+then, build and read freed memory (an element of a fresh map, read through
+a cast), and it refused `sum-passthrough-param-not-dropped`, which built.
+The forced-on suite found both; both are fixed (`n847`, `n848`).
 
 **What is not known:** whether there is a twentieth. The 17 sat unseen
 for weeks because one corpus had not been run; the rules above come from
@@ -161,8 +169,8 @@ that corpus and from varying it by hand, not from a proof.
 - R1 of [owned-signatures-spike-plan](../upcoming/owned-signatures-spike-plan.md):
   the project owner decided it met before this was found, and has not
   been asked again since.
-- Removing `owned-containers`: until the forced-on suite has run on the
-  fixed build. Of its 178 error fixtures, 152 are refused under
-  `owned-sig` and 26 are not (22 run clean, 4 leak, none with a memory
-  error); those 26 are programs the old flag refuses and this one accepts,
+- Removing `owned-containers`: no longer, once the leak compare is in. Of
+  its 178 error fixtures, 151 are refused under
+  `owned-sig` and 27 are not (22 run clean, 5 leak, none with a memory
+  error); those 27 are programs the old flag refuses and this one accepts,
   and each needs a look when its fixture is ported.

@@ -3342,6 +3342,7 @@ static bool env_takes(Os *os, const Expr *lam, Binding *b) {
 }
 
 static OVal g_erased_read;   /* see word_cast_of_leaf_read */
+static bool g_erased_temp;   /* (...and its container is a fresh value that ends with the call) */
 static bool word_cast_of_leaf_read(const Expr *c);
 static bool alias_off_early(void) {
     static int off = -1;
@@ -3565,11 +3566,15 @@ static OVal finish(Os *os, Expr **slot, OVal v, SCtx ctx) {
         if (ctx == SX_RET) ret_note(os, R_OWNED, 0);
         return OV_NONE;
     }
-    /* (...nor is the value of a global of such a type, read whole: a copy
-     * that shares the box, which a `set!` of the global keeps -- TUR-W0725,
-     * fixture owned-global-shared-option-leaks.  Only a read that reaches
-     * into a container's elements is a view) */
-    if (v.k == OM_VIEW && v.root == &g_groot && !v.deep && glue_only(os, ty)) return OV_NONE;
+    /* (...nor is the value of a global, a parameter or a captured variable
+     * of such a type, read whole: a copy that shares the box, which a
+     * `set!` of a global keeps -- TUR-W0725, fixture
+     * owned-global-shared-option-leaks -- and which a lambda may hand back,
+     * fixture sum-passthrough-param-not-dropped.  Only a read that reaches
+     * into a container's elements is a view, and a view of nobody -- what a
+     * function that hands its parameter back returns for a fresh argument
+     * -- is not one either) */
+    if (v.k == OM_VIEW && glue_only(os, ty) && (!v.deep || (!v.root && !v.temp))) return OV_NONE;
     if (borrowy(ty)) {
         /* a borrow owns nothing; one kept or handed back pins what it views */
         if (v.k == OM_OWNED) { OVal z = { OM_VIEW, NULL, false, NULL, 0, false, false, NULL }; v = z; }
@@ -7326,7 +7331,9 @@ static OVal walk_call(Os *os, Expr **slot, SCtx ctx) {
         g_erased_read.whole = false;
         g_erased_read.deep = true;
         g_erased_read.field = 0;
-    }
+    } else if (!tr_res && known && !opaque && n >= 1 &&
+               (al[0].k == OM_OWNED || (al[0].k == OM_VIEW && al[0].temp)) && word_cast_of_leaf_read(c))
+        g_erased_temp = true;
     if (tr_res) {
         if (!known) r = OV_OWNED;                 /* a function value's result */
         else if (opaque) r.k = OM_VIEW;
@@ -9099,9 +9106,21 @@ static OVal walk_kind(Os *os, Expr **slot, SCtx ctx) {
             word_cast_of_leaf_read(x->as.reinterpret_.expr)) {
             OVal ev = { OM_VIEW, NULL, false, NULL, 0, false, false, NULL };
             g_erased_read.k = OM_NONE;
+            g_erased_temp = false;
             (void)walk(os, &x->as.reinterpret_.expr, SX_USE);
             if (g_erased_read.k == OM_VIEW) ev = g_erased_read;
+            bool of_temp = g_erased_temp;
             g_erased_read.k = OM_NONE;
+            g_erased_temp = false;
+            if (of_temp) {
+                /* the element of a fresh container, which is freed when the
+                 * read returns: `(map-get (map-assoc (map-new) 1 x) 1)` at
+                 * a type the map boxes handed back freed memory (fixture
+                 * generic-map-assoc-sig-tyvar-value, with the flag forced
+                 * on; probe n847) */
+                refuse(os, x->span, "a part of a temporary is kept", NULL, &x->type);
+                return OV_NONE;
+            }
             return finish(os, slot, ev, ctx);
         }
         goto generic;
@@ -10379,7 +10398,10 @@ static void analyze_fn(Os *os, OsFn *f, bool apply) {
              * here: it goes stale with what this lambda discards) */
             bool deep = c->osig_role == ROLE_VIEW && c->osig_deep;
             c->osig_role = ROLE_NONE; c->osig_root = NULL; c->osig_param_idx = 0;
-            if (tracked(os, &c->type) || fn_bind(c)) {
+            /* (a sum a container frees through glue is followed only as a
+             * read of an element: captured whole, it is a copy, as before
+             * -- fixture sum-passthrough-param-not-dropped) */
+            if ((tracked(os, &c->type) && (deep || !glue_only(os, &c->type))) || fn_bind(c)) {
                 c->osig_role = ROLE_VIEW; c->osig_vfield = 0;
                 c->osig_root = &g_caproot;
                 c->osig_gsrc = c;

@@ -1,7 +1,7 @@
 # owned-sig: the leaks it leaves without a warning
 
-**Summary:** with `--enable=owned-sig`, 47 probe programs leak memory and the
-build says nothing about the leak: 46 print none of the "this is kept, not
+**Summary:** with `--enable=owned-sig`, 48 probe programs leak memory and the
+build says nothing about the leak: 47 print none of the "this is kept, not
 freed" warnings, and 1 prints one that is about another function. None of
 them leaks more than the same program built with no flag.
 **Severity:** low each (a leak, never a memory error). None blocks R1 of
@@ -92,7 +92,7 @@ warnings the flag-on build printed. Measured on `main` after PR #1552
 (2026-12-27): 126 warned and 50 did not; with `TUR-W0733`, 133 warn and 45
 do not (`n741` and `n742`, new, are two of the 133, and so is `n140`, whose
 warning is not about its leak); with `n746`, 133 and 46; with `n751` and
-`n752`, 133 and 48; after the twenty-seventh part, 133 and 44; after the twenty-eighth, which frees `n733`, 43 do not; after the thirty-second (2026-12-31), which adds `n785` and `n790`, 45 do not; after the thirty-sixth (2027-01-01) `n206` is off the list, because its generic function is no longer checked and TUR-W0733 says so (the leak is the same). The second is run by the `probes` step of
+`n752`, 133 and 48; after the twenty-seventh part, 133 and 44; after the twenty-eighth, which frees `n733`, 43 do not; after the thirty-second (2026-12-31), which adds `n785` and `n790`, 45 do not; after the thirty-sixth (2027-01-01) `n206` is off the list, because its generic function is no longer checked and TUR-W0733 says so (the leak is the same), and `n848` is added. The second is run by the `probes` step of
 `tools/spike/owned-chain.sh`; it also fails on a leaking probe with no
 `;; warns:` line, so a new leak is either warned or listed. A probe whose
 only warning is about something else says so on a
@@ -170,6 +170,7 @@ rest.
 | `n752` | 24 | 48 | a `^mut` lambda local put in a sum that is matched and dropped, and handed to a generic call beside the lambda the `match` yields, in a function that performs | here |
 | `n827` | 24 | 48 | a lambda a `match` takes out of a fresh sum of two lambdas, handed to a call, where another arm is a lambda written in place, in a function that performs (`n746` is the shape in a function that does not) | here |
 | `n828` | 24 | 136 | a lambda a call made, written as an argument, in a function that performs (the fourth form of `n655`, alone) | [owned-sig-adds-leaks-and-wrong-warnings-on-leak-checked-fixtures](owned-sig-adds-leaks-and-wrong-warnings-on-leak-checked-fixtures.md) |
+| `n848` | 8 | 8 | the box of a `(Result Pt int)` handed through a function that returns its parameter, then handed back by a lambda that captured it (the pass follows such a sum only as a read out of a container) | here |
 
 ## No flag-off number
 
@@ -216,7 +217,9 @@ leak with the flag as without: `n226`, `n243` (and `n206`, which has
 carried TUR-W0733 since 2027-01-01 and so is not on this list). Direction: an owned
 string element type; not a change to this pass.
 
-**The box of a sum.** `n73` and `n74` free a reassigned local's containers
+**The box of a sum.** `n848`: a `(Result Pt int)` that never sits in a
+container is not followed at all, so its box leaks as with no flag. `n73`
+and `n74` free a reassigned local's containers
 and not the box of its sum. Direction: free the node as well, the structural
 free of the plan's item 2.
 

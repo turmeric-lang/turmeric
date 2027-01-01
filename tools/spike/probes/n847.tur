@@ -1,0 +1,13 @@
+;; expect: leak
+;; warns: TUR-W0733
+;; prints: 7.1
+;; A generic function reads an element of a fresh map, which ends with the
+;; read.  At a type the map boxes, the value handed back was freed memory
+;; for one commit (2027-01-01: the cast round the read was followed, and a
+;; fresh container was not).  The function is not checked now, and says so.
+(defstruct Pt [x : int y : float])
+(defn keep [A] [x : A] : A
+  (map-get (map-assoc (map-new) 1 x) 1))
+(defn main [] : int
+  (println (.y (keep (Pt 3 7.1))))
+  0)
