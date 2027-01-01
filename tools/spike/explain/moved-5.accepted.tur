@@ -1,0 +1,13 @@
+;; prints: 4 2
+(defn eat [^own v : (Vec int)] : int
+  (vec-len v))
+
+(defn main [] : int
+  (let [v (vec-of 3 4)]
+    (letrec [go (fn [i : int] : int
+                  (if (< i 2)
+                    (go (+ i 1))
+                    (+ i (vec-len v))))]
+      (println (go 0))
+      (println (eat v))))
+  0)

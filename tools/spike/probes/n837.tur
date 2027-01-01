@@ -1,0 +1,12 @@
+;; expect: refused
+;; One mutable map handed for two parameters: `f` reads an element through
+;; one and replaces it through the other.
+(defn f [a : (MutableMap int (Vec int)) b : (MutableMap int (Vec int))] : int
+  (let [x (mutmap-get a 1 1)]
+    (mutmap-set! b 1 1 (vec-of 9))
+    (vec-len x)))
+(defn main [] : int
+  (let [m (mutmap-new)]
+    (mutmap-set! m 1 1 (vec-of 1 2 3))
+    (println (f m m)))
+  0)

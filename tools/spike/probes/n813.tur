@@ -1,0 +1,26 @@
+;; expect: clean
+;; warns: none
+;; prints: 7 7 1
+;; The attack on n811's fix: the arm that cannot run hands a parameter to
+;; a function that keeps it (`f`); in `g` it is the arm that does run.
+;; 0 B with the flag, 56 B with none; the same with the rule off.
+(def keep (:: (vec-new) (Vec (Vec int))))
+(defn stash [v : (Vec int)] : int
+  (let [n (vec-len v)]
+    (vec-push! keep v)
+    n))
+(defn f [p : (Vec int) k : int] : int
+  (let [r (Ok k)]
+    (match r
+      (Ok n)  (+ n (vec-len p))
+      (Err e) (stash p))))
+(defn g [p : (Vec int) k : int] : int
+  (let [r (Err k)]
+    (match r
+      (Ok n)  (+ n (vec-len p))
+      (Err e) (+ e (stash p)))))
+(defn main [] : int
+  (println (f (vec-of 1 2 3) 4))
+  (println (g (vec-of 1 2) 5))
+  (println (vec-len keep))
+  0)

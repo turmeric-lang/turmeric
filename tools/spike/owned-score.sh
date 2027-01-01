@@ -67,6 +67,11 @@ export SCORE_CC_FLAGS="-O1 -g -std=c99 -Wall -Wfloat-conversion -fno-strict-alia
 # the slow unwinder.  Not the gate's build any more, so use it on the
 # programs a plain run scored LEAK (SCORE_FILTER), not for the score itself.
 export SCORE_ASAN_EXTRA=""
+# Seconds one program may run.  It was 60: two deep-recursion fixtures of
+# the leak-check set run 37 s and 45 s alone under ASan, and with four
+# programs at a time got TIMEOUT, no verdict, from binaries byte-identical
+# to ones scored CLEAN an hour before (2026-12-30).
+export SCORE_RUN_LIMIT="${SCORE_RUN_LIMIT:-180}"
 if [ -n "${SCORE_STACKS:-}" ]; then
     SCORE_CC_FLAGS="$SCORE_CC_FLAGS -fno-inline -fno-optimize-sibling-calls -fno-omit-frame-pointer"
     SCORE_ASAN_EXTRA=":fast_unwind_on_malloc=0:malloc_context_size=60"
@@ -104,7 +109,7 @@ score_one() {
         echo "CCWARN $name"
     fi
     ASAN_OPTIONS="detect_leaks=1:exitcode=23$SCORE_ASAN_EXTRA" LSAN_OPTIONS="use_stacks=0:use_registers=0" \
-        timeout 60 "$exe" > "$WORK/$name.out" 2> "$WORK/$name.err"
+        timeout "$SCORE_RUN_LIMIT" "$exe" > "$WORK/$name.out" 2> "$WORK/$name.err"
     rc=$?
     if [ "$rc" -eq 23 ]; then
         summary="$(grep -m1 'SUMMARY: AddressSanitizer' "$WORK/$name.err" || echo unknown)"
@@ -113,10 +118,13 @@ score_one() {
                 # A leak report ends the process before its buffered stdout is
                 # written, so the answer is checked on a second run without it.
                 if [ -f "$dir/expected.stdout" ] && \
-                   ! ASAN_OPTIONS="detect_leaks=0:exitcode=23" timeout 60 "$exe" 2>/dev/null \
+                   ! ASAN_OPTIONS="detect_leaks=0:exitcode=23" timeout "$SCORE_RUN_LIMIT" "$exe" 2>/dev/null \
                         | cmp -s - "$dir/expected.stdout"; then
                     echo "UNSOUND $name stdout mismatch (and it leaks)"
-                elif grep -qE 'warning \[TUR-W07[0-9][0-9]\]' "$WORK/$name.build"; then
+                # (not TUR-W0733, "a function is not checked": it names a
+                # function, not what leaks, so it does not make a leak a
+                # warned one here)
+                elif grep -qE 'warning \[TUR-W07(2[0-9]|3[0-2])\]' "$WORK/$name.build"; then
                     echo "LEAK $name ${summary#SUMMARY: AddressSanitizer: }"
                 else
                     echo "LEAK $name ${summary#SUMMARY: AddressSanitizer: } (no warning)"
@@ -126,11 +134,11 @@ score_one() {
         esac
         return
     fi
-    # The 60 s limit ran out: no verdict.  (It was scored UNSOUND, "stdout
+    # The run limit ran out: no verdict.  (It was scored UNSOUND, "stdout
     # mismatch (rc=124)", which two slow deep-recursion fixtures got on a
     # loaded machine from binaries identical to ones scored CLEAN.)
     if [ "$rc" -eq 124 ]; then
-        echo "TIMEOUT $name (60 s)"
+        echo "TIMEOUT $name ($SCORE_RUN_LIMIT s)"
         return
     fi
     if [ -f "$dir/expected.stdout" ] && ! cmp -s "$WORK/$name.out" "$dir/expected.stdout"; then

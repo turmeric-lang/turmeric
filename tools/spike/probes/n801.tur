@@ -1,0 +1,22 @@
+;; expect: leak
+;; warns: TUR-W0731
+;; prints: 63
+;; The attack on n773's fix: a tree (two tails), whose lambdas capture a
+;; vector.  392 B with the flag, 784 B with none; 1,512 B with the flag
+;; and TUR_OSIG_NO_SUM_LEFT_TO_BASE=1.
+(defdata Tr (Node (fn [int] int) (Vec int) Tr Tr) (Leaf))
+(defn sum [^borrow t : Tr x : int] : int
+  (match t
+    (Node f v l r) (+ (f x) (+ (vec-len v) (+ (sum l x) (sum r x))))
+    (Leaf)         0))
+(defn mk [d : int k : int] : Tr
+  (if (= d 0)
+    (Leaf)
+    (let [w (vec-of k d)]
+      (Node (fn [x : int] : int (+ x (vec-len w))) (vec-of d) (mk (- d 1) k) (mk (- d 1) k)))))
+(defn a [k : int] : int
+  (let [t (mk 3 k)]
+    (+ (sum t 1) (sum t 2))))
+(defn main [] : int
+  (println (a 3))
+  0)

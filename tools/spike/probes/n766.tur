@@ -1,0 +1,21 @@
+;; expect: leak
+;; warns: TUR-W0731
+;; prints: 3
+;; A vector in a `^mut` local a lambda captures, in a program where a
+;; handler resumes twice.  The emitter writes no drop for an owning cell
+;; there (owned drops are off wherever a continuation may run twice), so
+;; both vectors leak, 112 B with the flag or without.  The pass called the
+;; cell an owner all the same and said nothing of `v`: the build was warned
+;; only by a TUR-W0727 that named `f`, which is freed.  The cell is no
+;; owner there since step 8's twenty-ninth part, and `v` is said.  With a
+;; handler that resumes once the cell owns and frees them (0 B, 112 B with
+;; no flag).  TUR_OSIG_NO_CELL_OWN_ONCE=1 for the silence.
+(defeffect Tick [] : int)
+(defn work2 [] : int
+  (let [^mut v (vec-of 1)
+        f      (fn [] : int (vec-len v))]
+    (set! v (vec-of 1 2 (perform (Tick))))
+    (f)))
+(defn main [] : int
+  (println (handle (work2) (Tick [] ^multishot k) (resume k 10)))
+  0)

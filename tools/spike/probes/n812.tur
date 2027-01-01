@@ -1,0 +1,20 @@
+;; expect: clean
+;; warns: none
+;; prints: 3 4 5
+;; The twin of n811 whose lambda is stored in a global instead.  0 B with
+;; the flag (24 B with none); warned until 2026-12-31, wrongly.  Here the
+;; match took the lambda out and the base compiler frees the node and the
+;; box (TUR_OSIG_NO_LAM_TAKEN=1 and TUR_OSIG_NO_KNOWN_CTOR=1 together give
+;; the warning back).
+(defstruct Handler [n : int f : (fn [int] int)])
+(def ^mut kept (fn [x : int] : int x))
+(defn u-keep [k : int] : int
+  (let [r (Ok (Handler k (fn [x : int] : int (+ x k))))]
+    (match r
+      (Ok h) (do (set! kept (. h f)) (. h n))
+      (Err e) e)))
+(defn main [] : int
+  (println (u-keep 3))
+  (println (u-keep 4))
+  (println (kept 1))
+  0)

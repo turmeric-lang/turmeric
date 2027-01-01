@@ -153,6 +153,13 @@ Its value is a view, so a caller may lend one `o` to it twice. The box
 it makes around `d` then has no owner and leaks, and `TUR-W0731` says
 so at that path.
 
+A local bound to one of two function parameters, `(let [h (if c f g)]
+(h 10))`, leaves both with the caller as long as the local is only ever
+called. If the local is handed back or captured by a lambda, the
+function takes both parameters over and frees neither, and `TUR-W0731`
+says so of each; stored in a container, it is refused. Pick in the
+caller instead.
+
 A function that is handed a function and returns a lambda built over it
 takes the function over, and the lambda it returns frees it:
 
@@ -211,7 +218,7 @@ tur explain TUR-E0724 moved      # one topic
 tur explain TUR-E0724 'used after it was moved'    # the reason, as printed
 ```
 
-There are 48 reasons in 12 topics:
+There are 57 reasons in 12 topics:
 
 | Topic | The compiler says | What to change |
 | --- | --- | --- |
@@ -223,7 +230,7 @@ There are 48 reasons in 12 topics:
 | `paths` | a value is owned on one path and borrowed on another | give a new value on every path, or take the parameter |
 | `global` | a view of a global is held across a call or a `set!` that may change it | read a plain value from the global first |
 | `fn-value` | a function that takes a parameter, or returns a view, is used as a value | call it by name, or wrap it in a lambda |
-| `discard` | a container's elements are discarded while other code may hold them | do not hand an element to unread code first; an inline-C parameter that keeps nothing can say `^borrow` |
+| `discard` | a container's elements are discarded while other code may hold them, or may reach the same container by another name | do not hand an element to unread code first; an inline-C parameter that keeps nothing can say `^borrow`; hand a call two different containers, and make a change after the call that reads |
 | `order` | a new value cannot be bound without changing the order of operands | bind it, or the function value before it, with a `let` |
 | `tail` | a self tail call hands a parameter a new value, and the function also hands that parameter on elsewhere | bind the tail call's result with a `let` and return that (the call then uses the stack) |
 | `form` | a value would have to be freed inside a form the checker does not rewrite | bind it with a `let` outside the form |
@@ -349,8 +356,13 @@ per name.
 | `TUR-W0731` | a local the checker would have freed that is handed on, handed back as a bare pointer, or whose type has no free |
 | `TUR-W0732` | what a function written in inline C returns, when it holds a container and the function does not say whose it is (`^own` or `^borrow` before the return type) |
 | `TUR-W0721` | a `^mut` global in a program that can start threads: another thread may be using the old value |
+| `TUR-W0733` | everything a function makes, when the checker cannot read the function at all: a cast makes a tracked value out of a `ptr<void>` or an `int`, a generic function keeps a value of one of its type variables, or its caller is unchecked. The function is compiled as with no flag |
 
 `tur explain <code>` has the long form of each.
+
+`TUR-W0733` is said once per function, and names the reason and its line.
+A lambda written inside such a function is still checked. The library's own
+unchecked functions are not reported.
 
 ## What it does not check
 
@@ -399,13 +411,18 @@ the list to read before trusting an accepted program.
   as a raw pointer handed to `thread-spawn-fn`, is not seen.
 - **Effects.** See `TUR-W0727` and `TUR-W0730` above: a value live across a
   `perform` is kept in a program that can resume twice, and leaks when a
-  handler does not resume. The body of a `gen` is not rewritten, so a
-  container local of a generator is never freed.
+  handler does not resume. A lambda, or a struct or sum that owns nothing
+  but lambdas, is mostly freed all the same, once, after every resume has
+  run; `TUR-W0727` is said only of one that is not. The body of a `gen` is
+  not rewritten, so a container local of a generator is never freed.
 - **`rc<T>` and `ref<T>`** are left to the existing rules.
 - **Generic code.** A generic function that owns a value of a bare type
   variable is checked only when every call fills its type variables with
   plain machine words and it has no typeclass constraint. Otherwise it is
-  unread code, as above.
+  unread code, as above. A local of a type variable that the pass does not
+  free is warned (`TUR-W0731`) only when some call in the program fills
+  that variable with a type that owns something, or when the pass cannot
+  see every call (the function is used as a value, or is a method).
 - **The order of operands.** A new value read by a call is bound to a
   hidden local, evaluated before the call's other arguments. Where that
   could change what the program does, the call is refused (`order`); what
@@ -414,14 +431,20 @@ the list to read before trusting an accepted program.
 **It can make a program leak that does not leak without it, and it can
 warn of a leak that does not happen.** Of 526 ordinary programs the
 suite holds leak-free, none leaks with the flag on today (29 did when
-this was first measured). Another 33
-run leak-free and still build with a warning that says "never freed":
-the pass warns of what it does not free itself and does not know what
-the compiler still frees
+this was first measured). Another 4 (33 when first counted)
+run leak-free and still build with a warning that says "never freed".
+In all 4 the warning is about a value a global holds until the program
+ends, which is never freed but is not counted as a leak; elsewhere
+the pass warns of what it does not free itself and does not always know
+what the compiler still frees
 ([report](https://github.com/turmeric-lang/turmeric/blob/main/docs/reported/owned-sig-adds-leaks-and-wrong-warnings-on-leak-checked-fixtures.md)).
 
-It also still leaks, with no warning, in shapes that are listed in the plan
-under "Known holes and limits": among them an owner live on a path that
+It also still leaks, with nothing said about the leak, in 46 small programs
+that are kept as tests. None leaks more than the same program built with no flag.
+The
+[list](https://github.com/turmeric-lang/turmeric/blob/main/docs/reported/owned-sig-silent-leaks.md)
+gives each one's size with the flag and without. The shapes are also in the
+plan under "Known holes and limits": among them an owner live on a path that
 ends in `panic`, a lambda moved into a local struct, an element of a
 container whose element type holds a lambda, a `^mut` local that
 holds a lambda and is assigned in a handler clause's body, and a
@@ -447,6 +470,26 @@ are bounded; one constructed shape still doubles per level of nesting
 ([report](https://github.com/turmeric-lang/turmeric/blob/main/docs/reported/owned-sig-compile-time-doubles-on-nested-failing-trials.md)).
 
 ## How far to trust it
+
+**One container under two names.** A function is checked as if its
+parameters were different values, different from every global, and out of
+reach of any function value it calls. A call that breaks one of those is
+refused where it is written, since 2027-01-01:
+
+- one container handed for two parameters of a function that replaces or
+  pops elements through one of them;
+- a container handed to a call together with a lambda that replaces or pops
+  its elements, or while a lambda held somewhere else does;
+- a global container handed to a function that also changes a global by
+  name.
+
+Before that date the pass accepted 17 such programs, and each read freed
+memory
+([report](https://github.com/turmeric-lang/turmeric/blob/main/docs/reported/owned-sig-accepts-programs-that-read-freed-memory.md)).
+They were found by running the error fixtures of the older flag,
+`owned-containers`, under this one for the first time, which is a reason
+to read the tables below as what was measured and no more.
+`tur explain TUR-E0724 discard` shows each refusal beside a rewrite.
 
 Measured on 2026-12-26, on the Debug build with AddressSanitizer and
 LeakSanitizer:
@@ -511,9 +554,8 @@ function that performs an effect (`n719`, no warning), and for an
 handed to a generic function whose value is one of them (`(pick c
 (adder 1) (adder 2))`), are freed since 2026-12-27 where that value is
 called on the spot or bound to a local that is only ever called; they
-still leak with no warning where it is captured, handed back, bound
-to a `^mut` local, in a function that performs, or beside a lambda
-written in place (`n730` to `n733`, `n735`).
+still leak with no warning where it is captured, handed back, or bound
+to a `^mut` local (`n730`, `n731`, `n735`).
 [What it does not check](#what-it-does-not-check) names shapes nothing
 checks. The plan says what each number rests on and how to run it again.
 
@@ -527,6 +569,16 @@ warning: a function that gives its `^fat` parameter a second name and
 returns, typed as a bare pointer (`ptr<void>`), a lambda whose inner
 lambda captured the name (2,880 B against 1,440 B in the probe that
 pins it).
+
+A `defdata` that holds itself and has both a lambda and a container in
+a constructor is left to the base compiler: it is stored and freed as
+it is without the flag, and its containers have no owner, which the
+pass says with TUR-W0731.
+
+A `match` on a local that is bound to a constructor call and never
+assigned, `(let [r (Ok x)] (match r ..))`, owes no free in the arms of
+the other constructors: they cannot run, and the pass reads them as
+dead code.
 
 ## See also
 

@@ -1,0 +1,14 @@
+;; expect: refused
+;; A generic getter: its body is `(reinterpret int -> A (vec-get v i))`,
+;; which was read as a view of nobody, so the element it handed back could
+;; not go stale.  A heap-use-after-free until 2027-01-01.
+(defn get-it [A] [v : (Vec A) i : int] : A
+  (vec-get v i))
+(defn stale [] : int
+  (let [v (vec-of (vec-of 1 2))]
+    (let [a (get-it v 0)]
+      (vec-set! v 0 (vec-of 5))
+      (vec-len a))))
+(defn main [] : int
+  (println (stale))
+  0)

@@ -4137,6 +4137,36 @@ static bool adt_graph_reaches(const AdtDef *from, const AdtDef *target,
  * because adt_is_byvalue_product_d requires adt_is_flat_product; separating
  * them is the whole of SR1. */
 bool owned_container_type(const Type *t);   /* elab_owned.c */
+/* owned-sig: a sum that holds itself and has, in its constructors, both a
+ * lambda and a container -- `(defdata Ch (Link (fn [int] int) (Vec int) Ch)
+ * (End))`.  The pass has no free for one (its structural free stops at a
+ * recursive type, and the lists' walk of a sum's nodes frees no lambda), so
+ * as a node on the carrier every node leaked, with the flag only.  It is
+ * left to the base compiler: stored by value and its spine freed by
+ * drop_localowned_<T>, as with no flag.  The container still has no owner,
+ * as with no flag, and the pass says so (TUR-W0731).
+ * Not when --enable=owned-containers is on as well, whose analysis does
+ * free such a node.  (Asked of the experiment registry, not of
+ * g_opt_owned_containers: the pass turns that on for its own helpers and
+ * for the emitter, and the answer must not change then.)
+ * TUR_OSIG_NO_SUM_LEFT_TO_BASE=1: as before. */
+bool experiment_is_enabled(const char *name);   /* runtime/experiments.c */
+bool osig_sum_left_to_base(const AdtDef *def) {
+    static int off = -1;
+    if (off < 0) off = getenv("TUR_OSIG_NO_SUM_LEFT_TO_BASE") != NULL;
+    if (off || !g_opt_owned_sig || !def || !def->is_self_recursive) return false;
+    bool fn = false, cont = false;
+    for (uint32_t ci = 0; ci < def->n_ctors; ci++) {
+        const CtorDef *c = def->ctors[ci];
+        if (!c) return false;
+        for (uint32_t i = 0; i < c->n_fields; i++) {
+            const Type *ft = c->fields[i].full_type;
+            if (c->fields[i].kind == TY_FN || (ft && ft->kind == TY_FN && !ft->as.fn.cfnptr)) fn = true;
+            else if (ft && ft->kind == TY_APP && owned_container_type(ft)) cont = true;
+        }
+    }
+    return fn && cont && !experiment_is_enabled("owned-containers");
+}
 static bool adt_sr1_sum_candidate(const AdtDef *def) {
     if (!g_sr1_sum_byvalue) return false;
     if (!def || def->is_refined || def->is_heap) return false;
@@ -4234,7 +4264,8 @@ static bool adt_sr1_sum_candidate(const AdtDef *def) {
              * container field (nothing owns a container flag-off), where on
              * the carrier every node leaked. */
             if (f->full_type && f->full_type->kind == TY_APP &&
-                (g_opt_owned_containers || g_opt_owned_sig ||
+                (((g_opt_owned_containers || g_opt_owned_sig) &&
+                  !osig_sum_left_to_base(def)) ||
                  !owned_container_type(f->full_type))) return false;
         }
     }

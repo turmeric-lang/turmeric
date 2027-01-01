@@ -1,0 +1,7 @@
+;; prints: 4
+(defn main [] : int
+  (let [n   3
+        fns (:: (vec-new) (Vec (fn [int] int)))]
+    (vec-push! fns (fn [x : int] : int (+ x n)))
+    (println ((vec-get fns 0) 1))
+    0))

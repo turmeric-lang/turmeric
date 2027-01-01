@@ -1,0 +1,12 @@
+;; expect: refused
+;; n747 where the argument is an `if` of two views, and a `match` of two.
+(def ^mut rows : (Vec (Vec int)) (vec-of (vec-of 1 2) (vec-of 3)))
+(defn use [v : (Vec int)] : int
+  (do (vec-set! rows 0 (vec-of 9))
+      (vec-len v)))
+(defn main [] : int
+  (println (use (if (> (vec-len rows) 1) (vec-get rows 0) (vec-get rows 1))))
+  (println (use (match (Some 1)
+                  (Some k) (vec-get rows 0)
+                  (None)   (vec-get rows 1))))
+  0)

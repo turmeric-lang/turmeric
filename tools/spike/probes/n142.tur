@@ -1,4 +1,5 @@
 ;; expect: leak
+;; warns: TUR-W0733
 ;; prints: 3
 ;; The callee hands the element on as a plain word.
 (defn stash! [v : (Vec int)] : int

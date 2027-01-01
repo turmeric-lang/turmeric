@@ -1,0 +1,18 @@
+;; expect: leak
+;; warns: none
+;; prints: 101 6
+;; OPEN (the base compiler's, nothing said): a called-only local that is a
+;; lambda taken out of an `Option` parameter on one path and another
+;; parameter on the other.  The box the base compiler makes around the
+;; parameter on that path is freed by nobody: 32 B a call, with the flag or
+;; without.  Before step 8's thirty-second part the pass also gave both
+;; parameters up (TUR-W0731 on `o`), and the caller's lambda leaked as it
+;; does with no flag (56 B in all); that part is freed now, so this is
+;; 32 B against 56 B.  Found attacking n786.
+(defn opt [o : (Option (fn [int] int)) g : (fn [int] int)] : int
+  (let [h (match o (Some f2) f2 (None) g)]
+    (h 1)))
+(defn main [] : int
+  (println (opt (Some (fn [x : int] : int (+ x 100))) (fn [x : int] : int (+ x 5))))
+  (println (opt (None) (fn [x : int] : int (+ x 5))))
+  0)

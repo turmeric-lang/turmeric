@@ -1,0 +1,42 @@
+;; expect: clean
+;; warns: none
+;; prints: 9 9 3 5 4
+;; A sum local whose only owned part is the box its struct payload is kept
+;; in, held across a `perform` a handler resumes twice (`c1`, `c2`), and a
+;; sum local whose type nothing fixed all of -- an unascribed `(Ok x)`, a
+;; `(Result Pt B)` -- in a function that is not generic (`u-int`, `u-pt`,
+;; `u-call`).  The pass frees neither; the base compiler frees or reaps the
+;; node, the box and the payload's lambda.  TUR-W0727 was said of the
+;; first two and TUR-W0731 ("no free for a value of type (Result Pt B)")
+;; of the others.  Both wait for the emitter since step 8's thirtieth
+;; part, which says where it frees the box and whether with the lambdas.
+;; TUR_OSIG_NO_PIN_HOLDER_DEFER=1, TUR_OSIG_NO_OPEN_SUM_DEFER=1.
+(defeffect Ask [] : int)
+(defstruct Pt [x : int y : int])
+(defstruct Handler [n : int f : (fn [int] int)])
+(defn c1 [k : int] : int
+  (let [s (if (> k 0) (Some (Pt k 3)) (None))
+        j (perform (Ask))]
+    (match s (Some p) (+ (. p x) j) (None) j)))
+(defn c2 [k : int] : int
+  (let [s (Some (Pt k 3))
+        j (perform (Ask))]
+    (match s (Some p) (+ (. p y) j) (None) j)))
+(defn u-int [k : int] : int
+  (let [r (Ok k)]
+    (match r (Ok v) v (Err e) 0)))
+(defn u-pt [k : int] : int
+  (let [r (Ok (Pt k 2))]
+    (match r (Ok p) (+ (. p x) (. p y)) (Err e) 0)))
+(defn u-call [k : int] : int
+  (let [r (Ok (Handler k (fn [x : int] : int (+ x 1))))]
+    (match r
+      (Ok h) ((. h f) (. h n))
+      (Err e) e)))
+(defn main [] : int
+  (println (handle (c1 3) (Ask [] ^multishot k) (+ (resume k 1) (resume k 2))))
+  (println (handle (c2 3) (Ask [] ^multishot k) (+ (resume k 1) (resume k 2))))
+  (println (u-int 3))
+  (println (u-pt 3))
+  (println (u-call 3))
+  0)

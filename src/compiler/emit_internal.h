@@ -1826,6 +1826,18 @@ const char *ensure_static_fatbox_dual(EmitCtx *ctx, const char *win_shim,
 bool ensure_fatbox_keep(EmitCtx *ctx);
 bool ensure_osig_pin(EmitCtx *ctx);
 bool elab_ownsig_pin_used(void);   /* elab_owned.c: the owned-sig pass wrote a tur_osig_closure_pin call */
+/* elab_ownsig.c: the emitter registered a free of this lambda local (TUR-W0727 is then not said for it) */
+void osig_note_base_free(const struct Binding *b);
+void osig_note_base_kept(const struct Binding *b);
+/* (... of the box of a sum or struct local, and with `glue` of the lambdas
+ * in it: the whole of a value that holds no lambda, or with `glue`) */
+void osig_note_base_box_free(const struct Binding *b, bool glue);
+/* (... of every sum-of-lambdas field of a struct local: its drop walks
+ * them all, or one goes out as the let's value and the rest are dropped) */
+void osig_note_base_sum_fields(const struct Binding *b);
+/* (asked by the emitter: a local the pass has no free for and frees no part
+ * of -- the base compiler's free of its node is the only one) */
+bool osig_local_has_no_free(const struct Binding *b);   /* ...or lowered it with no free registered */
 bool ensure_polybox(EmitCtx *ctx);
 bool ensure_polycopy(EmitCtx *ctx);
 /* catch-unwind-aggregate-return-miscompiled: per-type boxing trampoline for an

@@ -1,0 +1,14 @@
+;; owned-containers-plan P7: a global lent to a container parameter is not
+;; counted for the callee's read of its element (a parameter's read), so a
+;; call that pops the global by name frees the element under the read -- a
+;; heap use after free once a discarded take was freed.
+(def ^mut G (vec-of (vec-of 1 2)))
+
+(defn reset-g [] : int (do (vec-pop! G) 0))
+
+(defn run [vs : (Vec (Vec int))] : int
+  (let [x (vec-get vs 0)]
+    (reset-g)
+    (vec-len x)))
+
+(defn main [] : int (do (println (run G)) 0))

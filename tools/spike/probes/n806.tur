@@ -1,0 +1,24 @@
+;; expect: clean
+;; warns: none
+;; prints: 6 1
+;; The attack on n797's fix: the empty arm reads the scrutinee again.  The
+;; value is spent at the arm's end, not its start, so this still builds
+;; (spent at the start it was refused, "used after it was moved").
+(defdata Ch (Link (fn [int] int) (Vec int) Ch) (End))
+(def keep (:: (vec-new) (Vec (Vec int))))
+(defn stash [v : (Vec int)] : int
+  (let [n (vec-len v)]
+    (vec-push! keep v)
+    n))
+(defn size [^borrow c : Ch] : int
+  (match c
+    (Link f v t) (+ 1 (size t))
+    (End)        0))
+(defn eat [c : Ch x : int] : int
+  (match c
+    (Link f v t) (eat t (+ (stash v) (f x)))
+    (End)        (+ x (size c))))
+(defn main [] : int
+  (println (eat (Link (fn [x : int] : int (+ x 3)) (vec-of 3 2) (End)) 1))
+  (println (vec-len keep))
+  0)

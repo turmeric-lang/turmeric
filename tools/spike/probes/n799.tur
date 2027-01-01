@@ -1,0 +1,22 @@
+;; expect: clean
+;; warns: none
+;; prints: 12 19
+;; The attack on n773's fix: the chain is kept in a `^mut` global and
+;; grows.  0 B with the flag and with none, with the rule or without
+;; (reachable from the global at exit).
+(defdata Ch (Link (fn [int] int) (Vec int) Ch) (End))
+(def ^mut g (:: (End) Ch))
+(defn run [^borrow c : Ch x : int] : int
+  (match c
+    (Link f v t) (run t (+ (vec-len v) (f x)))
+    (End)        x))
+(defn put [k : int] : int
+  (set! g (Link (fn [x : int] : int (+ x k)) (vec-of k 2) g))
+  k)
+(defn main [] : int
+  (put 3)
+  (put 4)
+  (println (run g 1))
+  (put 5)
+  (println (run g 1))
+  0)

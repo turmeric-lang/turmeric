@@ -1,0 +1,24 @@
+;; expect: leak
+;; warns: TUR-W0731
+;; prints: 104 7 114 17
+;; The attack on n786's window between binding the local and calling it:
+;; one branch is a local, not a parameter.  In `win` it is a `^mut` local
+;; that is assigned before the call, so a box that only viewed it would
+;; read what the assignment freed.  The rule does not apply (a branch that
+;; is a local is a view on its path): both are given up as before, the
+;; output is right, and it leaks what the build with no flag leaks.
+(defn win [c : bool k : int f : (fn [int] int)] : int
+  (let [^mut m (fn [x : int] : int (+ x k))
+        h      (if c f m)]
+    (set! m (fn [x : int] : int (* x k)))
+    (+ (h 1) (m 1))))
+(defn loc [c : bool k : int f : (fn [int] int)] : int
+  (let [l (fn [x : int] : int (+ x k))
+        h (if c f l)]
+    (+ (h 10) (l 1))))
+(defn main [] : int
+  (println (win true 3 (fn [x : int] : int (+ x 100))))
+  (println (win false 3 (fn [x : int] : int (+ x 100))))
+  (println (loc true 3 (fn [x : int] : int (+ x 100))))
+  (println (loc false 3 (fn [x : int] : int (+ x 100))))
+  0)

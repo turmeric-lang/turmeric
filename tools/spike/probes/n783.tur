@@ -1,0 +1,55 @@
+;; expect: clean
+;; warns: none
+;; prints: 10 20 21 70 9 9
+;; A value stored into a struct field, where the struct's own drop is what
+;; frees it:
+;;   s1, s4, e1  a sum of lambdas named as a constructor argument of the
+;;               next local, `(let [o (B (fn ..)) w (V o 3)] ..)`: the base
+;;               compiler's drop of `w` walks its sum-of-lambdas fields
+;;   s2          the same, and that field is the let's value: handed out,
+;;               the rest dropped
+;;   mkg, held   the box of a constructor's operand that a unit with a
+;;               `defeffect` binds out ahead of it, `(G (ok k) 7)`: freed
+;;               where the constructor copies it out
+;; TUR-W0731 was said of each ("stored or handed here where the owned-sig
+;; pass frees nothing").  Since step 8's thirty-second part it waits for
+;; the emitter, which says where it writes each of those frees.
+;; TUR_OSIG_NO_CTOR_ARG_DEFER=1, TUR_OSIG_NO_HOIST_DEFER=1 for the warnings.
+(defeffect Ask [] : int)
+(defdata Box (B (fn [int] int)) (E))
+(defstruct V [b : Box n : int])
+(defstruct V2 [b : Box c : Box])
+(defstruct G [r : (Result int cstr) n : int])
+(defn s1 [k : int] : int
+  (let [o (B (fn [x : int] : int (* x k)))
+        w (V o 3)]
+    (match (.b w) (B h) (h 1) (E) 0)))
+(defn s2 [k : int] : Box
+  (let [o (B (fn [x : int] : int (* x k)))
+        w (V o 3)]
+    (.b w)))
+(defn s4 [k : int] : int
+  (let [o (B (fn [x : int] : int (* x k)))
+        p (B (fn [x : int] : int (+ x k)))
+        w (V2 o p)]
+    (+ (match (.b w) (B h) (h 1) (E) 0) (match (.c w) (B h) (h 1) (E) 0))))
+(defn e1 [k : int] : int
+  (let [o (B (fn [x : int] : int (* x k)))
+        w (V o 3)
+        j (perform (Ask))]
+    (match (.b w) (B h) (h j) (E) 0)))
+(defn mkg [k : int] : G (G (ok k) 7))
+(defn use-g [g : G] : int
+  (match (.r g) (Ok v) (+ v (.n g)) (Err e) -1))
+(defn held [k : int] : int
+  (let [g (G (ok k) 2)
+        j (perform (Ask))]
+    (match (.r g) (Ok v) (+ v j) (Err e) -1)))
+(defn main [] : int
+  (println (s1 10))
+  (println (match (s2 10) (B h) (h 2) (E) 0))
+  (println (s4 10))
+  (println (handle (e1 10) (Ask [] ^multishot k) (+ (resume k 3) (resume k 4))))
+  (println (use-g (mkg 2)))
+  (println (handle (held 3) (Ask [] ^multishot k) (+ (resume k 1) (resume k 2))))
+  0)

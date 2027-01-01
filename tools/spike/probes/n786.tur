@@ -1,0 +1,56 @@
+;; expect: clean
+;; warns: none
+;; prints: 40 52 63 320 324
+;; A local that is only ever called, bound to one of two function
+;; parameters, `(let [h (if c f g)] (h 10))`.  The two parameters were
+;; joined as a view of one of two, which gave both up: the function took
+;; both over and freed neither, 48 B a call when the caller passes a
+;; lambda, where the build with no flag leaks nothing, and TUR-W0731 said
+;; "may be it or another value" of both (fixture
+;; fn-value-join-in-effectful-fn, which only passes named functions and so
+;; ran clean, warned).  Since step 8's thirty-second part the box around
+;; either parameter is the local's own, as it is for a call's head (n415):
+;; freed where the local's scope ends, and it frees only itself.
+;;   pick     two parameters          mixed   a parameter and a lambda
+;;   named    a parameter and a named function
+;;   by-match three, picked by a match
+;;   perf     across a perform, under a handler that resumes twice
+;;   twice    the local called twice
+;; TUR_OSIG_NO_CALLED_LOCAL_BOX=1 for the leak and the warnings.
+(defeffect Ask [] : int)
+(defn a2 [x : int] : int (* x 2))
+(defn pick [c : bool f : (fn [int] int) g : (fn [int] int)] : int
+  (let [h (if c f g)]
+    (h 10)))
+(defn mixed [c : bool k : int f : (fn [int] int)] : int
+  (let [h (if c f (fn [x : int] : int (- x k)))]
+    (h 10)))
+(defn named [c : bool f : (fn [int] int)] : int
+  (let [h (if c f a2)]
+    (h 10)))
+(defn by-match [n : int f : (fn [int] int) g : (fn [int] int)] : int
+  (let [h (match n 0 f 1 g _ a2)]
+    (h 10)))
+(defn perf [c : bool f : (fn [int] int) g : (fn [int] int)] : int
+  (let [h (if c f g)
+        q (perform (Ask))]
+    (+ q (h 10))))
+(defn twice [c : bool f : (fn [int] int) g : (fn [int] int)] : int
+  (let [h (if c f g)]
+    (+ (h 1) (h 2))))
+(defn drive [k : int] : int
+  (+ (pick (> k 1) (fn [x : int] : int (+ x k)) (fn [x : int] : int (* x k)))
+     (+ (mixed (> k 1) k (fn [x : int] : int (+ x k)))
+        (+ (named (> k 1) (fn [x : int] : int (+ x k)))
+           (+ (by-match k (fn [x : int] : int (+ x k)) (fn [x : int] : int (* x k)))
+              (twice (> k 1) (fn [x : int] : int (+ x k)) (fn [x : int] : int (* x k))))))))
+(defn drive-perf [k : int] : int
+  (handle (perf (> k 1) (fn [x : int] : int (+ x k)) (fn [x : int] : int (* x k)))
+    (Ask [] ^multishot r) (+ (resume r 100) (resume r 200))))
+(defn main [] : int
+  (println (drive 0))
+  (println (drive 1))
+  (println (drive 2))
+  (println (drive-perf 1))
+  (println (drive-perf 2))
+  0)

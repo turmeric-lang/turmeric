@@ -1,0 +1,20 @@
+;; expect: leak
+;; warns: TUR-W0731
+;; prints: 6 1
+;; The attack on n797's fix: the wildcard arm covers a constructor that
+;; holds two vectors.  112 B with the flag and with none, and the warning
+;; stays.
+(defdata Ch (Link (fn [int] int) (Vec int) Ch) (Pair (Vec int) (Vec int)) (End))
+(def keep (:: (vec-new) (Vec (Vec int))))
+(defn stash [v : (Vec int)] : int
+  (let [n (vec-len v)]
+    (vec-push! keep v)
+    n))
+(defn eat [c : Ch x : int] : int
+  (match c
+    (Link f v t) (eat t (+ (stash v) (f x)))
+    _            x))
+(defn main [] : int
+  (println (eat (Link (fn [x : int] : int (+ x 3)) (vec-of 3 2) (Pair (vec-of 1) (vec-of 2 3))) 1))
+  (println (vec-len keep))
+  0)

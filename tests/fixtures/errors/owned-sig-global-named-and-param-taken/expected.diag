@@ -1,0 +1,1 @@
+error [TUR-E0724]: owner not placed: a global container is handed to a function that discards elements through that parameter and reads a global by name

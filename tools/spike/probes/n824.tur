@@ -1,0 +1,19 @@
+;; expect: leak
+;; warns: TUR-W0731
+;; prints: 4 9
+;; The attack on n819's fix: the function is named as a value, so not
+;; every use of it is a call the pass can see.  40 B with the flag and
+;; with none, and the warning stays.
+(defdata Box (B (fn [int] int)) (E))
+(defstruct V [b : Box n : int])
+(defn out-b [k : int] : V
+  (let [o (B (fn [x : int] : int (+ x k)))
+        w (V o 4)]
+    w))
+(defn ap [f : (fn [int] V) k : int] : int
+  (. (f k) n))
+(defn main [] : int
+  (println (ap out-b 6))
+  (let [v (out-b 7)]
+    (println (match (. v b) (B h) (h 2) (E) 0)))
+  0)

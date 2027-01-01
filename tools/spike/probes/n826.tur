@@ -1,0 +1,19 @@
+;; expect: leak
+;; warns: TUR-W0731
+;; prints: 6 6
+;; The attack on n819's fix: the caller puts the struct in a global, three
+;; times.  96 B with the flag and with none, and both warnings stay
+;; (TUR-W0725 on the global too; the header can name one code).
+(defdata Box (B (fn [int] int)) (E))
+(defstruct V [b : Box n : int])
+(def ^mut keptv (V (E) 0))
+(defn out [k : int] : V
+  (let [o (B (fn [x : int] : int (* x k)))
+        w (V o 3)]
+    w))
+(defn keep [k : int] : int
+  (do (set! keptv (out k)) k))
+(defn main [] : int
+  (println (+ (keep 1) (+ (keep 2) (keep 3))))
+  (println (match (. keptv b) (B h) (h 2) (E) 0))
+  0)

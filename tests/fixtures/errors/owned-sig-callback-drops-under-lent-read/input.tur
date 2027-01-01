@@ -1,0 +1,13 @@
+;; owned-containers-plan P5: `app` lends an element of its container
+;; parameter to its function parameter, and the caller's lambda replaces
+;; that element before it reads its argument -- a heap use after free
+;; before.
+(defn app [vs : (Vec (Vec int)) f : (fn [^borrow (Vec int)] int)] : int
+  (f (vec-get vs 0)))
+
+(defn go [k : int] : int
+  (let [v (vec-of (vec-of 1 2))]
+    (app v (fn [^borrow x : (Vec int)] : int
+             (do (vec-set! v 0 (vec-of 9)) (vec-len x))))))
+
+(defn main [] : int (do (println (go 1)) 0))

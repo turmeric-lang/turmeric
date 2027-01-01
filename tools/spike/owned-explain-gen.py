@@ -205,6 +205,120 @@ MORE = {
    "Accepted: `rotate` reads the global itself, before it assigns it.")],
 }
 
+# One pair more for each message that had none (step 8, twenty-sixth part).
+# Two messages still have none, and tests/check-osig-reasons.py names them.
+for _topic, _stem, _rn, _an in [
+ ('moved', 'moved-4',
+  "Refused: `rows` moved out of `b` into `all`, and `size` is then handed\n"
+  "the whole of `b`.",
+  "Accepted: use the whole struct before a field moves out of it."),
+ ('moved', 'moved-5',
+  "Refused: `go` captured `v`, and is called after `eat` took `v`.",
+  "Accepted: call it before the move."),
+ ('moved', 'moved-6',
+  "Refused: `eat` took `v`, and the loop assigns `v`, which frees the old\n"
+  "value: on the first turn, one that is gone.",
+  "Accepted: give `v` a value again before the loop."),
+ ('view', 'view-5',
+  "Refused: `o` views the field `args`, and the first `match` moved the\n"
+  "vector out of that field.",
+  "Accepted: use the view before the move."),
+ ('view', 'view-6',
+  "Refused: `v` is handed to `both`, which takes it, and the second\n"
+  "argument assigns `v`.",
+  "Accepted: assign it after the call."),
+ ('view', 'view-7',
+  "Refused: the first argument views the field `xs`, and the second hands\n"
+  "the same field to `sum-into`, which takes it.",
+  "Accepted: read the plain value first."),
+ ('view', 'view-8',
+  "Refused: the `if` yields `v` on one path, and the other path moved `v`.",
+  "Accepted: each path yields a plain value."),
+ ('view', 'view-9',
+  "Refused: `w` is a view of the field `xs`, and `set!` would make it the\n"
+  "owner of a new vector.",
+  "Accepted: a local of its own for the new vector."),
+ ('part', 'part-4',
+  "Refused: `make-row` is written in C, which the compiler cannot read,\n"
+  "so nobody is known to own `r`, and `rows` needs an owner's value.",
+  "Accepted: `^own` before the return type says each call makes a new\n"
+  "vector."),
+ ('part', 'part-5',
+  "Refused: the store would leave one vector in two fields of `bag`.",
+  "Accepted: assign the global whole; its own parts may move into the new\n"
+  "value."),
+ ('part', 'part-6',
+  "Refused: `items` is on its way out of `bag` while `names-len` reads\n"
+  "`bag`.",
+  "Accepted: make the call first."),
+ ('outlives', 'outlives-4',
+  "Refused: each branch makes a `Box` and yields a view of its field; the\n"
+  "`Box` is freed when the branch ends.",
+  "Accepted: the `if` yields the `Box`, and `b` owns it."),
+ ('outlives', 'outlives-5',
+  "Refused: `a` is a part of what `make-two` returned, which is freed\n"
+  "once the `match` has its value.",
+  "Accepted: `t` owns it until the function ends."),
+ ('global', 'global-4',
+  "Refused: `use` is handed a view of an element of `rows`, and\n"
+  "overwrites an element of `rows`, which frees it.",
+  "Accepted: read the plain value first."),
+ ('global', 'global-5',
+  "Refused: the lambda is called out of `fns` and overwrites a slot of\n"
+  "`fns`: its own, here, so it would free itself while it runs.",
+  "Accepted: a lambda that leaves the vector alone."),
+ ('global', 'global-6',
+  "Refused: `r` views an element of `rows`, and `grow` overwrites one.",
+  "Accepted: read the plain value before the call."),
+ ('global', 'global-7',
+  "Refused: the lambda in `shown` holds a view of `rows`. The assignment\n"
+  "hands the old `rows` to `keep-long`, which frees it when it is short.",
+  "Accepted: the lambda holds the length, a plain value, so nothing\n"
+  "else holds `rows` when the assignment takes it."),
+ ('fn-value', 'fn-value-5',
+  "Refused: `c-len` is written in C, which the compiler cannot read, so it\n"
+  "may keep `v`; then `len-of` may, and `k` is `len-of` as a value.",
+  "Accepted: `^borrow` says the C code keeps nothing."),
+ ('discard', 'discard-2',
+  "Refused: `checksum` is written in C and may keep the element, so\n"
+  "nothing is known to own `rows`, and `overwrite!` discards from it.",
+  "Accepted: `^borrow` says the C code keeps nothing."),
+ ('discard', 'discard-3',
+  "Refused: `first-after-pop` reads an element of `a` and pops `b`. Handed\n"
+  "one vector for both, the pop frees the element it is reading.",
+  "Accepted: the two parameters are two vectors."),
+ ('discard', 'discard-4',
+  "Refused: `with-first` holds a read of `v`'s first element while it\n"
+  "calls the lambda, and the lambda pops `v`.",
+  "Accepted: pop after the call."),
+ ('discard', 'discard-5',
+  "Refused: `first-len` is lent `rows` and calls `drop-last!`, which pops\n"
+  "`rows` by name under the read it holds.",
+  "Accepted: call `drop-last!` after `first-len` has returned."),
+ ('discard', 'discard-6',
+  "Refused: `pop-and-read` reads `rows` by name and pops its parameter.\n"
+  "Handed `rows`, it pops the element it is reading.",
+  "Accepted: hand it another vector."),
+ ('discard', 'discard-7',
+  "Refused: `on-tick` holds a lambda that pops `v`, and `first-len` calls\n"
+  "`on-tick` while it holds a read of `v`'s first element.",
+  "Accepted: the lambda leaves `v` alone."),
+ ('order', 'order-2',
+  "Refused: the value of `pick` views its second argument, a new vector.\n"
+  "That has to be bound before the call -- ahead of the first argument,\n"
+  "which the program computes first.",
+  "Accepted: bind it with a `let`."),
+ ('tail', 'tail-2',
+  "Refused: `g` views `v`, so `v` would have to be freed after the tail\n"
+  "call, and then the call is no longer a loop.",
+  "Accepted: bind the call's result; the call uses the stack."),
+ ('form', 'form-3',
+  "Refused: `eat` takes `v` inside an `unsafe` form, which the pass does\n"
+  "not rewrite.",
+  "Accepted: move it outside the form."),
+]:
+    MORE.setdefault(_topic, []).append((_stem, _rn, _an))
+
 REASONS = [
  # moved
  ("used after it was moved", 'moved', "read what you need from it before the move, or move it last"),
@@ -230,6 +344,7 @@ REASONS = [
  ("a value a global (or an unknown call) holds is stored where an owner is needed", 'part', "store a new value: the global or the callee keeps its own"),
  ("a store into one field of a global moves another part of the global out", 'part', "store a new value, or take the part out first"),
  ("a global is taken apart while a call may read or assign a global", 'part', "make the call first and bind its result, then take the global apart"),
+ ("a global that was handed to code which may still hold it is taken by its own assignment", 'global', "keep a plain value read from the global in place of a view of it, or assign a value that does not take the old one"),
  # kept
  ("a borrowed parameter is kept", 'kept', "write `^own` on the parameter (or drop `^borrow`); in a lambda, store a value the lambda makes"),
  ("a value a closure or an untyped call may still hold is moved", 'kept', "move it before the closure is made, or do not capture it"),
@@ -259,6 +374,10 @@ REASONS = [
  # discard
  ("a callee or lambda discards elements of a container nobody here owns", 'discard', "discard elements only of a container this function owns or was given"),
  ("a callee or lambda discards elements of a container that was handed to code which may still hold them", 'discard', "do not hand an element to unread code before the container discards it; an inline-C parameter that keeps nothing can say `^borrow`"),
+ ("one container is handed for two parameters of a call that discards elements through one of them", 'discard', "hand the call two containers, or read what you need from the element into a plain value before the call"),
+ ("a container a lambda may discard elements of is handed to a call that may run that lambda", 'discard', "make the change after the call, or have the lambda work on a container of its own"),
+ ("a global container is handed to a call that may discard elements of a global", 'discard', "make the change after the call, or hand the call a container that is not a global"),
+ ("a global container is handed to a function that discards elements through that parameter and reads a global by name", 'discard', "hand it a container that is not a global, or let the function use the global by name throughout"),
  ("a callee or lambda discards elements of a global that was handed to code which may still hold them", 'discard', "do not hand an element to unread code before the global discards it; an inline-C parameter that keeps nothing can say `^borrow`"),
  # order
  ("a fresh value is read where the order of the operands before it cannot be kept: bind it with a let", 'order', "bind the new value with a `let` before the call"),
@@ -321,9 +440,18 @@ def main():
                 body += textwrap.wrap(help_, 74, initial_indent="      ", subsequent_indent="      ")
         for l in body:
             assert len(l) <= 84, l
-        out.append('    { "%s", "%s",' % (name, title))
+        # (in parts: C99 promises a string literal of 4095 characters, and
+        # the build holds the compiler to that -- -Woverlength-strings)
+        out.append('    { "%s", "%s", {' % (name, title))
+        size, parts = 0, 1
         for l in body:
+            if size + len(l) + 1 > 3000:
+                out[-1] += ","
+                size, parts = 0, parts + 1
+            size += len(l) + 1
             out.append("      " + cstr(l))
+        assert parts <= 8, (name, parts)   # OsigTopic.text in diag.c
+        out.append("      }")
         out.append("    },")
     out.append("};")
     text = "\n".join(out) + "\n"

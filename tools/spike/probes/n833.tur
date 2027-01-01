@@ -1,0 +1,15 @@
+;; expect: refused
+;; A read of an element of a global is held across a call of a global that
+;; holds a function value, and the lambda main puts there pops the global.
+;; Until 2027-01-01 a call of such a global was read as a call of a C
+;; function that touches nothing: accepted, and a heap-use-after-free.
+(def ^mut handler : (fn [int] int) (fn [k : int] : int 0))
+(def ^mut G : (Vec (Vec int)) (vec-of (vec-of 1 2)))
+(defn g [] : int
+  (let [x (vec-get G 0)]
+    (handler 1)
+    (vec-len x)))
+(defn main [] : int
+  (set! handler (fn [k : int] : int (do (vec-pop! G) 0)))
+  (println (g))
+  0)

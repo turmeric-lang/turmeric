@@ -1,0 +1,16 @@
+;; expect: leak
+;; warns: TUR-W0727
+;; prints: -17
+;; The attack on n768: a sum inside a sum, `(Some (B (fn ..)))`, held
+;; across a `perform` a handler resumes twice.  The base compiler frees
+;; no lambda that deep (24 B, with the flag or without), the emitter
+;; registers nothing for `o`, and TUR-W0727 is still said of it.
+(defeffect Pick [] : int)
+(defdata Box (B (fn [int] int)) (E))
+(defn c2 [k : int] : int
+  (let [o (Some (B (fn [x : int] : int (- x k))))
+        j (perform (Pick))]
+    (match o (Some b) (match b (B h) (h j) (E) 0) (None) 0)))
+(defn main [] : int
+  (println (handle (c2 10) (Pick [] ^multishot k) (+ (resume k 1) (resume k 2))))
+  0)

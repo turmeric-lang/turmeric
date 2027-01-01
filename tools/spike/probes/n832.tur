@@ -1,0 +1,35 @@
+;; expect: leak
+;; warns: TUR-W0731
+;; prints: 0 2
+;; OPEN.  Found while cutting down the generator's seed 249 program 29.
+;; A `match` on a field of a struct written in place, where the field is
+;; written as `None`, so the `Some` arm can never run.  The struct's
+;; other field, `(mk 3)`, leaks: 56 B with the flag, 112 B with none.
+;; The only warning names the arm's binder 'm11', which never exists,
+;; so the leak is warned under the wrong name.  Step 8, thirty-fifth
+;; part.
+(defstruct St [o : (Option (Vec int)) xs : (Vec int)])
+(defn pick [A] [c : int a : A b : A] : A (if (> c 0) a b))
+(defn mk [n : int] : (Vec int)
+  (let [v (:: (vec-new) (Vec int))]
+    (let [^mut i 0]
+      (while (< i n)
+        (vec-push! v i)
+        (set! i (+ i 1))))
+    v))
+
+(defn main [] : int
+  (do
+    (match (. (St (:: (None) (Option (Vec int))) (mk 3)) o)
+      (Some m11)
+      (let [v12 : (Vec int)
+            (pick 0 (vec-of 9 6 0) m11)]
+        (do
+          (println 1)
+          0))
+      (None)
+      (do
+        (println 0)
+        0))
+    (println (vec-len (mk 2)))
+    0))

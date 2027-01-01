@@ -1,0 +1,15 @@
+;; expect: leak
+;; warns: TUR-W0731
+;; prints: 6 7
+;; The attack on n778's fix: a struct that holds a vector, in an
+;; unascribed `(Ok h)`.  112 B with the flag and with none (two vectors);
+;; 176 B with the flag and TUR_OSIG_NO_NOGLUE_BASE_FREE=1 (the two nodes
+;; and the two struct boxes as well).
+(defstruct Hold [n : int v : (Vec int)])
+(defn u-vec [k : int] : int
+  (let [r (Ok (Hold k (vec-of k 2 3)))]
+    (match r (Ok h) (+ (.n h) (vec-len (.v h))) (Err e) 0)))
+(defn main [] : int
+  (println (u-vec 3))
+  (println (u-vec 4))
+  0)

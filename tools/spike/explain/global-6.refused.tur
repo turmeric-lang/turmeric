@@ -1,0 +1,11 @@
+;; refused: a view of a part is kept of a local a lambda may change
+(defn main [] : int
+  (let [rows (:: (vec-new) (Vec (Vec int)))
+        grow (fn [k : int] : int
+               (do (vec-set! rows 0 (vec-of k))
+                   k))]
+    (vec-push! rows (vec-of 1 2))
+    (let [r (vec-get rows 0)]
+      (println (grow 5))
+      (println (vec-len r)))
+    0))

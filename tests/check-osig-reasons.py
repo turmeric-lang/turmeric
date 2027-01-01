@@ -19,6 +19,22 @@ import os, re, subprocess, sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
+# Messages no program has been found to print on its own, so they have no
+# example pair (the topic's other pairs still show the rewrite).  Each needs
+# a refusal the pass's earlier rounds do not turn into another message:
+#   - the lambda one: a lambda that takes over one captured function value
+#     and borrows another.  Since the sole-reader rule borrows the first too
+#     where the second is borrowed, the nine shapes tried are all accepted.
+#   - the global one: a callee's discard from a global that a function walked
+#     LATER hands to unread code.  In every order tried the hand-over is
+#     known by then, and the message is the "nobody here owns" one.
+NO_PAIR = {
+    "a lambda owns one function value it captured and borrows another: bind the "
+    "lambda's result outside it, or capture one of them",
+    "a callee or lambda discards elements of a global that was handed to code "
+    "which may still hold them",
+}
+
 
 def source_messages():
     src = open(ROOT + '/src/compiler/elab_ownsig.c').read()
@@ -79,12 +95,34 @@ def main():
             print("check-osig-reasons: docs/guides/owned-sig-guide.md shows a program that is "
                   "not a file under tools/spike/explain/ (first line: %s)" % block.strip().split('\n')[0])
             bad = 1
+    # every message is the first line of a refused example, which
+    # owned-explain.sh holds the compiler to, beside its accepted rewrite
+    shown = set()
+    for name in os.listdir(exdir):
+        if name.endswith('.refused.tur'):
+            first = open(exdir + '/' + name).readline().rstrip('\n')
+            if first.startswith(';; refused: '):
+                shown.add(first[len(';; refused: '):])
+            if not os.path.exists(exdir + '/' + name[:-len('.refused.tur')] + '.accepted.tur'):
+                print("check-osig-reasons: tools/spike/explain/%s has no accepted rewrite beside it" % name)
+                bad = 1
+    for m in sorted(table - shown - NO_PAIR):
+        print("check-osig-reasons: no tools/spike/explain/<topic>-N.refused.tur starts "
+              "`;; refused: %s`" % m)
+        bad = 1
+    for m in sorted(NO_PAIR & shown):
+        print("check-osig-reasons: a pair now shows this message; take it off NO_PAIR: %s" % m)
+        bad = 1
+    for m in sorted(NO_PAIR - table):
+        print("check-osig-reasons: NO_PAIR names a message that has no row: %s" % m)
+        bad = 1
     if bad:
         print("check-osig-reasons: add the row in tools/spike/owned-explain-gen.py, run it, "
               "and run tools/spike/owned-explain.sh")
     else:
-        print("PASS check-osig-reasons (%d reasons in %d topics, each with a tested example pair)"
-              % (len(rows), len({t for _, t in rows})))
+        print("PASS check-osig-reasons (%d reasons in %d topics; %d with a tested example pair "
+              "of their own, %d listed as having none)"
+              % (len(rows), len({t for _, t in rows}), len(table & shown), len(NO_PAIR)))
     sys.exit(bad)
 
 

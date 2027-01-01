@@ -1,0 +1,31 @@
+;; expect: clean
+;; warns: none
+;; prints: 9 5 15 5
+;; A lambda, or a struct that owns only lambdas, bound right before a
+;; lambda that captures it and leaves: the base compiler makes the leaving
+;; lambda's captured data its owner (Binding.owned_by_capture), decided
+;; after the pass has run.  TUR-W0731 ("a lambda that may outlive it
+;; captured it ... so it leaks") was said of each.  It waits for the
+;; emitter since step 8's thirtieth part.  TUR_OSIG_NO_ENV_OWNED_QUIET=1
+;; for the four warnings.
+(defstruct Holder [run : (fn [int] int) tag : int])
+(defstruct ^copy C [run : (fn [int] int) tag : int])
+(defn twice-of [k : int] : (fn [int] int)
+  (let [step (fn [x : int] : int (+ x k))]
+    (fn [x : int] : int (step (step x)))))
+(defn cap-copy [k : int] : (fn [int] int)
+  (let [h (C (fn [x : int] : int (- x k)) 3)]
+    (fn [x : int] : int ((.run h) x))))
+(defn cap-move [k : int] : (fn [int] int)
+  (let [h (Holder (fn [x : int] : int (+ x k)) 3)]
+    (fn [x : int] : int ((.run h) x))))
+(defn capture-out [k : int] : (fn [int] int)
+  (let [cap (fn [x : int] : int (- x k))
+        h   (Holder cap 3)]
+    (fn [x : int] : int ((.run h) x))))
+(defn main [] : int
+  (let [w (twice-of 4)] (println (w 1)))
+  (let [f (cap-copy 5)] (println (f 10)))
+  (let [g (cap-move 5)] (println (g 10)))
+  (let [h (capture-out 5)] (println (h 10)))
+  0)

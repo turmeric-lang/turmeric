@@ -1,0 +1,11 @@
+;; prints: 6 2
+(defn mk [n : int] : (Vec int) (vec-of n n))
+(defn both [^own v : (Vec int) w : (Vec int)] : int
+  (+ (vec-len v) (vec-get w 0)))
+(defn main [] : int
+  (let [^mut v (mk 1)
+        w      (mk 4)]
+    (println (both v w))
+    (set! v (mk 9))
+    (println (vec-len v))
+    0))

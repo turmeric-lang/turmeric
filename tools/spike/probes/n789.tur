@@ -1,0 +1,25 @@
+;; expect: clean
+;; warns: none
+;; prints: 10 20 18
+;; n786 in a generic function, where the two parameters are written plain
+;; (no box is made around either): the local is a view of one of two
+;; parameters that only the calls read, and a parameter outlives them, so
+;; neither is given up.  Before step 8's thirty-second part both were, and
+;; a caller's lambdas leaked: 72 B here with the flag, none with no flag,
+;; TUR-W0731 on each parameter.  TUR_OSIG_NO_CALLED_LOCAL_JOIN=1.
+(defn gpick [A] [c : bool f : (fn [A] A) g : (fn [A] A) x : A] : A
+  (let [h (if c f g)]
+    (h x)))
+(defn gmatch [A] [n : int f : (fn [A] A) g : (fn [A] A) e : (fn [A] A) x : A] : A
+  (let [h (match n 0 f 1 g _ e)]
+    (h (h x))))
+(defn drive [k : int] : int
+  (let [p (fn [x : int] : int (+ x k))
+        q (fn [x : int] : int (* x k))
+        r (fn [x : int] : int (- x k))]
+    (+ (gpick (> k 1) p q 10) (gmatch k p q r 10))))
+(defn main [] : int
+  (println (drive 0))
+  (println (drive 1))
+  (println (drive 2))
+  0)

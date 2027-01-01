@@ -1,0 +1,13 @@
+;; refused: a loop reads what it captured after it was moved
+(defn eat [^own v : (Vec int)] : int
+  (vec-len v))
+
+(defn main [] : int
+  (let [v (vec-of 3 4)]
+    (letrec [go (fn [i : int] : int
+                  (if (< i 2)
+                    (go (+ i 1))
+                    (+ i (vec-len v))))]
+      (println (eat v))
+      (println (go 0))))
+  0)

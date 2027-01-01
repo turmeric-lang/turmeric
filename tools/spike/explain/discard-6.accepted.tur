@@ -1,0 +1,10 @@
+;; prints: 2
+(def ^mut rows : (Vec (Vec int)) (vec-of (vec-of 1 2)))
+(defn pop-and-read [b : (Vec (Vec int))] : int
+  (let [x (vec-get rows 0)]
+    (vec-pop! b)
+    (vec-len x)))
+(defn main [] : int
+  (let [w (vec-of (vec-of 3))]
+    (println (pop-and-read w)))
+  0)

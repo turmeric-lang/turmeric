@@ -1,0 +1,16 @@
+;; expect: clean
+;; warns: none
+;; prints: 12 15
+;; The attack on n811's fix: the local is built `Err`, and `Ok` is the arm
+;; that cannot run.  0 B with the flag, 48 B with none; warned with
+;; TUR_OSIG_NO_KNOWN_CTOR=1.
+(defstruct Handler [n : int f : (fn [int] int)])
+(defn pick [k : int] : (fn [int] int)
+  (let [r (Err (Handler k (fn [x : int] : int (* x k))))]
+    (match r
+      (Ok v)  (fn [x : int] : int (+ x v))
+      (Err h) (. h f))))
+(defn main [] : int
+  (let [g (pick 4)] (println (g 3)))
+  (let [g (pick 5)] (println (g 3)))
+  0)

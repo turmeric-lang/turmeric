@@ -8,12 +8,13 @@ asked about (a struct holding a vector, read back from the carrier: clean).
 **Not fixed:** a cast of a call whose value is not known to be owned -- a
 constrained generic that hands back its own parameter
 (`(defn same [^m] [^Applicative m x : (m (Vec int))] : (m (Vec int)) x)`,
-probe `n390`) -- still makes the caller opaque, and the vector leaks
-silently. Fixing that needs the second direction below (the instantiated,
+probe `n390`) -- still makes the caller opaque, and the vector leaks.
+Since 2026-12-27 the build says so: `TUR-W0733` names the caller as not
+checked, and the cast as the reason. The leak is the same. Fixing that needs the second direction below (the instantiated,
 ground result type), or the cast reading the callee's "hands back parameter
 N" summary.
 
-**Severity:** low (silent leak, `--enable=owned-sig` only; the base compiler
+**Severity:** low (a leak, warned since 2026-12-27; `--enable=owned-sig` only; the base compiler
 leaks the same bytes). Found 2026-12-20 writing the P5 probes of
 [owned-signatures-spike-plan](../upcoming/owned-signatures-spike-plan.md).
 

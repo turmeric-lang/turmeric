@@ -1,0 +1,27 @@
+;; expect: leak
+;; warns: none
+;; prints: 7 33 0
+;; OPEN.  A lambda made by a call of a function with a typeclass constraint,
+;; handed to a call, in a function that performs.  The continuation-passing
+;; backend has no lowering for a `let` bound to such a call, so the pass
+;; does not bind the argument there (head_calls_constrained) and nobody
+;; frees the lambda: 24 B, the same with no flag.  Bound, as it was for one
+;; build in step 8's twenty-seventh part, the program did not build (the
+;; class needs its second instance for that).  From generated program 53 of
+;; seed 146.
+(defstruct TA [n : int])
+(defstruct TB [n : int])
+(defeffect Ask [n : int] : int)
+(defn adder [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+(defclass Tag [t] (tagf [w : t f : (fn [int] int)] : (fn [int] int)))
+(definstance Tag [TA] (tagf [w f] f))
+(definstance Tag [TB] (tagf [w f] (adder (f (. w n)))))
+(defn via [T] [(Tag T)] [w : T f : (fn [int] int)] : (fn [int] int) (tagf w f))
+(defn call9 [f : (fn [int] int) a : int] : int (f a))
+(defn case1 [] : int
+  (do (println (call9 (via (TA 0) (adder 7)) 0))
+      (println (perform (Ask 1)))
+      0))
+(defn main [] : int
+  (println (handle (case1) (Ask [n] r) (resume r (+ n 32))))
+  0)

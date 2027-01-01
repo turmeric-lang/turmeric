@@ -1,0 +1,23 @@
+;; expect: leak
+;; warns: TUR-W0731
+;; prints: 4 0 3
+;; The attack on n819's fix: the struct is the function's value on one
+;; path only; and a holder that is not the value.  96 B with the flag and
+;; with none, and the warning stays.
+(defdata Box (B (fn [int] int)) (E))
+(defstruct V [b : Box n : int])
+(defn one-path [c : bool k : int] : V
+  (let [o (B (fn [x : int] : int (* x k)))
+        w (V o 3)]
+    (if c w (V (E) 0))))
+(defn not-value [k : int] : int
+  (let [o (B (fn [x : int] : int (* x k)))
+        w (V o 3)]
+    (. w n)))
+(defn main [] : int
+  (let [a (one-path true 2)]
+    (println (match (. a b) (B h) (h 2) (E) 0)))
+  (let [a (one-path false 2)]
+    (println (match (. a b) (B h) (h 2) (E) 0)))
+  (println (not-value 7))
+  0)

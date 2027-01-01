@@ -8,6 +8,8 @@
 /* Emit a complete C99 program from a typed Expr program (EX_PROGRAM). Returns
  * 0 on success, -1 on error (diagnostics already emitted). */
 int emit_program(Buf *out, const Expr *program);
+/* owned-sig (elab_ownsig.c): every unit is emitted; say the warnings that waited for the emitter's answer. */
+void elab_ownsig_emit_done(void);
 
 /* project-mode-rc-runtime-preamble-missing (owner-TU design): emit the shared
  * inline C runtime as an include-guarded header (`tur_runtime.h`).  Every module

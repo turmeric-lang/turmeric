@@ -1,0 +1,19 @@
+;; expect: leak
+;; warns: TUR-W0731
+;; prints: 2 2
+;; The attack on n779: the same function, and one call that hands it a
+;; struct that owns a vector.  Nothing frees the vector (56 B, with the
+;; flag or without), and the warning stands: one call binds the type
+;; variable to a type the pass tracks.  (With a class of the program's own
+;; in place of `Eq` the pass reads the method, frees the vector and says
+;; nothing.)
+(defstruct Bag [v : (Vec int) n : int])
+(definstance Eq [Bag]
+  (eq? [a b] : bool (= (. a n) (. b n))))
+(defn apply1 [f : (fn [int] int) x : int] : int (f x))
+(defn gen-eq [T] [(Eq T)] [v : T m : int] : int
+  (apply1 (fn [y : int] : int (if (eq? v v) y 0)) m))
+(defn main [] : int
+  (println (gen-eq 2 2))
+  (println (gen-eq (Bag (vec-of 1 2) 2) 2))
+  0)

@@ -1,0 +1,11 @@
+;; owned-containers-plan P7: `f` holds a read of an element of the global
+;; `G`, named in its body, while it pops its parameter. Handed `G` there, the
+;; pop frees the element under the read.
+(def ^mut G (vec-of (vec-of 1 2)))
+
+(defn f [b : (Vec (Vec int))] : int
+  (let [x (vec-get G 0)]
+    (vec-pop! b)
+    (vec-len x)))
+
+(defn main [] : int (do (println (f G)) 0))

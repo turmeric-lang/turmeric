@@ -85,7 +85,10 @@ SILENT-LEAK(base) (a NOTE line) and does not fail the run -- unless the
 program has a clause that does not resume and the same program with every
 clause resuming leaks less: then the abort leak went unwarned, and it is a
 SILENT-LEAK.  "Warned" means any TUR-W0721 to W0732 in the build, so an
-unwarned leak in a program with some other warning passes.
+unwarned leak in a program with some other warning passes.  TUR-W0733 ("a
+function is not checked") does not count: it names a function, not what
+leaks, and counting it would pass every leak of a program that has one
+unchecked function anywhere.  A leak it does explain is classified by hand.
 
 Steering
 --------
@@ -145,7 +148,8 @@ Its first standing run, seeds 1 to 20 (6,000 programs, 2026-12-23), found:
     Reducing it found hole 33, the pass's own form of it.  Probes n536, n537.
   - two base-compiler wrong answers (seed 3: a container field read after a
     later argument assigns it, already reported; seed 15:
-    docs/reported/if-with-generic-call-branch-yields-none.md).
+    docs/archive/if-with-generic-call-branch-yields-none.md, fixed
+    2026-12-27).
   - one unwarned leak that is the base compiler's (seed 12): the flag-off
     arm could not build, so it was not compared.  Such a program is now
     compared with its performs resolved.
@@ -398,7 +402,12 @@ class Gen:
             if k == "lit":
                 return ("lit", self.rng.randint(0, 9))
             if k == "var":
-                return ("var", self.pick_var(env, "int"))
+                # (pick_var is partly random -- it lets a moved or stale name
+                # through one time in twenty -- so the name the test above
+                # found may not be found again: seed 233 program 211 died on
+                # ("var", None).  A literal then; no other program changes.)
+                v = self.pick_var(env, "int")
+                return ("var", v) if v else ("lit", self.rng.randint(0, 9))
             if k in ("len", "sum"):
                 return (k, self.expr("V", env, d - 1))
             if k == "first":

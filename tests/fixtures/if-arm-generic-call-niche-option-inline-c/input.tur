@@ -1,0 +1,46 @@
+;; The merge of a niche `(Option P)` where an arm is an inline-C producer,
+;; whose result is the carrier word and does have to be unwrapped -- once.
+;; Twin of if-arm-generic-call-niche-option, which holds the arms that are
+;; already the payload pointer.
+(defn ident [A] [x : A] : A x)
+(defn optlen [o : (Option (Vec int))] : int
+  (match o (Some v) (vec-len v) (None) -1))
+(defn mk-c [v : (Vec int)] : (Option (Vec int))
+  ```c
+  return tur_some_ptr((void *)(intptr_t)v);
+  ```)
+(defn mk-n [] : (Option (Vec int))
+  ```c
+  return tur_none();
+  ```)
+(defn main [] : int
+  ;; a producer against a generic call, either way round: 2 2 -1
+  (println (optlen (if (> 2 2) (ident (Some (vec-of 7))) (mk-c (vec-of 1 2)))))
+  (println (optlen (if (> 4 2) (mk-c (vec-of 1 2)) (ident (Some (vec-of 7))))))
+  (println (optlen (if (> 2 2) (ident (Some (vec-of 7))) (mk-n))))
+  ;; no generic call: 2 2 2 -1
+  (println (optlen (if (> 2 2) (Some (vec-of 7)) (mk-c (vec-of 1 2)))))
+  (println (optlen (if (> 4 2) (mk-c (vec-of 1 2)) (Some (vec-of 7)))))
+  (println (optlen (if (> 4 2) (mk-c (vec-of 1 2)) (mk-n))))
+  (println (optlen (if (> 2 2) (mk-c (vec-of 1 2)) (mk-n))))
+  ;; a producer at the end of an inner form, under a generic arm: 2 2 2 2 2
+  (println (optlen (if (> 2 2)
+                     (ident (Some (vec-of 7)))
+                     (if (> 1 0) (mk-c (vec-of 1 2)) (mk-n)))))
+  (println (optlen (if (> 2 2)
+                     (ident (Some (vec-of 7)))
+                     (do
+                       (mk-n)
+                       (mk-c (vec-of 1 2))))))
+  (println (optlen (if (> 2 2)
+                     (ident (Some (vec-of 7)))
+                     (let [q (vec-of 1 2)]
+                       (mk-c q)))))
+  (println (optlen (if (> 2 2)
+                     (ident (Some (vec-of 7)))
+                     (match 1
+                       1 (mk-c (vec-of 1 2))
+                       _ (mk-n)))))
+  (println (optlen (let [z (if (> 4 2) (mk-c (vec-of 1 2)) (mk-n))]
+                     (if (> 2 2) (ident (Some (vec-of 7))) z))))
+  0)

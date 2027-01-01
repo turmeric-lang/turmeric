@@ -1,0 +1,20 @@
+;; expect: leak
+;; warns: TUR-W0727
+;; prints: 42
+;; The attack on n773's fix: the chain lives across a perform that is
+;; resumed twice.  56 B with the flag and with none; 144 B with the flag
+;; and TUR_OSIG_NO_SUM_LEFT_TO_BASE=1.
+(defdata Ch (Link (fn [int] int) (Vec int) Ch) (End))
+(defeffect Ask [] : int)
+(defn run [^borrow c : Ch x : int] : int
+  (match c
+    (Link f v t) (run t (+ (vec-len v) (f x)))
+    (End)        x))
+(defn a [k : int] : int
+  (let [c (Link (fn [x : int] : int (+ x k)) (vec-of 1 2) (End))
+        p (perform (Ask))]
+    (+ p (run c 1))))
+(defn main [] : int
+  (println (handle (a 3)
+             (Ask [] ^multishot r) (+ (resume r 10) (resume r 20))))
+  0)

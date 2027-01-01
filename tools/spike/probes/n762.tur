@@ -1,0 +1,21 @@
+;; expect: leak
+;; warns: TUR-W0730
+;; prints: 2 105
+;; The value a `match` reads, made in place, in an arm that performs under
+;; a handler that does not resume.  The pass frees it after the `match`, so
+;; it leaks when the continuation is dropped: 24 B, and none with no flag.
+;; Nothing said so before step 8's twenty-eighth part: the local the
+;; elaborator binds a scrutinee to has no name of the program's, and the
+;; warning skipped it.  It is named by its line now, as a temporary is.
+;; TUR_OSIG_NO_ABORT_SCRUT_WARN=1 for the silence.  From generated program
+;; 160 of seed 201.
+(defeffect Ask [n : int] : int)
+(defn case2 [] : int
+  (match (Some (fn [x : int] : int (+ x 1)))
+    (Some m15) (do (println (m15 1))
+                   (println (perform (Ask 8)))
+                   0)
+    (None) 0))
+(defn main [] : int
+  (println (handle (case2) (Ask [n] r) (+ n 97)))
+  0)

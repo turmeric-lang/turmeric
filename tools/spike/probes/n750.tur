@@ -1,0 +1,13 @@
+;; expect: clean
+;; warns: none
+;; prints: 2 1
+;; n747 as the pass accepts it: the plain value is read before the call.
+;; Clean with the flag; 56 B leaked with none (the elements `rows` discards).
+(def ^mut rows : (Vec (Vec int)) (vec-of (vec-of 1 2) (vec-of 3)))
+(defn use [n : int] : int
+  (do (vec-set! rows 0 (vec-of 9))
+      n))
+(defn main [] : int
+  (println (use (vec-len (vec-get rows 0))))
+  (println (vec-len (vec-get rows 0)))
+  0)

@@ -1,0 +1,20 @@
+;; expect: refused
+;; The attack on n778's fix: the arm hands the vector to a function that
+;; keeps it.  Refused ("a part of a local is stored where an owner is
+;; needed"), as before the fix: the pass takes no part out of a local it
+;; has no free for, which is what lets the base compiler's free of the
+;; node stand.  No flag: 0 B, prints 3 3 4 2.
+(def keep (:: (vec-new) (Vec (Vec int))))
+(defn stash [v : (Vec int)] : int
+  (let [n (vec-len v)]
+    (vec-push! keep v)
+    n))
+(defn u-vec [k : int] : int
+  (let [r (Ok (vec-of k 2 3))]
+    (match r (Ok v) (stash v) (Err e) 0)))
+(defn main [] : int
+  (println (u-vec 3))
+  (println (u-vec 4))
+  (println (vec-get (vec-get keep 1) 0))
+  (println (vec-len keep))
+  0)

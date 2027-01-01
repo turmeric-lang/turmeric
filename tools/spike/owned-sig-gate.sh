@@ -56,9 +56,19 @@ one() {
 }
 export -f one
 
-ls -d tests/fixtures/owned-sig-*/ | sed 's:/$::' | grep -E "${GATE_FILTER:-.}" \
-    | xargs -P "$JOBS" -I{} bash -c 'one {}' | sort > "$WORK/lines"
-cat "$WORK/lines"
+# (a fixture with no `requires.leak-check` pins an answer or a warning of a
+# program that leaks -- owned-sig-unchecked-fn-warned -- and is named, not
+# held: tests/run.sh checks what it prints)
+: > "$WORK/held"; : > "$WORK/notheld"
+for d in tests/fixtures/owned-sig-*/; do
+    d="${d%/}"
+    grep -qE "${GATE_FILTER:-.}" <<< "$d" || continue
+    if [ -f "$d/requires.leak-check" ]; then echo "$d" >> "$WORK/held"
+    else echo "SKIP $(basename "$d") -- no requires.leak-check" >> "$WORK/notheld"; fi
+done
+xargs -P "$JOBS" -I{} bash -c 'one {}' < "$WORK/held" | sort > "$WORK/lines"
+cat "$WORK/lines" "$WORK/notheld"
 pass=$(grep -c '^PASS' "$WORK/lines"); fail=$(grep -c '^FAIL' "$WORK/lines")
-echo "owned-sig-gate: $pass passed, $fail failed"
+skip=$(wc -l < "$WORK/notheld" | tr -d ' ')
+echo "owned-sig-gate: $pass passed, $fail failed, $skip not held"
 [ "$fail" -eq 0 ]

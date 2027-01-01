@@ -1,0 +1,24 @@
+;; expect: refused
+;; warns: none
+;; Hole 37.  A lambda stored in a global holds a view of `gk`.  The
+;; assignment of `gk` then reads `gk` into a struct built in place: the old
+;; vector is moved into the struct and freed with it once `.o` is read, and
+;; the lambda reads freed memory (heap-use-after-free under ASan; 0 B and
+;; the right answer with no flag, which frees nothing here).  Refused since
+;; step 8's twenty-eighth part: "a global that was handed to code which may
+;; still hold it is taken by its own assignment".  A plain `(set! gk (mk
+;; 0))` there keeps the old value and says so (TUR-W0725).  From generated
+;; program 194 of seed 184.  TUR_OSIG_NO_GTAKE_KEPT_REFUSAL=1 shows the
+;; memory error.
+(defstruct St [o : (Option (Vec int)) xs : (Vec int)])
+(def ^mut gk : (Vec int) (:: (vec-new) (Vec int)))
+(def ^mut gf : (fn [int] int) (fn [x : int] : int x))
+(defn mk [n : int] : (Vec int) (let [v (:: (vec-new) (Vec int))] (do (vec-push! v n) v)))
+(defn main [] : int
+  (let [v gk]
+    (do (set! gf (fn [x : int] : int (+ x (vec-len v))))
+        (set! gk (match (. (St (:: (None) (Option (Vec int))) gk) o)
+                   (Some m13) (vec-of 7 0)
+                   (None) (mk 0)))
+        (println (gf 1))
+        0)))

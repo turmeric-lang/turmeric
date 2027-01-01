@@ -136,7 +136,10 @@ step_probes() {
     wait
     tail -qn 1 "$W"/p[1234].log
     grep -h "PROBE FAIL" "$W"/p[1234].log
-    return 0
+    # every probe that leaks with no warning has its row in
+    # docs/reported/owned-sig-silent-leaks.md, and every leaking probe says
+    # whether its build warns
+    bash tools/spike/owned-leak-table.sh --check
 }
 step_gate() {
     bash tools/spike/owned-sig-gate.sh > "$W/gate.log" 2>&1

@@ -1,0 +1,9 @@
+;; refused: a container a lambda may discard elements of is handed to a call that may run that lambda
+(defn with-first [vs : (Vec (Vec int)) f : (fn [] int)] : int
+  (let [x (vec-get vs 0)]
+    (f)
+    (vec-len x)))
+(defn main [] : int
+  (let [v (vec-of (vec-of 1 2))]
+    (println (with-first v (fn [] : int (do (vec-pop! v) 0)))))
+  0)

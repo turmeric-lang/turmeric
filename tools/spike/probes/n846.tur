@@ -1,0 +1,13 @@
+;; expect: refused
+;; A lambda captured a read of an element, and is called after the
+;; container replaced that element.  (Fixture
+;; errors/owned-let-lambda-element-read-called-after-drop with a vector.)
+(defn len-after-reset [vs : (Vec (Vec int))] : int
+  (let [q (vec-get vs 0)
+        f (fn [] : int (vec-len q))]
+    (vec-set! vs 0 (vec-of 1))
+    (f)))
+(defn main [] : int
+  (let [v (vec-of (vec-of 10 20 30))]
+    (println (len-after-reset v)))
+  0)

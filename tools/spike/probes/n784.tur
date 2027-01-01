@@ -1,0 +1,27 @@
+;; expect: leak
+;; warns: TUR-W0731
+;; prints: 1 1 8 7
+;; The attacks on n783.  `stores`: the struct the sum went into is put in
+;; a global, so its drop is not written.  `nested`: what goes into the
+;; struct is a struct of a lambda, which the drop of the outer struct's
+;; sum fields does not reach.  Both leak as much with no flag
+;; (owned-leak-table.sh) and TUR-W0731 stands for both.
+(defdata Box (B (fn [int] int)) (E))
+(defstruct V [b : Box n : int])
+(defstruct Holder [run : (fn [int] int) tag : int])
+(defstruct Outer [h : Holder b : Box])
+(def ^mut keptv : V (V (E) 0))
+(defn stores [k : int] : int
+  (let [o (B (fn [x : int] : int (* x k)))
+        w (V o 3)]
+    (do (set! keptv w) 1)))
+(defn nested [k : int] : int
+  (let [h (Holder (fn [x : int] : int (+ x k)) 1)
+        w (Outer h (B (fn [x : int] : int (* x k))))]
+    (+ ((.run (.h w)) 1) (match (.b w) (B g) (g 1) (E) 0))))
+(defn main [] : int
+  (println (stores 3))
+  (println (stores 4))
+  (println (match (.b keptv) (B h) (h 2) (E) 0))
+  (println (nested 3))
+  0)

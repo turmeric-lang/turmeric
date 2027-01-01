@@ -2674,6 +2674,7 @@ bool osig_fn_leaf_on(void);
 bool osig_env_take_fnstruct(Elab *e, const Expr *lam, Binding *v);
 bool osig_type_droppable_fn(Elab *e, const Type *t);   /* owned-sig: a lambda is a part of a global's replaced value */
 bool osig_type_owns(Elab *e, const Type *t);
+bool osig_type_glue(Elab *e, const Type *t);
 int64_t osig_cell_desc(const Type *t);
 bool osig_type_unboxed_sum(Elab *e, const Type *t);
 Expr *osig_build_drop(Elab *e, Binding *v, Span span);

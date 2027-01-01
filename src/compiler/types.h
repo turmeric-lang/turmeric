@@ -505,6 +505,9 @@ static inline bool adt_uses_named_layout(const AdtDef *def) {
  * full_types, which are only forward-declared here).  See the definition and
  * docs/archive/history/struct-adt-convergence-s1-bridging-findings.md for the gate. */
 bool adt_is_byvalue_product(const AdtDef *def);
+/* owned-sig: a self-holding sum with both a lambda and a container, which
+ * the pass has no free for and leaves to the base compiler (types.c). */
+bool osig_sum_left_to_base(const AdtDef *def);
 
 /* adt-gadt-unification: true when `ctor` carries a result annotation that is
  * not the generic instantiation `(Name p1 ... pn)` of its type's own

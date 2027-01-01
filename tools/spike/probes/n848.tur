@@ -1,0 +1,18 @@
+;; expect: leak
+;; warns: none
+;; prints: 7
+;; A (Result Pt int) handed through a function that returns its parameter,
+;; then captured by a lambda that hands it back.  The pass follows reads of
+;; such a value out of a container and nothing else: for one commit
+;; (2027-01-01) this was refused, "a lambda's value must be owned".  The
+;; box leaks, as with no flag.
+(defstruct Pt [a : int])
+(defn mk-res [x : int] : (Result Pt int) (ok (Pt x)))
+(defn read-res [r : (Result Pt int)] : int
+  (if (ok? r) (.a (ok-val r)) -9999))
+(defn pass-res [n : int v : (Result Pt int)] : (Result Pt int)
+  (if (= n 0) v (pass-res (- n 1) v)))
+(defn via-fat [^fat f : (fn [] (Result Pt int))] : (Result Pt int) (f))
+(defn main [] : int
+  (println (read-res (let [c (pass-res 1 (mk-res 7))] (via-fat (fn [] c)))))
+  0)

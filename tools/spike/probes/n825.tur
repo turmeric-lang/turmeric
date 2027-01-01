@@ -1,0 +1,18 @@
+;; expect: clean
+;; warns: none
+;; prints: 3 10
+;; The attack on n819's fix: a call inside a lambda that reads one number
+;; of the struct.  The base compiler binds that call to a local of its own
+;; and frees it, so 0 B with the flag and with none.
+(defdata Box (B (fn [int] int)) (E))
+(defstruct V [b : Box n : int])
+(defn out [k : int] : V
+  (let [o (B (fn [x : int] : int (* x k)))
+        w (V o 3)]
+    w))
+(defn main [] : int
+  (let [g (fn [k : int] : int (. (out k) n))]
+    (println (g 2)))
+  (let [v (out 5)]
+    (println (match (. v b) (B h) (h 2) (E) 0)))
+  0)

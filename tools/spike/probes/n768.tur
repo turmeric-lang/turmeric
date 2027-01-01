@@ -1,0 +1,31 @@
+;; expect: clean
+;; warns: none
+;; prints: 17 23 14
+;; A struct or sum local that owns nothing but lambdas, held across a
+;; `perform` a handler resumes twice.  The base compiler reaps the lambda
+;; -- under the name it was bound to before the struct was built, or as
+;; the local's own payload -- and TUR-W0727 was said of the local anyway.
+;; It waits for the emitter since step 8's twenty-ninth part, as a lambda
+;; local's does.  TUR_OSIG_NO_PIN_HOLDER_DEFER=1 for the three warnings.
+(defeffect Pick [] : int)
+(defstruct Holder [run : (fn [int] int) tag : int])
+(defdata Box (B (fn [int] int)) (E))
+(defstruct W [b : (Option (fn [int] int)) n : int])
+(defn a1 [k : int] : int
+  (let [cap (fn [x : int] : int (+ x k))
+        h   (Holder cap 0)
+        j   (perform (Pick))]
+    ((.run h) j)))
+(defn a2 [k : int] : int
+  (let [o (B (fn [x : int] : int (+ x k)))
+        j (perform (Pick))]
+    (+ 3 (match o (B h) (h j) (E) 0))))
+(defn a3 [k : int] : int
+  (let [w (W (Some (fn [x : int] : int (* x k))) 3)
+        j (perform (Pick))]
+    (+ (.n w) (match (.b w) (Some h) (h j) (None) 0))))
+(defn main [] : int
+  (println (handle (a1 7) (Pick [] ^multishot k) (+ (resume k 1) (resume k 2))))
+  (println (handle (a2 7) (Pick [] ^multishot k) (+ (resume k 1) (resume k 2))))
+  (println (handle (a3 2) (Pick [] ^multishot k) (+ (resume k 1) (resume k 3))))
+  0)

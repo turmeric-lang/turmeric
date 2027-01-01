@@ -1,0 +1,17 @@
+;; expect: leak
+;; warns: TUR-W0731
+;; prints: 11 14
+;; A lambda local called once and then captured by a lambda that leaves.
+;; 48 B with the flag and with none, and TUR-W0731 on `f` is true of it.
+;; (Listed as a wrong warning from the thirtieth part of step 8 until it
+;; was measured again in the thirty-fourth.)
+(defn mk [k : int] : (fn [int] int)
+  (let [f (fn [x : int] : int (+ x k))
+        a (f 1)]
+    (fn [y : int] : int (+ a (f y)))))
+(defn main [] : int
+  (let [g (mk 4)]
+    (println (g 2)))
+  (let [g (mk 5)]
+    (println (g 3)))
+  0)

@@ -1,0 +1,7 @@
+;; prints: 1
+(defn pick [k : (Vec int) rows : (Vec (Vec int))] : (Vec int)
+  (vec-get rows (vec-len k)))
+(defn main [] : int
+  (let [rows (vec-of (vec-of 1 2) (vec-of 3))]
+    (println (vec-len (pick (vec-of 0) rows)))
+    0))

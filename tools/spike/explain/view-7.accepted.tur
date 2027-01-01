@@ -1,0 +1,9 @@
+;; prints: 4
+(defstruct Box [xs : (Vec int) n : int])
+(defn sum-into [n : int ^own v : (Vec int)] : int
+  (+ n (vec-len v)))
+(defn main [] : int
+  (let [b (Box (vec-of 3 3) 3)
+        n (vec-len (.xs b))]
+    (println (sum-into n (.xs b)))
+    0))

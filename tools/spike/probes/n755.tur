@@ -1,0 +1,24 @@
+;; expect: clean
+;; warns: none
+;; prints: 41
+;; A `match` of lambdas that capture nothing, as the arm of a `match` of
+;; lambdas, both scrutinees owned sums of lambdas, in a function that
+;; performs.  The frees go before each lambda (fn_tails_const looks through
+;; the `let` that binds the inner scrutinee).  Before step 8's twenty-seventh
+;; part the value was carried past the outer free in a local, which the
+;; effect backend does not lower: the program built without the flag and
+;; not with it ("this effect operation has no lowering here").  From
+;; generated program 158 of seed 149.
+(defeffect Ask [n : int] : int)
+(defn somef [k : int] : (Option (fn [int] int)) (Some (fn [x : int] : int (+ x k))))
+(defn case1 [] : int
+  (let [f5 : (fn [int] int)
+        (match (somef 5)
+          (Some m6) (match (somef 6)
+                      (Some m7) (fn [x : int] : int (+ x 1))
+                      (None) (fn [x : int] : int (+ x 3)))
+          (None) (fn [x : int] : int (+ x 2)))]
+    (+ (f5 0) (perform (Ask 3)))))
+(defn main [] : int
+  (println (handle (case1) (Ask [n] r) (resume r (+ n 37))))
+  0)

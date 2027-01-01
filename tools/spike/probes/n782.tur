@@ -1,0 +1,26 @@
+;; expect: leak
+;; warns: TUR-W0727
+;; prints: 9 30
+;; The attacks on n781.  `c-mut-struct`: a `^mut` struct of a lambda, not a
+;; sum, assigned after the `perform`; the base compiler registers no reap
+;; for what a `set!` of a struct stores.  `two`: a hand-back call with two
+;; lambdas, one of them named again.  Both leak as much with no flag
+;; (owned-leak-table.sh: 112 B, 112 B) and TUR-W0727 stands for both.
+(defeffect Ask [] : int)
+(defeffect Pick [] : bool)
+(defstruct Holder [run : (fn [int] int) tag : int])
+(defn first2 [T U] [x : T y : U] : T x)
+(defn c-mut-struct [k : int] : int
+  (let [^mut h (Holder (fn [x : int] : int (+ x k)) 1)
+        j (perform (Ask))]
+    (set! h (Holder (fn [x : int] : int (* x k j)) 2))
+    ((.run h) 1)))
+(defn two [k : int] : int
+  (let [f (fn [x : int] : int (- x k))
+        g (fn [x : int] : int (+ x k))
+        h (Holder (first2 f g) 1)]
+    (if (perform (Pick)) ((.run h) 10) (g 20))))
+(defn main [] : int
+  (println (handle (c-mut-struct 3) (Ask [] ^multishot k) (+ (resume k 1) (resume k 2))))
+  (println (handle (two 3) (Pick [] ^multishot k) (+ (resume k true) (resume k false))))
+  0)

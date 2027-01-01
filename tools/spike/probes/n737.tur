@@ -1,0 +1,19 @@
+;; expect: leak
+;; warns: none
+;; prints: 495
+;; OPEN.  A lambda in a field of a fresh struct, read as an argument: the
+;; struct is a temporary nobody binds, and its lambda is not freed, with
+;; nothing said.  720 B, the same with no flag.  From generated program 170
+;; of seed 111.
+(defstruct Hd [f : (fn [int] int) n : int])
+(defn mkh [k : int] : Hd (Hd (fn [x : int] : int (+ x k)) k))
+(defn fatcall [^fat f : (fn [int] int) a : int] : int (f a))
+(defn u [i : int] : int (fatcall (. (mkh i) f) 2))
+(defn main [] : int
+  (let [^mut i 0
+        ^mut s 0]
+    (while (< i 30)
+      (set! s (+ s (u i)))
+      (set! i (+ i 1)))
+    (println s)
+    0))

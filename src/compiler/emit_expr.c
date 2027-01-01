@@ -2683,9 +2683,45 @@ bool emit_value_is_recorded_as(const char *v, const char *want_ctype) {
            strcmp(lv, "int64_t") != 0 && strchr(lv, '*') == NULL;
 }
 
+/* if-with-generic-call-branch-yields-none: which form a value headed for a
+ * NICHE `(Option P)` merge temp is in.  1: the niche form already (the payload
+ * pointer, a null for None).  0: the carrier word, a pointer to a tagged box,
+ * which the carrier->concrete readback unwraps.  -1: `bv` is not a niche
+ * Option, or nothing here can tell.
+ *
+ * The other predicates on this page leave a pointer-typed value out
+ * (`strchr(lv, '*') == NULL`, `cn[cnlen - 1] != '*'`) because for a heap
+ * container the crossing is a cast, lossless whichever way the answer goes.
+ * For a niche Option it is `tur_opt_value_checked`, which reads a tag: run on
+ * a value that is already the payload it read the payload's own first word
+ * as that tag and handed back None.  That is what a merge did to every arm
+ * it did not recognise once another arm -- a generic call -- had made the
+ * merge temp the niche type: `(if c (ident (Some v)) (Some w))` was None.
+ *
+ * Keyed on the emitted spelling, as the let binder's niche arm is
+ * (`init_niche_from_carrier`): an inline-C producer's result is recorded
+ * `int64_t`, and everything a Turmeric function, a constructor, a typed
+ * local or an inner merge temp hands over is recorded at the niche's own
+ * pointer type.  A field read is not an identifier and is typed storage. */
+static const char *emit_ident_emitted_ctype(EmitCtx *ctx, const char *v);
+static int emit_niche_merge_value_form(EmitCtx *ctx, const Expr *arm,
+                                       const char *v, Type bv) {
+    if (bv.kind == TY_UNKNOWN || !v) return -1;
+    Type r = emit_resolve_type(ctx, bv);
+    if (!adt_app_is_niche_option(r)) return -1;
+    if (!emit_str_is_bare_ident(v))
+        return (arm && arm->kind == EX_GET_FIELD) ? 1 : -1;
+    const char *ac = emit_ident_emitted_ctype(ctx, v);
+    if (!ac) return -1;
+    if (strcmp(ac, "int64_t") == 0 || strcmp(ac, "intptr_t") == 0) return 0;
+    const char *want = emit_type_c_name(ctx, r);
+    return (want && strcmp(ac, want) == 0) ? 1 : -1;
+}
+
 static bool emit_arm_is_recorded_byval_agg(EmitCtx *ctx, const char *v,
                                             Type bv) {
     if (bv.kind == TY_UNKNOWN) return false;
+    if (emit_niche_merge_value_form(ctx, NULL, v, bv) == 1) return true;
     return emit_value_is_recorded_as(v, emit_type_c_name(ctx, bv));
 }
 
@@ -5117,8 +5153,13 @@ static bool let_binding_sum_box_freeable(EmitCtx *ctx, const Expr *e,
      * the box of: the drop frees nothing a binder holds.  Under
      * owned-containers a sum holding a container is a node the owned
      * analysis frees itself, in the arm that takes from it. */
+    /* owned-sig turns that setting on for the emitter, for the locals its
+     * pass frees.  One it has no free for (osig_local_has_no_free: a sum
+     * whose type an unfixed type variable is part of) it frees no part of,
+     * so the node has the owner it has with no flag: this drop. */
     bool (*esc)(const Expr *, const Binding *) =
         (!g_opt_owned_containers ||
+         (g_opt_owned_sig && osig_local_has_no_free(b)) ||
          !carrier_holds_container(emit_resolve_type(ctx, b->type), 0))
             ? vsp_box_binding_escapes : sum_box_binding_escapes;
     if (esc(e->as.let_.body, b)) return false;
@@ -7641,6 +7682,7 @@ void emit_owned_capture_release_scp(EmitCtx *ctx, Buf *out, const struct Closure
     if (!ctx || !cap || !cap->scp_env_lam || cap->scp_env_lam->kind != EX_CLOSURE ||
         cap->scp_env_lam->as.closure_.closure != c || !emit_scp_env_owned(ctx, cap))
         return;
+    if (g_opt_owned_sig) osig_note_base_free(cap);
     char *cf = raw_name_for_binding(cap);
     size_t n = strlen(cf) + 8;
     char *lv = (char *)malloc(n);
@@ -8390,6 +8432,7 @@ static char *let_binding_locown_type(EmitCtx *ctx, const Binding *rb) {
     if (!rb || !rb->drops_local_owned || rb->type.kind != TY_ADT ||
         !rb->type.as.adt_.def || !emit_own_binding_owned(ctx, rb))
         return NULL;
+    if (g_opt_owned_sig) osig_note_base_free(rb);
     char *rmn = mangle_adt_name(rb->type.as.adt_.def->name);
     size_t rtl = strlen(rmn) + 16;
     char *rtn = (char *)malloc(rtl);
@@ -8517,10 +8560,13 @@ void let_binding_push_scope_frees(EmitCtx *ctx, Buf *body, const Expr *e, uint32
     char *bn = name_for_binding(ctx, b);
     Buf st; buf_init(&st);
     if (let_binding_env_freeable(e, i)) {
+        if (g_opt_owned_sig) osig_note_base_free(b);
         buf_printf(&st, "TUR_CLOSURE_DROP(%s)", bn);
     } else if (let_binding_box_freeable(e, i)) {
+        if (g_opt_owned_sig) osig_note_base_box_free(b, false);
         buf_printf(&st, "tur_result_box_free((int64_t)(intptr_t)%s)", bn);
     } else if (let_binding_fnfld_freeable(e, i)) {
+        if (g_opt_owned_sig) osig_note_base_free(b);
         char *mn = mangle_adt_name(b->type.as.adt_.def->name);
         buf_printf(&st, "drop_fnfields_tur_adt_%s((void *)&%s)", mn, bn);
         free(mn);
@@ -8571,10 +8617,12 @@ void let_binding_push_scope_frees(EmitCtx *ctx, Buf *body, const Expr *e, uint32
         ctx->indent = 0;
         if (sum) {
             g_vsp_free_glue = let_binding_sum_box_glue(ctx, e, i, d);
+            if (g_opt_owned_sig) osig_note_base_box_free(b, g_vsp_free_glue);
             emit_carrier_sum_free(ctx, &r, bn, b->type);
             g_vsp_free_glue = false;
         } else {
             g_vsp_free_glue = vsp_mut_set ? mut_glue : let_binding_vsp_glue(ctx, e, i, d);
+            if (g_opt_owned_sig && !vsp_mut_set) osig_note_base_box_free(b, g_vsp_free_glue);
             /* (generic-sum-wide-struct-box-has-no-owner: the box
              * let_binding_vsp_box_freeable counted) */
             g_vsp_wide_box = !vsp_mut_set;
@@ -8628,6 +8676,10 @@ void let_binding_push_scope_frees(EmitCtx *ctx, Buf *body, const Expr *e, uint32
         Buf r; buf_init(&r);
         int save_indent = ctx->indent;
         ctx->indent = 0;
+        /* (the whole value's lambdas: not a drop that leaves out a field
+         * handed on, or a payload a `match` took) */
+        if (g_opt_owned_sig && scp_out < 0 && !scp_sk.n) osig_note_base_free(b);
+        if (g_opt_owned_sig && !scp_sk.n) osig_note_base_sum_fields(b);
         if (scp_out >= 0)
             struct_scp_drop_walk(ctx, &r, bn, b->type, "TUR_CLOSURE_DROP(", ");", false,
                                  scp_out);
@@ -8837,6 +8889,7 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
              * provenance). */
             if (!emit_own_binding_owned(ctx, rb))
                 continue;
+            if (g_opt_owned_sig) osig_note_base_free(rb);
             char *rmn = mangle_adt_name(rb->type.as.adt_.def->name);
             size_t rtl = strlen(rmn) + 16;
             char *rtn = (char *)malloc(rtl);
@@ -8866,6 +8919,7 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
         }
         for (uint32_t i = 0; i < e->as.let_.n; i++) {
             if (let_binding_env_freeable(e, i)) {
+                if (g_opt_owned_sig) osig_note_base_free(e->as.let_.bindings[i].binding);
                 env_free_names = (char **)realloc(env_free_names,
                                                   (n_env_free + 1) * sizeof(char *));
                 env_free_names[n_env_free++] =
@@ -8888,6 +8942,7 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
                                                   (n_box_free + 1) * sizeof(char *));
                 box_free_names[n_box_free++] =
                     name_for_binding(ctx, e->as.let_.bindings[i].binding);
+                if (g_opt_owned_sig) osig_note_base_box_free(e->as.let_.bindings[i].binding, false);
             } else if (emit_let_binding_ccont_owned(e, i)) {
                 ccont_free_names = (char **)realloc(ccont_free_names,
                                                     (n_ccont_free + 1) * sizeof(char *));
@@ -8948,6 +9003,9 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
          * binder copies the element out of the box and frees it there --
          * `(. (:: (vec-pop! v) Pos) x)` hoisted. */
         char *hoist_src = emit_let_hoist_mark_take(e, iv);
+        /* (owned-sig: the box of a hoisted operand is freed where it is read
+         * back by value -- here, or by the constructor the mark goes to) */
+        if (g_opt_owned_sig && hoist_src) osig_note_base_free(e->as.let_.bindings[i].binding);
         LetBindDecl d;
         iv = emit_let_binding_decl(ctx, body, e, i, bn, iv, &d);
         emit_let_hoist_mark_give(hoist_src, bn);
@@ -8962,6 +9020,7 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
                 sum_free_names[n_sum_free] = name_for_binding(ctx, b);
                 sum_free_types[n_sum_free] = b->type;
                 sum_free_glue[n_sum_free] = let_binding_sum_box_glue(ctx, e, i, &d);
+                if (g_opt_owned_sig) osig_note_base_box_free(b, sum_free_glue[n_sum_free]);
                 n_sum_free++;
             }
             bool vsp_mut_set = false;
@@ -8987,6 +9046,7 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
                 vsp_free_types[n_vsp_free] = b->type;
                 vsp_free_glue[n_vsp_free] =
                     vsp_mut_set ? mut_glue : let_binding_vsp_glue(ctx, e, i, &d);
+                if (g_opt_owned_sig && !vsp_mut_set) osig_note_base_box_free(b, vsp_free_glue[n_vsp_free]);
                 n_vsp_free++;
             } else if (tmp && let_binding_vsp_box_handout(ctx, e, i, &d,
                                                           emit_localvar_lookup_ctype(tmp))) {
@@ -9005,6 +9065,10 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
             if (let_binding_sum_closure_freeable(ctx, e, i, &d) ||
                 (scp_out = let_binding_struct_scp_handout(ctx, e, i, &d)) >= 0 ||
                 sum_scp_match_handout(ctx, e, i, &d, &sk)) {
+                if (g_opt_owned_sig && scp_out < 0 && !sk.n)
+                    osig_note_base_free(e->as.let_.bindings[i].binding);
+                if (g_opt_owned_sig && !sk.n)
+                    osig_note_base_sum_fields(e->as.let_.bindings[i].binding);
                 scp_free_names = (char **)realloc(scp_free_names,
                     (n_scp_free + 1) * sizeof(char *));
                 scp_free_types = (Type *)realloc(scp_free_types,
@@ -9049,6 +9113,7 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
             vsp_free_names[n_vsp_free] = name_for_binding(ctx, b);
             vsp_free_types[n_vsp_free] = b->type;
             vsp_free_glue[n_vsp_free] = let_binding_vsp_glue(ctx, e, i, &d);
+            if (g_opt_owned_sig) osig_note_base_box_free(b, vsp_free_glue[n_vsp_free]);
             n_vsp_free++;
         } else if (d.plain && !knot && let_binding_sum_closure_freeable(ctx, e, i, &d)) {
             /* sum-closure-payload-never-dropped item 6: a body that `return`s
@@ -10103,6 +10168,7 @@ static char *emit_if_value(EmitCtx *ctx, Buf *body, const Expr *e) {
         } else if (if_bv.kind != TY_UNKNOWN &&
             !fn_body_tail_emits_byvalue_carrier_abi(ctx, e->as.if_.then_) &&
             !emit_arm_is_recorded_byval_agg(ctx, t, if_bv) &&
+            emit_niche_merge_value_form(ctx, th, t, if_bv) != 1 &&
             !emit_arm_is_byval_agg_var(ctx, e->as.if_.then_, if_bv)) {
             /* by-value merge temp, carrier-producing arm: bridge to concrete */
             t = emit_carrier_bridge(ctx, body, t, CK_CARRIER, CK_CONCRETE, if_bv);
@@ -10163,6 +10229,7 @@ static char *emit_if_value(EmitCtx *ctx, Buf *body, const Expr *e) {
             } else if (if_bv.kind != TY_UNKNOWN &&
                 !fn_body_tail_emits_byvalue_carrier_abi(ctx, e->as.if_.else_or_null) &&
                 !emit_arm_is_recorded_byval_agg(ctx, el, if_bv) &&
+                emit_niche_merge_value_form(ctx, eb, el, if_bv) != 1 &&
                 !emit_arm_is_byval_agg_var(ctx, e->as.if_.else_or_null, if_bv)) {
                 el = emit_carrier_bridge(ctx, body, el, CK_CARRIER, CK_CONCRETE, if_bv);
                 indent_buf(body, ctx->indent);

@@ -1,4 +1,5 @@
 ;; expect: leak
+;; warns: none
 ;; prints: 2 2 -5
 ;; An early `return` written before the first `set!` of the local frees the
 ;; containers and not the box; the later exits free both.

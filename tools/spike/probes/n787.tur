@@ -1,0 +1,30 @@
+;; expect: leak
+;; warns: TUR-W0731
+;; prints: 22 24
+;; The attacks on n786: the local bound to one of two function parameters
+;; is not only called.
+;;   back     handed back as the function's value
+;;   cap      captured by a lambda that is the function's value
+;; Each still takes both parameters over and frees neither, and TUR-W0731
+;; says so of both.  Both call the lambda they got after the caller's
+;; scope for it is over, so freeing it in the caller would be a use of
+;; freed memory: the test is that the output is right and nothing is read
+;; after it is freed.  Bytes with and without the flag: owned-leak-table.sh.
+(defn back [c : bool f : (fn [int] int) g : (fn [int] int)] : (fn [int] int)
+  (let [h (if c f g)]
+    h))
+(defn cap [c : bool f : (fn [int] int) g : (fn [int] int)] : (fn [int] int)
+  (let [h (if c f g)]
+    (fn [x : int] : int (+ 1 (h x)))))
+(defn mk-back [k : int] : (fn [int] int)
+  (back (> k 1) (fn [x : int] : int (+ x k)) (fn [x : int] : int (* x k))))
+(defn mk-cap [k : int] : (fn [int] int)
+  (cap (> k 1) (fn [x : int] : int (+ x k)) (fn [x : int] : int (* x k))))
+(defn main [] : int
+  (let [b1 (mk-back 1)
+        b2 (mk-back 2)
+        c1 (mk-cap 1)
+        c2 (mk-cap 2)]
+    (println (+ (b1 10) (b2 10)))
+    (println (+ (c1 10) (c2 10)))
+    0))

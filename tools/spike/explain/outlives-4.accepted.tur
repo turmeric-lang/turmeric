@@ -1,0 +1,9 @@
+;; prints: 2
+(defstruct Box [xs : (Vec int) n : int])
+(defn make-box [n : int] : Box
+  (Box (vec-of n n) n))
+(defn main [] : int
+  (let [k (vec-len (vec-of 1))
+        b (if (> k 0) (make-box 1) (make-box 2))]
+    (println (vec-len (.xs b)))
+    0))

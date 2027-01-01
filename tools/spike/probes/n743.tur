@@ -1,0 +1,20 @@
+;; expect: clean
+;; warns: none
+;; prints: 8 8 8
+;; A lambda that a `match` takes out of a fresh Option, handed straight to
+;; a call that only reads it -- through a `^fat` parameter a lambda of the
+;; callee captures, through a `^fat` parameter, and through a plain one.
+;; Before the twenty-sixth part nobody freed it: 24 B a call, nothing said,
+;; and the first of the three is freed by the flag-off build (the
+;; generator's seed 121 program 170).
+(defn adder [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+(defn somef [k : int] : (Option (fn [int] int)) (Some (fn [x : int] : int (+ x k))))
+(defn thcall [th : (fn [] int)] : int (th))
+(defn call1 [f : (fn [int] int) a : int] : int (f a))
+(defn fatcall [^fat f : (fn [int] int) a : int] : int (f a))
+(defn fatrun [^fat f : (fn [int] int) a : int] : int (thcall (fn [] (f a))))
+(defn main [] : int
+  (println (fatrun (match (somef 6) (Some m) m (None) (adder 9)) 2))
+  (println (fatcall (match (somef 6) (Some m) m (None) (adder 9)) 2))
+  (println (call1 (match (somef 6) (Some m) m (None) (adder 9)) 2))
+  0)

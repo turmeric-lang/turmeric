@@ -1,0 +1,15 @@
+;; expect: leak
+;; warns: TUR-W0731
+;; prints: 14
+;; The attack on n774: a lambda captured by two lambdas that both leave,
+;; in the fields of one struct.  No one lambda owns it, and it leaks, 24 B
+;; with the flag or without (owned-leak-table.sh; LeakSanitizer's default
+;; settings show nothing with no flag).  The warning stands.
+(defstruct Two [a : (fn [int] int) b : (fn [int] int)])
+(defn mk2 [k : int] : Two
+  (let [step (fn [x : int] : int (+ x k))]
+    (Two (fn [x : int] : int (step x)) (fn [x : int] : int (step (step x))))))
+(defn main [] : int
+  (let [t (mk2 4)]
+    (println (+ ((.a t) 1) ((.b t) 1))))
+  0)

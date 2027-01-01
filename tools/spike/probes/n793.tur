@@ -1,0 +1,14 @@
+;; expect: leak
+;; warns: TUR-W0731
+;; prints: 18
+;; The attack on n778's fix: the Err side, three times.  168 B with the
+;; flag and with none (three vectors); 216 B with the flag and
+;; TUR_OSIG_NO_NOGLUE_BASE_FREE=1 (three nodes as well).
+(defn u-vec [k : int] : int
+  (let [r (Err (vec-of k 2 3 4))]
+    (match r (Ok v) 0 (Err e) (+ (vec-len e) (vec-get e 0)))))
+(defn go [i : int acc : int] : int
+  (if (= i 0) acc (go (- i 1) (+ acc (u-vec i)))))
+(defn main [] : int
+  (println (go 3 0))
+  0)

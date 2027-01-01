@@ -488,6 +488,7 @@ const char *diag_code_to_string(DiagCode code) {
         case TUR_W0730_LIVE_ACROSS_ABORT:          return "TUR-W0730";
         case TUR_W0731_LOCAL_OWNER_GIVEN_UP:       return "TUR-W0731";
         case TUR_W0732_INLINE_C_RESULT_NOT_FREED:  return "TUR-W0732";
+        case TUR_W0733_FN_NOT_CHECKED:             return "TUR-W0733";
         case TUR_E0400_CONTRACT_VIOLATED:          return "TUR-E0400";
         case TUR_E0401_POSTCOND_VIOLATED:          return "TUR-E0401";
         /* No `default:` -- a member added to the enum without a case is a
@@ -719,6 +720,7 @@ DiagCode diag_code_from_string(const char *s) {
     if (strcmp(s, "TUR-W0730") == 0) return TUR_W0730_LIVE_ACROSS_ABORT;
     if (strcmp(s, "TUR-W0731") == 0) return TUR_W0731_LOCAL_OWNER_GIVEN_UP;
     if (strcmp(s, "TUR-W0732") == 0) return TUR_W0732_INLINE_C_RESULT_NOT_FREED;
+    if (strcmp(s, "TUR-W0733") == 0) return TUR_W0733_FN_NOT_CHECKED;
     if (strcmp(s, "TUR-E0400") == 0) return TUR_E0400_CONTRACT_VIOLATED;
     if (strcmp(s, "TUR-E0401") == 0) return TUR_E0401_POSTCOND_VIOLATED;
     return DIAG_CODE_NONE;
@@ -4113,6 +4115,46 @@ static const DiagExplanation diag_explanations_[] = {
       "container inside it.  The library's own inline C is not asked.  Said\n"
       "once per function.  See docs/guides/owned-sig-guide.md.\n",
     },
+    { TUR_W0733_FN_NOT_CHECKED,
+      "TUR-W0733: a function is not checked by the owned-sig pass\n"
+      "\n"
+      "Under --enable=owned-sig the compiler reads each function to find\n"
+      "who owns every container and lambda in it.  A few things make a\n"
+      "function unreadable, and such a function is left unchecked:\n"
+      "\n"
+      "  - the pass frees nothing in it;\n"
+      "  - a value it hands back is taken as one nobody owns, so its\n"
+      "    caller does not free it either;\n"
+      "  - a function it calls that may free what its caller still holds\n"
+      "    is left unchecked too, and says so in its own warning.\n"
+      "\n"
+      "So what the function makes can leak, as it does with no flag, and a\n"
+      "lambda or container that passes through it is no longer followed:\n"
+      "one handed to it and kept in something it never frees leaks too.\n"
+      "The warning names the reason:\n"
+      "\n"
+      "  a cast makes a value the pass tracks out of a plain pointer or\n"
+      "  integer.  `(:: p (fn [int] int))` on a `ptr<void>`: where the\n"
+      "  word came from cannot be read off the code.  Type the value\n"
+      "  where it is made -- a function that returns `(fn [int] int)`\n"
+      "  and not `ptr<void>` -- and the cast, with the warning, goes.\n"
+      "\n"
+      "  a generic function keeps, stores or hands on a value of one of\n"
+      "  its type variables, or is called at a type that may own\n"
+      "  something, or is used as a value.  One body serves every type\n"
+      "  it is called at, and it cannot own a `T` that is an `int` at one\n"
+      "  call and a vector at another.  Write the parameter `^own`, or\n"
+      "  give the function a concrete type.\n"
+      "\n"
+      "  it is called by a function that is not checked.  Fix the caller\n"
+      "  the warning names.\n"
+      "\n"
+      "A lambda written inside an unchecked function is still read on its\n"
+      "own, and borrows what it captured.\n"
+      "The library's own functions are not reported.  Said once per\n"
+      "function.  TUR_OSIG_NO_UNCHECKED_WARNING=1 turns the warning off.\n"
+      "See docs/guides/owned-sig-guide.md.\n",
+    },
     { TUR_W0727_LIVE_ACROSS_MULTISHOT,
       "TUR-W0727: an owner live across a perform is never freed (multi-shot)\n"
       "\n"
@@ -4131,6 +4173,10 @@ static const DiagExplanation diag_explanations_[] = {
       "So in a program that has such a handler anywhere, nothing live across\n"
       "a `perform` is freed by the function that owns it.  It leaks, and this\n"
       "warning says so once per name.  It costs memory, never safety.\n"
+      "\n"
+      "A lambda is the exception, and so is a struct or sum that owns nothing\n"
+      "but lambdas: the compiler frees most of those once, after every resume\n"
+      "has run, and the warning is said only of one it does not free.\n"
       "\n"
       "In a program whose handlers all resume at most once, these values are\n"
       "freed as usual and nothing is said.  The ways out are to make the\n"
@@ -4498,7 +4544,9 @@ static const DiagExplanation diag_explanations_[] = {
 /* Phase HKT-P5: Print the long-form explanation for `code` to `out`.
  * Returns true if an explanation was found and printed, false otherwise. */
 typedef struct { const char *why, *topic, *help; } OsigReason;
-typedef struct { const char *topic, *title, *text; } OsigTopic;
+/* (text: up to 8 parts, each under the 4095 characters C99 promises a
+ * string literal; tools/spike/owned-explain-gen.py splits them) */
+typedef struct { const char *topic, *title, *text[8]; } OsigTopic;
 #include "diag_osig.inc"
 #define N_OSIG_REASONS ((int)(sizeof osig_reasons_ / sizeof osig_reasons_[0]))
 #define N_OSIG_TOPICS  ((int)(sizeof osig_topics_ / sizeof osig_topics_[0]))
@@ -4529,7 +4577,8 @@ bool diag_explain_topic(DiagCode code, const char *topic, FILE *out) {
     }
     for (int i = 0; i < N_OSIG_TOPICS; i++)
         if (strcmp(osig_topics_[i].topic, t) == 0) {
-            fputs(osig_topics_[i].text, out);
+            for (int p = 0; p < 8 && osig_topics_[i].text[p]; p++)
+                fputs(osig_topics_[i].text[p], out);
             return true;
         }
     return false;

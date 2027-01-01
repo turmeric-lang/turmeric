@@ -1,0 +1,29 @@
+;; expect: clean
+;; warns: none
+;; prints: 90
+;; A lambda that captured a fresh vector, handed back by a function that
+;; performs an effect; the caller's local is only called.  Clean since step
+;; 8's twenty-seventh part: the local's free is vouched for where no
+;; continuation of the program can run the scope's end twice.  It leaked
+;; 2,400 B before, as the flag-off build still does.  From generated program
+;; 164 of seed 111.
+(defeffect Ask [n : int] : int)
+(defn lenf [v : (Vec int)] : (fn [int] int)
+  (fn [x : int] : int (+ x (vec-len v))))
+(defn u1 [i : int] : (fn [int] int)
+  (do (perform (Ask i))
+      (lenf (vec-of 1 2))))
+(defn u [i : int] : int
+  (let [g (u1 i)]
+    (g 1)))
+(defn body [] : int
+  (let [^mut i 0
+        ^mut s 0]
+    (while (< i 30)
+      (set! s (+ s (u i)))
+      (set! i (+ i 1)))
+    s))
+(defn main [] : int
+  (do (println (handle (body)
+                 (Ask [n] r) (resume r (+ n 1))))
+      0))

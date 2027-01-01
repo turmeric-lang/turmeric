@@ -1,0 +1,11 @@
+;; refused: a function that may keep a parameter is used as a value
+(defn c-len [v : (Vec int)] : int
+  ```c
+  return ((int64_t *)(intptr_t)v)[1];
+  ```)
+(defn len-of [v : (Vec int)] : int
+  (c-len v))
+(defn main [] : int
+  (let [k len-of]
+    (println (k (vec-of 1 2)))
+    0))

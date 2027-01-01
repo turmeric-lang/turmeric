@@ -1,0 +1,13 @@
+;; prints: 1 1
+(def ^mut rows : (Vec (Vec int)) (vec-of (vec-of 1 2 3)))
+(defn checksum [^borrow v : (Vec int)] : int
+  ```c
+  return v ? 1 : 0;
+  ```)
+(defn overwrite! [vv : (Vec (Vec int))] : int
+  (do (vec-set! vv 0 (vec-of 9)) 0))
+(defn main [] : int
+  (println (checksum (vec-get rows 0)))
+  (overwrite! rows)
+  (println (vec-len rows))
+  0)

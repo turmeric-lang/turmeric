@@ -1,0 +1,30 @@
+;; expect: clean
+;; warns: none
+;; prints: 7 6
+;; A lambda taken out of an `Option` and assigned to a global, in an `if`
+;; arm of a function that calls one that performs.  The pass bound the new
+;; value to a hidden local before freeing the old one, and the
+;; continuation-passing backend does not lower a local bound to a function
+;; value: "this effect operation has no lowering here", in a program that
+;; builds with no flag.  A function-valued local nothing assigns reads the
+;; same after the free, so no local is written.  Step 8, twenty-eighth
+;; part; TUR_OSIG_NO_FN_VAR_AFTER=1 for the build error.  From generated
+;; program 262 of seed 205.
+(def ^mut gk : (Vec int) (:: (vec-new) (Vec int)))
+(def ^mut gf : (fn [int] int) (fn [x : int] : int x))
+(defeffect Ask [n : int] : int)
+(defn ident [A] [x : A] : A x)
+(defn somef [k : int] : (Option (fn [int] int)) (Some (fn [x : int] : int (+ x k))))
+(defn u1 [p : int] : int (perform (Ask p)))
+(defn case0 [] : int
+  (do (match (ident (somef 5))
+        (Some m10) (do (if (> (vec-len gk) 0)
+                         (println (u1 2))
+                         (set! gf m10))
+                       0)
+        (None) 0)
+      7))
+(defn main [] : int
+  (println (handle (case0) (Ask [n] r) (resume r (+ n 53))))
+  (println (gf 1))
+  0)

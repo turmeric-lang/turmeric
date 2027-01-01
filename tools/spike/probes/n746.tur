@@ -1,0 +1,12 @@
+;; expect: leak
+;; warns: none
+;; prints: 8
+;; n743 with a lambda written in place as the other arm.  It is not a call,
+;; so the `match` is not bound to a hidden local and nobody frees the lambda
+;; the taken arm moved out of the Option: 24 B, the same with no flag.
+(defn adder [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+(defn somef [k : int] : (Option (fn [int] int)) (Some (fn [x : int] : int (+ x k))))
+(defn fatcall [^fat f : (fn [int] int) a : int] : int (f a))
+(defn main [] : int
+  (println (fatcall (match (somef 6) (Some m) m (None) (fn [x : int] : int x)) 2))
+  0)

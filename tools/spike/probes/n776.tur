@@ -1,0 +1,17 @@
+;; expect: leak
+;; warns: TUR-W0731
+;; prints: 15 16
+;; The attack on n774: a struct of a lambda captured by one of two lambdas,
+;; whichever branch runs.  Neither is "the lambda written right after it",
+;; no captured data owns the struct, and its lambda leaks, 24 B a call with
+;; the flag (112 B in all with none).  The warning stands.
+(defstruct Holder [run : (fn [int] int) tag : int])
+(defn cap-move [k : int c : bool] : (fn [int] int)
+  (let [h (Holder (fn [x : int] : int (+ x k)) 3)]
+    (if c
+      (fn [x : int] : int ((.run h) x))
+      (fn [x : int] : int (+ 1 ((.run h) x))))))
+(defn main [] : int
+  (let [g (cap-move 5 true)] (println (g 10)))
+  (let [g (cap-move 5 false)] (println (g 10)))
+  0)

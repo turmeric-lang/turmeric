@@ -1,0 +1,9 @@
+;; prints: 2
+(defn eat [^own v : (Vec int)] : int
+  (vec-len v))
+(defn main [] : int
+  (let [v (vec-of 1 2)
+        w (vec-of 3)
+        c (> (vec-len w) 5)]
+    (println (if c (+ (eat v) (vec-len w)) (vec-len v)))
+    0))

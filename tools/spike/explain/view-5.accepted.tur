@@ -1,0 +1,16 @@
+;; prints: 4 2
+(defstruct Job [args : (Option (Vec int)) id : int])
+
+(defn eat [^own v : (Vec int)] : int
+  (vec-len v))
+
+(defn main [] : int
+  (let [j (Job (some (vec-of 4 1)) 7)
+        o (.args j)]
+    (println (match o
+               (Some v) (vec-get v 0)
+               (None) 0))
+    (println (match (.args j)
+               (Some v) (eat v)
+               (None) 0)))
+  0)

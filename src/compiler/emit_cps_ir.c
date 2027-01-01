@@ -9590,14 +9590,29 @@ static void cps_site_clear(CE *ce, char *close) {
  * local is left alone: a `set!` may replace the value the copy records. */
 static void emit_binding_spine_reap_x(CE *ce, Buf *out, const Binding *rb, const char *ct,
                                       const char *bn, bool cps_lend_ok) {
+    /* (owned-sig: a lowering that binds a recursive by-value sum and
+     * registers no reap of its spine says so -- the other lowering of the
+     * same function may free it, and the warning must stand all the same) */
+    bool osig_cand = g_opt_owned_sig && rb && rb->type.kind == TY_ADT && rb->type.as.adt_.def &&
+                     rb->type.as.adt_.def->is_self_recursive;
     if (!rb || !(rb->drops_local_owned || rb->drops_local_owned_reaped || cps_lend_ok) ||
         rb->is_mut || rb->is_mut_cell ||
-        rb->type.kind != TY_ADT || !rb->type.as.adt_.def)
+        rb->type.kind != TY_ADT || !rb->type.as.adt_.def) {
+        if (osig_cand) osig_note_base_kept(rb);
         return;
-    if (!ct || strncmp(ct, "tur_adt_", 8) != 0 || strchr(ct, '*')) return;
+    }
+    if (!ct || strncmp(ct, "tur_adt_", 8) != 0 || strchr(ct, '*')) {
+        if (osig_cand) osig_note_base_kept(rb);
+        return;
+    }
     char *mn = mangle_adt_name(rb->type.as.adt_.def->name);
     bool same = strcmp(ct + 8, mn) == 0;
-    if (!same || !emit_own_binding_owned(ce->ctx, rb)) { free(mn); return; }
+    if (!same || !emit_own_binding_owned(ce->ctx, rb)) {
+        if (osig_cand) osig_note_base_kept(rb);
+        free(mn);
+        return;
+    }
+    if (g_opt_owned_sig) osig_note_base_free(rb);
     if (out) {
         indent_buf(out, 4);
         buf_printf(out, "TUR_REGION_NOTE_WORDS(&%s, sizeof(%s));\n", bn, ct);
@@ -9651,6 +9666,9 @@ static void emit_let_vsp_box_reap(CE *ce, const Expr *let, uint32_t i, const cha
     }
     int saved = ce->ctx->indent;
     ce->ctx->indent = ce->indent;
+    if (g_opt_owned_sig)
+        osig_note_base_box_free(let->as.let_.bindings[i].binding,
+                                emit_let_binding_vsp_glue_reapable(ce->ctx, let, i, ct));
     /* sum-local-of-closure-struct-leaks: a payload struct that owns closures
      * is released through its glue. */
     if (emit_let_binding_vsp_glue_reapable(ce->ctx, let, i, ct))
@@ -9668,6 +9686,8 @@ static void emit_sum_let_closure_reap(CE *ce, const Expr *let, uint32_t i,
     emit_let_spine_reap(ce, let, i, bct, bn);
     emit_let_vsp_box_reap(ce, let, i, bct, bn);
     if (!emit_let_binding_sum_closure_freeable(ce->ctx, let, i)) return;
+    if (g_opt_owned_sig) osig_note_base_free(let->as.let_.bindings[i].binding);
+    if (g_opt_owned_sig) osig_note_base_sum_fields(let->as.let_.bindings[i].binding);
     emit_sum_closure_payload_reap(ce->ctx, ce->out, bn, let->as.let_.bindings[i].binding->type);
     /* (a `^mut` local: its fresh stores register theirs too -- emit_set_stmt) */
     emit_scp_set_register_reap(let->as.let_.bindings[i].binding);
@@ -9687,6 +9707,8 @@ static void emit_tailcall_sum_closure_reap(CE *ce, const CTerm *t, const char *d
     emit_let_spine_reap(ce, let, i, drt, tmp);
     emit_let_vsp_box_reap(ce, let, i, drt, tmp);
     if (!emit_let_binding_sum_closure_freeable(ce->ctx, let, i)) return;
+    if (g_opt_owned_sig) osig_note_base_free(let->as.let_.bindings[i].binding);
+    if (g_opt_owned_sig) osig_note_base_sum_fields(let->as.let_.bindings[i].binding);
     emit_sum_closure_payload_reap(ce->ctx, ce->out, tmp, let->as.let_.bindings[i].binding->type);
 }
 
@@ -11228,6 +11250,7 @@ static void emit_term_inner(CE *ce, const CTerm *t) {
                     emit_call_result_is_owned_carrier(ce->ctx, t->as.letcall.call_expr,
                                                       "int64_t")) {
                     emit_owned_carrier_mark(bn);
+                    if (g_opt_owned_sig) osig_note_base_free(t->as.letcall.x.bind);
                     if (emit_call_takes_nested_sum_elem(ce->ctx, t->as.letcall.call_expr))
                         emit_owned_carrier_byval_mark(bn);
                 }
@@ -12388,6 +12411,7 @@ static void emit_letraw(CE *ce, const CTerm *t) {
             hoist_consumed_inline(t->as.letraw.body)) {
             emit_owned_carrier_clear(rhs);
             emit_owned_carrier_mark(bn);
+            if (g_opt_owned_sig) osig_note_base_free(t->as.letraw.x.bind);
         }
     }
     /* reap_env (cps_closure_env_freeable): a leaf-admitted, provably non-escaping
@@ -12407,7 +12431,15 @@ static void emit_letraw(CE *ce, const CTerm *t) {
             emit_letrec_knot_end(ce->ctx, &ce->knot_saves[--ce->n_knot_saves]);
     }
     bool loop_reap_pushed = false;
+    if (g_opt_owned_sig && t->as.letraw.x.bind && !t->as.letraw.reap_env) {
+        const Expr *ke = t->as.letraw.e;
+        while (ke && ke->kind == EX_ASCRIBE) ke = ke->as.ascribe_.inner;
+        if (ke && (ke->kind == EX_CLOSURE || ke->kind == EX_POLY_WRAP || ke->kind == EX_FN_TO_FAT ||
+                   ke->kind == EX_POLY_TO_FAT))
+            osig_note_base_kept(t->as.letraw.x.bind);
+    }
     if (t->as.letraw.reap_env) {
+        if (g_opt_owned_sig) osig_note_base_free(t->as.letraw.x.bind);
         /* closure-drop-glue: flag-on this env is headered (env[-1] drop-glue),
          * so reap it as a headered closure (kind 2 -> TUR_CLOSURE_DROP: recovers
          * the header, walks owning captures, frees the base) rather than a bare
@@ -12501,6 +12533,7 @@ static void emit_fnfield_reap(CE *ce, Buf *out, CVar x, const char *bn, bool onc
     const char *bct = binder_ctype_full(ce->ctx, x.ty, x.type);
     if (!bct || strncmp(bct, "tur_adt_", 8) != 0 || strchr(bct, '*')) return;
     const CtorDef *ctor = def->ctors[0];
+    if (g_opt_owned_sig && mask == UINT32_MAX) osig_note_base_free(xb);
     const char *fn = once ? "__dk_reap_closure_once" : "__dk_reap_closure";
     for (uint32_t fi = 0; fi < ctor->n_fields; fi++) {
         const Type *ft = ctor->fields[fi].full_type;
@@ -13252,6 +13285,8 @@ static void emit_lifted(CE *ce, const char *name, LHMode mode,
         if (x_let && emit_let_binding_vsp_box_reapable(ce->ctx, x_let, x_let_idx, xcty)) {
             int saved_ind = ce->ctx->indent;
             ce->ctx->indent = 4;
+            if (g_opt_owned_sig)
+                osig_note_base_box_free(x_let->as.let_.bindings[x_let_idx].binding, false);
             emit_vsp_payload_reap_let(ce->ctx, &tmp, xname,
                                       x_let->as.let_.bindings[x_let_idx].binding->type);
             ce->ctx->indent = saved_ind;
@@ -13268,6 +13303,8 @@ static void emit_lifted(CE *ce, const char *name, LHMode mode,
             emit_let_binding_sum_closure_freeable(ce->ctx, x_let, x_let_idx)) {
             int saved_ind = ce->ctx->indent;
             ce->ctx->indent = 4;
+            if (g_opt_owned_sig) osig_note_base_free(x_let->as.let_.bindings[x_let_idx].binding);
+            if (g_opt_owned_sig) osig_note_base_sum_fields(x_let->as.let_.bindings[x_let_idx].binding);
             (void)emit_sum_closure_payload_reap_once(
                 ce->ctx, &tmp, xname, x_let->as.let_.bindings[x_let_idx].binding->type);
             ce->ctx->indent = saved_ind;

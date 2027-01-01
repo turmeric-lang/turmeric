@@ -1,0 +1,9 @@
+;; refused: a global container is handed to a function that discards elements through that parameter and reads a global by name
+(def ^mut rows : (Vec (Vec int)) (vec-of (vec-of 1 2)))
+(defn pop-and-read [b : (Vec (Vec int))] : int
+  (let [x (vec-get rows 0)]
+    (vec-pop! b)
+    (vec-len x)))
+(defn main [] : int
+  (println (pop-and-read rows))
+  0)

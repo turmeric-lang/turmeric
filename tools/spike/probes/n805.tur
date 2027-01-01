@@ -1,0 +1,25 @@
+;; expect: leak
+;; warns: TUR-W0731
+;; prints: 17 19
+;; The attack on n773's fix: the chain is captured by a lambda that is
+;; called twice, then handed to a function that takes it.  224 B with the
+;; flag and with none; 512 B with the flag and
+;; TUR_OSIG_NO_SUM_LEFT_TO_BASE=1.
+(defdata Ch (Link (fn [int] int) (Vec int) Ch) (End))
+(defn run [^borrow c : Ch x : int] : int
+  (match c
+    (Link f v t) (run t (+ (vec-len v) (f x)))
+    (End)        x))
+(defn len [c : Ch] : int
+  (match c
+    (Link f v t) (+ 1 (len t))
+    (End)        0))
+(defn a [k : int] : int
+  (let [c (Link (fn [x : int] : int (+ x k)) (vec-of 1 2) (Link (fn [x : int] : int x) (vec-of 3) (End)))
+        g (fn [x : int] : int (run c x))
+        n (+ (g 1) (g 2))]
+    (+ n (len c))))
+(defn main [] : int
+  (println (a 3))
+  (println (a 4))
+  0)

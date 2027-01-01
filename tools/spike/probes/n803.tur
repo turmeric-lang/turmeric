@@ -1,0 +1,18 @@
+;; expect: leak
+;; warns: TUR-W0731
+;; prints: 9 21
+;; The attack on n773's fix: the lambda is taken out of the chain and
+;; called after the chain is gone.  160 B with the flag and with none;
+;; 224 B with the flag and TUR_OSIG_NO_SUM_LEFT_TO_BASE=1.
+(defdata Ch (Link (fn [int] int) (Vec int) Ch) (End))
+(defn head-fn [c : Ch] : (fn [int] int)
+  (match c
+    (Link f v t) f
+    (End)        (fn [x : int] : int x)))
+(defn a [k : int] : int
+  (let [f (head-fn (Link (fn [x : int] : int (+ x k)) (vec-of k 2 3) (End)))]
+    (+ (f 1) (f 2))))
+(defn main [] : int
+  (println (a 3))
+  (println (a 9))
+  0)

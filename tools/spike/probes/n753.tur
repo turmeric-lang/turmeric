@@ -1,0 +1,20 @@
+;; expect: leak
+;; warns: none
+;; prints: 21
+;; OPEN.  n751's local under a handler that resumes twice: the lambda is
+;; made after the `perform`, once a resume, and `f` takes it out of the
+;; Option.  A program with such a handler gets no vouched free in a function
+;; that performs (scope_end_once), so nobody frees either lambda: 48 B, the
+;; same with no flag.  Sound: each is freed at most once.
+(defeffect Ask [n : int] : int)
+(defn adder [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+(defn somef [k : int] : (Option (fn [int] int)) (Some (fn [x : int] : int (+ x k))))
+(defn case0 [] : int
+  (let [j      (perform (Ask 1))
+        ^mut y : (Option (fn [int] int)) (somef 9)]
+    (let [f (match y (Some m) m (None) (adder 4))]
+      (f j))))
+(defn main [] : int
+  (println (handle (case0)
+             (Ask [n] ^multishot r) (+ (resume r n) (resume r (+ n 1)))))
+  0)

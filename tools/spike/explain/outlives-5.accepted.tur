@@ -1,0 +1,9 @@
+;; prints: 1
+(defdata Two (T2 (Vec int) (Vec int)))
+(defn make-two [] : Two
+  (T2 (vec-of 1) (vec-of 2 3)))
+(defn main [] : int
+  (let [t (make-two)]
+    (println (vec-len (match t
+                        (T2 a b) a))))
+  0)

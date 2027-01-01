@@ -1,0 +1,8 @@
+;; refused: a store into one field of a global moves another part of the global out
+(defstruct Bag [items : (Vec int) names : (Vec int) n : int])
+(def ^mut bag : Bag (Bag (vec-new) (vec-new) 0))
+(defn main [] : int
+  (set! (.items bag) (vec-of 1 2 3))
+  (set! (.names bag) (. bag items))
+  (println (vec-len (. bag names)))
+  0)

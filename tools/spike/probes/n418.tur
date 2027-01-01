@@ -1,7 +1,12 @@
-;; expect: refused
+;; expect: clean
 ;; warns: none
-;; the same join bound to a name: the box could outlive the call, so it is
-;; still a view of the parameter.
+;; prints: 17
+;; the same join bound to a name.  Refused until step 8's thirty-second
+;; part ("a value is owned on one path and a view on another": the box
+;; could outlive the call, so it was still a view of the parameter).  The
+;; name is only ever called here, so the box cannot outlive it: the box is
+;; the local's own, as in n786.  n787 and n788 are the same local handed
+;; back, captured or stored.  TUR_OSIG_NO_CALLED_LOCAL_BOX=1 refuses it.
 (defn p-st [c : bool f : (fn [int] int) k : int] : int
   (let [h (if c f (fn [x : int] : int (+ x k)))]
     (h 10)))

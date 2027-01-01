@@ -1,0 +1,22 @@
+;; expect: leak
+;; warns: TUR-W0731
+;; prints: 51 60
+;; The attack on n773's fix: the chain is built by a recursive function
+;; and lent three times.  336 B with the flag and with none (six
+;; vectors); 672 B with the flag and TUR_OSIG_NO_SUM_LEFT_TO_BASE=1.
+(defdata Ch (Link (fn [int] int) (Vec int) Ch) (End))
+(defn run [^borrow c : Ch x : int] : int
+  (match c
+    (Link f v t) (run t (+ (vec-len v) (f x)))
+    (End)        x))
+(defn build [n : int k : int] : Ch
+  (if (= n 0)
+    (End)
+    (Link (fn [x : int] : int (+ x k)) (vec-of n k) (build (- n 1) k))))
+(defn a [k : int] : int
+  (let [c (build 3 k)]
+    (+ (run c 1) (+ (run c 2) (run c 3)))))
+(defn main [] : int
+  (println (a 3))
+  (println (a 4))
+  0)

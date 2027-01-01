@@ -1,0 +1,21 @@
+;; expect: clean
+;; warns: none
+;; prints: 21 3
+;; n819 with two callers that each keep the struct in a local to its end,
+;; one of them called three times.
+(defdata Box (B (fn [int] int)) (E))
+(defstruct V [b : Box n : int])
+(defn out [k : int] : V
+  (let [o (B (fn [x : int] : int (* x k)))
+        w (V o 3)]
+    w))
+(defn use [k : int] : int
+  (let [v (out k)]
+    (+ (. v n) (match (. v b) (B h) (h 2) (E) 0))))
+(defn go [i : int acc : int] : int
+  (if (= i 0) acc (go (- i 1) (+ acc (use i)))))
+(defn main [] : int
+  (println (go 3 0))
+  (let [v (out 9)]
+    (println (. v n)))
+  0)

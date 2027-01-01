@@ -1,0 +1,21 @@
+;; expect: clean
+;; warns: none
+;; prints: 13
+;; The generator's seed 138 program 211, cut down.  `f11` takes the lambda
+;; out of the `^mut` Option; `case0` is compiled in continuation-passing
+;; form once `fatrun` is handed a lambda.  Clean since step 8's
+;; twenty-seventh part: the pass vouches for the local's free where no
+;; continuation of the program can run the scope's end twice, and the
+;; continuation-passing lowering reaps a joined lambda it vouches for.  It
+;; leaked 24 B before, as the flag-off build still does.
+(defeffect Ask [n : int] : int)
+(defn adder [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+(defn somef [k : int] : (Option (fn [int] int)) (Some (fn [x : int] : int (+ x k))))
+(defn thcall [th : (fn [] int)] : int (th))
+(defn fatrun [^fat f : (fn [int] int) a : int] : int (thcall (fn [] (f a))))
+(defn case0 [] : int
+  (let [^mut y10 : (Option (fn [int] int)) (somef 9)]
+    (do (println (fatrun (fn [x : int] : int (+ x ((adder 2) 3))) 8))
+        (let [f11 : (fn [int] int) (match y10 (Some m12) m12 (None) (adder 4))]
+          0))))
+(defn main [] : int (handle (case0) (Ask [n] r) (+ n 37)))

@@ -1,0 +1,21 @@
+;; expect: leak
+;; warns: TUR-W0731
+;; prints: 3
+;; A sum parameter matched for one field, which is handed on (`tail-of`):
+;; the head node's lambda is dropped on the floor.  24 B with the flag and
+;; with none, and TUR-W0731 on `c` is true of it.  (Listed as a wrong
+;; warning from the thirtieth part of step 8 until it was measured again
+;; in the thirty-fourth.)
+(defdata Ch (Link (fn [int] int) Ch) (End))
+(def kept (:: (End) Ch))
+(defn run [^borrow c : Ch x : int] : int
+  (match c (Link f t) (run t (f x)) (End) x))
+(defn tail-of [c : Ch] : Ch
+  (match c (Link f t) t (End) (End)))
+(defn a [k : int] : int
+  (let [c (Link (fn [x : int] : int (+ x k)) (Link (fn [x : int] : int (* x k)) (End)))
+        t (tail-of c)]
+    (run t 1)))
+(defn main [] : int
+  (println (a 3))
+  0)

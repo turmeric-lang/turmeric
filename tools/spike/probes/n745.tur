@@ -1,0 +1,15 @@
+;; expect: clean
+;; warns: none
+;; prints: 8 11
+;; n743 with the Option in a local first, and with the None arm taken.
+(defn adder [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+(defn somef [k : int] : (Option (fn [int] int)) (Some (fn [x : int] : int (+ x k))))
+(defn thcall [th : (fn [] int)] : int (th))
+(defn call1 [f : (fn [int] int) a : int] : int (f a))
+(defn fatcall [^fat f : (fn [int] int) a : int] : int (f a))
+(defn fatrun [^fat f : (fn [int] int) a : int] : int (thcall (fn [] (f a))))
+(defn nonef [] : (Option (fn [int] int)) (None))
+(defn main [] : int
+  (println (fatrun (let [t (somef 6)] (match t (Some m) m (None) (adder 9))) 2))
+  (println (fatrun (match (nonef) (Some m) m (None) (adder 9)) 2))
+  0)

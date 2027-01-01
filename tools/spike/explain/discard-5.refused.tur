@@ -1,0 +1,11 @@
+;; refused: a global container is handed to a call that may discard elements of a global
+(def ^mut rows : (Vec (Vec int)) (vec-of (vec-of 1 2)))
+(defn drop-last! [] : int
+  (do (vec-pop! rows) 0))
+(defn first-len [vs : (Vec (Vec int))] : int
+  (let [x (vec-get vs 0)]
+    (drop-last!)
+    (vec-len x)))
+(defn main [] : int
+  (println (first-len rows))
+  0)

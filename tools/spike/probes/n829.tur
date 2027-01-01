@@ -1,0 +1,25 @@
+;; expect: clean
+;; warns: TUR-W0730
+;; prints: 20 6
+;; OPEN: a wrong warning.  The generator's seed 265 program 68, cut down.
+;; A global assigned a value whose expression performs, under a handler
+;; that does not resume.  The assignment never happens, so the global
+;; keeps the value it had and nothing leaks: 0 B with the flag and with
+;; none.  The warning says "'gf' leaks if the continuation is not
+;; resumed".  With a handler that resumes there is no warning (0 B with
+;; the flag, 24 B with none).  Read in step 8, thirty-fifth part.
+(defeffect Ask [n : int] : int)
+(def ^mut gf : (fn [int] int) (fn [x : int] : int x))
+(defn mkc [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+
+(defn case2 [] : int
+  (do
+    (set! gf (mkc 5))
+    (set! gf (if (> (perform (Ask 2)) 3) (mkc 1) (mkc 2)))
+    0))
+
+(defn main [] : int
+  (do
+    (println (handle (case2) (Ask [n] r) (+ n 18)))
+    (println (gf 1))
+    0))

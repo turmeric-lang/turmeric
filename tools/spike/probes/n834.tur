@@ -1,0 +1,12 @@
+;; expect: refused
+;; A let-bound lambda pops `v`, and is then handed to `run` beside `v`,
+;; which holds a read of an element of its parameter while it calls it.
+(defn run [vs : (Vec (Vec int)) f : (fn [] int)] : int
+  (let [x (vec-get vs 0)]
+    (f)
+    (vec-len x)))
+(defn main [] : int
+  (let [v (vec-of (vec-of 1 2))
+        f (fn [] : int (do (vec-pop! v) 0))]
+    (println (run v f)))
+  0)

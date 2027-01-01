@@ -38,6 +38,7 @@ the first call, `(f19 8)`. The branch with the `set!` is never taken.
 | `(set! f19 (adder 2))` in place of `(set! f19 f19)` | segmentation fault |
 | a `match` on a global `Option` in place of the `if` | segmentation fault |
 | no `set!` in the branch that performs | `16 5 0` |
+| the `set!` in the other arm of the `if`, the one that does not perform, and the perform inside a callee (found 2026-12-28) | segmentation fault |
 | the `set!` in the branch, the `perform` after the `if` | `16 5 99 0` |
 
 ## Root cause

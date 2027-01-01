@@ -1,0 +1,14 @@
+;; expect: refused
+;; warns: none
+;; The third attack on n786: the local bound to one of two function
+;; parameters is pushed into a vector as well as called.  Refused, as it
+;; was before the thirty-second part ("a value nobody here owns is stored
+;; where an owner is needed"): the local is a view of one of two values.
+(defn stored [v : (Vec (fn [int] int)) c : bool f : (fn [int] int) g : (fn [int] int)] : int
+  (let [h (if c f g)]
+    (do (vec-push! v h) (h 1))))
+(defn main [] : int
+  (let [v (:: (vec-new) (Vec (fn [int] int)))]
+    (println (stored v true (fn [x : int] : int (+ x 5)) (fn [x : int] : int (* x 5))))
+    (println ((vec-get v 0) 2))
+    0))

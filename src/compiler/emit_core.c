@@ -5540,7 +5540,11 @@ static bool box_uses_confined(const Expr *e, const Binding *b, bool confined) {
                         if (pt->bindings[j] &&
                             bc_kind_can_alias(pt->bindings[j]->type.kind) &&
                             pt->bindings[j]->type.kind != TY_CSTR &&
-                            (g_opt_owned_containers || g_opt_owned_sig ||
+                            (((g_opt_owned_containers || g_opt_owned_sig) &&
+                              /* (a sum owned-sig leaves to the base
+                               * compiler: the flag-off rule, types.c) */
+                              !(b->type.kind == TY_ADT &&
+                                osig_sum_left_to_base(b->type.as.adt_.def))) ||
                              !owned_container_type(&pt->bindings[j]->type)))
                             bc_push_alias(pt->bindings[j]);
                     if (pt->is_var && pt->var_binding)

@@ -1,0 +1,11 @@
+;; prints: 2
+(defn c-len [^borrow v : (Vec int)] : int
+  ```c
+  return ((int64_t *)(intptr_t)v)[1];
+  ```)
+(defn len-of [v : (Vec int)] : int
+  (c-len v))
+(defn main [] : int
+  (let [k len-of]
+    (println (k (vec-of 1 2)))
+    0))

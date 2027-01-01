@@ -1,0 +1,22 @@
+;; expect: leak
+;; warns: TUR-W0731
+;; prints: 2 1 1
+;; The attack on n811's fix: a second local of the same name, and a local
+;; that is one of two constructors (no arm is unreachable there).  144 B
+;; with the flag and with none, and the warnings stay.
+(defn f [k : int] : int
+  (let [r (Ok k)]
+    (let [r (Err (vec-of k 2))]
+      (match r
+        (Ok n)  7
+        (Err e) (vec-len e)))))
+(defn g [k : int] : int
+  (let [r (if (> k 2) (Ok (vec-of k)) (Err k))]
+    (match r
+      (Ok v)  (vec-len v)
+      (Err e) e)))
+(defn main [] : int
+  (println (f 3))
+  (println (g 3))
+  (println (g 1))
+  0)

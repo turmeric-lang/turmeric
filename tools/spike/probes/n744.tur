@@ -1,0 +1,16 @@
+;; expect: clean
+;; warns: none
+;; prints: 5 11 5
+;; n743 with every arm of the `match` a call, and with the `match` under
+;; an `if`.
+(defn adder [k : int] : (fn [int] int) (fn [x : int] : int (+ x k)))
+(defn somef [k : int] : (Option (fn [int] int)) (Some (fn [x : int] : int (+ x k))))
+(defn thcall [th : (fn [] int)] : int (th))
+(defn call1 [f : (fn [int] int) a : int] : int (f a))
+(defn fatcall [^fat f : (fn [int] int) a : int] : int (f a))
+(defn fatrun [^fat f : (fn [int] int) a : int] : int (thcall (fn [] (f a))))
+(defn main [] : int
+  (println (fatrun (match 1 1 (adder 3) _ (adder 9)) 2))
+  (println (call1 (match 2 1 (adder 3) _ (adder 9)) 2))
+  (println (fatcall (if (> 2 1) (match 1 1 (adder 3) _ (adder 9)) (adder 0)) 2))
+  0)

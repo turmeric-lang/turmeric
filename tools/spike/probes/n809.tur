@@ -1,0 +1,21 @@
+;; expect: leak
+;; warns: TUR-W0731
+;; prints: 1 15 1
+;; The attack on n797's fix: the arm that takes is guarded, so the
+;; wildcard arm sees a link too.  56 B with the flag and with none, and
+;; the warning stays.
+(defdata Ch (Link (fn [int] int) (Vec int) Ch) (End))
+(def keep (:: (vec-new) (Vec (Vec int))))
+(defn stash [v : (Vec int)] : int
+  (let [n (vec-len v)]
+    (vec-push! keep v)
+    n))
+(defn eat [c : Ch x : int] : int
+  (match c
+    (Link f v t) when (> x 5) (eat t (+ (stash v) (f x)))
+    _            x))
+(defn main [] : int
+  (println (eat (Link (fn [x : int] : int (+ x 3)) (vec-of 3 2) (End)) 1))
+  (println (eat (Link (fn [x : int] : int (+ x 3)) (vec-of 3 2 1) (End)) 9))
+  (println (vec-len keep))
+  0)
