@@ -2244,10 +2244,6 @@ bool let_binding_any_freeable(EmitCtx *ctx, const Expr *e, uint32_t idx);
  * heap box).  The drop channels carry these rather than names so one channel
  * serves both.  Caller frees the returned string. */
 char *let_binding_widen_drop_stmt(EmitCtx *ctx, const Expr *e, uint32_t idx);
-/* owned-get-or-default-local-leaks: declare a container local's flag
- * (Binding.owned_ovf_flag) ahead of its init, live until the mark the
- * enclosing `let` restores. */
-void emit_ovf_decl(EmitCtx *ctx, Buf *body, const Binding *b);
 bool emit_ovf_live(const EmitCtx *ctx, const Binding *fb);
 char *emit_let_binding_decl(EmitCtx *ctx, Buf *body, const Expr *e, uint32_t i,
                             const char *bn, char *iv, LetBindDecl *out);
