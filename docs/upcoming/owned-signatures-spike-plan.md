@@ -14,8 +14,8 @@
 > a `match` arm that can never run and 1 that says a global leaks if a
 > continuation is not resumed; all are pinned as probes and open
 > (`n829` to `n832`). **The generator's bar, a fixed number of clean
-> seeds, is no longer part of R1 (decided by the project owner,
-> 2027-01-01).** The last one before that was a leak with
+> seeds, is no longer part of R1, and R1 is met (both decided by the
+> project owner, 2027-01-01). Next: R2, removing `owned-containers`.** The last one before that was a leak with
 > nothing said, counted as warned because another function of its file
 > had a warning. The eighth part counts the holders
 > of a lambda that has more than one, at run time, where it was marked
@@ -8256,9 +8256,12 @@ experiment needs only that the default build is unaffected. With the flag off th
 passed, 0 failed (run 59's tree). The `EXPERIMENTS[]` row says prototype,
 introduced 0.74.0, `expires_at` 0.76.0 (advisory); VERSION is 0.73.1.
 
-**R1. Opt-in beta: nothing listed is open except rewrite pairs for 22
-refusal messages; whether that is "met" is the project owner's call, not
-yet made.** The bar: a user who turns the flag on gets a
+**R1. Opt-in beta: met, decided by the project owner on 2027-01-01.**
+Met as a decision and not as a proof: no row below is proved, and what
+is open stays tracked (rewrite pairs for 22 refusal messages; the 48
+silent leaks no larger than with no flag; the 9 wrong warnings and
+`n832`). The `EXPERIMENTS[]` row still says prototype; this decision
+does not change it. The bar: a user who turns the flag on gets a
 correct program, a refusal that says what to change, or a leak with a
 warning. Never a wrong answer and never a silent leak of the pass's own.
 This line read "not met" until 2027-01-01, when the generator's bar was
@@ -8274,7 +8277,7 @@ the 48 silent leaks no larger than with no flag
 ([owned-sig-silent-leaks](../reported/owned-sig-silent-leaks.md)), and
 the 9 wrong warnings and `n832`
 ([report](../reported/owned-sig-adds-leaks-and-wrong-warnings-on-leak-checked-fixtures.md)).
-This track goes on to what is left of R1 and to R2.
+This track goes on to R2.
 
 **What counts as the pass's own, decided by the project owner on
 2026-12-27:** a leak with nothing said that is no larger than the same
