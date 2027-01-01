@@ -1,0 +1,24 @@
+;; expect: clean
+;; warns: TUR-W0731
+;; prints: 0 2
+;; OPEN: a wrong warning.  The generator's seed 249 program 158, cut
+;; down; seven more of its warnings have the shape.  A `match` on a
+;; `None` written in place: the `Some` arm can never run.  The warning
+;; says its binder 'm8' leaks because a lambda captured it there.  0 B
+;; with the flag and with none.  Read in step 8, thirty-fifth part.
+(def ^mut gf : (fn [int] int) (fn [x : int] : int x))
+
+(defn main [] : int
+  (do
+    (match (:: (None) (Option (Vec int)))
+      (Some m8)
+      (do
+        (set! gf (fn [x : int] : int (+ x (vec-len m8))))
+        (println 1)
+        0)
+      (None)
+      (do
+        (println 0)
+        0))
+    (println (gf 2))
+    0))

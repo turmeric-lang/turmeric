@@ -1,0 +1,27 @@
+;; expect: clean
+;; warns: TUR-W0731
+;; prints: 3
+;; OPEN: a wrong warning.  The generator's seed 254 program 210, cut down.
+;; A local bound to `None` and never assigned; the `Some` arm of a
+;; `match` on it can never run.  The warning says 'o5' leaks because
+;; the call in that arm may hand back its payload.  0 B with the flag
+;; and with none.  With the local bound to `(Some (vec-of 4 5 6))` the
+;; arm runs, 56 B leak either way, and the warning is true.  Read in
+;; step 8, thirty-fifth part.
+(defn pick [A] [c : int a : A b : A] : A (if (> c 0) a b))
+(defn first-or [v : (Vec int) d : int] : int
+  (if (> (vec-len v) 0) (vec-get v 0) d))
+
+(defn main [] : int
+  (let [o5 : (Option (Vec int))
+        (:: (None) (Option (Vec int)))]
+    (do
+      (match o5
+        (Some m6)
+        (do
+          (println (first-or (pick 9 m6 m6) -1))
+          0)
+        (None)
+        0)
+      (println 3)
+      0)))

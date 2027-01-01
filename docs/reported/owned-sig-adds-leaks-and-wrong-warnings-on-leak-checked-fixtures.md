@@ -233,11 +233,18 @@ for a reason not looked at yet:
   (`fnfield-struct-through-generic-identity-freed`).
 - TUR-W0731, "may be it or another value": `fn-value-join-in-effectful-fn`.
 
-Wrong warnings outside the gate: none is identified, which is not
-"there is none": of 6,000 new generated programs (seeds 246 to 265,
-2026-12-31) 33 run leak-free and are warned, and they have not been
-read one by one (the plan's "Step 8, thirty-fourth part" counts them by
-message). The last one found,
+Wrong warnings outside the gate: **9 are open**, found by reading the
+33 of 6,000 generated programs (seeds 246 to 265) that run leak-free and
+are warned (the plan's "Step 8, thirty-fifth part", 2027-01-01). Of
+their 63 warnings 8 are on a `match` arm that can never run and name
+its binder or a local bound to `None` (`n830`, `n831`), and 1 says a
+global leaks if a continuation is not resumed, where the global keeps
+its value and nothing leaks (`n829`). `n832`, found on the way, is a
+leak (56 B, 112 B with no flag) whose only warning names a binder that
+never exists. None is fixed. The others: 7 are true and their line ran,
+41 are in helpers the run never calls and the program leaks once the
+helper is called, and 6 are undecided, conditional, or true of code that cannot run.
+The last one found before these,
 `n819` (a sum of a lambda named as a constructor argument of the next
 local, a struct, which the function hands back: 0 B with the flag and
 with none, and warned that it "leaks unless the code it went to frees
