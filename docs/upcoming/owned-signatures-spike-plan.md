@@ -8256,9 +8256,25 @@ experiment needs only that the default build is unaffected. With the flag off th
 passed, 0 failed (run 59's tree). The `EXPERIMENTS[]` row says prototype,
 introduced 0.74.0, `expires_at` 0.76.0 (advisory); VERSION is 0.73.1.
 
-**R1. Opt-in beta: not met.** The bar: a user who turns the flag on gets a
+**R1. Opt-in beta: nothing listed is open except rewrite pairs for 22
+refusal messages; whether that is "met" is the project owner's call, not
+yet made.** The bar: a user who turns the flag on gets a
 correct program, a refusal that says what to change, or a leak with a
 warning. Never a wrong answer and never a silent leak of the pass's own.
+This line read "not met" until 2027-01-01, when the generator's bar was
+removed (below): that bar was the one condition that was failing. Of the
+rows below, "a refusal says what to change" is met for 26 of the 48
+messages (764 of 851 known refusals); every other row is met or has
+nothing known open, and none is proved.
+
+**Leaks in generated programs are a separate thread of work, decided by
+the project owner on 2027-01-01: not now, and not on this track.** What
+the generator has found and nobody has fixed stays tracked where it is:
+the 48 silent leaks no larger than with no flag
+([owned-sig-silent-leaks](../reported/owned-sig-silent-leaks.md)), and
+the 9 wrong warnings and `n832`
+([report](../reported/owned-sig-adds-leaks-and-wrong-warnings-on-leak-checked-fixtures.md)).
+This track goes on to what is left of R1 and to R2.
 
 **What counts as the pass's own, decided by the project owner on
 2026-12-27:** a leak with nothing said that is no larger than the same
