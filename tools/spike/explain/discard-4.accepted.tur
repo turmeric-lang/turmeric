@@ -1,0 +1,11 @@
+;; prints: 2 0
+(defn with-first [vs : (Vec (Vec int)) f : (fn [] int)] : int
+  (let [x (vec-get vs 0)]
+    (f)
+    (vec-len x)))
+(defn main [] : int
+  (let [v (vec-of (vec-of 1 2))]
+    (println (with-first v (fn [] : int 0)))
+    (vec-pop! v)
+    (println (vec-len v)))
+  0)

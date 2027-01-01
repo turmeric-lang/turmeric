@@ -1,0 +1,14 @@
+;; expect: refused
+;; A read of an element of type (Option Pos) -- a sum the vector frees
+;; through glue, which the pass did not follow -- used after `vec-set!`
+;; replaced the element.  A heap-use-after-free until 2027-01-01.
+(defstruct Pos [x : int y : int])
+(defn replaced [] : int
+  (let [v (vec-new)]
+    (vec-push! v (Some (Pos 1 2)))
+    (let [o (vec-get v 0)]
+      (vec-set! v 0 (None))
+      (match o (Some p) (. p x) (None) 0))))
+(defn main [] : int
+  (println (replaced))
+  0)

@@ -1,0 +1,1 @@
+error [TUR-E0724]: owner not placed: a container a lambda may discard elements of is handed to a call that may run that lambda

@@ -1386,6 +1386,7 @@ struct Binding {
                                           * free releases its box and what the owned-sig pass gave its
                                           * captured data, nothing else (ret_lambdas_settle) */
     uint32_t            osig_param_idx;  /* 1-based, for a parameter */
+    bool                osig_gdef;       /* a global a top-level `def` binds: called, it is a function VALUE */
     struct Expr        *osig_first_move; /* where it was first moved */
     uint32_t            osig_tk_mark;    /* scratch: bound inside the form a trial's key is taken of (trial_key) */
     /* owned-containers-plan R1: every value this function returns is a

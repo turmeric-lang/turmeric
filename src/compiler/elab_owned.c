@@ -37026,6 +37026,23 @@ bool osig_type_owns(Elab *e, const Type *t) {
     return c;
 }
 
+/* A type whose values a container frees through glue while a value of it
+ * on its own owns nothing this walk frees: `(Option Pos)`, whose `Some`
+ * holds the struct in a box.  An element of a container of them is freed
+ * when the container replaces or drops it, so a read of one is a view like
+ * any other (elab_ownsig's tracked). */
+bool osig_type_glue(Elab *e, const Type *t) {
+    if (!t) return false;
+    bool sflag = g_opt_owned_containers;
+    const Elab *so = g_ov_open_elab;
+    g_opt_owned_containers = true;
+    g_ov_open_elab = e;
+    bool g = ov_glued_sum(t);
+    g_ov_open_elab = so;
+    g_opt_owned_containers = sflag;
+    return g;
+}
+
 /* A sum whose values are nodes of their own: a deep sum, or a defdata of
  * containers on the int64 carrier (ov_csum_is_node).  (The flag is the
  * caller's to have set.) */

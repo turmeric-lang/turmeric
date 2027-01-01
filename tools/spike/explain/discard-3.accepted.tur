@@ -1,0 +1,10 @@
+;; prints: 2
+(defn first-after-pop [a : (Vec (Vec int)) b : (Vec (Vec int))] : int
+  (let [x (vec-get a 0)]
+    (vec-pop! b)
+    (vec-len x)))
+(defn main [] : int
+  (let [v (vec-of (vec-of 1 2))
+        w (vec-of (vec-of 3))]
+    (println (first-after-pop v w)))
+  0)

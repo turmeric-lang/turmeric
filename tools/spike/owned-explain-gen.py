@@ -283,6 +283,26 @@ for _topic, _stem, _rn, _an in [
   "Refused: `checksum` is written in C and may keep the element, so\n"
   "nothing is known to own `rows`, and `overwrite!` discards from it.",
   "Accepted: `^borrow` says the C code keeps nothing."),
+ ('discard', 'discard-3',
+  "Refused: `first-after-pop` reads an element of `a` and pops `b`. Handed\n"
+  "one vector for both, the pop frees the element it is reading.",
+  "Accepted: the two parameters are two vectors."),
+ ('discard', 'discard-4',
+  "Refused: `with-first` holds a read of `v`'s first element while it\n"
+  "calls the lambda, and the lambda pops `v`.",
+  "Accepted: pop after the call."),
+ ('discard', 'discard-5',
+  "Refused: `first-len` is lent `rows` and calls `drop-last!`, which pops\n"
+  "`rows` by name under the read it holds.",
+  "Accepted: call `drop-last!` after `first-len` has returned."),
+ ('discard', 'discard-6',
+  "Refused: `pop-and-read` reads `rows` by name and pops its parameter.\n"
+  "Handed `rows`, it pops the element it is reading.",
+  "Accepted: hand it another vector."),
+ ('discard', 'discard-7',
+  "Refused: `on-tick` holds a lambda that pops `v`, and `first-len` calls\n"
+  "`on-tick` while it holds a read of `v`'s first element.",
+  "Accepted: the lambda leaves `v` alone."),
  ('order', 'order-2',
   "Refused: the value of `pick` views its second argument, a new vector.\n"
   "That has to be bound before the call -- ahead of the first argument,\n"
@@ -354,6 +374,10 @@ REASONS = [
  # discard
  ("a callee or lambda discards elements of a container nobody here owns", 'discard', "discard elements only of a container this function owns or was given"),
  ("a callee or lambda discards elements of a container that was handed to code which may still hold them", 'discard', "do not hand an element to unread code before the container discards it; an inline-C parameter that keeps nothing can say `^borrow`"),
+ ("one container is handed for two parameters of a call that discards elements through one of them", 'discard', "hand the call two containers, or read what you need from the element into a plain value before the call"),
+ ("a container a lambda may discard elements of is handed to a call that may run that lambda", 'discard', "make the change after the call, or have the lambda work on a container of its own"),
+ ("a global container is handed to a call that may discard elements of a global", 'discard', "make the change after the call, or hand the call a container that is not a global"),
+ ("a global container is handed to a function that discards elements through that parameter and reads a global by name", 'discard', "hand it a container that is not a global, or let the function use the global by name throughout"),
  ("a callee or lambda discards elements of a global that was handed to code which may still hold them", 'discard', "do not hand an element to unread code before the global discards it; an inline-C parameter that keeps nothing can say `^borrow`"),
  # order
  ("a fresh value is read where the order of the operands before it cannot be kept: bind it with a let", 'order', "bind the new value with a `let` before the call"),

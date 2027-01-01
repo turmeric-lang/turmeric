@@ -1,0 +1,19 @@
+;; expect: clean
+;; warns: none
+;; prints: 2 2
+;; The legal side of n834 and n837: two different vectors, and a lambda
+;; that pops a vector other than the one it is handed beside.
+(defn run [vs : (Vec (Vec int)) f : (fn [] int)] : int
+  (let [x (vec-get vs 0)]
+    (f)
+    (vec-len x)))
+(defn f2 [a : (Vec (Vec int)) b : (Vec (Vec int))] : int
+  (let [x (vec-get a 0)]
+    (vec-pop! b)
+    (vec-len x)))
+(defn main [] : int
+  (let [v (vec-of (vec-of 1 2))
+        w (vec-of (vec-of 3))]
+    (println (run v (fn [] : int (do (vec-pop! w) 0))))
+    (println (f2 v w)))
+  0)

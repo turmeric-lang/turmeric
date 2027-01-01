@@ -1,8 +1,12 @@
 ;; expect: leak
-;; warns: none
+;; warns: TUR-W0733
 ;; prints: 7 1 1
 ;; A = cstr: a generic function that owns its vector returns a heap string
 ;; element of it.  It must not free the string it hands back (the strings leak).
+;; Since 2027-01-01 the element it returns is read as a view of the vector
+;; it owns (the cast around `vec-get` no longer hides that), so the
+;; function is not one the pass can check for every type, and TUR-W0733
+;; says it is not checked.  The leak is the same.
 (load "stdlib/str-build.tur")
 (defn take-first [A] [^own v : (Vec A)] : A
   (let [x (vec-get v 0)]

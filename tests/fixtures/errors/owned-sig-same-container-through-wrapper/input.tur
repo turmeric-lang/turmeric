@@ -1,0 +1,17 @@
+;; owned-containers-plan P5/P7: `w2` hands both its parameters on to `f`,
+;; which holds a read of one's element while it pops the other through a
+;; callee, so `w2` inherits that, and handing `w2` one container twice is
+;; refused.
+(defn popper [b : (Vec (Vec int))] : int (do (vec-pop! b) 0))
+
+(defn f [a : (Vec (Vec int)) b : (Vec (Vec int))] : int
+  (let [x (vec-get a 0)]
+    (popper b)
+    (vec-len x)))
+
+(defn w2 [p : (Vec (Vec int)) q : (Vec (Vec int))] : int (f p q))
+
+(defn main [] : int
+  (let [v (vec-of (vec-of 1 2))]
+    (println (w2 v v)))
+  0)

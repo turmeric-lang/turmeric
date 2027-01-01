@@ -1,0 +1,19 @@
+;; expect: refused
+;; n840 through a generic getter.
+(defstruct Pos [x : int y : int])
+(defn make [x : int] : (Option Pos) (some (Pos x (+ x 1))))
+(defn y-of [o : (Option Pos)] : int
+  (match o
+    (Some p) (. p y)
+    (None) -1))
+(defn get-it [A] [v : (Vec A) i : int] : A
+  (vec-get v i))
+(defn stale [] : int
+  (let [v : (Vec (Option Pos)) (vec-new)]
+    (vec-push! v (make 1))
+    (let [a (get-it v 0)]
+      (vec-set! v 0 (make 5))
+      (y-of a))))
+(defn main [] : int
+  (println (stale))
+  0)

@@ -1,0 +1,17 @@
+;; expect: refused
+;; A read of an (Option Pos) element pushed into a second vector: both
+;; vectors would free its box.  A double free until 2027-01-01.
+(defstruct Pos [x : int y : int])
+(defn make [x : int] : (Option Pos) (some (Pos x (+ x 1))))
+(defn get-it [A] [v : (Vec A) i : int] : A
+  (vec-get v i))
+(defn kept [] : int
+  (let [v : (Vec (Option Pos)) (vec-new)
+        w : (Vec (Option Pos)) (vec-new)]
+    (vec-push! v (make 1))
+    (let [a (get-it v 0)]
+      (vec-push! w a))
+    (vec-len w)))
+(defn main [] : int
+  (println (kept))
+  0)

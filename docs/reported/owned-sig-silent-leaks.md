@@ -1,7 +1,7 @@
 # owned-sig: the leaks it leaves without a warning
 
-**Summary:** with `--enable=owned-sig`, 48 probe programs leak memory and the
-build says nothing about the leak: 47 print none of the "this is kept, not
+**Summary:** with `--enable=owned-sig`, 47 probe programs leak memory and the
+build says nothing about the leak: 46 print none of the "this is kept, not
 freed" warnings, and 1 prints one that is about another function. None of
 them leaks more than the same program built with no flag.
 **Severity:** low each (a leak, never a memory error). None blocks R1 of
@@ -92,7 +92,7 @@ warnings the flag-on build printed. Measured on `main` after PR #1552
 (2026-12-27): 126 warned and 50 did not; with `TUR-W0733`, 133 warn and 45
 do not (`n741` and `n742`, new, are two of the 133, and so is `n140`, whose
 warning is not about its leak); with `n746`, 133 and 46; with `n751` and
-`n752`, 133 and 48; after the twenty-seventh part, 133 and 44; after the twenty-eighth, which frees `n733`, 43 do not; after the thirty-second (2026-12-31), which adds `n785` and `n790`, 45 do not. The second is run by the `probes` step of
+`n752`, 133 and 48; after the twenty-seventh part, 133 and 44; after the twenty-eighth, which frees `n733`, 43 do not; after the thirty-second (2026-12-31), which adds `n785` and `n790`, 45 do not; after the thirty-sixth (2027-01-01) `n206` is off the list, because its generic function is no longer checked and TUR-W0733 says so (the leak is the same). The second is run by the `probes` step of
 `tools/spike/owned-chain.sh`; it also fails on a leaking probe with no
 `;; warns:` line, so a new leak is either warned or listed. A probe whose
 only warning is about something else says so on a
@@ -153,7 +153,6 @@ rest.
 | --- | ---: | ---: | --- | --- |
 | `n73` | 32 | 112 | the box of a boxed sum that `match` takes apart out of a reassigned local | here |
 | `n74` | 32 | 704 | the box of a local's sum when an early `return` comes before the local's first `set!` (its containers are freed) | here |
-| `n206` | 128 | 296 | heap strings in a vector a generic function owned, one of which it handed back | here |
 | `n226` | 6 | 118 | run-time strings in vectors that a captured `^mut` cell owns (a vector owns no `cstr`) | here |
 | `n240` | 16 | 88 | a counted `^mut` cell captured by a lambda that builds lambdas, returned from a `let` in tail position | [captured-mut-cell-uncounted-shapes-leak](captured-mut-cell-uncounted-shapes-leak.md) |
 | `n242` | 16 | 40 | a counted `^mut` cell when an early `return` leaves the `let`'s body | here |
@@ -213,7 +212,8 @@ through a cast to `int` or a type-variable slot, so it gives the value up.
   up; these sites do not reach it).
 
 **Strings.** A vector or a cell owns no `cstr`, so run-time strings in it
-leak with the flag as without: `n206`, `n226`, `n243`. Direction: an owned
+leak with the flag as without: `n226`, `n243` (and `n206`, which has
+carried TUR-W0733 since 2027-01-01 and so is not on this list). Direction: an owned
 string element type; not a change to this pass.
 
 **The box of a sum.** `n73` and `n74` free a reassigned local's containers

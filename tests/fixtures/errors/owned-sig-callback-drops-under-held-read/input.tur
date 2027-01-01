@@ -1,0 +1,14 @@
+;; owned-containers-plan P5: `run` holds a read of an element of its
+;; container parameter while it calls its function parameter, and the
+;; caller hands it a lambda that replaces that element -- a heap use after
+;; free before (run's body cannot see what it calls; its caller can).
+(defn run [vs : (Vec (Vec int)) f : (fn [] int)] : int
+  (let [x (vec-get vs 0)]
+    (f)
+    (vec-len x)))
+
+(defn go [k : int] : int
+  (let [v (vec-of (vec-of 1 2))]
+    (run v (fn [] : int (do (vec-set! v 0 (vec-of 9)) 0)))))
+
+(defn main [] : int (do (println (go 1)) 0))

@@ -1,0 +1,23 @@
+;; expect: clean
+;; warns: none
+;; prints: 3 1
+;; The legal side of the aliasing rules for struct fields and globals: two
+;; different fields of one struct handed for two parameters, and a global
+;; lent to a function that pops another global.
+(defstruct S [xs : (Vec (Vec int)) ys : (Vec (Vec int))])
+(def ^mut G : (Vec (Vec int)) (vec-of (vec-of 1 2)))
+(def ^mut H : (Vec (Vec int)) (vec-of (vec-of 1) (vec-of 3)))
+(defn f [a : (Vec (Vec int)) b : (Vec (Vec int))] : int
+  (let [x (vec-get a 0)]
+    (vec-pop! b)
+    (vec-len x)))
+(defn take-h [] : int
+  (vec-len (vec-pop! H)))
+(defn run-g [vs : (Vec (Vec int))] : int
+  (let [x (vec-get vs 0)]
+    (+ (take-h) (vec-len x))))
+(defn main [] : int
+  (let [s (S (vec-of (vec-of 6 7 8)) (vec-of (vec-of 9)))]
+    (println (f (.xs s) (.ys s))))
+  (println (- (run-g G) 2))
+  0)

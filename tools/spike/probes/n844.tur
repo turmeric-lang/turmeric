@@ -1,0 +1,12 @@
+;; expect: clean
+;; warns: none
+;; prints: 1
+;; ...and a local of that type, matched.  (With the type followed for
+;; owners too, this got a TUR-W0731 for a leak that does not happen.)
+(defstruct Pos [x : int y : int])
+(defn f [] : int
+  (let [o (Some (Pos 1 2))]
+    (match o (Some p) (. p x) (None) 0)))
+(defn main [] : int
+  (println (f))
+  0)

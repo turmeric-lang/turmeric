@@ -1,0 +1,9 @@
+;; refused: one container is handed for two parameters of a call that discards elements through one of them
+(defn first-after-pop [a : (Vec (Vec int)) b : (Vec (Vec int))] : int
+  (let [x (vec-get a 0)]
+    (vec-pop! b)
+    (vec-len x)))
+(defn main [] : int
+  (let [v (vec-of (vec-of 1 2))]
+    (println (first-after-pop v v)))
+  0)

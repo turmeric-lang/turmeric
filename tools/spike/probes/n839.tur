@@ -1,0 +1,11 @@
+;; expect: refused
+;; The lambda that pops `v` sits in a struct handed beside `v`.
+(defstruct Job [f : (fn [] int)])
+(defn run [vs : (Vec (Vec int)) j : Job] : int
+  (let [x (vec-get vs 0)]
+    ((. j f))
+    (vec-len x)))
+(defn main [] : int
+  (let [v (vec-of (vec-of 1 2))]
+    (println (run v (Job (fn [] : int (do (vec-pop! v) 0))))))
+  0)

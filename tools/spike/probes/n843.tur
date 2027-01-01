@@ -1,0 +1,14 @@
+;; expect: clean
+;; warns: none
+;; prints: 1
+;; The legal side of n840 to n842: a fresh (Option Pos) handed to a
+;; function that pushes it.  The pass follows reads of such a value and
+;; leaves a fresh one to the base compiler, as with no flag.
+(defstruct Pos [x : int y : int])
+(defn put [w : (Vec (Option Pos)) o : (Option Pos)] : int (do (vec-push! w o) 0))
+(defn main [] : int
+  (let [w : (Vec (Option Pos)) (vec-new)
+        o (Some (Pos 1 2))]
+    (put w o)
+    (println (vec-len w)))
+  0)
