@@ -1,5 +1,1 @@
-TUR-E0719
-'mode' is a `^mut` global that owns the containers and closures its constructor holds
-but it is a global's, which keeps it
-'res' is a `^mut` global that owns the containers and closures its constructor holds
-'bag' is a `^mut` global that owns the containers and closures its constructor holds
+owned-global-sum-container-place-not-owner/input.tur:15:17: error [TUR-E0724]: owner not placed: a value a global (or an unknown call) holds is stored where an owner is needed

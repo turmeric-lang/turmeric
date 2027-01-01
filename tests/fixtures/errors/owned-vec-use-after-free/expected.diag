@@ -1,1 +1,1 @@
-use-after-move
+owned-vec-use-after-free/input.tur:8:23: error [TUR-E0724]: owner not placed: used after it was moved ('v')

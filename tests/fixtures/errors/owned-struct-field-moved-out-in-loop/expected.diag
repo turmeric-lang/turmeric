@@ -1,2 +1,1 @@
-TUR-E0005
-'a' is moved inside this loop's body
+owned-struct-field-moved-out-in-loop/input.tur:9:7: error [TUR-E0724]: owner not placed: a local is moved inside a loop ('a')

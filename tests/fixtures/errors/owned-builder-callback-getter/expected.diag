@@ -1,2 +1,1 @@
-owned-builder-callback-getter/input.tur:8:19: error [TUR-E0719]
-'build' moves what its function parameter 'mk' returns into a container it owns
+owned-builder-callback-getter/input.tur:6:35: error [TUR-E0724]: owner not placed: a function whose value is a view is used as a value ('getgv')

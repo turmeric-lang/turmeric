@@ -13,8 +13,8 @@
 #   BUILD     it failed to build for another reason
 #   SNAPSHOT  only its expected.c differs (the flag changed the emitted C)
 #
-# Fixtures whose own `flags` file enables owned-containers are left out of
-# the tally: with both flags on they measure nothing.
+# (Fixtures whose own `flags` file enabled owned-containers used to be left
+# out of the tally.  That flag was removed on 2027-01-01 and there are none.)
 #
 # usage:  bash tools/spike/owned-suite.sh [--enable=<flag>] [--asan]  (default owned-sig)
 #         bash tools/spike/owned-suite.sh --classify <suite.log>      (no run)
@@ -73,9 +73,6 @@ import collections, glob, os, re, subprocess, sys
 log_path, out, root, flag = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 log = open(log_path, errors='replace').read()
 both = set()
-for f in glob.glob('tests/fixtures/*/flags') + glob.glob('tests/fixtures/errors/*/flags'):
-    if 'owned-containers' in open(f).read():
-        both.add(os.path.basename(os.path.dirname(f)))
 # A `--dump-*` fixture's stderr can run into another fixture's result line
 # (`cps-coloring: PASS name`), which would then be counted nowhere: break the
 # line before a result for a fixture that has none of its own.
@@ -138,7 +135,7 @@ for b in blocks:
             cls[name] = 'WRONG'
 tally = collections.Counter(cls.values())
 total = n_pass + len(cls)
-print(f"owned-suite: {total} ordinary fixtures ({len(both)} that enable owned-containers left out)")
+print(f"owned-suite: {total} fixtures")
 print(f"  PASS      {n_pass}")
 for k in ('REFUSED', 'WRONG', 'BUILD', 'SNAPSHOT'):
     print(f"  {k:9s} {tally.get(k, 0)}")

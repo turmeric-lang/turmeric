@@ -1,0 +1,1 @@
+owned-csum-node-over-borrowed-container/input.tur:25:17: error [TUR-E0724]: owner not placed: used after it was moved ('v')

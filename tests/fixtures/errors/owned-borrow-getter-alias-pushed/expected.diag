@@ -1,2 +1,1 @@
-TUR-E0719
-bound to a struct's field, which the struct still owns
+owned-borrow-getter-alias-pushed/input.tur:13:31: error [TUR-E0724]: owner not placed: used whole after a field was moved out of it ('o')

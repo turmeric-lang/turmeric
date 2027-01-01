@@ -1,0 +1,1 @@
+owned-wrapped-local-view-dropped/input.tur:19:14: error [TUR-E0724]: owner not placed: used after it was moved ('v')

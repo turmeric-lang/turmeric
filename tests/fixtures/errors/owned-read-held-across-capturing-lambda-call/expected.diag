@@ -1,2 +1,1 @@
-owned-read-held-across-capturing-lambda-call/input.tur:9:16: error [TUR-E0720]
-x borrows a container's element, so it cannot be used after its container dropped or replaced an element
+owned-read-held-across-capturing-lambda-call/input.tur:7:11: error [TUR-E0724]: owner not placed: a view of a part is kept of a local a lambda may change ('v')

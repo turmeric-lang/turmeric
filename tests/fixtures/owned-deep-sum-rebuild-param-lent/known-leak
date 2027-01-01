@@ -1,2 +1,0 @@
-docs/upcoming/owned-containers-plan.md
-P5 rebuild parameters: a callee handed a lent list frees nothing, so its owning callers leak the nodes it would have freed.

@@ -1,2 +1,1 @@
-TUR-E0720
-lent to a call that may take an element out of the global
+owned-let-read-lent-to-a-taking-call/input.tur:19:22: error [TUR-E0724]: owner not placed: a view into a global container is passed to a function that may change one

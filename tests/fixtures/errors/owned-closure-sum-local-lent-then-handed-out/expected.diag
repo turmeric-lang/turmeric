@@ -1,0 +1,1 @@
+owned-closure-sum-local-lent-then-handed-out/input.tur:33:14: error [TUR-E0724]: owner not placed: a value nobody here owns is stored where an owner is needed

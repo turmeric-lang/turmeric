@@ -1,2 +1,1 @@
-TUR-E0719
-may reassign the global itself
+owned-deep-sum-place-rebuild-call-reassigns/input.tur:24:3: error [TUR-E0724]: owner not placed: a global is taken apart while a call may read or assign a global ('g')

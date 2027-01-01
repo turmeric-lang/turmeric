@@ -1,2 +1,1 @@
-TUR-E0005
-'xs' is moved inside this loop's body
+owned-moved-on-one-arm-in-loop/input.tur:7:5: error [TUR-E0724]: owner not placed: a local is moved inside a loop ('xs')

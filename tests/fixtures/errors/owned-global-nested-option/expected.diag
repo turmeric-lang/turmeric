@@ -1,0 +1,1 @@
+owned-global-nested-option/input.tur:18:32: error [TUR-E0724]: owner not placed: a part of a local is stored where an owner is needed ('game')

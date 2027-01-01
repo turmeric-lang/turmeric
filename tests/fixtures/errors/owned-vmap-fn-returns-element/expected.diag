@@ -1,2 +1,1 @@
-TUR-E0719
-'vmap' lends an element it reads out of a container to this function and keeps what it returns
+owned-vmap-fn-returns-element/input.tur:18:57: error [TUR-E0724]: owner not placed: a function whose value is a view is used as a value ('__fn_14')

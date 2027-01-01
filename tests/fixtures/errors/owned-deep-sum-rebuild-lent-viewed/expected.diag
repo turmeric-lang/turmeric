@@ -1,0 +1,1 @@
+owned-deep-sum-rebuild-lent-viewed/input.tur:43:31: error [TUR-E0724]: owner not placed: used after it was moved ('t')

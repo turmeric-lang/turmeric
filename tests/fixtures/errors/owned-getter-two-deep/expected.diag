@@ -1,0 +1,1 @@
+owned-getter-two-deep/input.tur:33:19: error [TUR-E0724]: owner not placed: a part of a temporary is kept

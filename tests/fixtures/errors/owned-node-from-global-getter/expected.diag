@@ -1,2 +1,1 @@
-owned-node-from-global-getter/input.tur:17:18: error [TUR-E0719]
-it is bound to the result of a call that may hand back a global's value
+owned-node-from-global-getter/input.tur:17:24: error [TUR-E0724]: owner not placed: a value a global (or an unknown call) holds is stored where an owner is needed

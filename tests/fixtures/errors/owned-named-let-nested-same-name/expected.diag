@@ -1,0 +1,1 @@
+owned-named-let-nested-same-name/input.tur:18:12: error [TUR-E0724]: owner not placed: a loop reads what it captured after it was moved ('m0')

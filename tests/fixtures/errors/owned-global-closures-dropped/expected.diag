@@ -1,0 +1,1 @@
+owned-global-closures-dropped/input.tur:34:3: error [TUR-E0724]: owner not placed: a function is called out of a global container while the call may change one (it could free the function while it runs)

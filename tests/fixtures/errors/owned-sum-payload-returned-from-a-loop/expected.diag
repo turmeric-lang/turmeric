@@ -1,0 +1,1 @@
+owned-sum-payload-returned-from-a-loop/input.tur:12:37: error [TUR-E0724]: owner not placed: a part of a local is stored where an owner is needed ('r')

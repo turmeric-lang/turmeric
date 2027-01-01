@@ -1,5 +1,1 @@
-TUR-E0719
-'mode' is a `^mut` global that owns the containers and closures its constructor holds
-its struct of containers is not built there, by its constructor, over fresh containers and closures or locals
-'slot' is a `^mut` global that owns the containers and closures its constructor holds
-it is a global, which keeps it
+owned-global-cstruct-sum-not-owner/input.tur:21:23: error [TUR-E0724]: owner not placed: a value a global (or an unknown call) holds is stored where an owner is needed

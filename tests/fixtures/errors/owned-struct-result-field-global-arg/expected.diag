@@ -1,2 +1,1 @@
-TUR-E0719
-it is a global, which keeps it
+owned-struct-result-field-global-arg/input.tur:10:21: error [TUR-E0724]: owner not placed: a value a global (or an unknown call) holds is stored where an owner is needed

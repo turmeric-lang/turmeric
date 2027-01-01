@@ -1,4 +1,1 @@
-TUR-E0719
-'items' is a `^mut` global that owns its Vec
-it is a parameter, which the caller still owns
-it is a global, which keeps it
+owned-global-container-set-not-owner/input.tur:13:15: error [TUR-E0724]: owner not placed: a value a global (or an unknown call) holds is stored where an owner is needed

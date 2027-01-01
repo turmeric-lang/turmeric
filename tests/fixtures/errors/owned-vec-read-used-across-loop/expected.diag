@@ -1,1 +1,1 @@
-used after its container dropped or replaced an element
+owned-vec-read-used-across-loop/input.tur:11:18: error [TUR-E0724]: owner not placed: a view of a part is used after its container was changed ('v')

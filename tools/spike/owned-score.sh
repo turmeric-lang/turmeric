@@ -3,8 +3,10 @@
 # owned-* fixtures.
 #
 # Every fixture under tests/fixtures/ whose `flags` file names
-# --enable=owned-containers is built with that flag REPLACED by the flags given
-# here, compiled under AddressSanitizer exactly as tests/run-leak-check.sh
+# --enable=owned-sig is built with that flag REPLACED by the flags given
+# here (until 2027-01-01 the set was the fixtures of --enable=owned-containers,
+# a flag since removed: 229 of its 333 programs are in this set now, and the
+# 104 owned-sig refuses are error fixtures that tests/run.sh runs), compiled under AddressSanitizer exactly as tests/run-leak-check.sh
 # compiles it, run, and put in one of five classes:
 #
 #   CLEAN     built, printed its expected.stdout, and LeakSanitizer is silent
@@ -24,7 +26,7 @@
 #
 # Usage:
 #   bash tools/spike/owned-score.sh                              # no flag: today's behaviour
-#   bash tools/spike/owned-score.sh --enable=owned-containers    # the shape-recogniser
+#   bash tools/spike/owned-score.sh --enable=owned-sig           # the fixtures as they are run
 #   bash tools/spike/owned-score.sh --enable=<other>             # anything else
 #
 # Environment: TUR (default ./build/tur), SCORE_JOBS (default nproc),
@@ -82,9 +84,9 @@ score_one() {
     name="$(basename "$dir")"
     input="$dir/input.tur"; [ -f "$input" ] || input="$dir/$name.tur"
     exe="$WORK/$name.bin"
-    # The fixture's own flags, with the owned-containers enable swapped out.
+    # The fixture's own flags, with the owned-sig enable swapped out.
     flags=""
-    [ -f "$dir/flags" ] && flags="$(tr '\n' ' ' < "$dir/flags" | sed 's/--enable=owned-containers//g')"
+    [ -f "$dir/flags" ] && flags="$(tr '\n' ' ' < "$dir/flags" | sed 's/--enable=owned-sig//g')"
     # (as tests/run-leak-check.sh: a `#lang saffron` program is built on plain
     # malloc/free, or the collector hides what the compiler's frees leave)
     local saffron_gc=1 first=""
@@ -168,7 +170,7 @@ if [ "${SCORE_SET:-}" = leak-check ]; then
         echo "$d"
     done
 else
-    grep -lE -- '--enable=owned-containers' tests/fixtures/*/flags 2>/dev/null | xargs -n1 dirname
+    grep -lE -- '--enable=owned-sig' tests/fixtures/*/flags 2>/dev/null | xargs -n1 dirname
 fi | { if [ -n "${SCORE_FILTER:-}" ]; then grep -E "$SCORE_FILTER"; else cat; fi; } \
     | LC_ALL=C sort > "$WORK/list"
 total=$(wc -l < "$WORK/list" | tr -d ' ')

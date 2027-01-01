@@ -1,0 +1,1 @@
+owned-self-tail-call-global-arg/input.tur:9:22: error [TUR-E0724]: owner not placed: a value a global (or an unknown call) holds is stored where an owner is needed

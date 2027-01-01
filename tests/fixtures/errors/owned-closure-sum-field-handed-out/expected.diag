@@ -1,0 +1,1 @@
+owned-closure-sum-field-handed-out/input.tur:25:14: error [TUR-E0724]: owner not placed: a value nobody here owns is stored where an owner is needed

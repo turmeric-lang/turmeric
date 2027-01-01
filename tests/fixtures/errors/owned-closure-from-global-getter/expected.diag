@@ -1,2 +1,1 @@
-owned-closure-from-global-getter/input.tur:13:19: error [TUR-E0719]
-it is bound to the result of a call that may hand back a global's value
+owned-closure-from-global-getter/input.tur:13:19: error [TUR-E0724]: owner not placed: a value a global (or an unknown call) holds is stored where an owner is needed

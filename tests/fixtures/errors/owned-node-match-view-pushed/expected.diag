@@ -1,2 +1,1 @@
-TUR-E0720
-xs borrows a container's element, so it cannot be returned, stored or passed
+owned-node-match-view-pushed/input.tur:12:34: error [TUR-E0724]: owner not placed: a part of a local is stored where an owner is needed ('v')

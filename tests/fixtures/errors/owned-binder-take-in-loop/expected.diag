@@ -1,2 +1,1 @@
-TUR-E0005
-'r' is moved inside this loop's body
+owned-binder-take-in-loop/input.tur:9:5: error [TUR-E0724]: owner not placed: a local is moved inside a loop ('r')

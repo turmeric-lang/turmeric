@@ -1,4 +1,1 @@
-TUR-E0005
-use-after-move: binding 'a' was moved and cannot be used again
-TUR-E0719
-it is bound to a global's value, which the global still owns
+owned-container-alias-moved/input.tur:14:14: error [TUR-E0724]: owner not placed: used after it was moved ('a')

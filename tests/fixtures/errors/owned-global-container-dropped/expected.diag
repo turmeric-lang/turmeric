@@ -1,0 +1,1 @@
+owned-global-container-dropped/input.tur:48:28: error [TUR-E0724]: owner not placed: a view of a global is passed to a function that may assign a global

@@ -1,6 +1,1 @@
-TUR-E0719
-argument 1 of 'from-param' is `^own` -- the call takes ownership of it -- but it is another container's element
-a `let` holds one of its containers or closures
-it is held by another container's element, which that container owns
-TUR-E0720
-h borrows a container's element, so it cannot be used after its container dropped or replaced an element
+owned-closure-struct-element-refused/input.tur:15:17: error [TUR-E0724]: owner not placed: a part of a local is stored where an owner is needed ('fs')

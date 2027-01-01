@@ -1,0 +1,1 @@
+owned-unwrap-or-any-default/input.tur:19:5: error [TUR-E0724]: owner not placed: the function's value views a local that ends with it ('o')

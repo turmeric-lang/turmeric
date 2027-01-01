@@ -11,7 +11,8 @@ tags:
 # Owned Values (`--enable=owned-sig`)
 
 > **Status: an experiment, not yet a beta.** `owned-sig` is the ownership
-> checker that replaces `owned-containers` (decided 2026-12-23). It is off
+> checker. It replaced `owned-containers` (decided 2026-12-23; that flag
+> was removed on 2027-01-01). It is off
 > by default. What it accepts has passed the checks listed under
 > [How far to trust it](#how-far-to-trust-it); what it does not check is
 > under [What it does not check](#what-it-does-not-check). Read both before
@@ -485,7 +486,7 @@ refused where it is written, since 2027-01-01:
 
 Before that date the pass accepted 17 such programs, and each read freed
 memory
-([report](https://github.com/turmeric-lang/turmeric/blob/main/docs/reported/owned-sig-accepts-programs-that-read-freed-memory.md)).
+([report](https://github.com/turmeric-lang/turmeric/blob/main/docs/archive/owned-sig-accepts-programs-that-read-freed-memory.md)).
 They were found by running the error fixtures of the older flag,
 `owned-containers`, under this one for the first time, which is a reason
 to read the tables below as what was measured and no more.

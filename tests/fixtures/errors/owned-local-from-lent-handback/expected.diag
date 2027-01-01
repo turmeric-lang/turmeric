@@ -1,2 +1,1 @@
-owned-local-from-lent-handback/input.tur:10:21: error [TUR-E0719]
-it is bound to the result of a call that may hand back its argument 1, which is still held here
+owned-local-from-lent-handback/input.tur:8:20: error [TUR-E0724]: owner not placed: a borrowed parameter is kept ('v')

@@ -1,4 +1,1 @@
-TUR-E0719
-it is a parameter, which the caller still owns
-it is a global's, which keeps it
-it is the global's own, which another field already holds
+owned-global-struct-sum-field-not-owner/input.tur:21:20: error [TUR-E0724]: owner not placed: a value a global (or an unknown call) holds is stored where an owner is needed

@@ -1,0 +1,1 @@
+owned-deep-sum-place-part-call/input.tur:63:38: error [TUR-E0724]: owner not placed: a view of a global is used after a global may have been assigned

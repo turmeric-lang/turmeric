@@ -1,0 +1,1 @@
+owned-struct-field-early-return/input.tur:48:21: error [TUR-E0724]: owner not placed: the function's value views a local that ends with it ('o')

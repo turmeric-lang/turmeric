@@ -1,0 +1,1 @@
+owned-unwrap-or-option-read-again/input.tur:38:29: error [TUR-E0724]: owner not placed: used after it was moved ('r')

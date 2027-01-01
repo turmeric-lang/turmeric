@@ -1,2 +1,1 @@
-owned-builder-callback-capture/input.tur:9:14: error [TUR-E0719]
-'build' moves what its function parameter 'mk' returns into a container it owns
+owned-builder-callback-capture/input.tur:9:47: error [TUR-E0724]: owner not placed: a lambda's value must be owned (it hands back a view)

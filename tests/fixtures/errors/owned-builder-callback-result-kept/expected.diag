@@ -1,0 +1,1 @@
+owned-builder-callback-result-kept/input.tur:9:34: error [TUR-E0724]: owner not placed: a function whose value is a view is used as a value ('getg')

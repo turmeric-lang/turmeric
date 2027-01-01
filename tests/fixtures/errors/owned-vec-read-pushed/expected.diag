@@ -1,1 +1,1 @@
-borrowed read of a container's element
+owned-vec-read-pushed/input.tur:10:20: error [TUR-E0724]: owner not placed: a part of a local is stored where an owner is needed ('v')

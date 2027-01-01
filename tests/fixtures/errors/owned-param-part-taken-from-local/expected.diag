@@ -1,0 +1,1 @@
+owned-param-part-taken-from-local/input.tur:15:34: error [TUR-E0724]: owner not placed: a part of a local is stored where an owner is needed ('t')

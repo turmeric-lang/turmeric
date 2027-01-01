@@ -1,2 +1,1 @@
-TUR-E0720
-r borrows a container's element, so it cannot be used after its container dropped or replaced an element
+owned-lifted-lambda-read-after-replace/input.tur:9:26: error [TUR-E0724]: owner not placed: a view of a part is used after its container was changed ('vv')

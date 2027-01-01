@@ -1,13 +1,18 @@
 # Plan: containers that own their elements
 
-> **Status:** Stopped. **Decided 2026-12-23: `--enable=owned-sig` replaces
+> **Status:** Stopped, and **the flag is gone: `--enable=owned-containers`
+> was removed on 2027-01-01** (its `EXPERIMENTS[]` row; the name is
+> `TUR-E0310` now). **Decided 2026-12-23: `--enable=owned-sig` replaces
 > this work** ([owned-signatures-spike-plan](owned-signatures-spike-plan.md),
 > item 9 and "Step 5", where the two flags were measured with the same
-> tools). No more work is done here. The code, the flag and the `owned-*`
-> fixtures stay in the tree until `owned-sig` meets its opt-in bar (R1
-> there); they are deleted then, after the helpers `owned-sig` shares are
-> moved out of `elab_owned.c`. This plan moves to `docs/archive/` at that
-> point, not before: P8 below is not done and will not be. What follows is
+> tools). What was done on 2027-01-01: the 511 fixtures that enabled the
+> flag run under `owned-sig` (256 as programs, 238 as error fixtures that
+> pin its refusal, 17 dropped as copies of fixtures `owned-sig` already
+> had). **What is left: the code.** `elab_owned.c` still holds this plan's
+> analysis beside the type-directed frees `owned-sig` uses; nothing can
+> reach the analysis now, and it is deleted once the shared helpers are
+> moved out. This plan moves to `docs/archive/` then, not before: P8
+> below is not done and will not be. What follows is
 > the state when work stopped on 2026-12-17 (written 2026-12-09, last
 > touched by PR #1548 on 2026-12-22). P1-P7 are built behind
 > `--enable=owned-containers` (prototype). `Vec`, `MutableMap`, `Map` and

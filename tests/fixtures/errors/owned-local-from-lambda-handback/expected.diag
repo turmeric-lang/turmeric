@@ -1,2 +1,1 @@
-owned-local-from-lambda-handback/input.tur:5:37: error [TUR-E0719]
-function value that may hand back an argument
+owned-local-from-lambda-handback/input.tur:4:45: error [TUR-E0724]: owner not placed: a function whose value is a view is used as a value ('__fn_7')

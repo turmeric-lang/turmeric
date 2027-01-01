@@ -1,0 +1,1 @@
+owned-dsum-nested-subnode-handoff/input.tur:16:27: error [TUR-E0724]: owner not placed: used after it was moved ('v')

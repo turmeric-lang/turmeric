@@ -1,1 +1,1 @@
-use-after-move
+owned-vec-consumed-param-used-again/input.tur:6:3: error [TUR-E0724]: owner not placed: used after it was moved ('f')

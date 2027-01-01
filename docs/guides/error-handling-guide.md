@@ -228,7 +228,7 @@ match expr
 ```
 
 and for an `Option`, `(Some __v) __v (None) (return (None))`. The arm that binds
-the payload hands it on, so under `--enable=owned-containers` a container
+the payload hands it on, so under `--enable=owned-sig` a container
 behind `?` belongs to whoever receives it and is freed like any other value.
 An operand whose type is only known once it is elaborated -- an `if`, a
 `match`, a `let`, a call of a local lambda -- is bound in a `let` first and the

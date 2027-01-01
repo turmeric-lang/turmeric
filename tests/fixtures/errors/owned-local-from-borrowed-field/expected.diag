@@ -1,2 +1,1 @@
-owned-local-from-borrowed-field/input.tur:12:23: error [TUR-E0719]
-it is bound to the result of a call that may hand back its argument 1, which is still held here
+owned-local-from-borrowed-field/input.tur:6:3: error [TUR-E0724]: owner not placed: the function's value is owned on one path and a view on another ('xs-of')

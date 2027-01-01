@@ -1,3 +1,1 @@
-TUR-E0720
-g borrows a container's element, so it cannot be used after its container dropped or replaced an element
-borrows a container's element, so it cannot be freed (its container frees it)
+owned-struct-element-read-kept/input.tur:12:16: error [TUR-E0724]: owner not placed: a view of a part is used after its container was changed ('v')

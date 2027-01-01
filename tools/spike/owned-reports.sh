@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# tools/spike/owned-reports.sh -- the open reports that name owned-containers,
-# run three ways: with no flag, with --enable=owned-containers, and with
-# --enable=owned-sig, which replaces it (owned-signatures-spike-plan, item 9
-# step 4: "settle each report under the flag that survives").
+# tools/spike/owned-reports.sh -- the open reports that named owned-containers,
+# run two ways: with no flag, and with --enable=owned-sig, which replaced it
+# (owned-signatures-spike-plan, item 9 step 4: "settle each report under the
+# flag that survives").  Until 2027-01-01, when owned-containers was removed,
+# there was a third column for it.
 #
 # Two sets of programs:
 #   tools/spike/reports/<report>.<n>.tur   a repro written from the report
@@ -35,9 +36,8 @@ one() {
     local f=$1 n mode fl v w diff=""
     n=$(basename "$f" .tur)
     [ "$n" = input ] && n=$(basename "$(dirname "$f")")
-    for mode in base oc sig; do
+    for mode in base sig; do
         fl=""
-        [ $mode = oc ] && fl="--enable=owned-containers"
         [ $mode = sig ] && fl="--enable=owned-sig"
         if ! TUR_CC_FLAGS="$RCC" "$TUR" $fl build "$f" -o "$OUT/$n.$mode.bin" > "$OUT/$n.$mode.build" 2>&1; then
             if grep -q 'TUR-E0724' "$OUT/$n.$mode.build"; then v=refused; else v=build-error; fi
@@ -57,13 +57,13 @@ one() {
         fi
     done
     w=$(grep -oE 'TUR-W07[0-9]+' "$OUT/$n.sig.build" | sort -u | tr '\n' ' ')
-    for mode in oc sig; do
+    for mode in sig; do
         if [ -f "$OUT/$n.base.out" ] && [ -f "$OUT/$n.$mode.out" ] && ! cmp -s "$OUT/$n.base.out" "$OUT/$n.$mode.out"; then
             diff="$diff OUTPUT-DIFFERS($mode)"
         fi
     done
-    printf '%-62s none=%-12s owned-containers=%-12s owned-sig=%-12s %s%s\n' "$n" \
-        "$(cat "$OUT/$n.base.verdict")" "$(cat "$OUT/$n.oc.verdict")" "$(cat "$OUT/$n.sig.verdict")" "$w" "$diff"
+    printf '%-62s none=%-12s owned-sig=%-12s %s%s\n' "$n" \
+        "$(cat "$OUT/$n.base.verdict")" "$(cat "$OUT/$n.sig.verdict")" "$w" "$diff"
 }
 export -f one
 
@@ -71,13 +71,15 @@ export -f one
     ls tools/spike/reports/*.tur
     cut -d' ' -f2 tools/spike/reports/fixtures.txt | sort -u | while read -r fx; do
         if [ -f "tests/fixtures/$fx/input.tur" ]; then echo "tests/fixtures/$fx/input.tur"
-        elif [ -f "tests/fixtures/$fx/$fx.tur" ]; then echo "tests/fixtures/$fx/$fx.tur"; fi
+        elif [ -f "tests/fixtures/$fx/$fx.tur" ]; then echo "tests/fixtures/$fx/$fx.tur"
+        # (one that owned-sig refuses is an error fixture since 2027-01-01)
+        elif [ -f "tests/fixtures/errors/$fx/input.tur" ]; then echo "tests/fixtures/errors/$fx/input.tur"; fi
     done
 } | { if [ $# -gt 0 ]; then grep -E "$1"; else cat; fi; } > "$OUT/list"
 
 xargs -P "${JOBS:-4}" -I{} bash -c 'one "$@"' _ {} < "$OUT/list" | LC_ALL=C sort > "$OUT/table"
 cat "$OUT/table"
 echo
-echo "owned-reports: $(wc -l < "$OUT/table" | tr -d ' ') programs; none / owned-containers / owned-sig:"
+echo "owned-reports: $(wc -l < "$OUT/table" | tr -d ' ') programs; none / owned-sig:"
 sed -E 's/leak:[0-9]+/leak/g' "$OUT/table" | awk '{print $2, $3, $4}' | sort | uniq -c | sort -rn
 echo "logs: $OUT"

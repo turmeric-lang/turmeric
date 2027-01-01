@@ -1,0 +1,1 @@
+owned-elem-match-binder-across-set/input.tur:23:41: error [TUR-E0724]: owner not placed: a view of a global is used after a global may have been assigned

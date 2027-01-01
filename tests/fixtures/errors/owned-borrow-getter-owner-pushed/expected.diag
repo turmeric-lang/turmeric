@@ -1,2 +1,1 @@
-TUR-E0719
-a `let` holds one of its containers or closures
+owned-borrow-getter-owner-pushed/input.tur:12:23: error [TUR-E0724]: owner not placed: a view is used after its owner was moved ('o')

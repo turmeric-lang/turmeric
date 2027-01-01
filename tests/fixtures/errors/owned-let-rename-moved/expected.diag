@@ -1,2 +1,1 @@
-TUR-E0005
-use-after-move: binding 'ys' is a `let` alias of 'xs', which was moved
+owned-let-rename-moved/input.tur:12:21: error [TUR-E0724]: owner not placed: a view is used after its owner was moved ('xs')

@@ -1,2 +1,1 @@
-owned-local-from-fnparam-getter/input.tur:9:41: error [TUR-E0719]
-may hand back a global's value
+owned-local-from-fnparam-getter/input.tur:5:28: error [TUR-E0724]: owner not placed: a function whose value is a view is used as a value ('getgv')

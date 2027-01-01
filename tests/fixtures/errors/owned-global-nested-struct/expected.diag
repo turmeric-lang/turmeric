@@ -1,0 +1,1 @@
+owned-global-nested-struct/input.tur:39:9: error [TUR-E0724]: owner not placed: a borrowed parameter is kept ('g')

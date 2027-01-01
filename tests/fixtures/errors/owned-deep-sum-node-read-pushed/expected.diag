@@ -1,2 +1,1 @@
-TUR-E0719
-it is a borrowed read of a container's element
+owned-deep-sum-node-read-pushed/input.tur:10:21: error [TUR-E0724]: owner not placed: a part of a local is stored where an owner is needed ('xs')

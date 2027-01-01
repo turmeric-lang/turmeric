@@ -1,2 +1,1 @@
-TUR-E0720
-v borrows a container's element
+owned-struct-result-field-payload-kept/input.tur:12:33: error [TUR-E0724]: owner not placed: a part of a local is stored where an owner is needed ('w')
