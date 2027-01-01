@@ -8443,6 +8443,15 @@ proof.
 | --- | --- |
 | C, diagnostics and exit code for 4,888 programs, against `main`'s | 4,888 the same, 0 differ |
 | `tests/run.sh` | 5342 passed, 0 failed |
+| `tests/run-flags.sh` | 233 passed, 0 failed |
+| `tests/run-leak-check.sh` | 781 passed, 0 failed, 36 known-open (as before) |
+| `tests/run-turi.sh` | 3875 passed, 0 failed, 1398 skipped of 5273 |
+| `tests/run-jit.sh`, the 324 fixtures named `owned*`, `mut-*`, `sum-local*`, `thread-local*` | 324 passed, 0 failed |
+| `owned-probes.sh`, 880 probes | 880 as their headers say, 0 not; leak table 48 rows, in step |
+
+Not run: the forced-on suite (`owned-suite.sh`). The first row compares
+the same programs with the flag forced on, as emitted C; it does not run
+them.
 
 ### Roadmap
 
