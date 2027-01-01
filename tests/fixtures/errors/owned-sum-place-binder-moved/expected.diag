@@ -1,9 +1,1 @@
-:20:29: error [TUR-E0719]
-:26:27: error [TUR-E0719]
-:32:29: error [TUR-E0719]
-:38:29: error [TUR-E0719]
-:45:32: error [TUR-E0719]
-:52:30: error [TUR-E0719]
-:59:32: error [TUR-E0719]
-:66:31: error [TUR-E0719]
-but it is bound by a `match` on a global's value, which the global keeps
+owned-sum-place-binder-moved/input.tur:20:29: error [TUR-E0724]: owner not placed: a value a global (or an unknown call) holds is stored where an owner is needed

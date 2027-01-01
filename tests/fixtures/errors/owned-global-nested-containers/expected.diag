@@ -1,0 +1,1 @@
+owned-global-nested-containers/input.tur:100:21: error [TUR-E0724]: owner not placed: a view of a global is passed to a function that may assign a global

@@ -1,3 +1,1 @@
-TUR-E0720
-'h' is a `^mut` global that owns its struct
-'rg' is a `^mut` global that owns its struct
+owned-global-struct-sum-field-kept/input.tur:21:23: error [TUR-E0724]: owner not placed: the function's value views a local that ends with it ('m')

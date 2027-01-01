@@ -1,2 +1,1 @@
-TUR-E0720
-d had its part `v` moved by a `match` into a container
+owned-binder-moved-out-in-new-node/input.tur:18:13: error [TUR-E0724]: owner not placed: used after it was moved ('d')

@@ -1,3 +1,1 @@
-TUR-E0720
-'act' is a `^mut` global that owns its sum (the containers and closures its constructor holds)
-'cb' is a `^mut` global that owns its sum (the containers and closures its constructor holds)
+owned-global-closure-sum-kept/input.tur:13:28: error [TUR-E0724]: owner not placed: a value a global (or an unknown call) holds is stored where an owner is needed

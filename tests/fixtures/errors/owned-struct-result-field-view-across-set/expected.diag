@@ -1,2 +1,1 @@
-TUR-E0720
-x borrows a container's element
+owned-struct-result-field-view-across-set/input.tur:12:11: error [TUR-E0724]: owner not placed: a view of a part is used after its container was changed ('w')

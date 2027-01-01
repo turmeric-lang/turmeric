@@ -1,2 +1,1 @@
-TUR-E0720
-returned, stored or passed where it may be kept
+owned-mutmap-read-returned/input.tur:8:5: error [TUR-E0724]: owner not placed: the function's value views a local that ends with it ('m')

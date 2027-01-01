@@ -1,3 +1,0 @@
-TUR-E0719
-'vmap' keeps or copies an element it reads out of a container
-declare the slot ^borrow -- (fn [^borrow A] B)

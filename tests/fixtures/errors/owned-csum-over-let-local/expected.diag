@@ -1,0 +1,1 @@
+owned-csum-over-let-local/input.tur:40:28: error [TUR-E0724]: owner not placed: used after it was moved ('v')

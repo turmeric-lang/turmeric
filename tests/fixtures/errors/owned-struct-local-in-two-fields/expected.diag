@@ -1,0 +1,1 @@
+owned-struct-local-in-two-fields/input.tur:20:22: error [TUR-E0724]: owner not placed: used after it was moved ('v')

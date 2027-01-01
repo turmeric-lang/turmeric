@@ -1,2 +1,1 @@
-owned-local-from-lambda-capture/input.tur:7:33: error [TUR-E0719]
-function value that may hand back a value something else owns
+owned-local-from-lambda-capture/input.tur:6:32: error [TUR-E0724]: owner not placed: a lambda's value must be owned (it hands back a view)

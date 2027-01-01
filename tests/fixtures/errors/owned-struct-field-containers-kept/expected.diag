@@ -1,0 +1,1 @@
+owned-struct-field-containers-kept/input.tur:24:17: error [TUR-E0724]: owner not placed: used after it was moved ('v')

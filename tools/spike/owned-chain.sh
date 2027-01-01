@@ -182,7 +182,7 @@ step_ported() {
 step_fsuite() {
     rm -rf "${W:?}/fsuite"
     SUITE_OUT="$W/fsuite" bash tools/spike/owned-suite.sh --enable=owned-sig --asan > "$W/fsuite.log" 2>&1
-    grep -E '^\s+(PASS|REFUSED|WRONG|BUILD|SNAPSHOT)|ordinary fixtures|of WRONG' "$W/fsuite.log"
+    grep -E '^\s+(PASS|REFUSED|WRONG|BUILD|SNAPSHOT)|owned-suite: [0-9]|of WRONG' "$W/fsuite.log"
 }
 step_leakcmp() {
     rm -rf "${W:?}/leakcmp"

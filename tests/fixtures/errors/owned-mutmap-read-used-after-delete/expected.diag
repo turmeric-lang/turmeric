@@ -1,2 +1,1 @@
-TUR-E0720
-used after its container dropped or replaced an element
+owned-mutmap-read-used-after-delete/input.tur:10:7: error [TUR-E0724]: owner not placed: a view of a part is used after its container was changed ('m')

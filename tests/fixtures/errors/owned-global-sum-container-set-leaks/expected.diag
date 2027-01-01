@@ -1,0 +1,1 @@
+owned-global-sum-container-set-leaks/input.tur:62:21: error [TUR-E0724]: owner not placed: a value a global (or an unknown call) holds is stored where an owner is needed

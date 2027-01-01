@@ -1,2 +1,1 @@
-TUR-E0720
-so d cannot be used after its container dropped or replaced an element
+owned-binder-moved-out-receiver-popped/input.tur:16:13: error [TUR-E0724]: owner not placed: used after it was moved ('d')

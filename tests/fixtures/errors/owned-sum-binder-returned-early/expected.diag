@@ -1,0 +1,1 @@
+owned-sum-binder-returned-early/input.tur:32:21: error [TUR-E0724]: owner not placed: used after it was moved ('r')

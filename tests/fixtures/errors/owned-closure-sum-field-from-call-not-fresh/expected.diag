@@ -1,2 +1,1 @@
-TUR-E0719
-'keep' is a `^mut` global that owns the containers and closures its constructor holds
+owned-closure-sum-field-from-call-not-fresh/input.tur:14:34: error [TUR-E0724]: owner not placed: a value nobody here owns is stored where an owner is needed

@@ -1,5 +1,1 @@
-TUR-E0719
-'act' is a `^mut` global that owns the containers and closures its constructor holds
-but it is a global, which keeps it
-'cb' is a `^mut` global that owns the containers and closures its constructor holds
-but it is a parameter of a lambda, which its caller still owns
+owned-global-closure-sum-not-owner/input.tur:15:18: error [TUR-E0724]: owner not placed: a value a global (or an unknown call) holds is stored where an owner is needed

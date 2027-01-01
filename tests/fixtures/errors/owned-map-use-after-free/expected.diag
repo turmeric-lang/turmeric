@@ -1,2 +1,1 @@
-TUR-E0005
-use-after-move
+owned-map-use-after-free/input.tur:7:16: error [TUR-E0724]: owner not placed: used after it was moved ('m')

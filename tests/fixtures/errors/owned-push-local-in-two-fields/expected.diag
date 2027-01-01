@@ -1,2 +1,1 @@
-TUR-E0719
-it writes one local into two of its fields
+owned-push-local-in-two-fields/input.tur:10:25: error [TUR-E0724]: owner not placed: used after it was moved ('v')

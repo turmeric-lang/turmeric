@@ -1,0 +1,1 @@
+owned-struct-handed-on-one-arm/input.tur:27:11: error [TUR-E0724]: owner not placed: a value is owned on one path and borrowed on another

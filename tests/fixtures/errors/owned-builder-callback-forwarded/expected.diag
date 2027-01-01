@@ -1,2 +1,1 @@
-owned-builder-callback-forwarded/input.tur:11:19: error [TUR-E0719]
-'outer' moves what its function parameter 'g' returns into a container it owns
+owned-builder-callback-forwarded/input.tur:4:35: error [TUR-E0724]: owner not placed: a function whose value is a view is used as a value ('getgv')

@@ -1,0 +1,1 @@
+owned-get-or-default-local/input.tur:12:11: error [TUR-E0724]: owner not placed: a value is owned on one path and borrowed on another

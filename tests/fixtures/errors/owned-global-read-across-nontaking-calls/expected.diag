@@ -1,0 +1,1 @@
+owned-global-read-across-nontaking-calls/input.tur:23:14: error [TUR-E0724]: owner not placed: a view of a part is used after its container was changed

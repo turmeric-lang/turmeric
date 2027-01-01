@@ -1,1 +1,1 @@
-used after its container dropped or replaced an element
+owned-vec-read-through-if-used-after-free/input.tur:11:7: error [TUR-E0724]: owner not placed: a view is used after its owner was moved ('v')

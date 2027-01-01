@@ -1,2 +1,1 @@
-owned-local-from-lambda-global/input.tur:7:33: error [TUR-E0719]
-function value that may hand back a value something else owns
+owned-local-from-lambda-global/input.tur:6:32: error [TUR-E0724]: owner not placed: a function whose value is a view is used as a value ('__fn_7')

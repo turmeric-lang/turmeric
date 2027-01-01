@@ -1,0 +1,1 @@
+owned-payload-take-on-a-path/input.tur:30:38: error [TUR-E0724]: owner not placed: a part of a local is stored where an owner is needed ('r')

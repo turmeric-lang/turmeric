@@ -1,2 +1,1 @@
-owned-nested-read-held-across-param-set/input.tur:9:16: error [TUR-E0720]
-x borrows a container's element, so it cannot be used after its container dropped or replaced an element
+owned-nested-read-held-across-param-set/input.tur:9:16: error [TUR-E0724]: owner not placed: a view of a part is used after its container was changed ('o')

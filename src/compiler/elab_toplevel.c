@@ -3640,6 +3640,14 @@ Expr *elaborate_program_session(Arena *arena, SymbolTable *st,
         elab_init_state(&e, arena, st);
         elab_owned_reset_places();
     }
+    /* The owned-sig pass turns this switch on when it has run (below), for the
+     * emitter.  Elaboration itself must see it off: with it on, elab_owned.c's
+     * old decision hooks run and move things the pass then refuses.  A second
+     * compile in one process -- `tur jit`'s fallback to cc, a REPL turn --
+     * inherited it on from the first and refused a program the first had
+     * accepted (run-flags.sh jit-cc-fallback-reentry-owned-glue, found
+     * 2027-01-01 when that test moved from owned-containers to owned-sig). */
+    g_opt_owned_containers = false;
     e.user_macros = user_macros;
     e.module_base_dir = module_base_dir ? module_base_dir : ".";
     e.toplevel_imports = g_elab_toplevel_imports;

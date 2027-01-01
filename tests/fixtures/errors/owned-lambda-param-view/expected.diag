@@ -1,0 +1,1 @@
+owned-lambda-param-view/input.tur:20:23: error [TUR-E0724]: owner not placed: used after it was moved ('v')

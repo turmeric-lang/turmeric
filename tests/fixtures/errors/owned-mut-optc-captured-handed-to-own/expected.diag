@@ -1,2 +1,1 @@
-TUR-E0719
-a `^mut` local a lambda captures
+owned-mut-optc-captured-handed-to-own/input.tur:14:20: error [TUR-E0724]: owner not placed: a value nobody here owns is stored where an owner is needed

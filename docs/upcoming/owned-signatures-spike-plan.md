@@ -20,7 +20,8 @@
 > Thirty-sixth part: all 17 are refused (aliasing rules at every call),
 > and the probes, the 333 owned programs, the leak gate's fixtures and
 > the suite with the flag forced on are where they were.
-> Removing `owned-containers` comes after that.**
+> Thirty-seventh part: the `owned-containers` flag is removed and its 511
+> fixtures run under this one; its code is still to delete.**
 
 ## The question
 
@@ -3630,7 +3631,7 @@ How to read each row:
   answer with no flag and read freed memory, or free twice, with
   `owned-containers`**: 10 to 30 lines each, no inline C, six shapes.
   Filed:
-  [owned-containers-reads-freed-memory-on-ownership-probes](../reported/owned-containers-reads-freed-memory-on-ownership-probes.md).
+  [owned-containers-reads-freed-memory-on-ownership-probes](../archive/owned-containers-reads-freed-memory-on-ownership-probes.md).
   Its 128 refusals are all its own codes (TUR-E0720 60, TUR-E0719 53,
   TUR-E0005 15).
 - **The matrices.** One program is a use of freed memory that only
@@ -4190,7 +4191,7 @@ build.
 | [mut-container-arg-read-after-later-argument-sets-it](../reported/mut-container-arg-read-after-later-argument-sets-it.md) | leak:112 / leak:56 / refused | 1: 1 refused |
 | [mut-glued-sum-local-set-leaks](../reported/mut-glued-sum-local-set-leaks.md) | leak:112 / leak:112 / leak:112 | 7: 5 clean, 2 leak |
 | [owned-container-in-mut-cell-never-dropped](../reported/owned-container-in-mut-cell-never-dropped.md) | leak:224 / clean / clean | 2: 2 clean |
-| [owned-containers-reads-freed-memory-on-ownership-probes](../reported/owned-containers-reads-freed-memory-on-ownership-probes.md) | leak:280 / UNSOUND / leak:168 (TUR-W0731); leak:80 / UNSOUND / refused | none named |
+| [owned-containers-reads-freed-memory-on-ownership-probes](../archive/owned-containers-reads-freed-memory-on-ownership-probes.md) | leak:280 / UNSOUND / leak:168 (TUR-W0731); leak:80 / UNSOUND / refused | none named |
 | [owned-param-wrapped-in-sum-other-path-leaks](../reported/owned-param-wrapped-in-sum-other-path-leaks.md) | leak:336 / leak:224 / clean | 6: 3 clean, 3 refused |
 | [owned-unwrap-or-fresh-default-leaks](../reported/owned-unwrap-or-fresh-default-leaks.md) | leak:376 / clean / leak:264 (TUR-W0731); leak:168 / leak:56 / refused | 5: 1 leak, 4 refused |
 | [rebuild-with-part-from-elsewhere-leaks](../reported/rebuild-with-part-from-elsewhere-leaks.md) | leak:280 / leak:280 / refused | 1: 1 clean |
@@ -8254,6 +8255,100 @@ are the shapes found by varying them. That is what is known. The
 generator writes no program that hands one container to a call twice, so
 its clean seeds said nothing about this either.
 
+### Step 8, thirty-seventh part (2027-01-01): `owned-containers` is removed (R2, the flag and its fixtures)
+
+Asked for by the project owner on 2027-01-01, after the decision of
+2026-12-23 that this flag replaces it. Done here: the flag and everything
+that named it. Not done here: deleting its code.
+
+**The flag.** Its `EXPERIMENTS[]` row is gone. It did not graduate, so the
+name is not in `GRADUATED[]`: `--enable=owned-containers` is `TUR-E0310`,
+an unknown experiment (fixture `errors/experiment-removed-owned-containers`).
+`g_opt_owned_containers` stays as an internal switch that this pass turns
+on once it has run, for the emitter.
+
+**Its 511 fixtures run under this flag.**
+
+| They were | They are | Count |
+| --- | --- | --- |
+| 333 programs | programs, `flags` naming `owned-sig` | 229 (211 leak-free, 18 leak) |
+| | error fixtures that pin the `TUR-E0724` and where it points | 104 |
+| 178 error fixtures | error fixtures that pin this flag's refusal | 134 |
+| | programs (this flag accepts them; they print what the base build prints) | 27: 22 leak-free, now leak-checked; 5 leak |
+| | dropped: `errors/owned-sig-*` already holds each | 17 |
+
+Every ported error fixture carries `requires.compiled`, as this flag's
+own did: the pass does not run under `tur --interpret`.
+
+**Eleven ported programs leak under this flag and did not under the old
+one**, and `tests/run-leak-check.sh` held them leak-free. Each leaks with
+a warning, and each has a `known-leak` marker naming an open report, so
+the harness still runs it under AddressSanitizer and fails on anything
+that is not a leak:
+
+- ten assign a global container, struct or sum more than once, and the
+  old value is kept (`TUR-W0725`):
+  [owned-sig-keeps-reassigned-global-the-old-flag-freed](../reported/owned-sig-keeps-reassigned-global-the-old-flag-freed.md),
+  filed for them; the direction is item 17, which the owner has said is
+  not for now;
+- `owned-unwrap-or-callee-changes-value` (`TUR-W0731`):
+  [owned-unwrap-or-fresh-default-leaks](../reported/owned-unwrap-or-fresh-default-leaks.md).
+
+**A fault of this pass that the old flag's test had hidden.**
+`tests/run-flags.sh` has a test that compiles one program twice in one
+process (`tur jit` falling back to cc), written for `owned-containers`.
+Pointed at this flag it failed: the second compile refused, 32 times, a
+program the first had accepted. The switch this pass turns on for the
+emitter was still on when the second compile began, so the old flag's
+decision hooks ran during elaboration and moved things this pass then
+refused. Every compile now starts with the switch off
+(`elab_toplevel.c`). A REPL turn had the same fault.
+
+**Tools.** `owned-old-errors.sh` is gone: the 178 programs it ran are
+fixtures of `tests/run.sh` now, and the 22 that run leak-free are under
+`tests/run-leak-check.sh`, which fails on a use of freed memory.
+`owned-score.sh` scores the programs whose `flags` name this flag (the
+104 refused are error fixtures, so its REFUSED count is gone).
+`owned-suite.sh` leaves nothing out. `owned-reports.sh` has two columns.
+
+**Guides.** The ownership guide's section on `owned-containers` (500
+lines) is replaced by a pointer to the owned-sig guide; the
+experimental-flags and error-handling guides name this flag.
+
+**Measured, on the build with the switch fix.**
+
+| Check | Result |
+| --- | --- |
+| `tests/run.sh` | 5342 passed, 0 failed (5358 before: 17 dropped, 1 added) |
+| `tests/run-leak-check.sh` | 781 passed, 0 failed, 36 known-open (759 and 25 before: the 22 newly accepted programs, and the 11 above) |
+| `tests/run-flags.sh` | 233 passed, 0 failed |
+| `owned-probes.sh`, 880 probes | 880 as their headers say, 0 not; leak table 48 rows, in step |
+| `owned-score.sh`, now the 281 programs whose `flags` name this flag | 255 leak-free, 24 leak with a warning, 1 leak the score calls silent (`owned-sig-unchecked-fn-warned`, which says `TUR-W0733`), 1 warned and leak-free (`owned-vec-read-returned`: the warned function is never called), 0 refused, 0 unsound |
+| `tests/run-turi.sh` | 3875 passed, 0 failed, 1398 skipped of 5273 (before the switch fix, which the interpreter does not reach) |
+
+**Left of R2, none of it started:**
+
+1. **Delete the code.** `elab_owned.c` is 37,500 lines: this flag's
+   type-directed frees and helpers, and the old flag's analysis, which
+   nothing can reach now that every compile starts with the switch off.
+   `g_opt_owned_containers` is read at about 150 places in 14 files; each
+   is either "during elaboration" (always false now, dead) or "at emit"
+   (true exactly when this flag is on). Then `TUR-E0719`, `TUR-E0720` and
+   `TUR-E0722` and their `tur explain` entries, if nothing else reports
+   them.
+2. **Archive [owned-containers-plan](owned-containers-plan.md)** when the
+   code is gone; its status line says what is left.
+3. **The fixtures' comments still speak of the old flag** and its error
+   codes. The `flags` and `expected.diag` files are right; the prose in
+   466 `input.tur` files is history.
+4. **The 20 open reports that name the old flag** each need a line for
+   this flag in place of the removed one; `owned-reports.sh` gives it.
+   (A 21st,
+   [owned-containers-reads-freed-memory-on-ownership-probes](../archive/owned-containers-reads-freed-memory-on-ownership-probes.md),
+   was the old flag's own defect and is archived: the flag is gone.)
+5. **The 27 programs the old flag refused and this one accepts** have
+   each been run (no memory error) and not each been read.
+
 ### Roadmap
 
 Four stages. Each has a bar, so that "releasable" means something that can
@@ -8325,7 +8420,9 @@ The runs recorded in this plan are its history and are not a bar.
 | what is not checked is written for users | **met** (step 7): `docs/guides/owned-sig-guide.md`, "What it does not check" and "How far to trust it" |
 
 **R2. One ownership flag (item 9). Decided 2026-12-23: this flag
-replaces `owned-containers`, which stays in the tree until R1 is met.** 212 clean, 17 leak, 104 refused of 333 (208 and 108 until step 8),
+replaces `owned-containers`. The flag and its fixtures went on 2027-01-01
+(thirty-seventh part, above); its code in `elab_owned.c` is still to
+delete.** 212 clean, 17 leak, 104 refused of 333 (208 and 108 until step 8),
 against `owned-containers`' 304 clean, 29 leak and no refusals on the same
 programs. Parity by adding rules is not the goal and cannot be: 74 of the
 108 are refusals by design, and the other 34 are the whole of what rules

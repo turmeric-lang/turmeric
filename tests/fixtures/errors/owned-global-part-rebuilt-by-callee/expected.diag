@@ -1,3 +1,1 @@
-TUR-E0719
-'d0': argument 1 of 'bump-keep' is `^own`
-but it is a global, which keeps it
+owned-global-part-rebuilt-by-callee/input.tur:18:23: error [TUR-E0724]: owner not placed: a value a global (or an unknown call) holds is stored where an owner is needed

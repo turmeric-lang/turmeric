@@ -1,1 +1,1 @@
-use-after-move
+owned-param-alias-used-again/input.tur:12:5: error [TUR-E0724]: owner not placed: used after it was moved ('f')

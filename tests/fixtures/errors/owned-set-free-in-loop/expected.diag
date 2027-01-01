@@ -1,1 +1,1 @@
-moved inside this loop
+owned-set-free-in-loop/input.tur:7:5: error [TUR-E0724]: owner not placed: a local is moved inside a loop ('s')

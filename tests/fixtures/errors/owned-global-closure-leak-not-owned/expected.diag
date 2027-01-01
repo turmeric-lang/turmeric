@@ -1,7 +1,1 @@
-TUR-E0719
-'slot' is a `^mut` global whose value holds closures, which it keeps
-'act' is a `^mut` global whose value holds closures, which it keeps
-but it is another `^mut` global's value, which that global may free
-:33:23: error [TUR-E0719]
-but it is bound by a `match` on a global's value, which the global keeps
-'reg' is a `^mut` global whose value holds closures, which it keeps
+owned-global-closure-leak-not-owned/input.tur:23:29: error [TUR-E0724]: owner not placed: a value a global (or an unknown call) holds is stored where an owner is needed

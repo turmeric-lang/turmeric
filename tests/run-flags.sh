@@ -1521,7 +1521,8 @@ else
 fi
 
 # jit-cc-fallback-reentry-owned-glue: the same re-entry under
-# --enable=owned-containers.  The owned analysis keeps a file-scope table of
+# --enable=owned-sig (--enable=owned-containers until that flag was removed,
+# 2027-01-01; the frees are the same code).  The owned analysis keeps a file-scope table of
 # the element types it emits free glue for (elab_owned.c g_ov_glue_types),
 # whose types live in the first compile's arena; the fallback compile read
 # them after that arena was gone (use-after-poison under ASan, a stale read
@@ -1531,7 +1532,7 @@ if [ "$HAS_JIT" = "1" ]; then
     if [ -f "$_fb_fx/input.tur" ]; then
         _fb_err=$(mktemp)
         out=$(TUR_JIT_FORCE_FALLBACK=1 ASAN_OPTIONS=detect_leaks=0 \
-                  "$TUR" --enable=owned-containers jit "$_fb_fx/input.tur" 2>"$_fb_err")
+                  "$TUR" --enable=owned-sig jit "$_fb_fx/input.tur" 2>"$_fb_err")
         if grep -q "ERROR: AddressSanitizer" "$_fb_err"; then
             fail "jit-cc-fallback-reentry-owned-glue" \
                  "the fallback re-entry read the first compile's glue types: $(grep -m1 'SUMMARY' "$_fb_err")"

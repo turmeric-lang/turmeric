@@ -1,0 +1,1 @@
+owned-non-mut-global-places/input.tur:15:5: error [TUR-E0724]: owner not placed: a function is called out of a global container while the call may change one (it could free the function while it runs)

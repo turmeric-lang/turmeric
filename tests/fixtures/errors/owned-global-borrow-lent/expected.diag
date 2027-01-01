@@ -1,0 +1,1 @@
+owned-global-borrow-lent/input.tur:36:24: error [TUR-E0724]: owner not placed: a view of a global is passed to a function that may assign a global

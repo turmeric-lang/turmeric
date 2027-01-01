@@ -1,2 +1,1 @@
-TUR-E0005
-field 'xs' of 'a' was moved into an owner
+owned-struct-field-moved-out-read-after/input.tur:10:25: error [TUR-E0724]: owner not placed: a field is used after it was moved out ('a')

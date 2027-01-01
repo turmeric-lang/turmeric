@@ -1,0 +1,1 @@
+owned-deep-sum-place-rebuild-call-read/input.tur:41:3: error [TUR-E0724]: owner not placed: a global is taken apart while a call may read or assign a global ('g')

@@ -1,0 +1,1 @@
+owned-deep-sum-rebuild-param-lent/input.tur:23:13: error [TUR-E0724]: owner not placed: a borrowed parameter is kept ('l')

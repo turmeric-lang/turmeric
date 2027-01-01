@@ -1,2 +1,1 @@
-TUR-E0005
-use-after-move: binding 'xs' was moved
+owned-set-alias-then-push/input.tur:12:21: error [TUR-E0724]: owner not placed: used after it was moved ('xs')

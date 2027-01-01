@@ -1,2 +1,1 @@
-TUR-E0720
-this read borrows a container's element
+owned-cycle-element-kept/input.tur:11:33: error [TUR-E0724]: owner not placed: a borrowed parameter is kept ('e')

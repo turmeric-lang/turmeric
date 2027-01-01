@@ -1,2 +1,1 @@
-TUR-E0719
-it is a parameter, which the caller still owns
+owned-vec-push-param/input.tur:9:61: error [TUR-E0724]: owner not placed: a borrowed parameter is kept ('f')

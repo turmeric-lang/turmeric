@@ -1,2 +1,1 @@
-owned-forward-builder-not-fresh/input.tur:8:26: error [TUR-E0719]
-bound to the result of a call that may hand back a global's value
+owned-forward-builder-not-fresh/input.tur:8:26: error [TUR-E0724]: owner not placed: a value a global (or an unknown call) holds is stored where an owner is needed

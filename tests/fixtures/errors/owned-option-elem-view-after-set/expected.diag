@@ -1,2 +1,1 @@
-TUR-E0720
-ys borrows a container's element, so it cannot be used after
+owned-option-elem-view-after-set/input.tur:7:70: error [TUR-E0724]: owner not placed: a view of a part is used after its container was changed ('v')

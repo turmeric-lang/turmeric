@@ -1,0 +1,1 @@
+owned-struct-built-over-arg/input.tur:59:16: error [TUR-E0724]: owner not placed: used after it was moved ('v')

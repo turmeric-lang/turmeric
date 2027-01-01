@@ -1,0 +1,1 @@
+owned-mut-container-sum-local-kept/input.tur:42:12: error [TUR-E0724]: owner not placed: a view is used after its owner was assigned or a part of it was moved ('s')

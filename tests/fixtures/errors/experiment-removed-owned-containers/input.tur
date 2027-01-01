@@ -1,0 +1,11 @@
+;; `owned-containers` was an experiment from 0.74.0 and was removed on
+;; 2027-01-01, replaced by `owned-sig`.  It did not graduate -- the feature
+;; never became the default -- so its name is not in GRADUATED[] and there is
+;; no TUR-W0063 window: `--enable=owned-containers` is the hard TUR-E0310 an
+;; unknown name gets.  The fix is to write `--enable=owned-sig`.
+;;
+;; See errors/experiment-retired-name for a graduated name whose window
+;; closed, and docs/upcoming/owned-containers-plan.md.
+(defn main [] : int
+  (println 1)
+  0)

@@ -1,0 +1,1 @@
+owned-result-of-local-argument/input.tur:46:25: error [TUR-E0724]: owner not placed: used after it was moved ('m0')

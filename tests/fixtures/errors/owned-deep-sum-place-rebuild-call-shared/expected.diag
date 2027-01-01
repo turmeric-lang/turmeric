@@ -1,2 +1,1 @@
-TUR-E0719
-a second time
+owned-deep-sum-place-rebuild-call-shared/input.tur:23:18: error [TUR-E0724]: owner not placed: used after it was moved ('g')

@@ -505,31 +505,24 @@ static const ExperimentDescriptor EXPERIMENTS[] = {
       "0.78.0",                  /* expires_at -- advisory; never blocks a release */
       XF_LIFECYCLE_PROTOTYPE,
       &g_opt_compiled_repl },
-    /* owned-containers (owned-containers-plan): a container owns its
-     * elements by type -- a store moves the value in, a read borrows, and a
-     * container local is dropped at scope exit.  Gated because R1/R2 reject
-     * programs that compile today and the frees are only sound once they
-     * hold; the flag run over stdlib, fixtures and turmeric-spices counts the
-     * refused sites before graduation.  Prototype: built so far are P1 (a
-     * non-escaping `Vec` local is dropped at scope exit), R3's early drop
-     * (`vec-free` consumes the local) and R1 for closures (a `^own` push
-     * moves the value in, TUR-E0719 refuses what the caller cannot give up)
-     * and R2 for closures (a read borrows, TUR-E0720); the element drop
-     * waits for the generic push (P4). */
-    { "owned-containers",
-      "a container owns its elements: a push moves the value in, a read borrows, a container local is dropped at scope exit",
-      "docs/upcoming/owned-containers-plan.md",
-      "0.74.0",                  /* introduced */
-      "0.80.0",                  /* expires_at -- advisory; never blocks a release */
-      XF_LIFECYCLE_PROTOTYPE,
-      &g_opt_owned_containers },
+    /* owned-containers REMOVED 2027-01-01, not graduated: owned-sig (next
+     * row) replaced it, decided by the project owner on 2026-12-23 and
+     * carried out once owned-sig refused every program owned-containers
+     * refused for reading freed memory.  The row is gone and the name is NOT
+     * in GRADUATED[] -- the feature did not become the default, so a lingering
+     * `--enable=owned-containers` is the hard TUR-E0310 an unknown name gets
+     * (pinned by errors/experiment-removed-owned-containers): write
+     * `--enable=owned-sig`.  g_opt_owned_containers stays as an internal
+     * switch: owned-sig turns it on once its pass has run, and the emitter
+     * reads it for elab_owned.c's type-directed frees.  See
+     * docs/upcoming/owned-containers-plan.md. */
     /* owned-signatures-spike-plan: the same frees, decided the other way
      * round.  Each function gets a summary (its value is owned, or a view of
      * a parameter; which parameters it consumes), one walk applies the
      * summaries form by form, and what the walk cannot place is an error
-     * (TUR-E0724), never a silent leak.  Mutually exclusive with
-     * owned-containers' analysis: with this flag on, none of elab_owned.c's
-     * decision hooks run, only its type-directed frees. */
+     * (TUR-E0724), never a silent leak.  With this flag on, none of
+     * elab_owned.c's decision hooks run (they were owned-containers', a flag
+     * removed 2027-01-01), only its type-directed frees. */
     { "owned-sig",
       "spike: container ownership decided from per-function summaries, with a compile error where it cannot be placed",
       "docs/upcoming/owned-signatures-spike-plan.md",

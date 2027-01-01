@@ -26,8 +26,11 @@ every flag carries a hard expiry by which it must graduate or be removed.
 > `discontinue`, `quote-data`, `script-deps`, `refined-fn-types`, which
 > lets a `(fn ...)` type carry refinements, `compiled-repl`, which runs
 > each `tur repl` turn as a compiled program (aot-compiled-repl-plan C2),
-> and `owned-containers`, under which a container owns its elements and a
-> container local is dropped at scope exit (owned-containers-plan).
+> and `owned-sig`, under which a container owns its elements and a
+> container local is freed at scope exit (see the
+> [owned-sig guide](owned-sig-guide.md); it replaced `owned-containers`,
+> which was removed on 2027-01-01 without graduating, so that name is
+> `TUR-E0310` now).
 > `r7rs-segmented-stack` graduated on 2026-10-25 and is always on, see the
 > r7rs guide's "Recursion depth" notes; `simd` graduated on 2026-10-30, so
 > `(load "stdlib/simd.tur")` needs no flag, see

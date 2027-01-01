@@ -1,4 +1,1 @@
-TUR-E0720
-'mode' is a `^mut` global that owns its sum (the containers and closures its constructor holds)
-'res' is a `^mut` global that owns its sum (the containers and closures its constructor holds)
-'bag' is a `^mut` global that owns its sum (the containers and closures its constructor holds)
+owned-global-sum-container-place-kept/input.tur:23:24: error [TUR-E0724]: owner not placed: the function's value views a local that ends with it ('m')

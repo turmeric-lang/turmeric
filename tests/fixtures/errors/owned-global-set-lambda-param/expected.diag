@@ -1,2 +1,1 @@
-TUR-E0719
-it is a parameter of a lambda
+owned-global-set-lambda-param/input.tur:10:44: error [TUR-E0724]: owner not placed: a function that consumes a parameter is used as a value ('__fn_7')

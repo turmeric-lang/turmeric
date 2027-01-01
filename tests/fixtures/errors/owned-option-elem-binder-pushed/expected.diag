@@ -1,2 +1,1 @@
-TUR-E0720
-ys borrows a container's element, so it cannot be returned, stored or passed
+owned-option-elem-binder-pushed/input.tur:6:49: error [TUR-E0724]: owner not placed: a part of a local is stored where an owner is needed ('v')

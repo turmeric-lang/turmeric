@@ -1,0 +1,1 @@
+owned-global-struct-rc/input.tur:57:11: error [TUR-E0724]: owner not placed: a borrowed parameter is kept ('w')

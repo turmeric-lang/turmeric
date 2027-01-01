@@ -1,2 +1,1 @@
-TUR-E0719
-something read after this call
+owned-deep-sum-rebuild-viewed-pushed/input.tur:28:26: error [TUR-E0724]: owner not placed: used after it was moved ('t')

@@ -1,0 +1,1 @@
+owned-param-wrapped-in-sum/input.tur:54:20: error [TUR-E0724]: owner not placed: a part of a temporary is kept

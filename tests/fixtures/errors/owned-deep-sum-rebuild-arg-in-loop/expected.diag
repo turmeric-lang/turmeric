@@ -1,0 +1,1 @@
+owned-deep-sum-rebuild-arg-in-loop/input.tur:44:5: error [TUR-E0724]: owner not placed: a local is moved inside a loop ('t')

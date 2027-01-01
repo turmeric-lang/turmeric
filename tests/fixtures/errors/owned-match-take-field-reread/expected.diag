@@ -1,2 +1,1 @@
-TUR-E0005
-use-after-move: field 'toks' of 'p' was moved into an owner
+owned-match-take-field-reread/input.tur:12:52: error [TUR-E0724]: owner not placed: a field is used after it was moved out ('p')

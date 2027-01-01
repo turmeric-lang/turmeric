@@ -1,0 +1,1 @@
+owned-named-let-accumulator/input.tur:13:9: error [TUR-E0724]: owner not placed: a local a self tail call still views would have to be freed after the call (the loop would grow the stack): move it in ('m')

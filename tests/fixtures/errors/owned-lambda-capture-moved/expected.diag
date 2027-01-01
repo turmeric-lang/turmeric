@@ -1,5 +1,1 @@
-TUR-E0719
-'v' is captured by a lambda that hands it to an owner
-'h' is captured by a lambda that hands it to an owner
-'g' is captured by a lambda that hands it to an owner
-'s' is captured by a lambda that hands it to an owner
+owned-lambda-capture-moved/input.tur:15:53: error [TUR-E0724]: owner not placed: a part of a local is stored where an owner is needed
