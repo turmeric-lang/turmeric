@@ -1080,14 +1080,10 @@ static bool fnfield_clause_fresh(const Expr *e, const Binding *k, bool tail,
     }
 }
 
-bool elab_owned_take_hands_over(const Expr *x);
 static bool fnfield_fresh_walk(const Expr *e, bool tail, Binding **params,
                                uint32_t n_params, uint32_t *need,
                                const Expr *fn_body, int depth) {
     if (!e || depth > 64) return false;
-    /* owned-containers-plan P7: a take of a struct a container owned
-     * (vec-pop!, mutmap-take!, ...) hands the caller its closures. */
-    if (g_opt_owned_containers && elab_owned_take_hands_over(e)) return true;
     switch (e->kind) {
         /* fnfield-struct-handed-on-still-leaks (idg2): a carrier reinterpret
          * hands the same word on -- a generic's call of another generic. */
@@ -1678,9 +1674,6 @@ bool elab_call_result_takes_closure_arg(const Expr *c, uint32_t i) {
     if (!(fb->fnfield_ret_param_mask & (1u << i)) ||
         (fb->nonretain_param_mask & (1u << i)))
         return false;
-    /* owned-containers-plan P6: a consumed parameter's env is owned by the
-     * box the callee moved it into (poly_to_fat_.owns_env), not the struct. */
-    if (g_opt_owned_containers && (fb->own_param_mask & (1u << i))) return false;
     /* Only a parameter carried as a { env, fn } pair is re-packed.  A `^fat`
      * one, or one of a type the backend passes as a fat handle, is stored as
      * the handle it is. */
@@ -5027,12 +5020,6 @@ void arm_moves_merge(ArmMoves *am) {
                 all_consumed = false;
         }
         mb->is_moved = before || (any_voter && all_moved);
-        if (g_opt_owned_containers) {
-            bool some = false;
-            for (uint32_t ai = 0; ai < am->n_arms && !some; ai++)
-                some = am->arm_moved[ai] && !am->arm_leaves[ai] && am->arm_moved[ai][i];
-            elab_owned_join_moved(mb, before, some);
-        }
         if (usage_state_is_per_path(mb)) mb->usage_state = usage;
         if (before || !mb->scope_drop_inst || !any_consumed) continue;
         /* Some arm that continues handed it on.  Every arm that did not --
@@ -5927,16 +5914,7 @@ Expr *elab_let(Elab *e, const Form *call) {
         call->as.list.items[2]->tag == F_VEC) {
         return elab_named_let(e, call);
     }
-    /* owned-containers-plan P7: a stdlib macro's `let` that binds a global
-     * container is counted for its scope (elab_owned_place_rewrite_let). */
     if (g_opt_owned_containers) {
-        Form *rw = elab_owned_place_rewrite_let(e, (Form *)call);
-        if (rw) {
-            const Form *saved = elab_owned_place_skip_set(call);
-            Expr *r = elab_form(e, rw);
-            (void)elab_owned_place_skip_set(saved);
-            return r;
-        }
         /* P5: a `let` whose whole body is another `let`, `(let [s (make)]
          * (let [t (add s 1)] ...))`, is the one `let` of both binding
          * vectors -- the same scopes, in the same order, ending at the same
@@ -6086,40 +6064,6 @@ Expr *elab_let(Elab *e, const Form *call) {
                         nn = nn0;
                     }
                 }
-                /* (`o` a call, bound here by the rewrite, or a name bound
-                 * ahead in this vector: its own hand-off is settled before
-                 * `v`'s, which reads it -- ov_mixed_leaves.  An outer `let`'s
-                 * local is settled after: over one the splice leaked more.) */
-                bool here = false;
-                if (init && init->tag == F_LIST && init->as.list.len == 3) {
-                    const Form *o = init->as.list.items[1];
-                    here = o && o->tag != F_SYM;
-                    for (uint32_t q = 0; !here && o && q < i; q++)
-                        here = ob->as.list.items[q] && ob->as.list.items[q]->tag == F_SYM &&
-                               ob->as.list.items[q]->as.sym == o->as.sym;
-                    /* (or a parameter of the function: no enclosing scope
-                     * settles it later) */
-                    bool shadowed = false;
-                    for (uint32_t q = 0; !here && o && o->tag == F_SYM && q < ob->as.list.len; q++)
-                        shadowed = shadowed || (ob->as.list.items[q] &&
-                                                ob->as.list.items[q]->tag == F_SYM &&
-                                                ob->as.list.items[q]->as.sym == o->as.sym);
-                    if (!here && !shadowed && o && o->tag == F_SYM && o->as.sym) {
-                        const Binding *ob_ = scope_lookup(e->scope, o->as.sym);
-                        here = ob_ && ob_->is_param && !ob_->owned_lambda_param &&
-                               !ob_->is_mut && !ob_->is_mut_cell;
-                    }
-                }
-                Form *uw = here ? elab_owned_unwrap_or_rewrite_at(e, init, ob, i) : NULL;
-                if (uw && uw->tag == F_LIST && uw->as.list.len == 3 &&
-                    uw->as.list.items[0]->tag == F_SYM &&
-                    uw->as.list.items[0]->as.sym == e->sym_let &&
-                    uw->as.list.items[1]->tag == F_VEC) {
-                    const Form *lv = uw->as.list.items[1];
-                    for (uint32_t q = 0; q < lv->as.list.len; q++) nb[nn++] = lv->as.list.items[q];
-                    init = uw->as.list.items[2];
-                    changed = true;
-                }
                 for (uint32_t q = i; q < vi; q++) nb[nn++] = ob->as.list.items[q];
                 nb[nn++] = init;
                 i = vi + 1;
@@ -6148,28 +6092,6 @@ Expr *elab_let(Elab *e, const Form *call) {
                 memcpy(li, call->as.list.items, nl * sizeof(Form *));
                 if (tail) li[2] = tail;
                 li[1] = form_vec(e->arena, ob->span, bi, nn);
-                call = form_list(e->arena, call->span, li, nl);
-            }
-        }
-        if (call->as.list.len >= 3 && call->as.list.items[1]->tag == F_VEC) {
-            const Form *ob = call->as.list.items[1];
-            Form *last = call->as.list.items[call->as.list.len - 1];
-            bool shadow = false;
-            for (uint32_t i = 0; i < ob->as.list.len && !shadow; i++) {
-                const Form *f = ob->as.list.items[i];
-                if (f->tag != F_SYM || !f->as.sym) continue;
-                const char *nm = f->as.sym->name;
-                shadow = strcmp(nm, "unwrap-or") == 0 || strcmp(nm, "Some") == 0 ||
-                         strcmp(nm, "None") == 0;
-            }
-            Form *uw = shadow ? NULL : elab_owned_unwrap_or_rewrite(e, last, ob);
-            if (uw && uw->tag == F_LIST && uw->as.list.len == 3 &&
-                uw->as.list.items[0]->tag == F_SYM &&
-                uw->as.list.items[0]->as.sym == e->sym_let) {
-                uint32_t nl = call->as.list.len;
-                Form **li = (Form **)arena_alloc(e->arena, nl * sizeof(Form *));
-                memcpy(li, call->as.list.items, nl * sizeof(Form *));
-                li[nl - 1] = uw;
                 call = form_list(e->arena, call->span, li, nl);
             }
         }
@@ -6886,15 +6808,8 @@ Expr *elab_let(Elab *e, const Form *call) {
         /* Phase 11: Move tracking - if init is a CK_MOVE binding reference, poison it.
          * rc-global-read-moves-out-of-the-global: not an rc global or
          * borrow -- the local takes a count of its own (elab_own_byval_copy). */
-        /* owned-containers-plan P7: a sum place's `set!` rewrite snapshots
-         * the old value, `[__ov_place_old G]`, to free what it holds once
-         * the store is done.  That read is not a move of the place. */
-        bool ov_old_snapshot = g_ov_place_set_target &&
-                               init->kind == EX_VAR &&
-                               init->as.var.binding == g_ov_place_set_target &&
-                               strcmp(name->name, "__ov_place_old") == 0;
         if (init->kind == EX_VAR && type_is_move(init->as.var.binding->type) &&
-            !elab_rc_shared_view_var(init) && !ov_old_snapshot) {
+            !elab_rc_shared_view_var(init)) {
             binding_mark_moved(init->as.var.binding, init_form->span);
         }
 
@@ -7463,37 +7378,12 @@ Expr *elab_let(Elab *e, const Form *call) {
             }
             pending_pap_n = 0;
         }
-        /* owned-containers-plan P5: a fresh container handed to a parameter
-         * the callee's returned lambda views gets a local of its own, bound
-         * just ahead of this one, for the scope walk to drop. */
-        /* ...and one handed to a parameter the callee may hand back, `(let
-         * [v (take-it (maybe 7))] ...)`, which v then is. */
-        if (g_opt_owned_containers) {
-            LetBinding hb;
-            if (b->type.kind == TY_FN ? elab_owned_view_arg_hoist(e, init, &hb)
-                                      : elab_owned_returns_arg_hoist(e, init, &hb)) {
-                scope_add(&inner, hb.binding);
-                binds[n_binds] = hb;
-                binding_moved_during_init[n_binds] = false;
-                n_binds++;
-                if (n_binds == cap) {
-                    cap = cap * 2;
-                    binds = (LetBinding *)realloc(binds, cap * sizeof(LetBinding));
-                    if (!binds) { fprintf(stderr, "tur: oom\n"); abort(); }
-                    binding_moved_during_init =
-                        (bool *)realloc(binding_moved_during_init, cap * sizeof(bool));
-                    if (!binding_moved_during_init) { fprintf(stderr, "tur: oom\n"); abort(); }
-                }
-            }
-        }
         binds[n_binds].binding = b;
         binds[n_binds].init = init;
         binding_moved_during_init[n_binds] = false; /* new binding, not yet moved during init */
         /* What the scope-exit pass below will ask of this binding, recorded
          * now so a branch join inside the body can ask it too. */
         b->scope_drop_inst = binding_closure_drop_inst(e, b, init);
-        /* owned-containers-plan R2: a local bound to a borrowed read. */
-        elab_owned_note_let_init(b, init);
         /* fnfield-struct-binder-frees-borrowed-closure: decided now, before the
          * body, so a binder in the body initialised from this one can ask. */
         if (elab_byval_drop_adt(b->type))
@@ -8490,12 +8380,6 @@ Expr *elab_let(Elab *e, const Form *call) {
                                            binding_moved_during_init, body,
                                            call->span);
 
-    /* owned-containers-plan P1: a fresh Vec local that does not leave the
-     * let is dropped at scope exit (--enable=owned-containers). */
-    if (rc == 0 && body && g_opt_owned_containers)
-        body = elab_owned_container_scope_drops(e, binds, n_binds,
-                                                binding_moved_during_init, body,
-                                                call->span);
 
     /* LT1: At scope exit, verify all linear bindings were consumed */
     if (rc == 0) {
@@ -9637,10 +9521,7 @@ Expr *elab_named_let(Elab *e, const Form *call) {
         }
     }
     if (!out) return out;
-    if (n_pre == 0) {
-        elab_owned_named_loop(e, out);
-        return out;
-    }
+    if (n_pre == 0) return out;
 
     /* Splice each pre-elaborated value into the call; one the call did not
      * keep where the walk can see it is bound by a `let` around the loop
@@ -9654,8 +9535,6 @@ Expr *elab_named_let(Elab *e, const Form *call) {
         rest[n_rest].init    = nl_pre[k];
         n_rest++;
     }
-    /* (with the values in the call: its fresh one may be freed after it) */
-    elab_owned_named_loop(e, out);
     if (n_rest == 0) return out;
     Expr *wrap = expr_new(a, EX_LET, out->type, sp);
     wrap->as.let_.bindings = rest;
@@ -10217,7 +10096,6 @@ Expr *elab_if(Elab *e, const Form *call) {
                 continue;
             }
             mb->is_moved = before_states[i] || (tm && em);
-            elab_owned_join_moved(mb, before_states[i], tm || em);
             if (pp) mb->usage_state = tu > eu ? tu : eu;
             if (then_diverges || !owes || tc == ec) continue;
             if (tc) drop_in_else[n_drop_in_else++] = mb;
@@ -10512,8 +10390,6 @@ Expr *elab_if(Elab *e, const Form *call) {
     } else {
         /* Without else, then-branch moves are not guaranteed after the if. */
         move_state_restore(move_bindings, before_states, n_move_bindings);
-        for (uint32_t i = 0; !then_diverges && i < n_move_bindings; i++)
-            elab_owned_join_moved(move_bindings[i], before_states[i], then_states[i]);
         /* ...which leaves a local the then-branch handed on with no single
          * answer at scope exit either.  The missing else is the path that
          * still owns it, so it is given one that releases it. */
@@ -10896,10 +10772,6 @@ static Expr *elab_set_field(Elab *e, const Form *call, Form *target) {
                   fname, type_name(value->type), type_name(expected_field));
         return NULL;
     }
-    /* owned-containers-plan P7: what a struct place's optional struct field
-     * is given must be an owner. */
-    if (g_opt_owned_containers && !elab_owned_check_field_value(receiver, fi, value))
-        return NULL;
     /* set-closure-field-stores-bare-fn: a boxed closure field holds a fat
      * handle, so a bare fn stored into it is boxed as a constructor
      * argument would be. */
@@ -10974,12 +10846,6 @@ Expr *elab_set(Elab *e, const Form *call) {
         && target->as.list.items[0]->tag == F_SYM
         && target->as.list.items[0]->as.sym->len > 1
         && target->as.list.items[0]->as.sym->name[0] == '.') {
-        /* owned-containers-plan P7: a store into a struct place's optional
-         * struct field frees the payload box it replaces. */
-        if (g_opt_owned_containers) {
-            Form *rw = elab_owned_field_set_rewrite(e, call, target);
-            if (rw) return elab_form(e, rw);
-        }
         return elab_set_field(e, call, target);
     }
 
@@ -11081,34 +10947,9 @@ Expr *elab_set(Elab *e, const Form *call) {
     /* owned-containers-plan P6: a `set!` of a place (a `^mut` global that
      * owns the closure it holds) drops the value it overwrites, deferred
      * while a call through the place runs. */
-    /* owned-containers-plan P7: R2 refuses a use that does not lend a
-     * container place once the place is also reassigned. */
-    /* (a place declared without `^mut` -- ov_container_place_kind -- is
-     * never reassigned: its `set!` gets the base language's error below) */
-    if (g_opt_owned_containers && b->owned_place_kind && b->is_mut && call->as.list.len == 3 &&
-        !(call->as.list.items[2] && call->as.list.items[2]->tag == F_SYM &&
-          call->as.list.items[2]->as.sym &&
-          strcmp(call->as.list.items[2]->as.sym->name, "__ov_place_new") == 0))
-        elab_owned_note_container_set(b, call->span);
-    if (g_opt_owned_containers && b->owned_place_id && b->is_mut) {
-        Form *rw = elab_owned_place_rewrite_set(e, call, b);
-        if (rw) {
-            const Binding *saved = g_ov_place_set_target;
-            g_ov_place_set_target = b;
-            Expr *r = elab_form(e, rw);
-            g_ov_place_set_target = saved;
-            return r;
-        }
-    }
 
     /* Phase 11: Check if target binding has been moved */
-    /* owned-containers-plan: a `^mut` local moved by the owned-containers
-     * rules (freed with vec-free, or pushed into a `^own` slot) may be given a
-     * new value -- `(vec-free open) (set! open (fresh))` -- which makes it
-     * live again once the value is elaborated. */
-    bool own_revive = b->is_moved && b->own_moved && b->is_mut &&
-                      g_opt_owned_containers;
-    if (b->is_moved && !own_revive) {
+    if (b->is_moved) {
         diag_emit_with_code(DIAG_ERROR, target->span, TUR_E0005_USE_AFTER_MOVE,
                             "use-after-move: cannot set! '%s' because it was moved",
                             b->name->name);
@@ -11178,36 +11019,9 @@ Expr *elab_set(Elab *e, const Form *call) {
      * `None`, `(vec-new)` -- takes them from it. */
     Type *set_prev_expected = e->expected_type;
     if (b->type.kind == TY_ADT || b->type.kind == TY_APP) e->expected_type = &b->type;
-    /* owned-containers-plan P7: a deep sum place pushed under its own new
-     * value is not moved by that (elab_owned_place_self_move) -- here too,
-     * where no rewrite runs (the interpreter). */
-    const Binding *saved_self = g_ov_place_self_value;
-    const Binding *saved_target = g_ov_place_set_target;
-    if (g_opt_owned_containers && b->owned_place_id) {
-        g_ov_place_self_value = b;
-        /* The interpreter skips the rewrite, so the place is the target of
-         * its own plain `set!`: a by-value rebuild of it there is lent, as
-         * the compiled rewrite lends it (elab_owned_global_struct_lent). */
-        if (g_interpret_mode) g_ov_place_set_target = b;
-    }
     Expr *value = elab_form(e, value_form);
-    g_ov_place_self_value = saved_self;
-    g_ov_place_set_target = saved_target;
     e->expected_type = set_prev_expected;
     if (!value) return NULL;
-    if (own_revive) {
-        b->is_moved = false;
-        b->owned_maybe_moved = false;
-    }
-    /* owned-containers-plan P6, R1: what a place is given must be an owner. */
-    if (g_opt_owned_containers && b->owned_place_id &&
-        !elab_owned_check_place_value(b, value))
-        return NULL;
-    /* owned-containers-plan P7, R1: a `^mut` global no place frees, which
-     * keeps what it is given and leaks what it lets go of. */
-    if (g_opt_owned_containers && !b->owned_place_id && b->is_global &&
-        !elab_owned_check_leaky_set_value(b, value))
-        return NULL;
     /* ilp32-tvar-float-payload-truncated: an unascribed TVar word stored into
      * a cell is the `ptr<void>` the read used to be typed. */
     if (!type_is_tvar_word(&b->type))
@@ -11245,11 +11059,6 @@ Expr *elab_set(Elab *e, const Form *call) {
                 conv->as.poly_to_fat_.inner = value;
                 conv->as.poly_to_fat_.sink_fn_type = bt;
                 value = conv;
-                /* owned-containers-plan P6: stored into a place, a consumed
-                 * parameter's box owns the closure it wraps, so the place's
-                 * drop frees both (R1 above made the value an owner). */
-                if (g_opt_owned_containers && b->owned_place_id)
-                    elab_owned_box_takes_env(value);
             }
         }
     }

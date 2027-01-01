@@ -15632,16 +15632,6 @@ Expr *elab_defn(Elab *e, const Form *call) {
         }
     }
 
-    /* owned-containers-plan P5: a parameter moved into an owner on some
-     * paths only is dropped on the others (while it is still in scope). */
-    if (body && !lt1_param_fail && !st1_param_fail) {
-        /* (its backedge tests name the function being defined, whose name
-         * the body's own elaboration has stopped carrying by now) */
-        const Symbol *saved_fn = e->current_fn_name;
-        e->current_fn_name = name_f->as.sym;
-        elab_owned_param_handoff(e, params, n_params, &body);
-        e->current_fn_name = saved_fn;
-    }
 
     /* Pop scope */
     e->scope = inner.parent;
@@ -16235,18 +16225,10 @@ Expr *elab_defn(Elab *e, const Form *call) {
      * from the just-elaborated body; the conservative escape analysis only ever
      * clears the bit (a false "escapes" merely preserves the status-quo leak). */
     elab_infer_nonretain_masks(b, params, n_params, body);
-    /* owned-containers-plan P5/P7: the functions whose owned facts waited on
-     * this one's are inferred again. */
-    elab_owned_reinfer_forward(e, b, params, n_params, body);
-    /* owned-containers-plan R2: the borrowed-read refusals, over the whole
-     * body and its lambdas (--enable=owned-containers). */
-    (void)elab_owned_check_reads(e, b, params, n_params, body);
     elab_nonretain_resolve_forward(e, b, params, n_params, body);
     elab_rc_read_resolve_forward(e, b, params, n_params, body);
     elab_adt_mask_note_forward(e, b, params, n_params, body);
     elab_stamp_self_call_sum_drops(b, body);
-    elab_owned_stamp_self_tail_drops(e, b, params, n_params, body);
-    elab_owned_self_node_args(e, b, params, n_params, body);
     b->returns_closure_fn_binding = fn_body_closure_fn_binding(body);
 
     /* closure-drop-glue S1c (fresh-closure-returning fn): a fn whose body is a
@@ -16715,7 +16697,6 @@ Expr *elab_defn(Elab *e, const Form *call) {
     if (b) b->source_fn_def = fd;  /* MB1: Binding -> FnDef link */
     fd->params = params;
     fd->n_params = n_params;
-    body = elab_owned_fn_value_leftovers(e, b, body);
     fd->body = body;
     hrt_rank2_pending_flush(e, b);
     /* reflected-measures RF0: the eager verdict, now that the purity walk can
@@ -17557,7 +17538,6 @@ static Expr *elab_fn_impl(Elab *e, const Form *call) {
     /* CF7.3: record the scope just before this lambda's inner scope is pushed. */
     struct Scope *saved_fn_entry_outer_scope = e->fn_entry_outer_scope;
     e->fn_entry_outer_scope = e->scope;
-    const uint32_t own_move_seq0 = elab_owned_move_seq();
     Scope inner;
     scope_init(&inner, e->scope);
     e->scope = &inner;
@@ -17747,8 +17727,6 @@ static Expr *elab_fn_impl(Elab *e, const Form *call) {
     Binding **captures = collect_free_vars(body, params, n_params,
                                            letrec_self_group, n_letrec_self_group,
                                            &n_captures);
-    /* owned-containers-plan P5: no capture moved into an owner by the body. */
-    elab_owned_check_capture_moves(captures, n_captures, own_move_seq0);
 
     /* closure-capture-escapes-linearity: a closure that CONSUMES a captured
      * linear/unique value is itself linear/unique.
@@ -18206,9 +18184,6 @@ static Expr *elab_fn_impl(Elab *e, const Form *call) {
     fn_def_expr->as.fn_def_.fn = fd;
 
     if (n_captures == 0) {
-        /* owned-containers R2: the walk over the enclosing body sees only
-         * `__fn_N`, so check this body here (--enable=owned-containers). */
-        elab_owned_check_lifted_lambda(e, b, params, n_params, body);
         /* Register FN_DEF for file-scope emission regardless of scope level.
          * Without this, an anonymous fn used as an argument at top level would
          * return EX_VAR("__fn_N") but never emit the EX_FN_DEF that creates
@@ -19375,7 +19350,6 @@ Expr *elab_def(Elab *e, const Form *call) {
         while (ai && ai->kind == EX_ASCRIBE) ai = ai->as.ascribe_.inner;
         if (ai && ai->kind == EX_ASYNC) b->async_payload = &ai->as.async_.payload;
     }
-    bool had_fwd = fwd != NULL;
     if (fwd) {
         /* The pre-declared binding becomes this one, in place: every
          * reference elaborated above holds its pointer. */
@@ -19402,9 +19376,5 @@ Expr *elab_def(Elab *e, const Form *call) {
     } else {
         out->as.def_.init = init;
     }
-    /* owned-containers-plan P6: a `^mut` global holding a closure is a
-     * place; its initial value must be an owner. */
-    if (g_opt_owned_containers)
-        elab_owned_note_global_def(e, b, init, had_fwd);
     return out;
 }

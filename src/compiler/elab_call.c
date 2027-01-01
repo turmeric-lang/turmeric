@@ -6213,7 +6213,7 @@ static uint32_t elab_call_bind_csum_args(Elab *e, Expr *call, LetBinding **out,
     bool bind[32] = { false };
     for (uint32_t i = 0; i < n && i < 32; i++) {
         Expr *a = call->as.call_.args[i];
-        if (!a || !(elab_type_is_closure_sum(&a->type) || elab_type_is_mixed_csum(&a->type)) ||
+        if (!a || !elab_type_is_closure_sum(&a->type) ||
             !csarg_fresh_source(a))
             continue;
         bind[i] = true;
@@ -6234,11 +6234,6 @@ static uint32_t elab_call_bind_csum_args(Elab *e, Expr *call, LetBinding **out,
         memset(&lbs[nb], 0, sizeof lbs[nb]);
         lbs[nb].binding = tb;
         lbs[nb].init = a;
-        /* mixed-container-closure-sum-local-partly-leaks: the containers of
-         * a mixed sum are the owned pass's, freed after the call (the
-         * owned hoist would have, had it seen the argument). */
-        if (elab_type_is_mixed_csum(&a->type) && n_csarg_drops < 32)
-            csarg_drops[n_csarg_drops++] = elab_owned_csarg_drop(e, fb, i, tb, a, a->span);
         Expr *v = expr_new(e->arena, EX_VAR, a->type, a->span);
         v->as.var.binding = tb;
         call->as.call_.args[i] = v;
@@ -6411,21 +6406,6 @@ Expr *elab_call(Elab *e, Form *call) {
         }
         return NULL;
     }
-    /* owned-containers-plan P6: a call through a place is counted while it
-     * runs, so a `set!` of the place made meanwhile defers its drop. */
-    if (g_opt_owned_containers) {
-        /* (owned-unwrap-or-fresh-default-leaks: `(unwrap-or o (vec-new))`
-         * as the `match` the owned pass frees on every path) */
-        Form *uw = elab_owned_unwrap_or_rewrite(e, call, NULL);
-        if (uw) return elab_form(e, uw);
-        Form *rw = elab_owned_place_rewrite_call(e, call);
-        if (rw) {
-            const Form *saved = elab_owned_place_skip_set(call);
-            Expr *pr = elab_form(e, rw);
-            (void)elab_owned_place_skip_set(saved);
-            return pr;
-        }
-    }
     g_elab_call_depth++;
     Scope *borrow_sc = e->scope;
     ScopeBorrow *borrow_mark = borrow_sc ? borrow_sc->borrows : NULL;
@@ -6462,16 +6442,6 @@ Expr *elab_call(Elab *e, Form *call) {
     uint32_t cs_nd = 0;
     uint32_t cs_nl = (!fn_nl && r && r->kind == EX_CALL)
                          ? elab_call_bind_csum_args(e, r, &cs_lbs, cs_drops, &cs_nd) : 0;
-    /* owned-containers-plan P5: a fresh container handed straight to a
-     * callee that only reads it is freed once the call is done. */
-    if (g_opt_owned_containers && r) r = elab_owned_hoist_fresh_args(e, r);
-    /* ...and a getter of a struct built fresh there binds the struct, so its
-     * scope frees what the getter does not hand out. */
-    if (g_opt_owned_containers && r && r->kind == EX_CALL) {
-        /* (a getter reading two deep is that chain of its argument) */
-        r = elab_owned_inline_chain_getter(e, r);
-        r = elab_owned_hoist_fresh_field_src(e, r);
-    }
     if (fn_nl && r) r = elab_call_wrap_fnfield_args(e, r, fn_lbs, fn_nl);
     if (cs_nl && r) {
         Expr *body = expr_new(e->arena, EX_DO, r->type, r->span);
@@ -6993,7 +6963,6 @@ static Expr *elab_call_inner(Elab *e, Form *call) {
     if (name == e->sym_defdata) return elab_hoist_nested_type_def(e, call, elab_defdata(e, call));
     if (name == e->sym_match) {
         Expr *r = elab_match(e, call);
-        if (g_opt_owned_containers && r) r = elab_owned_hoist_fresh_scrutinee(e, r);
         if (r && r->kind == EX_MATCH) r = elab_hoist_closure_sum_scrutinee(e, r);
         if (r && r->kind == EX_MATCH) r = elab_hoist_localowned_scrutinee(e, r);
         return r;
@@ -7428,9 +7397,6 @@ static Expr *elab_call_inner(Elab *e, Form *call) {
         const Form *saved_tl_stmt = e->toplevel_stmt;
         if (e->toplevel_stmt == call) e->toplevel_stmt = expanded;
         Expr *out = elab_form(e, expanded);
-        /* owned-containers-plan R3: `(vec-free v)` is an early drop that
-         * consumes `v` (--enable=owned-containers). */
-        if (out) elab_owned_note_explicit_free(e, name, call);
         e->toplevel_stmt = saved_tl_stmt;
         e->macro_expansion_module = saved_expansion;
         if (e->n_macro_expansion_stack > 0) e->n_macro_expansion_stack--;
@@ -14598,10 +14564,6 @@ static Expr *elab_call_fn_inner(Elab *e, const Form *call, Binding *fn_binding) 
                 fn_binding->nonretain_inferred && !fn_binding->rc_param_opaque &&
                 ((fn_binding->rc_read_param_mask >> i) & 1u))
                 rc_view = true;
-            /* owned-containers P7: a struct global handed to a parameter the
-             * callee only lends is lent, as `(f (& g))` is -- the global
-             * keeps its containers. */
-            bool global_lent = elab_owned_global_struct_lent(fn_binding, i, args[i]);
             /* mut-borrow-param-moved-by-a-call: a `&mut T` binding handed to
              * a borrow parameter is reborrowed for the call, as `(f &mut x)`
              * is (elab_call releases that borrow when the call returns) --
@@ -14643,7 +14605,7 @@ static Expr *elab_call_fn_inner(Elab *e, const Form *call, Binding *fn_binding) 
                 }
             }
             if (!param_is_unique_mut && !arg_is_unique_mut && !param_is_borrow &&
-                !spine_cloned && !rc_view && !global_lent && !mut_reborrow) {
+                !spine_cloned && !rc_view && !mut_reborrow) {
                 /* byvalue-recursive-adt-boxes-are-never-freed (Residue 1): a
                  * by-value recursive ADT local passed to a callee whose mask
                  * says it does not retain the parameter is LENT, not moved:
@@ -15956,9 +15918,6 @@ static Expr *elab_call_fn(Elab *e, const Form *call, Binding *fn_binding) {
     Expr *r = elab_call_fn_inner(e, call, fn_binding);
     if (r && fn_binding && call->as.list.len >= 2)
         call_release_fresh_rc_args(e, r, fn_binding, call->as.list.len - 1);
-    /* owned-containers-plan R1: what a `^own` parameter takes must be an
-     * owner the caller gives up (--enable=owned-containers). */
-    if (r && !elab_owned_check_own_args(e, r, fn_binding)) return NULL;
     return r ? hoist_borrowed_closure_args(e, r, call->span) : r;
 }
 

@@ -8044,15 +8044,7 @@ static Expr *elab_method_call_impl(Elab *e, const Form *call) {
      * This replaces the old "name-only / first-match" approach with a lookup
      * that distinguishes multiple instances of the same typeclass for
      * different types (e.g. MyShow[int] vs MyShow[bool]). */
-    /* owned-containers P5: a scalar field of a match binder one of whose
-     * container fields an arm took (elab_owned_taken_binder_read). */
-    Binding *taken_b = call->as.list.len == 2
-                           ? elab_owned_taken_binder_read(e, call->as.list.items[1], method_name,
-                                                          method_name_len)
-                           : NULL;
-    if (taken_b) taken_b->is_moved = false;
     Expr *obj = elab_form(e, call->as.list.items[1]);
-    if (taken_b) taken_b->is_moved = true;
     if (!obj) return NULL;
     method_arg_release_if_borrowed(e, call, 0, obj);
 
@@ -8318,17 +8310,6 @@ static Expr *elab_method_call_impl(Elab *e, const Form *call) {
                             /* effect-row-lost-through-a-constructor-argument:
                              * bind a control-bearing receiver out of the field
                              * read -- see elab_hoist_control_operands. */
-                            /* owned-containers-plan P5: a read of a struct
-                             * built fresh there binds it, so its scope frees
-                             * what the read does not take.  Asked first: the
-                             * `let` it makes binds the receiver out as the
-                             * control hoist below would, and in a unit with
-                             * an effect of its own that hoist's `let` would
-                             * otherwise bind it with no scope to free it. */
-                            if (g_opt_owned_containers) {
-                                Expr *ov = elab_owned_hoist_fresh_field_src(e, out);
-                                if (ov != out) return ov;
-                            }
                             /* closure-sum-field-handed-out-leaks: a struct
                              * temporary whose closure-sum fields the read
                              * does not take is bound, so its scope frees

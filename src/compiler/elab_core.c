@@ -1788,7 +1788,6 @@ static bool binding_global_read_not_moved(const Binding *b) {
 /* Mark a binding as moved (poisoned). Returns true if successfully marked,
  * false if it was already moved (use-after-move). */
 bool binding_mark_moved(Binding *b, Span use_span) {
-    if (elab_owned_place_self_move(b)) return true;
     if (binding_global_read_not_moved(b)) return true;
     b->moved_owning = true;   /* sticky; see Binding.moved_owning */
     if (b->is_moved) {
@@ -1805,7 +1804,6 @@ bool binding_mark_moved(Binding *b, Span use_span) {
  * not change), but ownership stays with this scope, which the scope-exit
  * spine drop reads through `lent_to_nonretaining`. */
 bool binding_mark_lent(Binding *b, Span use_span) {
-    if (elab_owned_place_self_move(b)) return true;
     if (binding_global_read_not_moved(b)) return true;
     b->lent_to_nonretaining = true;
     if (b->is_moved) return false;
@@ -1868,8 +1866,7 @@ bool binding_check_not_moved(Binding *b, Span use_span, const char *use_desc) {
         }
         return false;
     }
-    /* owned-containers-plan P5: an alias of a moved local is moved too. */
-    return elab_owned_alias_check_not_moved(b, use_span, use_desc);
+    return true;
 }
 
 /* Snapshot/restore move-state for all currently visible bindings.

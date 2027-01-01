@@ -2700,42 +2700,14 @@ Expr *osig_build_polyfn_drop(Elab *e, Binding *v, Span span);
 bool osig_type_boxes_payload(Elab *e, const Type *t);
 bool osig_type_reaches_container(Elab *e, const Type *t);
 Expr *osig_build_drop_replaced(Elab *e, Binding *v, uint32_t mask, Span span);
-bool owned_vec_type(const Type *t);
 bool owned_container_type(const Type *t);
 int64_t elab_owned_value_desc(const Type *t);
-Expr *elab_owned_csarg_drop(Elab *e, const Binding *fb, uint32_t i, Binding *tb,
-                            const Expr *init, Span sp);
-Expr *elab_owned_hoist_fresh_args(Elab *e, Expr *call);
-/* owned-containers-plan P5 (self-tail-call-fresh-container-leaks): mark the
- * fresh container arguments of b's self calls and give their parameters a
- * drop the self-tail-call loop runs (Binding.owned_tco_mask). */
-void elab_owned_stamp_self_tail_drops(Elab *e, Binding *b, Binding *const *params,
-                                      uint32_t n_params, Expr *body);
-/* sum-with-container-arm-node-never-freed: bind each carrier-sum node a
- * self call of b hands a parameter the body lends, and release its node
- * after the call (a tentative lend, checked once every fact is final). */
-void elab_owned_self_node_args(Elab *e, Binding *b, Binding *const *params, uint32_t n_params,
-                               Expr *body);
-/* named-let-loop-owned-container-leaks: infer the owned facts of a named
- * let's loop that is only called, and free what it accumulates. */
-void elab_owned_named_loop(Elab *e, Expr *letrec);
-bool elab_owned_view_arg_hoist(Elab *e, Expr *init, struct LetBinding *out);
-bool elab_owned_returns_arg_hoist(Elab *e, Expr *init, struct LetBinding *out);
-bool elab_owned_alias_check_not_moved(const Binding *b, Span use_span, const char *use_desc);
-/* owned-containers: the join of an `if`/`match` some continuing arm of which
- * moved `b` into an owner, and some did not -- `b` reads as moved after it. */
-void elab_owned_join_moved(Binding *b, bool moved_before, bool moved_on_some_arm);
 bool elab_owned_drop_reads_maybe_moved(const Binding *b);
-bool elab_owned_taken_field_use(const Binding *b, Span use_span);
-Binding *elab_owned_taken_binder_read(Elab *e, const Form *recv, const char *field,
-                                      uint32_t len);
-Expr *elab_owned_hoist_fresh_scrutinee(Elab *e, Expr *m);
 /* returned-sum-closure-payload-never-dropped: a `match` written in place on a
  * call of a user function returning a by-value sum of closures, bound to a
  * `let` of its own, whose drop the emitter decides
  * (let_binding_sum_closure_freeable).  Every build, flag or not. */
 Expr *elab_hoist_closure_sum_scrutinee(Elab *e, Expr *m);
-bool elab_type_is_mixed_csum(const Type *t);
 bool elab_type_is_closure_sum(const Type *t);
 /* How many times `x` names `b`; a lambda capture or an inline-C block counts
  * as two, so 1 is a single plain read (elab_owned.c). */
@@ -2751,84 +2723,19 @@ void elab_affine_field_read_unmove(Expr *gf);
 void elab_rc_release_fresh_operand(Elab *e, Expr *node, Expr **slot);
 void elab_rc_release_fresh_field_read(Elab *e, Expr *node);
 Expr *elab_hoist_localowned_scrutinee(Elab *e, Expr *m);   /* elab_forms.c */
-Expr *elab_owned_inline_chain_getter(Elab *e, Expr *x);
-Expr *elab_owned_hoist_fresh_field_src(Elab *e, Expr *x);
-bool owned_vec_elem_owns_nothing(const Type *vec_type);
 bool owned_vec_init_is_fresh(const Expr *init);
-void elab_owned_note_explicit_free(Elab *e, const Symbol *macro_name, const Form *call);
-bool elab_owned_check_own_args(Elab *e, Expr *call_expr, const Binding *fn_binding);
-/* owned-containers-plan P5: a lambda may run more than once, so it may not
- * move what it captures into an owner -- each call would hand over the same
- * value.  `seq0` is elab_owned_move_seq() before its body; reports
- * TUR-E0719 at each such move. */
-uint32_t elab_owned_move_seq(void);
-void elab_owned_check_capture_moves(Binding *const *captures, uint32_t n_captures,
-                                    uint32_t seq0);
-void elab_owned_note_let_init(Binding *b, const Expr *init);
-/* owned-containers-plan P7: is `b` a deep sum place handed on inside its
- * own `set!`'s value (pushed under a new node, or lent)?  That stays the
- * place's -- R1 and R2 allow nothing else -- so it is not a move. */
-bool elab_owned_place_self_move(const Binding *b);
-bool elab_owned_global_struct_lent(const Binding *fb, uint32_t i, const Expr *arg);
-bool elab_owned_def_needs_order(const AdtDef *def);
 void elab_owned_resolve_tentative_lends(Elab *e);
-void elab_owned_param_handoff(Elab *e, Binding *const *params, uint32_t n_params,
-                              Expr **bodyp);
-void elab_owned_reinfer_forward(Elab *e, Binding *b, Binding *const *params,
-                                uint32_t n_params, const Expr *body);
 void elab_owned_resolve_deferred_reads(Elab *e);
-extern const Binding *g_ov_place_self_value;
-/* owned-containers-plan P5: a function value that rebuilds a fresh struct
- * frees what each rebuild replaced of it; returns the body to store. */
-Expr *elab_owned_fn_value_leftovers(Elab *e, const Binding *fn, Expr *body);
-bool elab_owned_check_reads(Elab *e, Binding *fn, Binding *const *params,
-                            uint32_t n_params, const Expr *body);
-/* ...for the body of a lambda that captures nothing, lifted out of the body
- * it is written in (so the walk over that body never reaches it). */
-void elab_owned_check_lifted_lambda(Elab *e, Binding *fn, Binding *const *params,
-                                    uint32_t n_params, const Expr *body);
 /* owned-containers-plan P6: a `^mut` global holding a closure is a place. */
 void elab_owned_reset_places(void);
-/* P7: R1 of a `set!` of a `^mut` global no place frees, which leaks what it
- * replaces. */
-bool elab_owned_check_leaky_set_value(const Binding *b, const Expr *value);
-void elab_owned_note_global_def(Elab *e, Binding *b, const Expr *init,
-                                bool had_forward_refs);
-Form *elab_owned_place_rewrite_call(Elab *e, Form *call);
-Form *elab_owned_unwrap_or_rewrite(Elab *e, Form *call, const Form *letvec);
-/* ...for a call that is the init of binding `lim` of `letvec` (an index into
- * its items): only the bindings ahead of it are looked up there. */
-Form *elab_owned_unwrap_or_rewrite_at(Elab *e, Form *call, const Form *letvec, uint32_t lim);
-const Form *elab_owned_place_skip_set(const Form *f);
-Form *elab_owned_place_rewrite_set(Elab *e, const Form *call, const Binding *b);
-bool elab_owned_check_place_value(const Binding *g, const Expr *value);
-Form *elab_owned_field_set_rewrite(Elab *e, const Form *call, const Form *target);
-bool elab_owned_check_field_value(const Expr *receiver, uint32_t fi, const Expr *value);
-/* owned-containers-plan P6 (the parameter box): the box `a` puts a consumed
- * `(fn ...)` parameter in, where it is moved, owns the closure it wraps. */
-void elab_owned_box_takes_env(Expr *a);
-/* owned-containers-plan P7: a `set!` of a container place (R2's second
- * order), and the counted `let` a stdlib macro wrote over one. */
-void elab_owned_note_container_set(Binding *g, Span at);
-Form *elab_owned_place_rewrite_let(Elab *e, Form *let_form);
-Form *elab_owned_place_rewrite_match(Elab *e, Form *m);
 extern const Form *g_ov_place_tail_form;
-extern const Binding *g_ov_place_set_target;
 void owned_vec_infer_masks(Binding *b, Binding *const *params, uint32_t n_params,
                            const Expr *body);
-Expr *elab_owned_container_scope_drops(Elab *e, LetBinding *binds, uint32_t n_binds,
-                                       const bool *moved_during_init, Expr *body,
-                                       Span span);
 /* P7: the parameters of the defn whose body is being elaborated (a call
  * forwarding one of them to a lending generic, ov_check_fnres_call; P5: a
  * builder parameter's result taken for fresh, ov_fnparam_call_fresh). */
 void elab_owned_body_params(Elab *e, const Symbol *fn_name, Binding *const *params,
                             uint32_t n_params);
-/* P5: check every call of a function that moves what a function parameter
- * returns into an owner against the function handed in, and refuse a use of
- * one as a value (ov_note_fnfresh), once every fact is final. */
-void elab_owned_check_fnfresh(Elab *e, Expr *const *items, uint32_t n_items);
-void elab_owned_check_rebuild_owners(Elab *e, Expr *const *items, uint32_t n_items);
 /* owned-drop-parameter-is-never-dropped (elab_fns.c). */
 void elab_owned_params_mark(Elab *e, const Form *call, uint32_t body_start,
                             const Symbol *fn_name,
