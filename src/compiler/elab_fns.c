@@ -11325,7 +11325,6 @@ void elab_infer_nonretain_masks(Binding *b, Binding **params, uint32_t n_params,
     elab_infer_nonretain_fn_mask_precise(b, params, n_params, body);
     elab_infer_nonretain_fn_mask_delimited(b, params, n_params, body);
     elab_infer_nonretain_box_mask(b, params, n_params, body);
-    owned_vec_infer_masks(b, params, n_params, body);
     b->nonretain_inferred = true;
 }
 

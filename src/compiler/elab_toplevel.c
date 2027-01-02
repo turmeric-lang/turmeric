@@ -4288,8 +4288,6 @@ Expr *elaborate_program_session(Arena *arena, SymbolTable *st,
     /* byval-adt-lend-across-mutual-recursion: and every mask is final, so a
      * move into a forward callee can be read as the lend it may be. */
     elab_adt_lend_resolve_pending(&e);
-    /* ...and an R1 move of a forward callee's result can be checked. */
-    elab_owned_resolve_deferred_reads(&e);
     /* owned-signatures-spike-plan: the whole-program summary pass.  From
      * here on the emitter and the CPS pass see owned-containers' frees. */
     if (g_opt_owned_sig && !g_interpret_mode) {
