@@ -1423,6 +1423,17 @@ static bool fn_var_after_ok(const Expr *x) {
     const Binding *b = x->as.var.binding;
     return b && !b->is_mut && !b->is_mut_cell && !b->is_global && !b->source_fn_def;
 }
+/* Is `x` the box of a named function or of a lambda that captures nothing?
+ * Building it reads no value, so it is the same built after the frees. */
+static bool fn_ref_after_ok(const Expr *x) {
+    static int off = -1;
+    if (off < 0) off = getenv("TUR_OSIG_NO_FN_REF_AFTER") != NULL;
+    if (off || !x || x->kind != EX_FN_TO_FAT || x->type.kind != TY_FN) return false;
+    const Expr *in = x->as.fn_to_fat_.inner;
+    if (!in || in->kind != EX_VAR || x->as.fn_to_fat_.inner_is_fat) return false;
+    const Binding *b = in->as.var.binding;
+    return b && (b->source_fn_def || b->is_lifted_lambda) && !b->is_param && !b->is_mut && !b->is_mut_cell;
+}
 /* `*slot`, then `drops`, yielding `*slot`'s value. */
 static void run_after(Os *os, Expr **slot, Expr **drops, uint32_t n) {
     Elab *e = os->e;
@@ -1453,6 +1464,16 @@ static void run_after(Os *os, Expr **slot, Expr **drops, uint32_t n) {
          * with `m15` to free, as the arm of a `match` it lowers arm by arm:
          * the generator's seed 155 program 297, probe n756; step 8,
          * twenty-eighth part.  TUR_OSIG_NO_FN_VAR_AFTER=1 carries it again.) */
+        for (uint32_t i = 0; i < n; i++) items[k++] = drops[i];
+        items[k++] = x;
+        *slot = mk_do(e, items, k, x->type, sp);
+    } else if (fn_ref_after_ok(x)) {
+        /* (the same for the box of a named function or of a lambda that
+         * captures nothing: `((if c (fn [x] (+ x (vec-len v))) (fn [x] x))
+         * 5)` with `v` to free on the arm whose lambda does not take it,
+         * in a function that performs -- the generator's seed 280 program
+         * 172, probe n849.  TUR_OSIG_NO_FN_REF_AFTER=1 carries it again.) */
+        unstack(x);
         for (uint32_t i = 0; i < n; i++) items[k++] = drops[i];
         items[k++] = x;
         *slot = mk_do(e, items, k, x->type, sp);

@@ -1,6 +1,6 @@
 # Spike: container ownership from per-function summaries
 
-> **Status:** In progress, last measured 2026-12-31 (**step 8, third to
+> **Status:** In progress, last measured 2027-01-02 (**step 8, third to
 > twenty-fourth parts: the flag made 29 of the leak gate's 526 leak-free
 > fixtures leak, 10 with no warning; it is 0 now, and 4 that do
 > not leak are warned that they do (33 when first counted; the
@@ -21,7 +21,13 @@
 > and the probes, the 333 owned programs, the leak gate's fixtures and
 > the suite with the flag forced on are where they were.
 > Thirty-seventh part: the `owned-containers` flag is removed and its 511
-> fixtures run under this one; its code is still to delete.**
+> fixtures run under this one. Thirty-eighth to forty-first parts
+> (2027-01-01 and 2027-01-02): its code is deleted, and the file and
+> the switch this flag keeps are renamed (`elab_ownsig_drops.c`,
+> `g_ownsig_drops_active`); the forty-first part lists what is left.
+> Forty-second part (2027-01-02): twenty new generator seeds, 6,000
+> programs, found no use of freed memory and no wrong output, and one
+> program that built without the flag and not with it; fixed.**
 
 ## The question
 
@@ -8796,6 +8802,76 @@ again (0 differ), `tests/run.sh` 5342 passed and 0 failed,
 `tests/run-flags.sh` 233 passed and 0 failed,
 `tests/check-repr-decision-ratchet.sh` passes. The other checks of the
 table were not run again for it.
+
+### Step 8, forty-second part (2027-01-02): twenty new seeds, and the one build failure they found
+
+The project owner asked for the seeds again. Seeds 266 to 285, which no
+build had run, 6,000 programs, on the build of the forty-first part
+after its rename.
+
+| Verdict | Programs |
+| --- | --- |
+| refused (`TUR-E0724`) | 3,821 |
+| leak, warned | 1,073 |
+| not built by the compiler with no flag either | 625 |
+| clean | 437 |
+| clean, and warned | 33 |
+| silent leak no larger than with no flag, a NOTE | 10 (24 to 48 B each; 408 to 2,400 B with no flag) |
+| `UNSOUND`, `WRONG`, `TIMEOUT`, a silent leak with none or less with no flag | 0 |
+| `BUILD`: builds with no flag, not with it | **1** (seed 280 program 172) |
+
+**The build failure.** A join of two lambdas called in place, in a
+function that performs, where one lambda captures a local `Vec` (and so
+takes it) and the other captures nothing:
+
+```turmeric
+(let [z (perform (Ask 9))]
+  (let [v (mk 3)]
+    (println ((if (> z k) (fn [x : int] : int (+ x (vec-len v)))
+                (fn [x : int] : int (+ x 1)))
+               5))))
+```
+
+On the arm whose lambda does not take `v`, the pass frees `v`, and it
+carried the arm's value past the free in a hidden local,
+`(let [r (fn->fat f)] (do <free v> r))`. The effect backend lowers no
+local bound to a function value, so the function left that backend and
+its `perform` had no lowering: "this effect operation has no lowering
+here". The same cause as seed 155 program 297 in the twenty-eighth part,
+whose fix covered a function-valued local and not a function's box. It
+is not new with the removal: the compilers saved on 2026-12-26 and
+2026-12-27 fail on it the same way.
+
+**Fixed.** The box of a named function, or of a lambda that captures
+nothing, reads no value when it is built, so it is the same built after
+the frees: the pass now writes `(do <free v> (fn->fat f))`
+(`fn_ref_after_ok`, in `run_after`). `TUR_OSIG_NO_FN_REF_AFTER=1` brings
+the error back. Probe `n849` (both forms: a lambda that captures
+nothing, and a named function): clean with the flag, 48 B with none.
+
+The emitted C of 26 of the 4,888 programs moves (6 fixtures, 20 probes),
+each the same way: the free comes before the box, and the carrying local
+is gone. No exit code and no diagnostic changes.
+
+**Measured, on the build with the fix.**
+
+| Check | Result |
+| --- | --- |
+| The same 20 seeds again, 6,000 programs | no FAIL line; every seed's verdict counts as on the run before, but seed 280's: `BUILD` 1 to 0, clean 21 to 22. Every NOTE line the same |
+| C, diagnostics and exit code for 4,888 programs, against the build before | 26 differ, in their C only, as described above |
+| `tests/run.sh` | 5342 passed, 0 failed |
+| `tests/run-flags.sh` | 233 passed, 0 failed |
+| `owned-probes.sh`, 881 probes | 881 as their headers say, 0 not; leak table 48 rows, in step |
+| `tests/run-leak-check.sh` | 781 passed, 0 failed, 36 known-open (as before) |
+
+Not run for this change: `tests/run-turi.sh` (the pass does not run in
+the interpreter), the JIT suite, the forced-on suite.
+
+The 10 silent leaks no larger than with no flag are not cut down (leaks
+in generated programs are a separate thread of work, by the owner's
+decision of 2027-01-01); seed and program: 269/18, 270/147, 270/286, 271/193,
+272/106, 274/243, 275/197, 277/240, 278/28, 283/56. Print one with
+`python3 tools/spike/owned-fuzz.py --print SEED IDX`.
 
 ### Roadmap
 
