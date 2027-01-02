@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/turmeric-lang/turmeric/actions/workflows/ci.yml/badge.svg)](https://github.com/turmeric-lang/turmeric/actions/workflows/ci.yml)
 
-**Latest release:** `v0.73.1` -- Owned containers experiment lands behind `--enable=owned-containers`, alongside wasm32 correctness fixes and much stricter linear-value checking.
+**Latest release:** `v0.74.0` -- `--enable=owned-sig` replaces the owned-containers experiment: ownership decided from per-function summaries, with a compile error where an owner cannot be placed; plus a per-thread cycle collector and 80-column `tur fmt`.
 
 ## What
 
