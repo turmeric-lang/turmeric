@@ -1523,7 +1523,7 @@ fi
 # jit-cc-fallback-reentry-owned-glue: the same re-entry under
 # --enable=owned-sig (--enable=owned-containers until that flag was removed,
 # 2027-01-01; the frees are the same code).  The owned analysis keeps a file-scope table of
-# the element types it emits free glue for (elab_owned.c g_ov_glue_types),
+# the element types it emits free glue for (elab_ownsig_drops.c g_ov_glue_types),
 # whose types live in the first compile's arena; the fallback compile read
 # them after that arena was gone (use-after-poison under ASan, a stale read
 # in a Release build) until elab_owned_reset_places cleared it per compile.

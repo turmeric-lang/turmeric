@@ -148,7 +148,7 @@ and its relatives); the sum around it does not.
 1. Give a by-value sum local whose constructors carry a `drop_inner_def`
    field the drop a plain owner struct gets: at scope exit, switch on its
    tag, run the inner struct's glue on the box's contents and free the box --
-   the shape `ov_csum_free_named` (`elab_owned.c`) already builds for a
+   the shape `ov_csum_free_named` (`elab_ownsig_drops.c`) already builds for a
    global's `set!`, with the same rule that a `match` binder of it is an
    alias, not a second owner.
 2. The escape side is the struct owner's: a local that leaves its `let`

@@ -32,7 +32,7 @@
  *   - anything else is an ERROR (TUR-E0724).  The walk never leaves a value
  *     unowned because it did not recognise how the value was made.
  *
- * What a free of a given TYPE takes is elab_owned.c's (osig_build_drop); this
+ * What a free of a given TYPE takes is elab_ownsig_drops.c's (osig_build_drop); this
  * file never looks at how a value was built, only at its mode.
  *
  * Spike limits (docs/upcoming/owned-signatures-spike-plan.md has the list):
@@ -256,7 +256,7 @@ static bool    g_final;       /* the summaries have converged */
 enum { KEPT_THREADS, KEPT_SHARED, KEPT_NO_FREE, KEPT_FORM, KEPT_FIELD, KEPT_GIVEN };
 static const Binding **g_kept_warned;
 static uint32_t g_n_kept_warned, g_cap_kept_warned;
-bool osig_tl_exit_frees_all(const Binding *b);   /* elab_owned.c */
+bool osig_tl_exit_frees_all(const Binding *b);   /* elab_ownsig_drops.c */
 static const Binding **g_tl_warned;
 static Span *g_tl_warn_sp;
 static uint32_t g_n_tl_warned, g_cap_tl_warned;
@@ -2206,7 +2206,7 @@ static void why_unfreed(Os *os, const char *why, const Binding *b, Span sp) {
 /* ---- what was handed on is not freed ----------------------------------- */
 
 static bool gkept(const Binding *g) { return g_all_gkept || (g && g->osig_gkept); }
-/* (for elab_owned.c's thread-exit free of a `^thread-local` container or
+/* (for elab_ownsig_drops.c's thread-exit free of a `^thread-local` container or
  * struct: a global whose value was handed on is not freed when the thread
  * ends either -- a lambda in a shared global may still read it) */
 bool osig_global_kept(const Binding *g) { return g_opt_owned_sig && gkept(g); }

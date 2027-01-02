@@ -2442,7 +2442,7 @@ static bool esc_factory_param_dies_with_result(const Binding *fb, uint32_t i) {
         return false;
     /* owned-containers-plan P6: a consumed parameter is the callee's, and its
      * box may own the env. */
-    if (g_opt_owned_containers && (fb->own_param_mask & (1u << i))) return false;
+    if (g_ownsig_drops_active && (fb->own_param_mask & (1u << i))) return false;
     return true;
 }
 
@@ -2454,7 +2454,7 @@ static bool esc_factory_struct_param_dies_with_result(const Binding *fb, uint32_
     if (!fb || i >= 32 || !fb->returns_fresh_closure ||
         !(fb->fresh_closure_captured_struct_params & (1u << i)))
         return false;
-    if (g_opt_owned_containers && (fb->own_param_mask & (1u << i))) return false;
+    if (g_ownsig_drops_active && (fb->own_param_mask & (1u << i))) return false;
     return true;
 }
 
@@ -5218,7 +5218,7 @@ static bool bc_is_b(const Binding *x, const Binding *b) {
     return false;
 }
 
-bool owned_container_type(const Type *t);   /* elab_owned.c */
+bool owned_container_type(const Type *t);   /* elab_ownsig_drops.c */
 
 /* A value of this kind may carry a pointer into the spine (or into an owned
  * payload box): anything but a non-pointer scalar. */
@@ -5532,7 +5532,7 @@ static bool box_uses_confined(const Expr *e, const Binding *b, bool confined) {
                         if (pt->bindings[j] &&
                             bc_kind_can_alias(pt->bindings[j]->type.kind) &&
                             pt->bindings[j]->type.kind != TY_CSTR &&
-                            (((g_opt_owned_containers || g_opt_owned_sig) &&
+                            (((g_ownsig_drops_active || g_opt_owned_sig) &&
                               /* (a sum owned-sig leaves to the base
                                * compiler: the flag-off rule, types.c) */
                               !(b->type.kind == TY_ADT &&

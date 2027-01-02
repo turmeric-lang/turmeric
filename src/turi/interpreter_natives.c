@@ -2765,7 +2765,7 @@ enum { TUR_MM_EMPTY = 0, TUR_MM_OCCUPIED = 1, TUR_MM_DELETED = 2 };
  * in the padding after the occupancy byte: the slot keeps its size and every
  * offset, and no box is allocated or owned.  Only these natives touch the
  * slots under --interpret (the `-o` variants are rewritten to them,
- * elab_owned.c). */
+ * elab_ownsig_drops.c). */
 typedef struct { uint8_t tag; uint8_t vtag; int64_t hash; int64_t key; int64_t value; } TurMmSlot;
 typedef struct { uint64_t cap; uint64_t len; uint64_t tomb; TurMmSlot slots[]; } TurMmStorage;
 typedef struct { void *storage; } TurMmWrap;

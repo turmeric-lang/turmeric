@@ -51,7 +51,7 @@ the Vec it builds (the first two no longer do):
   local's facts (`owned_whole_xfer`) are known only once its `let` is
   finished, after the call's argument hoist had declined the read. The
   `let` now runs that hoist again (`ov_xfer_into_read`,
-  `src/compiler/elab_owned.c`) when the local is named once in its scope,
+  `src/compiler/elab_ownsig_drops.c`) when the local is named once in its scope,
   under no loop, lambda, handler or deferred form; on one arm of an `if`
   or `match`, the arms that never name it drop it whole first (fixture
   `owned-struct-handed-on-one-arm`). Still leaking, by design: the same
@@ -62,7 +62,7 @@ the Vec it builds (the first two no longer do):
   hands the field on: the local's scope drops the field on the other leaves
   (`ov_sv_hand_leaves`), and the function's value is fresh where the field
   is (`ov_let_leaves_yield_fresh`, `ov_sum_binder_scrutinee`,
-  `src/compiler/elab_owned.c`).
+  `src/compiler/elab_ownsig_drops.c`).
 - `opt-elem`: `(Option (Result (Vec int) cstr))` is no element kind -- the
   Option's payload is a by-value sum of containers, neither a glued sum nor
   a container the optional-container kind covers -- so the element's Vec

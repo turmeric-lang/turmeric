@@ -26,14 +26,14 @@
 > output unchanged again. A fifth change the same day cleared what
 > those left lying: a drop marker nothing set, 84 comment lines that
 > named deleted code, and the explain text of the two error codes
-> nothing reports. `elab_owned.c` is 4,986 lines. **What is left** is
-> listed in
+> nothing reports. What `owned-sig` keeps of the file was then renamed:
+> `elab_owned.c` is `elab_ownsig_drops.c` (4,986 lines) and the switch
+> `g_opt_owned_containers` is `g_ownsig_drops_active`; the text below
+> keeps the old names. **What is left** is listed in
 > [owned-signatures-spike-plan](owned-signatures-spike-plan.md), "Step 8,
-> forty-first part": ten functions no measured program entered, old code
-> that still runs and whose answer nothing may use (not measured; the
-> place table in the runtime is in that group), and two names that are
-> now `owned-sig`'s, the switch `g_opt_owned_containers` and the file
-> `elab_owned.c`. This plan moves to
+> forty-first part": ten functions no measured program entered, and old
+> code that still runs and whose answer nothing may use (not measured;
+> the place table in the runtime is in that group). This plan moves to
 > `docs/archive/` when that is gone, not before: P8 below is not done and
 > will not be.
 > What follows is

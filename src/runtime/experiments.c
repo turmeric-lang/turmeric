@@ -512,17 +512,17 @@ static const ExperimentDescriptor EXPERIMENTS[] = {
      * in GRADUATED[] -- the feature did not become the default, so a lingering
      * `--enable=owned-containers` is the hard TUR-E0310 an unknown name gets
      * (pinned by errors/experiment-removed-owned-containers): write
-     * `--enable=owned-sig`.  g_opt_owned_containers stays as an internal
+     * `--enable=owned-sig`.  Its global became g_ownsig_drops_active, an internal
      * switch: owned-sig turns it on once its pass has run, and the emitter
-     * reads it for elab_owned.c's type-directed frees.  See
+     * reads it for elab_ownsig_drops.c's type-directed frees.  See
      * docs/upcoming/owned-containers-plan.md. */
     /* owned-signatures-spike-plan: the same frees, decided the other way
      * round.  Each function gets a summary (its value is owned, or a view of
      * a parameter; which parameters it consumes), one walk applies the
      * summaries form by form, and what the walk cannot place is an error
      * (TUR-E0724), never a silent leak.  With this flag on, none of
-     * elab_owned.c's decision hooks run (they were owned-containers', a flag
-     * removed 2027-01-01), only its type-directed frees. */
+     * the old flag's decision hooks runs (they are deleted), only the
+     * type-directed frees in elab_ownsig_drops.c. */
     { "owned-sig",
       "spike: container ownership decided from per-function summaries, with a compile error where it cannot be placed",
       "docs/upcoming/owned-signatures-spike-plan.md",

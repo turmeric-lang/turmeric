@@ -427,7 +427,7 @@ extern bool g_opt_script_deps;  /* script-spice-deps-plan: --enable=script-deps 
 extern bool g_opt_quote_data;   /* quote-list-data-plan: --enable=quote-data */
 extern bool g_opt_refined_fn_types; /* refined-function-types-plan: --enable=refined-fn-types */
 extern bool g_opt_compiled_repl;    /* aot-compiled-repl-plan C2: --enable=compiled-repl */
-extern bool g_opt_owned_containers; /* internal: set by the owned-sig pass once it has run */
+extern bool g_ownsig_drops_active; /* internal: set by the owned-sig pass once it has run */
 extern bool g_opt_owned_sig;        /* owned-signatures-spike-plan: --enable=owned-sig */
 /* `tur build --shared`: this compile is a library, not the whole program, so a
  * pass that reasons about every handler in the program cannot see them all

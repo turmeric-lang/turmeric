@@ -1034,7 +1034,7 @@ bool emit_call_arg_temp_is_lent_fresh_spine(EmitCtx *ctx, const Expr *call,
 bool emit_call_arg_is_lent_fresh_spine_cps(EmitCtx *ctx, const Expr *call, uint32_t i);
 bool emit_own_expr_split_free(const Expr *e);
 char *emit_localowned_drop_call(Type t, const char *lv);
-/* owned-containers-plan P7 (emit_module.c / elab_owned.c): the walk table
+/* owned-containers-plan P7 (emit_module.c / elab_ownsig_drops.c): the walk table
  * stdlib/vec.tur's tur-owned-sum-walk frees a deep sum place's nodes by. */
 bool owned_dsum_walkable(const struct AdtDef *d);
 void emit_owned_dsum_table(Buf *out, const struct AdtDef *d, int depth);
@@ -1813,7 +1813,7 @@ const char *ensure_static_fatbox_dual(EmitCtx *ctx, const char *win_shim,
  * header, once.  False when there is nowhere to put it. */
 bool ensure_fatbox_keep(EmitCtx *ctx);
 bool ensure_osig_pin(EmitCtx *ctx);
-bool elab_ownsig_pin_used(void);   /* elab_owned.c: the owned-sig pass wrote a tur_osig_closure_pin call */
+bool elab_ownsig_pin_used(void);   /* elab_ownsig_drops.c: the owned-sig pass wrote a tur_osig_closure_pin call */
 /* elab_ownsig.c: the emitter registered a free of this lambda local (TUR-W0727 is then not said for it) */
 void osig_note_base_free(const struct Binding *b);
 void osig_note_base_kept(const struct Binding *b);

@@ -2071,7 +2071,7 @@ void cps_color_program(Arena *a, Expr *program) {
      * MIGHT reach a control op) keeps its drops.  A library or split unit
      * cannot see every handler, so it strips as before. */
     bool strip_owned = true;
-    if (g_opt_owned_containers && !g_build_shared_lib &&
+    if (g_ownsig_drops_active && !g_build_shared_lib &&
         g_emit_split == EMIT_SPLIT_NONE && !cps_program_has_multishot(program))
         strip_owned = false;
     g_cps_owned_drops_kept = !strip_owned;
@@ -2079,7 +2079,7 @@ void cps_color_program(Arena *a, Expr *program) {
                          !cps_program_has_multishot(program);
 
     /* ...and whether each rebuild call's argument is the callee's alone. */
-    if (g_opt_owned_containers) owned_rebuild_exclusive_finalize(program);
+    if (g_ownsig_drops_active) owned_rebuild_exclusive_finalize(program);
 
     /* Write results back as additive IR metadata, then free scratch. */
     for (uint32_t i = 0; i < n; i++) {

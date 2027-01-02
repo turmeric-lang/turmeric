@@ -8753,10 +8753,17 @@ calls with a fresh `Vec` local in each turn runs to the end under
    through it. What changed is that every place id the compiler passes
    is now 0. Making that a plain drop changes the emitted C, so it is a
    change of its own and not a deletion.
-3. **Two names.** The switch is still called `g_opt_owned_containers`
-   (78 lines) and the file `elab_owned.c` (4,986 lines). Both now belong
-   to this flag. Renaming them is mechanical and touches every open
-   branch that edits the file, so it waits for the owner's word.
+3. ~~Two names.~~ **Renamed the same day, on the owner's word:** the
+   file `elab_owned.c` is `elab_ownsig_drops.c` (the types this flag
+   frees and the free calls it builds), and the switch
+   `g_opt_owned_containers` is `g_ownsig_drops_active` (it was never an
+   option once the flag went: the pass sets it when it has run). 78
+   lines in 10 source files, the build list, and the one test list that
+   names the file (`tests/repr-decision-baseline.txt`). Sections of
+   this plan and of `owned-containers-plan.md` written before
+   2027-01-02 keep the old names. An open branch that edits the old
+   file has to carry its edit over: git follows the rename in a merge,
+   but a new use of the old switch name will not compile.
 4. **Comments that describe a rule no code applies, without naming
    anything deleted.** The script in item 2 cannot see these. Some
    section banners in `elab_owned.c` are like that ("R1: a `^own`
@@ -8783,6 +8790,12 @@ calls with a fresh `Vec` local in each turn runs to the end under
 Not run: the forced-on suite (`owned-suite.sh`), as before. The
 brace-less-body audit could not parse `src/turi/eval.c`; its one change
 there is a single hand-edited condition.
+
+After the rename, on that build: the 4,888 programs' output the same
+again (0 differ), `tests/run.sh` 5342 passed and 0 failed,
+`tests/run-flags.sh` 233 passed and 0 failed,
+`tests/check-repr-decision-ratchet.sh` passes. The other checks of the
+table were not run again for it.
 
 ### Roadmap
 

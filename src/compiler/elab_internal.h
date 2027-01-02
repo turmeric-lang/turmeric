@@ -2644,9 +2644,9 @@ struct TypeClassInstance *elab_sole_owner_drop_inst(Elab *e, const Type *t);
  * payload or a plain struct field? */
 bool elab_type_owns_drop_deep(Elab *e, const Type *t);
 Expr *elab_body_under_scope_drops(Elab *e, Expr *body, Span span);
-/* owned-containers-plan (elab_owned.c), --enable=owned-containers. */
+/* owned-containers-plan (elab_ownsig_drops.c), --enable=owned-containers. */
 /* owned-signatures-spike-plan (elab_ownsig.c): the summary pass, and the
- * type-directed frees it borrows from elab_owned.c. */
+ * type-directed frees it borrows from elab_ownsig_drops.c. */
 void elab_ownsig_program(Elab *e, Expr **items, uint32_t n_items);
 void elab_ownsig_finish(Elab *e);
 bool osig_type_droppable(Elab *e, const Type *t);
@@ -2691,7 +2691,7 @@ int64_t elab_owned_value_desc(const Type *t);
 Expr *elab_hoist_closure_sum_scrutinee(Elab *e, Expr *m);
 bool elab_type_is_closure_sum(const Type *t);
 /* How many times `x` names `b`; a lambda capture or an inline-C block counts
- * as two, so 1 is a single plain read (elab_owned.c). */
+ * as two, so 1 is a single plain read (elab_ownsig_drops.c). */
 uint32_t elab_binding_mention_count(const Expr *x, const Binding *b);
 uint32_t elab_fnfield_handout_mentions(const Expr *x, const Binding *b);
 Expr *elab_bind_closure_sum_struct_temp(Elab *e, Expr *gf);
@@ -2704,7 +2704,7 @@ void elab_affine_field_read_unmove(Expr *gf);
 void elab_rc_release_fresh_operand(Elab *e, Expr *node, Expr **slot);
 void elab_rc_release_fresh_field_read(Elab *e, Expr *node);
 Expr *elab_hoist_localowned_scrutinee(Elab *e, Expr *m);   /* elab_forms.c */
-/* Forget what the last compile in this process left in elab_owned.c's
+/* Forget what the last compile in this process left in elab_ownsig_drops.c's
  * tables. */
 void elab_owned_reset_places(void);
 /* P7: the parameters of the defn whose body is being elaborated. */

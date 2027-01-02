@@ -46,7 +46,7 @@ static bool async_thunk_mints_sum(const Expr *f) {
     return false;
 }
 
-/* elab_owned.c: the descriptor a persistent Map's container value is freed
+/* elab_ownsig_drops.c: the descriptor a persistent Map's container value is freed
  * by (owned-containers-plan P7 N). */
 int64_t elab_owned_value_desc(const Type *t);
 
@@ -5156,7 +5156,7 @@ static bool let_binding_sum_box_freeable(EmitCtx *ctx, const Expr *e,
      * whose type an unfixed type variable is part of) it frees no part of,
      * so the node has the owner it has with no flag: this drop. */
     bool (*esc)(const Expr *, const Binding *) =
-        (!g_opt_owned_containers ||
+        (!g_ownsig_drops_active ||
          (g_opt_owned_sig && osig_local_has_no_free(b)) ||
          !carrier_holds_container(emit_resolve_type(ctx, b->type), 0))
             ? vsp_box_binding_escapes : sum_box_binding_escapes;
@@ -6028,7 +6028,7 @@ static bool sum_call_takes_closure_arg(const Expr *c, uint32_t i) {
     if (!fb || !fb->is_global || fb->body_is_inline_c || fb->type.kind != TY_FN ||
         fb->type.as.fn.is_variadic)
         return false;
-    if (g_opt_owned_containers && (fb->own_param_mask & (1u << i))) return false;
+    if (g_ownsig_drops_active && (fb->own_param_mask & (1u << i))) return false;
     const FnDef *fd = fb->source_fn_def;
     if (!fd || !fd->body || !fd->params || fd->n_params != c->as.call_.n_args) return false;
     const Binding *p = fd->params[i];
@@ -6198,7 +6198,7 @@ static bool sum_tail_builds_fresh_closure(const Expr *x, int depth) {
              * the container owned them (R1 moved each in) and gave the
              * element up. */
             const char *fn = (fb && fb->is_global && fb->name) ? fb->name->name : NULL;
-            if (g_opt_owned_containers && fn &&
+            if (g_ownsig_drops_active && fn &&
                 (strcmp(fn, "vec-pop!") == 0 || strcmp(fn, "vec-remove!") == 0 ||
                  strcmp(fn, "vec-replace!") == 0 || strcmp(fn, "mutmap-take!") == 0))
                 return elab_owned_type_is_fsum(&x->type) || elab_owned_type_is_vcsum(&x->type);
@@ -7443,7 +7443,7 @@ static int let_binding_struct_scp_handout(EmitCtx *ctx, const Expr *e, uint32_t 
  * named by the scrutinee alone, no arm has a guard or a whole-value binder,
  * and every binder an arm does not hand out is only invoked there.  The
  * direct emitter's drop only, as let_binding_struct_scp_handout. */
-uint32_t elab_binding_mention_count(const Expr *x, const Binding *b);  /* elab_owned.c */
+uint32_t elab_binding_mention_count(const Expr *x, const Binding *b);  /* elab_ownsig_drops.c */
 static bool sum_scp_match_handout(EmitCtx *ctx, const Expr *e, uint32_t i,
                                   const LetBindDecl *d, ScpSkip *out) {
     const Binding *b = e->as.let_.bindings[i].binding;
@@ -11692,7 +11692,7 @@ bool elab_owned_glue_dsum_closures(int i);
 bool elab_owned_type_is_owned_closure(const Type *ft);
 void emit_owned_dsum_type_table(Buf *out, const Type *t);
 
-/* P7: the closures of a by-value sum's live constructor (elab_owned's
+/* P7: the closures of a by-value sum's live constructor (elab_ownsig_drops.c's
  * ov_fsum_elem) -- `(Option (fn [int] int))`, `(On f)` -- dropped by their
  * own header, as a closure element is (TUR_CLOSURE_DROP), through `pfx`
  * (the glue's `__g->`). */
@@ -11731,7 +11731,7 @@ static void emit_owned_glue_sum_closures(EmitCtx *ctx, Buf *file, Type t, const 
     }
     if (tagged) buf_puts(file, "        default: break;\n        }\n");
 }
-/* P7: the containers of a by-value sum's live constructor (elab_owned's
+/* P7: the containers of a by-value sum's live constructor (elab_ownsig_drops.c's
  * ov_vcsum_elem) -- `(Result (Vec int) cstr)` -- each dropped by its
  * descriptor through `dropw` (tur-owned-drop-word), under `pfx`. */
 static void emit_owned_glue_sum_containers(EmitCtx *ctx, Buf *file, Type t, const char *pfx,
@@ -16382,7 +16382,7 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                  * is counted as a container (tur-rc-value?, below) and freed
                  * with its payload by its glue, so the map's value ops must
                  * not free it as well. */
-                if (wide && g_opt_owned_containers &&
+                if (wide && g_ownsig_drops_active &&
                     (elab_owned_value_desc(&at) & 7) == 5 &&
                     strcmp(fn_binding->name->name, "tur-wide-byval?") == 0)
                     wide = false;
@@ -16642,13 +16642,13 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
                 bool is_fn = (pt.kind == TY_FN && !pt.as.fn.cfnptr) ||
                              (pb && pb->is_poly_fn && pb->poly_type &&
                               pb->poly_type->kind == TY_FN && !pb->poly_type->as.fn.cfnptr);
-                if (!is_rc && g_opt_owned_containers && is_fn)
+                if (!is_rc && g_ownsig_drops_active && is_fn)
                     return strdup("INT64_C(2)");
                 /* P7 N: a container value -- 6 plus its descriptor from bit
                  * 22, which map-assoc's `(* 4 ...)` turns into bits 3 and 4
                  * and the descriptor from bit 24 (hamt.c counts it and frees
                  * it by the descriptor with the last entry). */
-                if (!is_rc && g_opt_owned_containers) {
+                if (!is_rc && g_ownsig_drops_active) {
                     int64_t desc = elab_owned_value_desc(&pt);
                     /* (a variable bound to an open constructor, `(none)`:
                      * its binding has the ground type -- as tur-wide-byval?

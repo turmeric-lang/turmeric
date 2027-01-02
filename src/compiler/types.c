@@ -4136,7 +4136,7 @@ static bool adt_graph_reaches(const AdtDef *from, const AdtDef *target,
  * those two questions -- "has no tag" and "flows by value" -- are conflated,
  * because adt_is_byvalue_product_d requires adt_is_flat_product; separating
  * them is the whole of SR1. */
-bool owned_container_type(const Type *t);   /* elab_owned.c */
+bool owned_container_type(const Type *t);   /* elab_ownsig_drops.c */
 /* owned-sig: a sum that holds itself and has, in its constructors, both a
  * lambda and a container -- `(defdata Ch (Link (fn [int] int) (Vec int) Ch)
  * (End))`.  The pass has no free for one (its structural free stops at a
@@ -4147,7 +4147,7 @@ bool owned_container_type(const Type *t);   /* elab_owned.c */
  * as with no flag, and the pass says so (TUR-W0731).
  * Not when --enable=owned-containers is on as well, whose analysis does
  * free such a node.  (Asked of the experiment registry, not of
- * g_opt_owned_containers: the pass turns that on for its own helpers and
+ * g_ownsig_drops_active: the pass turns that on for its own helpers and
  * for the emitter, and the answer must not change then.)
  * TUR_OSIG_NO_SUM_LEFT_TO_BASE=1: as before. */
 bool experiment_is_enabled(const char *name);   /* runtime/experiments.c */
@@ -4264,7 +4264,7 @@ static bool adt_sr1_sum_candidate(const AdtDef *def) {
              * container field (nothing owns a container flag-off), where on
              * the carrier every node leaked. */
             if (f->full_type && f->full_type->kind == TY_APP &&
-                (((g_opt_owned_containers || g_opt_owned_sig) &&
+                (((g_ownsig_drops_active || g_opt_owned_sig) &&
                   !osig_sum_left_to_base(def)) ||
                  !owned_container_type(f->full_type))) return false;
         }

@@ -1,4 +1,6 @@
-/* elab_owned.c -- what owned-sig keeps of the old owned-containers analysis.
+/* elab_ownsig_drops.c -- the types owned-sig frees and the free calls it builds.
+ *
+ * This file was elab_owned.c, the home of `--enable=owned-containers`.
  *
  * The `--enable=owned-containers` flag is gone, and so are its hooks into
  * the elaborator (the refusals, the scope-exit walk, the place rewrites).
@@ -13,7 +15,8 @@
  *   - the osig_* entry points at the end of the file, which is how
  *     elab_ownsig.c reaches all of the above.
  *
- * g_opt_owned_containers is an internal switch now: false while a program
+ * g_ownsig_drops_active (once g_opt_owned_containers) is an internal
+ * switch: false while a program
  * is elaborated, set by elab_toplevel.c once the owned-sig pass has run and
  * by the osig_* entry points around the code they build.  The emitter and
  * the type classifiers read it.
@@ -1033,7 +1036,7 @@ static bool ov_optc_cstruct(const Type *t) {
 }
 
 bool elab_owned_struct_owns_containers(const Type *t) {
-    return g_opt_owned_containers && t && (ov_struct_has_container(t) || ov_optc_cstruct(t));
+    return g_ownsig_drops_active && t && (ov_struct_has_container(t) || ov_optc_cstruct(t));
 }
 
 /* P7: field `fi` of `d` is a by-value sum of containers and plain values an
@@ -1057,7 +1060,7 @@ static bool ov_cstruct_vsum_field(const AdtDef *d, uint32_t fi, Type *out) {
 }
 /* (For the emitter: a struct's glue walks such a field in place.) */
 bool elab_owned_cstruct_vsum_field(const AdtDef *d, uint32_t fi, Type *out) {
-    return g_opt_owned_containers && ov_cstruct_vsum_field(d, fi, out);
+    return g_ownsig_drops_active && ov_cstruct_vsum_field(d, fi, out);
 }
 static bool ov_vsum_cstruct(const Type *t) {
     const AdtDef *d = ov_byval_struct(t);
@@ -2155,7 +2158,7 @@ static void ovx_scan(const Expr *root, const Expr *x) {
 }
 
 void owned_rebuild_exclusive_finalize(Expr *program) {
-    if (!g_opt_owned_containers || !program) return;
+    if (!g_ownsig_drops_active || !program) return;
     if (program->kind == EX_PROGRAM) {
         for (uint32_t k = 0; k < program->as.program.n; k++)
             ovx_scan(program->as.program.items[k], program->as.program.items[k]);
@@ -2181,15 +2184,15 @@ static int osig_tl_exit_class(const Binding *b) {
      * lambda in a shared global captured -- outlives the thread: not freed
      * at its exit, and the pass says so with TUR-W0728) */
     if (osig_global_kept(b)) return 0;
-    bool sflag = g_opt_owned_containers;
-    g_opt_owned_containers = true;
+    bool sflag = g_ownsig_drops_active;
+    g_ownsig_drops_active = true;
     int cls = 0;
     OvKind k = OC_NONE;
     bool cl = false;
     if (ov_optc_inner(&b->type, NULL)) cls = 1;
     else if (ov_drop_eligible(&b->type, &k, &cl) && k != OC_NONE && !cl) cls = 1;
     else if (osig_struct_def(&b->type)) cls = 3;
-    g_opt_owned_containers = sflag;
+    g_ownsig_drops_active = sflag;
     return cls;
 }
 
@@ -2217,21 +2220,21 @@ bool osig_tl_exit_frees_all(const Binding *b) {
     int cls = osig_tl_exit_class(b);
     if (cls == 1) return true;
     if (cls != 3) return false;
-    bool sflag = g_opt_owned_containers;
-    g_opt_owned_containers = true;
+    bool sflag = g_ownsig_drops_active;
+    g_ownsig_drops_active = true;
     bool ok = osig_tl_struct_frees_all(ov_byval_struct(&b->type), 0);
-    g_opt_owned_containers = sflag;
+    g_ownsig_drops_active = sflag;
     return ok;
 }
 
 int64_t owned_place_exit_desc(const Binding *b) {
     if (osig_tl_exit_class(b) == 1) {
-        bool sflag = g_opt_owned_containers;
-        g_opt_owned_containers = true;
+        bool sflag = g_ownsig_drops_active;
+        g_ownsig_drops_active = true;
         Type in;
         int64_t d = ov_optc_inner(&b->type, &in) ? ov_container_desc(&in, 0)
                                                  : ov_container_desc(&b->type, 0);
-        g_opt_owned_containers = sflag;
+        g_ownsig_drops_active = sflag;
         return d;
     }
     return 0;
@@ -2438,8 +2441,8 @@ bool owned_place_exit_leaf(const Binding *b, uint32_t i, uint8_t *kind, const ch
         /* (the spike: the containers, and the optional containers, its free
          * of the struct frees -- a field the struct owns, at any depth of
          * inline structs; nothing else) */
-        bool sflag = g_opt_owned_containers;
-        g_opt_owned_containers = true;
+        bool sflag = g_ownsig_drops_active;
+        g_ownsig_drops_active = true;
         bool more = false;
         const AdtDef *sd = ov_byval_struct(&b->type);
         OvLeaf ls2[OV_MAX_LEAVES];
@@ -2468,7 +2471,7 @@ bool owned_place_exit_leaf(const Binding *b, uint32_t i, uint8_t *kind, const ch
                 if (*desc) *n = l2->n;
             }
         }
-        g_opt_owned_containers = sflag;
+        g_ownsig_drops_active = sflag;
         return more;
     }
     return false;
@@ -4419,9 +4422,9 @@ static bool osig_sclass_by_fn(const Type *t) {
 static int osig_drop_class(Elab *e, const Type *t, OvKind *kind) {
     if (!t) return 0;
     bool closures = false;
-    bool sflag = g_opt_owned_containers;
+    bool sflag = g_ownsig_drops_active;
     const Elab *so = g_ov_open_elab;
-    g_opt_owned_containers = true;
+    g_ownsig_drops_active = true;
     g_ov_open_elab = e;
     int cls = 0;
     *kind = OC_NONE;
@@ -4436,7 +4439,7 @@ static int osig_drop_class(Elab *e, const Type *t, OvKind *kind) {
     /* (none of the lists names it: by its structure) */
     else if (osig_sclass(t, 0) == 1) cls = 5;
     g_ov_open_elab = so;
-    g_opt_owned_containers = sflag;
+    g_ownsig_drops_active = sflag;
     return cls;
 }
 
@@ -4445,10 +4448,10 @@ bool osig_type_owns(Elab *e, const Type *t) {
     OvKind k;
     if (!t) return false;
     if (osig_drop_class(e, t, &k) != 0) return true;
-    bool sflag = g_opt_owned_containers;
-    g_opt_owned_containers = true;
+    bool sflag = g_ownsig_drops_active;
+    g_ownsig_drops_active = true;
     bool c = owned_container_type(t);
-    g_opt_owned_containers = sflag;
+    g_ownsig_drops_active = sflag;
     return c;
 }
 
@@ -4459,13 +4462,13 @@ bool osig_type_owns(Elab *e, const Type *t) {
  * any other (elab_ownsig's tracked). */
 bool osig_type_glue(Elab *e, const Type *t) {
     if (!t) return false;
-    bool sflag = g_opt_owned_containers;
+    bool sflag = g_ownsig_drops_active;
     const Elab *so = g_ov_open_elab;
-    g_opt_owned_containers = true;
+    g_ownsig_drops_active = true;
     g_ov_open_elab = e;
     bool g = ov_glued_sum(t);
     g_ov_open_elab = so;
-    g_opt_owned_containers = sflag;
+    g_ownsig_drops_active = sflag;
     return g;
 }
 
@@ -4481,10 +4484,10 @@ static bool osig_sum_is_node(const Type *t) {
 bool osig_type_unboxed_sum(Elab *e, const Type *t) {
     OvKind k;
     if (osig_drop_class(e, t, &k) != 2) return false;
-    bool sflag = g_opt_owned_containers;
-    g_opt_owned_containers = true;
+    bool sflag = g_ownsig_drops_active;
+    g_ownsig_drops_active = true;
     bool boxed = osig_sum_is_node(t);
-    g_opt_owned_containers = sflag;
+    g_ownsig_drops_active = sflag;
     return !boxed;
 }
 
@@ -4493,10 +4496,10 @@ bool osig_type_unboxed_sum(Elab *e, const Type *t) {
 bool osig_type_boxed_sum(Elab *e, const Type *t) {
     OvKind k;
     if (osig_drop_class(e, t, &k) != 2) return false;
-    bool sflag = g_opt_owned_containers;
-    g_opt_owned_containers = true;
+    bool sflag = g_ownsig_drops_active;
+    g_ownsig_drops_active = true;
     bool boxed = osig_sum_is_node(t);
-    g_opt_owned_containers = sflag;
+    g_ownsig_drops_active = sflag;
     return boxed;
 }
 
@@ -4519,13 +4522,13 @@ bool osig_type_droppable_fn(Elab *e, const Type *t) {
 uint32_t osig_struct_owned_fields(Elab *e, const Type *t) {
     OvKind k;
     if (osig_drop_class(e, t, &k) != 3) return 0;
-    bool sflag = g_opt_owned_containers;
-    g_opt_owned_containers = true;
+    bool sflag = g_ownsig_drops_active;
+    g_ownsig_drops_active = true;
     const AdtDef *sd = ov_byval_struct(t);
     uint32_t m = 0;
     for (uint32_t fi = 0; sd && fi < sd->ctors[0]->n_fields && fi < 31; fi++)
         if (osig_field_kind(sd, fi, 0)) m |= 1u << fi;
-    g_opt_owned_containers = sflag;
+    g_ownsig_drops_active = sflag;
     return m;
 }
 
@@ -4533,9 +4536,9 @@ uint32_t osig_struct_owned_fields(Elab *e, const Type *t) {
  * owns memory, held inline (not behind a box): a part whose own fields can
  * be handed out one at a time, as the struct's can. */
 bool osig_field_inline_part(Elab *e, const Type *t, uint32_t fi) {
-    bool sflag = g_opt_owned_containers;
+    bool sflag = g_ownsig_drops_active;
     const Elab *so = g_ov_open_elab;
-    g_opt_owned_containers = true;
+    g_ownsig_drops_active = true;
     g_ov_open_elab = e;
     const AdtDef *sd = ov_byval_struct(t);
     bool r = false;
@@ -4545,7 +4548,7 @@ bool osig_field_inline_part(Elab *e, const Type *t, uint32_t fi) {
         r = nd && nd != sd && osig_field_kind(sd, fi, 0) == 4 && !ov_field_boxed(sd, fi);
     }
     g_ov_open_elab = so;
-    g_opt_owned_containers = sflag;
+    g_ownsig_drops_active = sflag;
     return r;
 }
 
@@ -4562,13 +4565,13 @@ static bool osig_boxes_payload_rec(const Type *t, int depth) {
     return false;
 }
 bool osig_type_boxes_payload(Elab *e, const Type *t) {
-    bool sflag = g_opt_owned_containers;
+    bool sflag = g_ownsig_drops_active;
     const Elab *so = g_ov_open_elab;
-    g_opt_owned_containers = true;
+    g_ownsig_drops_active = true;
     g_ov_open_elab = e;
     bool r = osig_boxes_payload_rec(t, 0);
     g_ov_open_elab = so;
-    g_opt_owned_containers = sflag;
+    g_ownsig_drops_active = sflag;
     return r;
 }
 
@@ -4576,13 +4579,13 @@ bool osig_type_boxes_payload(Elab *e, const Type *t) {
  * constructor, in a struct beside a counted handle.  (Whether anything
  * frees it is another question: this is "there is heap memory to lose".) */
 bool osig_type_reaches_container(Elab *e, const Type *t) {
-    bool sflag = g_opt_owned_containers;
+    bool sflag = g_ownsig_drops_active;
     const Elab *so = g_ov_open_elab;
-    g_opt_owned_containers = true;
+    g_ownsig_drops_active = true;
     g_ov_open_elab = e;
     bool r = t && ov_type_reaches_container(t);
     g_ov_open_elab = so;
-    g_opt_owned_containers = sflag;
+    g_ownsig_drops_active = sflag;
     return r;
 }
 
@@ -4596,9 +4599,9 @@ bool osig_env_take(Elab *e, const Expr *lam, Binding *v) {
     if (!lam || lam->kind != EX_CLOSURE || !v || g_interpret_mode) return false;
     struct Closure *c = lam->as.closure_.closure;
     if (!c || !c->fn || !c->fn->body) return false;
-    bool sflag = g_opt_owned_containers;
+    bool sflag = g_ownsig_drops_active;
     const Elab *so = g_ov_open_elab;
-    g_opt_owned_containers = true;
+    g_ownsig_drops_active = true;
     g_ov_open_elab = e;
     bool ok = false;
     if (ov_is_container(&v->type) && !v->is_mut && !v->is_mut_cell && !v->is_moved &&
@@ -4618,7 +4621,7 @@ bool osig_env_take(Elab *e, const Expr *lam, Binding *v) {
         }
     }
     g_ov_open_elab = so;
-    g_opt_owned_containers = sflag;
+    g_ownsig_drops_active = sflag;
     return ok;
 }
 
@@ -4726,13 +4729,13 @@ Expr *osig_build_node_release(Elab *e, Binding *v, Span span) {
     Arena *a = e->arena;
     Form *r[2] = { form_sym(a, span, intern_cstr(e->st, "tur-owned-node-release")),
                    form_sym(a, span, intern_cstr(e->st, v->name->name)) };
-    bool sflag = g_opt_owned_containers;
+    bool sflag = g_ownsig_drops_active;
     bool sb = g_ov_building_drop;
-    g_opt_owned_containers = true;
+    g_ownsig_drops_active = true;
     g_ov_building_drop = true;
     Expr *x = elab_form(e, form_list(a, span, r, 2));
     g_ov_building_drop = sb;
-    g_opt_owned_containers = sflag;
+    g_ownsig_drops_active = sflag;
     return x;
 }
 
@@ -4798,13 +4801,13 @@ static Expr *osig_build_closure_call(Elab *e, Binding *v, Span span, const char 
                      form_sym(a, span, intern_cstr(e->st, "ptr")) };
     Form *cl[2] = { form_sym(a, span, intern_cstr(e->st, cname)),
                     form_list(a, span, asc, 3) };
-    bool sflag = g_opt_owned_containers;
+    bool sflag = g_ownsig_drops_active;
     bool sb = g_ov_building_drop;
-    g_opt_owned_containers = true;
+    g_ownsig_drops_active = true;
     g_ov_building_drop = true;
     Expr *x = elab_form(e, form_list(a, span, cl, 2));
     g_ov_building_drop = sb;
-    g_opt_owned_containers = sflag;
+    g_ownsig_drops_active = sflag;
     return x;
 }
 
@@ -4816,9 +4819,9 @@ Expr *osig_build_drop(Elab *e, Binding *v, Span span) {
 Expr *osig_build_drop_fields(Elab *e, Binding *v, uint32_t mask, Span span) {
     OvKind kind;
     int cls = osig_drop_class(e, &v->type, &kind);
-    bool sflag = g_opt_owned_containers;
+    bool sflag = g_ownsig_drops_active;
     const Elab *so = g_ov_open_elab;
-    g_opt_owned_containers = true;
+    g_ownsig_drops_active = true;
     g_ov_open_elab = e;
     Expr *r = NULL;
     if (cls == 1 || cls == 4) {
@@ -4875,7 +4878,7 @@ Expr *osig_build_drop_fields(Elab *e, Binding *v, uint32_t mask, Span span) {
                 g_osig_sfree_field = true;
                 Expr *inner = osig_build_drop_fields(e, t2, ~0u, span);
                 g_osig_sfree_field = sff;
-                g_opt_owned_containers = true;
+                g_ownsig_drops_active = true;
                 g_ov_open_elab = e;
                 bool sb = g_ov_building_drop;
                 g_ov_building_drop = true;
@@ -4902,7 +4905,7 @@ Expr *osig_build_drop_fields(Elab *e, Binding *v, uint32_t mask, Span span) {
         }
     }
     g_ov_open_elab = so;
-    g_opt_owned_containers = sflag;
+    g_ownsig_drops_active = sflag;
     return r;
 }
 
@@ -4934,9 +4937,9 @@ bool osig_patch_elem_op(Elab *e, Expr *x) {
     OvKind kind;
     int ecls = osig_drop_class(e, ct, &kind);
     if (ecls != 1 && ecls != 4) return false;
-    bool sflag = g_opt_owned_containers;
+    bool sflag = g_ownsig_drops_active;
     const Elab *so = g_ov_open_elab;
-    g_opt_owned_containers = true;
+    g_ownsig_drops_active = true;
     g_ov_open_elab = e;
     int64_t edesc = ov_elem_desc(ct);
     bool mmbox = ov_mm_boxed_vals(ct);
@@ -4960,7 +4963,7 @@ bool osig_patch_elem_op(Elab *e, Expr *x) {
             did = ov_retarget_owned(e, x, "mutmap-free-o", mm_owned);
     }
     g_ov_open_elab = so;
-    g_opt_owned_containers = sflag;
+    g_ownsig_drops_active = sflag;
     return did;
 }
 

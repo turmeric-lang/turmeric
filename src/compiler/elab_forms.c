@@ -5914,7 +5914,7 @@ Expr *elab_let(Elab *e, const Form *call) {
         call->as.list.items[2]->tag == F_VEC) {
         return elab_named_let(e, call);
     }
-    if (g_opt_owned_containers) {
+    if (g_ownsig_drops_active) {
         /* P5: a `let` whose whole body is another `let`, `(let [s (make)]
          * (let [t (add s 1)] ...))`, is the one `let` of both binding
          * vectors -- the same scopes, in the same order, ending at the same

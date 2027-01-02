@@ -13,7 +13,7 @@ value a `set!` replaces nor the cell's last value is freed.
 
 ## Fixed (2026-12-12): the cell owns its container
 
-Since `ov_cell_own` (`src/compiler/elab_owned.c`, called from
+Since `ov_cell_own` (`src/compiler/elab_ownsig_drops.c`, called from
 `ov_scope_drops` on the compiled path), the cell owns its container when all
 of these hold:
 

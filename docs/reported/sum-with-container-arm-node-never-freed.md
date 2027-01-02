@@ -142,7 +142,7 @@ on) found two more flag-on cases. One is fixed, one is open.
 constructor over *fresh* containers made a carrier sum fresh
 (`ov_csum_fresh`), and a container local moved into it is not fresh. It now
 is when the local is bound fresh, not `^mut`, named there once and only lent
-elsewhere (`ov_csum_fresh_over_locals`, `src/compiler/elab_owned.c`), as
+elsewhere (`ov_csum_fresh_over_locals`, `src/compiler/elab_ownsig_drops.c`), as
 `(Some v)` already was (`ov_optc_fresh_over_locals`). `d`'s scope drop frees
 the node and the Vec. Fixture `owned-csum-over-let-local` (leak-checked,
 flag on) leaked 59,280 B in 2,203 allocations before; it is clean now.
@@ -176,7 +176,7 @@ is now freed node-only. That happens when the local's own `let` built the
 node with a constructor and the rest of the scope only lends the local. The
 scope exit then frees the node alone, `(tur-owned-node-release d)`, and the
 containers stay with their owners (`ov_csum_node_only_drop`,
-`src/compiler/elab_owned.c`). This covers `sum-with-container-arm-byvalue`
+`src/compiler/elab_ownsig_drops.c`). This covers `sum-with-container-arm-byvalue`
 run with the flag on, a node built over a parameter's Vec, one Vec in two
 nodes, and a `match` on the node. A sum that holds a closure or a node of
 its own type is not covered.
@@ -238,7 +238,7 @@ parameter `v` and only reads the node -- `(let [d (Drag v n)] (weight d))`
 the constructor as a move, so `g` was taken to keep `v` and the caller
 never freed a fresh Vec it handed in. A carrier-sum local built over the
 parameter now holds it for the rest of its `let` when that rest only lends
-the local (`ov_csum_holder`, `src/compiler/elab_owned.c`). That walk accepts
+the local (`ov_csum_holder`, `src/compiler/elab_ownsig_drops.c`). That walk accepts
 the local's own node-only drop (`tur-owned-node-release`), which is in place
 by the time the parameter is walked. A full drop of the node, which would
 free the Vec, still reads as a move. Parameters only: a fresh local moved
@@ -292,7 +292,7 @@ Still open, flag on (all four fixed in the next status):
 ## Status (2026-12-16, last)
 
 The four shapes the previous status left open are fixed, flag on, all in
-`src/compiler/elab_owned.c`.
+`src/compiler/elab_ownsig_drops.c`.
 
 **Fixed: a node copied to another local.** `(let [d (Drag v n) e d] (weight
 e))` leaked the node. A copy is the scope walk's alias, and an alias only
@@ -368,7 +368,7 @@ status for which are fixed):
 
 ## Status (2026-12-16, rebuild hand-offs)
 
-Fixed, flag on, all in `src/compiler/elab_owned.c`:
+Fixed, flag on, all in `src/compiler/elab_ownsig_drops.c`:
 
 **A node local handed to a rebuild.** `(let [d (Drag (vec-of 1 2) n) e
 (bump d)] (weight e))` leaked both nodes and the Vec. Take a carrier-sum
@@ -438,7 +438,7 @@ Still open, flag on (each leaks; none is a memory error):
 
 ## Status (2026-12-16, a leaf that moves a field out)
 
-Fixed, flag on, in `src/compiler/elab_owned.c`:
+Fixed, flag on, in `src/compiler/elab_ownsig_drops.c`:
 
 **A take leaf whose statements name a field beside the sub-node.** A stack
 pop, `(match l (Cons x r) (do (vec-push! keep x) r) ..)` over a fresh list,
@@ -479,7 +479,7 @@ Still open, flag on (each leaks; none is a memory error):
 
 ## Status (2026-12-16, a rebuild that drops, and rebuild chains)
 
-Fixed, flag on, in `src/compiler/elab_owned.c` and `stdlib/vec.tur`:
+Fixed, flag on, in `src/compiler/elab_ownsig_drops.c` and `stdlib/vec.tur`:
 
 **A rebuild arm that drops a container it binds.** `tick`, `(Drag v k) (if
 (> k 3) (Stop) (Drag v (+ k 1)))`, handed a fresh node leaked the Vec on the
@@ -517,7 +517,7 @@ Still open, flag on (each leaks; none is a memory error):
 
 ## Status (2026-12-16, rebuilds over a `let` local)
 
-Fixed, flag on, in `src/compiler/elab_owned.c`:
+Fixed, flag on, in `src/compiler/elab_ownsig_drops.c`:
 
 **A rebuild that drops a container, over a `let` local.** In `(let [d (Drag
 (vec-of 1) n) e (tick d)] (weight e))`, the local's node was released alone
@@ -557,7 +557,7 @@ Still open, flag on (each leaks; none is a memory error):
 
 ## Status (2026-12-17, a callee that keeps a node on one path)
 
-Fixed, flag on, in `src/compiler/elab_owned.c` unless noted:
+Fixed, flag on, in `src/compiler/elab_ownsig_drops.c` unless noted:
 
 **A parameter moved into an owner on one path.** `(defn g [d : D] (if (>
 (weight d) 5) (do (vec-push! kd d) 1) 0))` is consumed (its callers hand it

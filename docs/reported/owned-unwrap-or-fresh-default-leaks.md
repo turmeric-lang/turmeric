@@ -34,7 +34,7 @@ The same program written `(if (some? o) (unwrap o) (vec-new))` is leak-free
 whose default only builds a fresh container -- `(vec-new)`, `(mutmap-new)`,
 `(map-new)`, `(set-new)`, `(vec-of <literals>)`, `[<literals>]` -- is
 elaborated as `(match o (Some v) v (None) D)`
-(`elab_owned_unwrap_or_rewrite`, `src/compiler/elab_owned.c`, called from
+(`elab_owned_unwrap_or_rewrite`, `src/compiler/elab_ownsig_drops.c`, called from
 `elab_call`), which the owned pass already frees on every path. Moving D into
 the None arm is unobservable: it reads only literals and allocates. Fixture
 `owned-unwrap-or-fresh-default` (leak-checked).

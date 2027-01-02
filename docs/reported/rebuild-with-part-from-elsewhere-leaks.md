@@ -37,7 +37,7 @@ must not be. The rebuild that builds its new part itself, `(Out (In
 
 ## Root cause
 
-`ov_infer_rebuild` (`src/compiler/elab_owned.c`) takes a function for a
+`ov_infer_rebuild` (`src/compiler/elab_ownsig_drops.c`) takes a function for a
 rebuild only when every field of the struct it returns is the source's, or
 fresh (`ov_rb_tail` / `ov_rb_ctor_fields`). A field from a global is
 neither, so `put-g` is no rebuild and its result no fresh struct; a field

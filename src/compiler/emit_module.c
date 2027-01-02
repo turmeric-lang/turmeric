@@ -30,7 +30,7 @@ int64_t owned_dsum_type_field_code(const Type *t, uint32_t ci, uint32_t fi, cons
  *   [ offsetof(tag), N,  (tag, M, (offset, code, aux) * M) * N ]
  *
  * one entry per constructor with a field to free, each field by its code
- * (elab_owned.c's ov_dsum_code: > 0 a container's descriptor, -2 a plain
+ * (elab_ownsig_drops.c's ov_dsum_code: > 0 a container's descriptor, -2 a plain
  * struct's box, -5 a node of `d`, -6 a node of another def, whose own table
  * is aux).  Every visited node is freed after its fields. */
 /* The table of the node def `d` -- or, given `t`, of the generic node `t`,
