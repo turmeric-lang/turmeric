@@ -533,12 +533,6 @@ typedef struct EmitCtx {
      * takes one or the other, never both, so nothing is freed twice. */
     char    **any_scope_drops;
     uint32_t  n_any_scope_drops;
-    /* owned-get-or-default-local-leaks: the flags declared in the `let`
-     * blocks open here (Binding.owned_ovf_flag); a fresh leaf or a drop
-     * guard names one only while it is in scope (or captured by the defer
-     * thunk being emitted). */
-    const Binding *ovf_live[32];   /* (inline: an EmitCtx is copied by value) */
-    uint32_t  n_ovf_live;
     uint32_t  cap_any_scope_drops;
     /* fresh-option-arg-to-tail-self-call-loop-leaks: the self-tail loop of
      * the function being emitted owns the sum box in each parameter of
@@ -551,7 +545,7 @@ typedef struct EmitCtx {
     /* accumulate-and-return-self-tail-call-leaks: the C word a `return`
      * about to fire any_scope_drops is handing back, NULL when none.  A
      * loop-owned container drop of a function that may return the parameter
-     * (Binding.owned_tco_ret_cmp) compares against it: the entry spells the
+     * compares against it: the entry spells the
      * word TCO_LRET_TOKEN, which emit_any_scope_drops substitutes. */
     const char *cur_ret_word;
     uint32_t  n_any_type_names;
@@ -889,9 +883,6 @@ typedef struct EmitCtx {
      * through `tail_call_no_hoist_taken`, and emit_tail falls back to the
      * ordinary hoist-and-check spelling when the answer is no. */
     const Expr  *tail_call_no_hoist;
-    /* The call whose owned_rarg argument emit_rarg_call has bound (its own
-     * emission, under way). */
-    const Expr  *rarg_active;
     /* owned-get-or-default-local-leaks: the fresh leaf emit_value is
      * emitting now, so its flag-setting wrapper does not re-enter. */
     const Expr  *ovf_active;
@@ -1043,7 +1034,7 @@ bool emit_call_arg_temp_is_lent_fresh_spine(EmitCtx *ctx, const Expr *call,
 bool emit_call_arg_is_lent_fresh_spine_cps(EmitCtx *ctx, const Expr *call, uint32_t i);
 bool emit_own_expr_split_free(const Expr *e);
 char *emit_localowned_drop_call(Type t, const char *lv);
-/* owned-containers-plan P7 (emit_module.c / elab_owned.c): the walk table
+/* owned-containers-plan P7 (emit_module.c / elab_ownsig_drops.c): the walk table
  * stdlib/vec.tur's tur-owned-sum-walk frees a deep sum place's nodes by. */
 bool owned_dsum_walkable(const struct AdtDef *d);
 void emit_owned_dsum_table(Buf *out, const struct AdtDef *d, int depth);
@@ -1822,7 +1813,7 @@ const char *ensure_static_fatbox_dual(EmitCtx *ctx, const char *win_shim,
  * header, once.  False when there is nowhere to put it. */
 bool ensure_fatbox_keep(EmitCtx *ctx);
 bool ensure_osig_pin(EmitCtx *ctx);
-bool elab_ownsig_pin_used(void);   /* elab_owned.c: the owned-sig pass wrote a tur_osig_closure_pin call */
+bool elab_ownsig_pin_used(void);   /* elab_ownsig_drops.c: the owned-sig pass wrote a tur_osig_closure_pin call */
 /* elab_ownsig.c: the emitter registered a free of this lambda local (TUR-W0727 is then not said for it) */
 void osig_note_base_free(const struct Binding *b);
 void osig_note_base_kept(const struct Binding *b);
@@ -2241,7 +2232,6 @@ bool let_binding_any_freeable(EmitCtx *ctx, const Expr *e, uint32_t idx);
  * heap box).  The drop channels carry these rather than names so one channel
  * serves both.  Caller frees the returned string. */
 char *let_binding_widen_drop_stmt(EmitCtx *ctx, const Expr *e, uint32_t idx);
-bool emit_ovf_live(const EmitCtx *ctx, const Binding *fb);
 char *emit_let_binding_decl(EmitCtx *ctx, Buf *body, const Expr *e, uint32_t i,
                             const char *bn, char *iv, LetBindDecl *out);
 /* Could let-binding `i` be given a scope-exit release by emit_let_value (other

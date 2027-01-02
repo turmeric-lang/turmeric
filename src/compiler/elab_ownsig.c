@@ -32,7 +32,7 @@
  *   - anything else is an ERROR (TUR-E0724).  The walk never leaves a value
  *     unowned because it did not recognise how the value was made.
  *
- * What a free of a given TYPE takes is elab_owned.c's (osig_build_drop); this
+ * What a free of a given TYPE takes is elab_ownsig_drops.c's (osig_build_drop); this
  * file never looks at how a value was built, only at its mode.
  *
  * Spike limits (docs/upcoming/owned-signatures-spike-plan.md has the list):
@@ -256,7 +256,7 @@ static bool    g_final;       /* the summaries have converged */
 enum { KEPT_THREADS, KEPT_SHARED, KEPT_NO_FREE, KEPT_FORM, KEPT_FIELD, KEPT_GIVEN };
 static const Binding **g_kept_warned;
 static uint32_t g_n_kept_warned, g_cap_kept_warned;
-bool osig_tl_exit_frees_all(const Binding *b);   /* elab_owned.c */
+bool osig_tl_exit_frees_all(const Binding *b);   /* elab_ownsig_drops.c */
 static const Binding **g_tl_warned;
 static Span *g_tl_warn_sp;
 static uint32_t g_n_tl_warned, g_cap_tl_warned;
@@ -1423,6 +1423,17 @@ static bool fn_var_after_ok(const Expr *x) {
     const Binding *b = x->as.var.binding;
     return b && !b->is_mut && !b->is_mut_cell && !b->is_global && !b->source_fn_def;
 }
+/* Is `x` the box of a named function or of a lambda that captures nothing?
+ * Building it reads no value, so it is the same built after the frees. */
+static bool fn_ref_after_ok(const Expr *x) {
+    static int off = -1;
+    if (off < 0) off = getenv("TUR_OSIG_NO_FN_REF_AFTER") != NULL;
+    if (off || !x || x->kind != EX_FN_TO_FAT || x->type.kind != TY_FN) return false;
+    const Expr *in = x->as.fn_to_fat_.inner;
+    if (!in || in->kind != EX_VAR || x->as.fn_to_fat_.inner_is_fat) return false;
+    const Binding *b = in->as.var.binding;
+    return b && (b->source_fn_def || b->is_lifted_lambda) && !b->is_param && !b->is_mut && !b->is_mut_cell;
+}
 /* `*slot`, then `drops`, yielding `*slot`'s value. */
 static void run_after(Os *os, Expr **slot, Expr **drops, uint32_t n) {
     Elab *e = os->e;
@@ -1453,6 +1464,16 @@ static void run_after(Os *os, Expr **slot, Expr **drops, uint32_t n) {
          * with `m15` to free, as the arm of a `match` it lowers arm by arm:
          * the generator's seed 155 program 297, probe n756; step 8,
          * twenty-eighth part.  TUR_OSIG_NO_FN_VAR_AFTER=1 carries it again.) */
+        for (uint32_t i = 0; i < n; i++) items[k++] = drops[i];
+        items[k++] = x;
+        *slot = mk_do(e, items, k, x->type, sp);
+    } else if (fn_ref_after_ok(x)) {
+        /* (the same for the box of a named function or of a lambda that
+         * captures nothing: `((if c (fn [x] (+ x (vec-len v))) (fn [x] x))
+         * 5)` with `v` to free on the arm whose lambda does not take it,
+         * in a function that performs -- the generator's seed 280 program
+         * 172, probe n849.  TUR_OSIG_NO_FN_REF_AFTER=1 carries it again.) */
+        unstack(x);
         for (uint32_t i = 0; i < n; i++) items[k++] = drops[i];
         items[k++] = x;
         *slot = mk_do(e, items, k, x->type, sp);
@@ -2206,7 +2227,7 @@ static void why_unfreed(Os *os, const char *why, const Binding *b, Span sp) {
 /* ---- what was handed on is not freed ----------------------------------- */
 
 static bool gkept(const Binding *g) { return g_all_gkept || (g && g->osig_gkept); }
-/* (for elab_owned.c's thread-exit free of a `^thread-local` container or
+/* (for elab_ownsig_drops.c's thread-exit free of a `^thread-local` container or
  * struct: a global whose value was handed on is not freed when the thread
  * ends either -- a lambda in a shared global may still read it) */
 bool osig_global_kept(const Binding *g) { return g_opt_owned_sig && gkept(g); }
@@ -7571,9 +7592,7 @@ void elab_ownsig_finish(Elab *e) {
  *     owns nothing, and no other argument of that call can write the cell;
  *   - each `set!` of it stores a fresh value;
  *   - each lambda over it is bound by the `let`, and is only called -- there,
- *     or by a callee that does not keep it.
- * owned-containers' ov_cell_own, with this pass's summaries in place of its
- * callee facts. */
+ *     or by a callee that does not keep it. */
 typedef struct {
     Os            *os;
     const Binding *cb;

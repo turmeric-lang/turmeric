@@ -55,7 +55,7 @@ local captured by a lambda that may outlive its `let`
 holder after it is made -- one lambda, made once (not in a loop, a `defer` or
 another lambda), nothing naming the struct after it, its body and everything
 before it only reading the fields, and the env's common ownership checks --
-the env owns the struct (`elab_byval_env_take`, `elab_owned.c`) and its drop
+the env owns the struct (`elab_byval_env_take`, `elab_ownsig_drops.c`) and its drop
 glue releases the rc / ref fields (`emit_owned_capture_release`,
 `emit_expr.c`). Only in a whole-program compile with no `^multishot`
 handler (`cps_program_resumes_once`), as owned containers. Fixture

@@ -10,7 +10,7 @@ How this was done: read-only, on the tree at `afd0196d`. Probes were
 fixtures `tools/spike/owned-score.sh --enable=owned-sig` lists as LEAK (169
 CLEAN / 31 LEAK / 104 REFUSED / 0 UNSOUND of 304), on 9 REFUSED fixtures, and
 on one probe file (appendix), which was also built once with ASan. The line
-counts in section 1 come from a regex call graph over `elab_owned.c`, not
+counts in section 1 come from a regex call graph over `elab_ownsig_drops.c`, not
 from the compiler: read them as within ten percent.
 
 The findings were written by a second pass of the same session and have not
@@ -20,12 +20,12 @@ anyone building on this can check the one they depend on.
 All paths below are relative to `src/compiler/` unless they start with
 `stdlib/`, `tests/` or `docs/`.
 
-## 1. What the spike borrows from elab_owned.c
+## 1. What the spike borrows from elab_ownsig_drops.c
 
-The export block is elab_owned.c:33407-33811 (declared elab_internal.h:2646-2664).
+The export block is elab_ownsig_drops.c:33407-33811 (declared elab_internal.h:2646-2664).
 Call sites are in elab_ownsig.c.
 
-| export (elab_owned.c line) | what it does | kind | used at (elab_ownsig.c) |
+| export (elab_ownsig_drops.c line) | what it does | kind | used at (elab_ownsig.c) |
 |---|---|---|---|
 | `osig_type_owns` (33473) | drop class != 0, or a stdlib container | classify | 336 (`tracked`) |
 | `osig_type_droppable` (33515) | a free can be built for the type | classify | 565, 2154, 2779, 2889 |
@@ -50,7 +50,7 @@ The classification is three small integer codes:
 - `osig_field_kind` (33420): 1 optional container, 2 sum of containers,
   3 container, 4 nested struct or sum with its own free, 5 function value.
 
-Transitive size (regex call graph over elab_owned.c, `cg.py`; function
+Transitive size (regex call graph over elab_ownsig_drops.c, `cg.py`; function
 pointers and macros are not followed, so treat as +-10%):
 
 - union of everything the exports reach: **124 functions, about 1,980 lines**
@@ -61,25 +61,25 @@ pointers and macros are not followed, so treat as +-10%):
   reached (`ov_sum_fresh`, `ov_dsum_fresh`, `ov_csum_value_why`, the handle
   walk: all absent from the closure).
 
-So the "borrowed glue" is about 6% of elab_owned.c, and four fifths of that
+So the "borrowed glue" is about 6% of elab_ownsig_drops.c, and four fifths of that
 is one question asked many ways: *what does a value of this type own?*
 The largest pieces: `ov_csum_free_named` (25660, 165 lines),
 `ov_container_desc` (9246, 69), `ov_drop_eligible` (9629, 54),
 `ov_csum_def` (24037), `ov_dsum_code` (25968), `ov_vcsum_elem` (24092),
 `ov_fsum_elem` (532), `ov_cstruct_elem_d` (9513), `ov_sum_classes` (455).
 
-Outside elab_owned.c the built Forms depend on:
+Outside elab_ownsig_drops.c the built Forms depend on:
 
 - stdlib leaves with an `owned` flag word: `vec-free-o` (stdlib/vec.tur:404;
   bit 0 element boxes, bit 1 rc, bit 2 closures, bit 4 + descriptor from bit
   24), `mutmap-free-o` (stdlib/mutmap.tur:741), `map-free` (stdlib/map.tur:746),
   `set-free` (stdlib/set.tur:461);
 - the descriptor interpreter `tur-owned-drop-word` (stdlib/vec.tur:883): one
-  byte per nesting level, five levels at most (elab_owned.c:9246, `depth >= 5`);
+  byte per nesting level, five levels at most (elab_ownsig_drops.c:9246, `depth >= 5`);
 - the emitter's per-program glue: `__tur_owned_glue(id, w)` and
   `__tur_owned_sum_glue(id, w, walk)` (emit_expr.c:9792-10056, about 265
   lines), written from a registry of types (`g_ov_glue_types[1024]`,
-  elab_owned.c:584-594) just before `tur-owned-drop-word` (emit_fns.c:6266-6278);
+  elab_ownsig_drops.c:584-594) just before `tur-owned-drop-word` (emit_fns.c:6266-6278);
 - the deep-sum table walk `tur-owned-sum-walk` (stdlib/vec.tur:986) with
   `emit_owned_dsum_type_table` (emit_module.c:100);
 - backend folds of named probes, resolved per specialization with
@@ -89,13 +89,13 @@ Outside elab_owned.c the built Forms depend on:
 
 **There are already four separate "free by type" mechanisms** for owned
 values, each with its own list of accepted shapes: Forms per shape
-(elab_owned.c), the descriptor word (stdlib), the registry switch (emitter),
+(elab_ownsig_drops.c), the descriptor word (stdlib), the registry switch (emitter),
 and the deep-sum table (emitter + stdlib). A type gets a free only where one
 of the four lists names its shape.
 
 ---
 
-## 2. Drop machinery outside elab_owned.c (works with the flag off)
+## 2. Drop machinery outside elab_ownsig_drops.c (works with the flag off)
 
 ### Per-type C functions the base compiler already emits
 
@@ -163,7 +163,7 @@ frees ... were not audited").
 | a function field is a fat handle | `full_type->as.fn.boxed`, elab_structs.c:1386-1392 |
 | a node may be region memory, so frees must not call `free` directly | `region_free_fn()` (emit_module.c:12456), `TUR_REGION_FREE` (stdlib/vec.tur:1022, 1027) |
 | type under the current specialization | `emit_resolve_type(ctx, t)` (used by every fold above) |
-| Map/Set entries are reference-counted by the HAMT, which frees a value by a descriptor it is handed | `elab_owned_value_desc`, elab_owned.c:9319-9326 |
+| Map/Set entries are reference-counted by the HAMT, which frees a value by a descriptor it is handed | `elab_owned_value_desc`, elab_ownsig_drops.c:9319-9326 |
 
 Everything a structural drop needs to know about layout is already recorded;
 `repr_of` was built to be the single answer. What is missing is one consumer
@@ -191,7 +191,7 @@ ASan on that probe: leaks from the first, second, third and fifth rows
 Why these have no free, in the code:
 
 - every sum and struct classifier excludes `^heap` defs:
-  `ov_byval_struct` (elab_owned.c:147-155), `ov_dsum_walkable` (26006-26010),
+  `ov_byval_struct` (elab_ownsig_drops.c:147-155), `ov_dsum_walkable` (26006-26010),
   `ov_fsum_elem` (543), `ov_owns_nothing` (669: "A `:heap` node is shared
   memory").
 - a sum of closures (`ov_fsum_elem`, 532) and a sum of containers
@@ -276,7 +276,7 @@ void emit_drop_functions(EmitCtx *ctx, Buf *file);   /* forward decls, then bodi
  *       id = drop_id(emit_resolve_type(ctx, type of x))                    */
 ```
 
-This is the existing registry (`ov_glue_id`, elab_owned.c:584-594, and the
+This is the existing registry (`ov_glue_id`, elab_ownsig_drops.c:584-594, and the
 count-re-read loop at emit_expr.c:10006-10010) with the per-shape `if` chain
 replaced by a recursion, and the existing fold mechanism (emit_expr.c:14473)
 for resolution under specialization. Emitter-side functions rather than
@@ -327,7 +327,7 @@ is how `drop_glue_tur_adt_<T>` already recurses (emit_module.c:12425-12438
 emits the forward declarations) and how the registry already grows while it
 is being written (emit_expr.c:10006). `type_owns` needs the same guard on
 the elaborator side: a visiting set, answering "assume it owns nothing new"
-for a type met again (as `ov_dsum_elem` does, elab_owned.c:26052-26062).
+for a type met again (as `ov_dsum_elem` does, elab_ownsig_drops.c:26052-26062).
 
 ### Not freeing twice
 
@@ -460,7 +460,7 @@ of `osig_type_owns` and the ~1,600 borrowed lines can start to go.
 Slice 2, compositions that hold only containers. It differs from the sketch
 in section 4 in three ways.
 
-- **It writes Turmeric forms, not C.** `osig_sfree` (in `elab_owned.c`'s
+- **It writes Turmeric forms, not C.** `osig_sfree` (in `elab_ownsig_drops.c`'s
   export block, beside `osig_sclass`, which says whether a type can be
   walked) builds a `match` per sum and a field read per struct field, and
   hands the form to the elaborator. The sketch had one generator in the

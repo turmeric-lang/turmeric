@@ -2530,11 +2530,10 @@ static void ms2b_walk(const Expr *x, Ms2bState *st) {
      * the perform releases a value bound before it.  Every run of the
      * continuation reaches it, and every run shares that value -- a `ref` or
      * an rc count is heap data, which the runs share -- so the second run
-     * frees it again.  An owned container's drop is stripped from a CPS body
-     * (it leaks there), so it is no hazard; so is a resume_once_drop. */
+     * frees it again.  A resume_once_drop is no hazard. */
     case EX_DEFER: {
         if (!st->performed || st->post_full || !x->as.defer_.is_drop_glue ||
-            x->as.defer_.owned_container_drop || x->as.defer_.resume_once_drop)
+            x->as.defer_.resume_once_drop)
             return;
         for (uint8_t i = 0; i < x->as.defer_.n_captures; i++) {
             Binding *b = x->as.defer_.captures[i];

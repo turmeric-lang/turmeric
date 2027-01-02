@@ -5821,11 +5821,11 @@ static bool elab_form_may_defer(Elab *e, const Form *f, int d) {
  * `x` one of `names` (the plain bindings of the enclosing vector ahead of
  * here), of a call of a global function -- `r (hp (Some v))` -- is bound in
  * the vector first, `__ov_so_N (Some v)`: an optional container local over
- * an earlier local of its own `let` owns it (ov_optc_fresh_over_locals), and
- * a call over that local is the shape the owned pass already frees.  The
- * constructor is pure over a name no `set!` reaches, so it may run earlier.
- * Only through calls of global functions and the arithmetic operators, never
- * into a lambda or a form. */
+ * an earlier local of its own `let` owns it, and a call over that local is
+ * the shape the owned pass already frees.  The constructor is pure over a
+ * name no `set!` reaches, so it may run earlier.  Only through calls of
+ * global functions and the arithmetic operators, never into a lambda or a
+ * form. */
 static Form *elab_ov_lift_some(Elab *e, Form *f, const Symbol *const *names, uint32_t n_names,
                                const Form *ob, Form **nb, uint32_t *nn, uint32_t cap, int d) {
     if (!f || f->tag != F_LIST || f->as.list.len < 2 || d > 4) return f;
@@ -5914,7 +5914,7 @@ Expr *elab_let(Elab *e, const Form *call) {
         call->as.list.items[2]->tag == F_VEC) {
         return elab_named_let(e, call);
     }
-    if (g_opt_owned_containers) {
+    if (g_ownsig_drops_active) {
         /* P5: a `let` whose whole body is another `let`, `(let [s (make)]
          * (let [t (add s 1)] ...))`, is the one `let` of both binding
          * vectors -- the same scopes, in the same order, ending at the same

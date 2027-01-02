@@ -2442,7 +2442,7 @@ static bool esc_factory_param_dies_with_result(const Binding *fb, uint32_t i) {
         return false;
     /* owned-containers-plan P6: a consumed parameter is the callee's, and its
      * box may own the env. */
-    if (g_opt_owned_containers && (fb->own_param_mask & (1u << i))) return false;
+    if (g_ownsig_drops_active && (fb->own_param_mask & (1u << i))) return false;
     return true;
 }
 
@@ -2454,7 +2454,7 @@ static bool esc_factory_struct_param_dies_with_result(const Binding *fb, uint32_
     if (!fb || i >= 32 || !fb->returns_fresh_closure ||
         !(fb->fresh_closure_captured_struct_params & (1u << i)))
         return false;
-    if (g_opt_owned_containers && (fb->own_param_mask & (1u << i))) return false;
+    if (g_ownsig_drops_active && (fb->own_param_mask & (1u << i))) return false;
     return true;
 }
 
@@ -2894,14 +2894,6 @@ static bool binding_escapes_impl_x(const Expr *e, const Binding *b,
              * scalars.  Consulting the capture set fixes that without ever
              * greenlighting a free of an env the defer actually uses. */
             case EX_DEFER:
-                /* owned-containers-plan P5: the vsp walk's let frees a fresh
-                 * `(Result Parsed E)`'s payload box after its body; the
-                 * owned-containers drop of the same local, deferred inside
-                 * that body, fires first and only reads the struct out of the
-                 * box (ov_csum_free_named leaves the box to this free). */
-                if (g_esc_copying_match_ok && cur->as.defer_.is_drop_glue &&
-                    cur->as.defer_.owned_container_drop)
-                    break;
                 for (uint8_t i = 0; i < cur->as.defer_.n_captures; i++)
                     if (cur->as.defer_.captures[i] == b ||
                         esc_alias_any(&al, cur->as.defer_.captures[i])) {
@@ -5226,7 +5218,7 @@ static bool bc_is_b(const Binding *x, const Binding *b) {
     return false;
 }
 
-bool owned_container_type(const Type *t);   /* elab_owned.c */
+bool owned_container_type(const Type *t);   /* elab_ownsig_drops.c */
 
 /* A value of this kind may carry a pointer into the spine (or into an owned
  * payload box): anything but a non-pointer scalar. */
@@ -5540,7 +5532,7 @@ static bool box_uses_confined(const Expr *e, const Binding *b, bool confined) {
                         if (pt->bindings[j] &&
                             bc_kind_can_alias(pt->bindings[j]->type.kind) &&
                             pt->bindings[j]->type.kind != TY_CSTR &&
-                            (((g_opt_owned_containers || g_opt_owned_sig) &&
+                            (((g_ownsig_drops_active || g_opt_owned_sig) &&
                               /* (a sum owned-sig leaves to the base
                                * compiler: the flag-off rule, types.c) */
                               !(b->type.kind == TY_ADT &&
@@ -6513,34 +6505,6 @@ bool drop_glue_moved_by_return(const Binding *root, const Expr *ret) {
     return false;
 }
 
-bool drop_glue_handed_by_return(const Expr *d, const Expr *ret) {
-    if (!d || d->kind != EX_DEFER || !d->as.defer_.owned_container_drop || !ret ||
-        ret->kind != EX_RETURN || ret->as.return_.n_owned_hands == 0)
-        return false;
-    /* `(vec-free-o v bits)`, `(mutmap-free-o v bits)`, `(map-free v)`. */
-    const Expr *b = d->as.defer_.body;
-    if (!b) return false;
-    const Binding *root = NULL;
-    if (b->kind == EX_CALL && b->as.call_.n_args > 0) {
-        const Expr *arg = b->as.call_.args[0];
-        while (arg && arg->kind == EX_ASCRIBE) arg = arg->as.ascribe_.inner;
-        root = arg && arg->kind == EX_VAR ? arg->as.var.binding : NULL;
-        /* A deep sum's walk, `(tur-owned-sum-walk (tur-owned-sum-table (& t))
-         * ...)`: the local it walks is its one capture. */
-        if (!root && arg && arg->kind == EX_CALL && d->as.defer_.n_captures == 1)
-            root = d->as.defer_.captures[0];
-    } else if (b->kind == EX_MATCH && d->as.defer_.n_captures == 1) {
-        /* An optional container's or carrier sum's free, `(match r (Ok x)
-         * (vec-free-o x ..) ..)`: the local it takes apart is its one
-         * capture. */
-        root = d->as.defer_.captures[0];
-    }
-    if (!root) return false;
-    for (uint32_t i = 0; i < ret->as.return_.n_owned_hands; i++)
-        if (ret->as.return_.owned_hands[i] == root) return true;
-    return false;
-}
-
 /* The binding an injected drop discharges: the root local of `(drop! x)`,
  * `(rc/drop x)`, `(drop! (.f o))` or a Drop-method call on `x`. */
 static const Binding *emit_drop_glue_root(const Expr *d) {
@@ -6784,7 +6748,6 @@ static void emit_frame_run_pending_drops_inner(EmitCtx *ctx, Buf *body, const Ex
                 const Expr *d = emit_defer_body(ctx, g_frame_drops[i].items[j]);
                 if (!d) continue;
                 if (drop_glue_moved_by_return(emit_drop_glue_root(d), ret)) continue;
-                if (drop_glue_handed_by_return(g_frame_drops[i].items[j], ret)) continue;
                 emit_stmt(ctx, body, d);
             }
         }

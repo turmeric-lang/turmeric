@@ -72,7 +72,7 @@ counts equal the flag-off ones, byte for byte. This is a gap in the spike, not
 in the base compiler.
 
 `owned-containers` frees all eight shapes with `ov_cell_own`
-(`src/compiler/elab_owned.c`, about 230 lines with its walker). It decides,
+(`src/compiler/elab_ownsig_drops.c`, about 230 lines with its walker). It decides,
 per cell, that the cell owns its container, and records it on the cell's binding
 (`owned_cell_dropw`, `owned_cell_desc`). The emitter does the rest, and only
 where the base compiler already frees the cell. A `set!` drops the value it

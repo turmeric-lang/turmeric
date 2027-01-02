@@ -1,0 +1,37 @@
+;; expect: clean
+;; warns: none
+;; prints: 8 13 6 11
+;; A join of two lambdas called in place, in a function that performs: one
+;; arm's lambda captures a local `Vec` and takes it, the other arm's captures
+;; nothing, so that arm frees the `Vec`.  The pass carried the second lambda
+;; past the free in a hidden local; the effect backend lowers no local bound
+;; to a function value, so the program built without the flag and not with
+;; it ("this effect operation has no lowering here").  Since step 8's
+;; forty-second part the box of a named function or of a lambda that
+;; captures nothing is built after the frees with no carry
+;; (fn_ref_after_ok; TUR_OSIG_NO_FN_REF_AFTER=1 shows the error).  The same
+;; with a named function as the second arm (case3).  From generated program
+;; 172 of seed 280.
+(defeffect Ask [n : int] : int)
+(defn mk [n : int] : (Vec int)
+  (let [v (:: (vec-new) (Vec int))]
+    (let [^mut i 0]
+      (while (< i n)
+        (vec-push! v i)
+        (set! i (+ i 1))))
+    v))
+(defn inc1 [x : int] : int (+ x 1))
+(defn case2 [k : int] : int
+  (let [z (perform (Ask 9))]
+    (let [v2 : (Vec int) (mk 3)]
+      (do (println ((if (> z k) (fn [x : int] : int (+ x (vec-len v2))) (fn [x : int] : int (+ x 1))) 5))
+          z))))
+(defn case3 [k : int] : int
+  (let [z (perform (Ask 9))]
+    (let [v3 : (Vec int) (mk 3)]
+      (do (println ((if (> z k) (fn [x : int] : int (+ x (vec-len v3))) inc1) 5))
+          z))))
+(defn main [] : int
+  (println (handle (case2 2) (Ask [n] r) (resume r (+ n 4))))
+  (println (handle (case3 20) (Ask [n] r) (resume r (+ n 2))))
+  0)

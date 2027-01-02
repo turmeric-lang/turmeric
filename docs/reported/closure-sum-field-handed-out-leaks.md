@@ -1,8 +1,8 @@
 # A closure handed out of a struct local by any route but the let's value leaks
 
-> **Under `--enable=owned-sig`** (measured 2026-12-24; `owned-sig` replaces
-> `owned-containers`, decided 2026-12-23): `tools/spike/reports/closure-sum-field-handed-out-leaks.0.tur` runs clean with no flag, runs clean with `owned-containers` and runs clean with `owned-sig`. Of the 25 fixtures this report names, built with `owned-sig` and none of their own flags: 14 run clean, 2 leak, 9 are refused. **Still open**: the change of flag does not close it. Run it again with
-> `bash tools/spike/owned-reports.sh closure-sum-field-handed-out-leaks`; the table for every report is in
+> **Under `--enable=owned-sig`** (measured 2027-01-02; `owned-sig` replaced
+> `owned-containers`, which was removed on 2027-01-01): `tools/spike/reports/closure-sum-field-handed-out-leaks.0.tur` runs clean with no flag and runs clean with `owned-sig`. Of the 25 fixtures this report names, built with `owned-sig` and none of their own flags: 15 run clean, 1 leak, 9 are refused. **Still open.** Run it again with
+> `bash tools/spike/owned-reports.sh closure-sum-field-handed-out-leaks`; the table of 2026-12-24, which still had a column for the removed flag, is in
 > [owned-signatures-spike-plan](../upcoming/owned-signatures-spike-plan.md), "Step 8, third part".
 
 **Severity: low (leak, 24-40 B per call).** Never a use-after-free: nothing
@@ -67,7 +67,7 @@ closure and the `Box` field's box (40 B) before, and `get-f` its closure (24 B).
   and a struct local bound to such a call, `(let [w (get-v 10)] ..)`, since
   2026-12-05. The read binds its struct to a temporary,
   `(let [__st_N (get-v 10)] (.b __st_N))`
-  (`elab_bind_closure_sum_struct_temp`, `src/compiler/elab_owned.c`), and a
+  (`elab_bind_closure_sum_struct_temp`, `src/compiler/elab_ownsig_drops.c`), and a
   `match` on it moves inside that binding. The struct local's drop then frees
   the fields when the callee returns a struct whose field it built fresh
   (`fn_returns_fresh_struct_field`, `src/compiler/emit_expr.c`): through a
@@ -205,7 +205,7 @@ arms).
 Under `--enable=owned-containers`, `(set! keep (kc 30))` and
 `(vec-push! xs (kc 3))` take the field a function hands out,
 `(defn kc [k : int] : Box (let [w (V (B ..) 3)] (.b w)))`, since 2026-12-05
-(`ov_csum_let_field_returned`, `src/compiler/elab_owned.c`; fixture
+(`ov_csum_let_field_returned`, `src/compiler/elab_ownsig_drops.c`; fixture
 `owned-closure-sum-field-handed-out`). The struct local may also be read for a
 scalar field, or built over a sibling local the constructor alone names. A
 field built from a global, or a local named anywhere else, is still refused.

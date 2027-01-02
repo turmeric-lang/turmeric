@@ -569,24 +569,23 @@ typedef enum DiagCode {
      * name; the earlier spellings are no longer accepted.  (Its warning stage
      * was TUR-D0008, which is gone.) */
     TUR_E0718_ATTR_AFTER_NAME,
-    /* owned-containers-plan R1 (--enable=owned-containers): a value handed to
-     * a `^own` parameter -- a push into a container that owns its elements --
-     * is not an owner the caller can give up: a parameter the caller's caller
-     * still owns, a global, another container's element. */
+    /* RETIRED with --enable=owned-containers (2027-01-01); nothing reports
+     * it.  It was: a value handed to a `^own` parameter -- a push into a
+     * container that owns its elements -- is not an owner the caller can give
+     * up.  The number stays reserved. */
     TUR_E0719_OWN_ARG_NOT_AN_OWNER,
-    /* owned-containers-plan R2 (--enable=owned-containers): a read out of a
-     * container that owns its elements is a BORROW, kept somewhere that
-     * outlives the container's hold, or used after the element was dropped
-     * or replaced. */
+    /* RETIRED with --enable=owned-containers (2027-01-01); nothing reports
+     * it.  It was: a read out of a container that owns its elements is a
+     * borrow, kept too long or used after the element was dropped.  The
+     * number stays reserved. */
     TUR_E0720_ELEMENT_BORROW_KEPT,
     /* owned-containers-plan P6 (--enable=owned-containers): a `^mut` global
      * holding a closure, in a program that can start a thread, is not freed
      * on reassignment -- another thread may be calling what it would drop. */
     TUR_W0721_PLACE_NOT_DROPPED_THREADS,
-    /* owned-containers-plan P6 (--enable=owned-containers): a `set!` of a
-     * global that holds a container (or a struct that holds one) would leak
-     * the one it replaces; dropping it is not built, so it is refused --
-     * a stopgap until plan P7 drops it instead. */
+    /* RETIRED 2026-12-05; nothing reports it.  It was: a `set!` of a global
+     * that holds a container would leak the one it replaces, so it is
+     * refused.  The number stays reserved. */
     TUR_E0722_CONTAINER_GLOBAL_REASSIGNED,
     /* owned-signatures-spike-plan (--enable=owned-sig): the summary walk
      * could not place the owner of a value -- a moved value used again, a

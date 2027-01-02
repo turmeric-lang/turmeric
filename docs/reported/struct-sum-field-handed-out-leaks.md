@@ -1,8 +1,8 @@
 # struct-sum-field-handed-out-leaks
 
-> **Under `--enable=owned-sig`** (measured 2026-12-24; `owned-sig` replaces
-> `owned-containers`, decided 2026-12-23): `tools/spike/reports/struct-sum-field-handed-out-leaks.0.tur` leaks 248 B with no flag, leaks 136 B with `owned-containers` and leaks 136 B with `owned-sig` (which says TUR-W0731). Of the 6 fixtures this report names, built with `owned-sig` and none of their own flags: 5 run clean, 1 are refused. **Still open**: the change of flag does not close it. Run it again with
-> `bash tools/spike/owned-reports.sh struct-sum-field-handed-out-leaks`; the table for every report is in
+> **Under `--enable=owned-sig`** (measured 2027-01-02; `owned-sig` replaced
+> `owned-containers`, which was removed on 2027-01-01): `tools/spike/reports/struct-sum-field-handed-out-leaks.0.tur` leaks 248 B with no flag and leaks 136 B with `owned-sig` (which says TUR-W0731). Of the 6 fixtures this report names, built with `owned-sig` and none of their own flags: 5 run clean, 1 are refused. **Still open.** Run it again with
+> `bash tools/spike/owned-reports.sh struct-sum-field-handed-out-leaks`; the table of 2026-12-24, which still had a column for the removed flag, is in
 > [owned-signatures-spike-plan](../upcoming/owned-signatures-spike-plan.md), "Step 8, third part".
 
 Severity: low (a leak under `--enable=owned-containers`, never an early
@@ -51,7 +51,7 @@ the Vec it builds (the first two no longer do):
   local's facts (`owned_whole_xfer`) are known only once its `let` is
   finished, after the call's argument hoist had declined the read. The
   `let` now runs that hoist again (`ov_xfer_into_read`,
-  `src/compiler/elab_owned.c`) when the local is named once in its scope,
+  `src/compiler/elab_ownsig_drops.c`) when the local is named once in its scope,
   under no loop, lambda, handler or deferred form; on one arm of an `if`
   or `match`, the arms that never name it drop it whole first (fixture
   `owned-struct-handed-on-one-arm`). Still leaking, by design: the same
@@ -62,7 +62,7 @@ the Vec it builds (the first two no longer do):
   hands the field on: the local's scope drops the field on the other leaves
   (`ov_sv_hand_leaves`), and the function's value is fresh where the field
   is (`ov_let_leaves_yield_fresh`, `ov_sum_binder_scrutinee`,
-  `src/compiler/elab_owned.c`).
+  `src/compiler/elab_ownsig_drops.c`).
 - `opt-elem`: `(Option (Result (Vec int) cstr))` is no element kind -- the
   Option's payload is a by-value sum of containers, neither a glued sum nor
   a container the optional-container kind covers -- so the element's Vec

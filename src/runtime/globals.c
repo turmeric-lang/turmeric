@@ -141,7 +141,7 @@ bool g_opt_script_deps = false; /* script-spice-deps-plan: --enable=script-deps 
 bool g_opt_quote_data = false;  /* quote-list-data-plan: --enable=quote-data */
 bool g_opt_refined_fn_types = false; /* refined-function-types-plan: --enable=refined-fn-types */
 bool g_opt_compiled_repl = false;    /* aot-compiled-repl-plan C2: --enable=compiled-repl */
-bool g_opt_owned_containers = false; /* internal: set by the owned-sig pass once it has run (the --enable=owned-containers flag that used to set it was removed 2027-01-01) */
+bool g_ownsig_drops_active = false; /* internal: set by the owned-sig pass once it has run (was g_opt_owned_containers) */
 bool g_opt_owned_sig = false;        /* owned-signatures-spike-plan: --enable=owned-sig */
 bool g_build_shared_lib = false;     /* `tur build --shared`: the unit is not the whole program */
 bool g_quote_data_autoload = false; /* quote-list-data-plan: datum.tur this compile */
