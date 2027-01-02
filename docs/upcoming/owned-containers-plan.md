@@ -20,14 +20,18 @@
 > the 279 functions that could only be reached through a read of one, and
 > most of the "places" machinery (a `^mut` global that owned its value),
 > 9,080 lines, again with the 4,888 programs' output unchanged.
-> `elab_owned.c` is 15,911 lines. **What is left** is listed in
+> **The flag's per-function inference is deleted too** (2027-01-02,
+> fourth change): it never ran once the flag was gone, and with it went
+> 36 more fields and 324 functions, 10,839 lines, the 4,888 programs'
+> output unchanged again. `elab_owned.c` is 5,284 lines. **What is left**
+> is listed in
 > [owned-signatures-spike-plan](owned-signatures-spike-plan.md), "Step 8,
-> thirty-ninth part": old code that still runs and whose answer nothing
-> may use (not measured), the place table in the runtime and the code
-> that can still build a call to it, the internal switch
-> `g_opt_owned_containers`,
-> the file `elab_owned.c` as the home of what `owned-sig` uses, three
-> error codes, and comments that name deleted code. This plan moves to
+> fortieth part": ten functions no measured program entered, old code
+> that still runs and whose answer nothing may use (not measured), the
+> place table in the runtime and the code that can still build a call to
+> it, the internal switch `g_opt_owned_containers`, the file
+> `elab_owned.c` as the home of what `owned-sig` uses, three error codes,
+> and comments that name deleted code. This plan moves to
 > `docs/archive/` when that is gone, not before: P8 below is not done and
 > will not be.
 > What follows is

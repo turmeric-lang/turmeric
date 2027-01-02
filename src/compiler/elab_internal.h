@@ -1073,9 +1073,6 @@ typedef struct Elab {
      * lists. */
     struct AdtLendPendingMove *adt_lend_pending_moves;
     struct AdtLendPendingLet  *adt_lend_pending_lets;
-    /* ...and R1 moves of such a callee's result into a `^own` slot (a
-     * recursive or forward builder's), taken as owners until then. */
-    void *owned_r1_pending;
     struct AdtMaskPending     *adt_mask_pending_fns;
     uint64_t          borrow_clock;
     uint64_t         *borrow_loop_marks;
@@ -2707,13 +2704,9 @@ void elab_affine_field_read_unmove(Expr *gf);
 void elab_rc_release_fresh_operand(Elab *e, Expr *node, Expr **slot);
 void elab_rc_release_fresh_field_read(Elab *e, Expr *node);
 Expr *elab_hoist_localowned_scrutinee(Elab *e, Expr *m);   /* elab_forms.c */
-bool owned_vec_init_is_fresh(const Expr *init);
-void elab_owned_resolve_deferred_reads(Elab *e);
 /* Forget what the last compile in this process left in elab_owned.c's
  * tables. */
 void elab_owned_reset_places(void);
-void owned_vec_infer_masks(Binding *b, Binding *const *params, uint32_t n_params,
-                           const Expr *body);
 /* P7: the parameters of the defn whose body is being elaborated (a call
  * forwarding one of them to a lending generic, ov_check_fnres_call; P5: a
  * builder parameter's result taken for fresh, ov_fnparam_call_fresh). */

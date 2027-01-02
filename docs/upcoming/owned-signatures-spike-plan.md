@@ -8339,8 +8339,8 @@ experimental-flags and error-handling guides name this flag.
 
 **Left of R2, none of it started:**
 
-1. **Delete the code.** Started: see the thirty-eighth and thirty-ninth
-   parts, below, for what is deleted and what is left. (This item said the old flag's
+1. **Delete the code.** Started: see the thirty-eighth, thirty-ninth and
+   fortieth parts, below, for what is deleted and what is left. (This item said the old flag's
    analysis could not be reached once every compile starts with the switch
    off. That was wrong: this pass turns the switch on around the free
    calls it builds, and elaborating those calls ran 31 of the old flag's
@@ -8564,6 +8564,140 @@ whole-program decision of which "place" keeps what a `set!` replaces
 Not run: the forced-on suite (`owned-suite.sh`), as in the thirty-eighth
 part.
 
+### Step 8, fortieth part (2027-01-02): the old flag's inference, and what only it filled in
+
+Item 1 of the thirty-ninth part's "left" list: it was measured this time.
+**324 functions and 36 fields are gone, and `elab_owned.c` is 5,284
+lines, from 15,911.** The compiler's output for the same 4,888 programs
+is byte for byte what `main`'s is.
+
+**Measured first.** A coverage build of the compiler
+(`--coverage -O0`, no sanitizers) compiled 6,094 programs: every
+fixture, the error fixtures included, and the 880 probes under this
+flag. On `main`, 324 of the 550 functions in `elab_owned.c` were never
+entered, and 6,511 of its 9,112 lines of code never ran.
+
+Coverage is evidence and not proof, so **nothing was deleted because
+coverage said so.** It said where to look. Each deletion below has a
+reason that does not depend on which programs were compiled.
+
+1. **The old flag's per-function inference never runs.**
+   `owned_vec_infer_masks` was called at the end of every `defn`: 3,349,195
+   calls over the 6,094 programs. Its first line reads the switch, and it
+   returned there every time. That is not luck. The switch is on in two
+   places only: after this pass has run, and inside the `osig_*` entry
+   points, which elaborate a call they built and never a `defn`. The
+   function is deleted with everything only it reached.
+2. **34 fields then had no writer** (the masks that inference filled in:
+   `owned_vec_nonretain_mask`, `owned_returns_fresh_fn`,
+   `owned_dsum_own_param_mask` and 31 others). Folded as in the
+   thirty-ninth part: each read becomes its constant, and the script
+   carries the constants through.
+3. **The deferred R1 check was always empty.** `ov_r1_defer` put a call
+   on a list only when `g_ov_r1_elab` was set, and nothing set it. So
+   `elab_owned_resolve_deferred_reads` walked an empty list on every
+   compile. Both are deleted, with the list.
+4. **Ten file-level variables were read and never written**
+   (`g_ov_fresh_params`, `g_ov_note_mode`, `g_ov_pl_bit` and seven
+   others). Each is its zero; folded the same way. Five more were
+   written and never read, and are deleted.
+5. **A closed group the linker could not see.** The thirty-ninth part
+   asked the linker which functions nothing reaches. `tur` is linked
+   with `-rdynamic`, so every exported function is a root to the
+   linker, called or not. `owned_vec_init_is_fresh` was exported,
+   nothing in the tree calls it, and **143 functions (4,331 lines) were
+   named only by it and by each other**: the old flag's walk over a
+   function body (`ov_ok`, `ov_scope_walk`, `ov_fresh`, `ov_csum_fresh`
+   and the rest). A script now computes this directly: the largest set
+   of functions that only members of the set name. Coverage agrees for
+   all 143: none was entered.
+6. **By hand:** `elab_owned_param_lent_dsum` could only return false (it
+   returned early for an inline-C callee, and what it then called was
+   true only for one). Its two call sites are folded, one of them in
+   the emitter's own pass (`emit_core.c`).
+
+| | Before | After |
+| --- | --- | --- |
+| `elab_owned.c` | 15,911 lines, 547 functions | 5,284 lines, 223 functions |
+| `owned_*` fields in `expr.h` and `elab_internal.h` | 50 | 14 |
+| types and macros in `elab_owned.c` (`Ov*`, `OV_*`) | 68 | 24 |
+| file-level variables in `elab_owned.c` | 53 | 13 |
+| the seven files touched | | 10,839 lines deleted, 4 added |
+| lines that name `g_opt_owned_containers` | 80 | 78 |
+
+**A bug in the thirty-ninth part's script, found after that change
+merged.** The script that folds constants deleted a dead
+`if (false) S;` even where it was the whole body of a loop or an `if`
+with no braces. The next statement then became the body, and C compiles
+that without a word. This round hit it twice; one was caught only
+because gcc's fall-through warning happened to fire. A second bug
+deleted the last line of a condition split over two lines.
+
+Both are fixed, and **the merged change (#1559) was audited for both**:
+
+| Audit | Checked in #1559 | Flagged | Result |
+| --- | --- | --- | --- |
+| the body of every `for`/`while`/`if`/`else`/`do` with no braces, before and after | 10,460 | 18 | each read: an intended fold |
+| the line after every line that ends in an operator, before and after | 7,113 | 13 | each read: an intended fold |
+
+So #1559 has neither. The same two audits were run on this round's
+change: 4,020 headers and 2,546 continued lines, 1 flagged, which is the
+hand edit in item 6.
+
+**What is left of the old flag:**
+
+1. **Ten functions no program entered, 106 lines.**
+   `elab_owned_type_is_fsum`, `elab_owned_type_is_vcsum`,
+   `ov_cstruct_owner_field`, `ov_glued_sum_one_box`,
+   `ov_reaches_sum_closure_d`, `ov_reaches_sum_closure_t`,
+   `ov_struct_has_container`, `owned_csum_exit_cstruct_leaf`,
+   `owned_csum_exit_def` and `owned_csum_exit_desc`. Live code calls
+   each one, on a condition none of the 6,094 programs made true. That
+   is not a proof, so they stay.
+2. **Code that runs and whose answer nothing uses.** Still not measured.
+   Coverage says a function was entered; it does not say the result
+   mattered. 213 functions are entered. Which of them this pass needs is
+   a question for reading, function by function.
+   One case is known, as before: `ov_csum_free_named` can still build a
+   call to `tur-owned-place-replace`, and the table that call counts in
+   is still in the runtime (`stdlib/vec.tur`).
+3. **The switch itself** (`g_opt_owned_containers`, 78 lines).
+   `elab_owned_struct_owns_containers` reads it and was called 87 times
+   over the 6,094 programs, each time with it off. That is a small
+   sample and it has callers where the switch can be on, so it stays.
+4. **`elab_owned.c` is still the wrong home** for what this pass uses of
+   it. At 5,284 lines it is now small enough to move.
+5. The error codes `TUR-E0719`, `TUR-E0720` and `TUR-E0722`, when nothing
+   reports them. Unchanged.
+6. **Comments that name something deleted.** 32 lines in the source
+   name a function, field or variable this round deleted. The counts
+   from the two parts before (48 and 31) were not taken again; many of
+   those comments went with the code around them.
+7. Not the old flag's, found by the script in item 5 and left alone:
+   four exported functions in the emitter that nothing calls
+   (`emit_ovf_live`, `emit_reresolved_receiver_is_by_ptr`,
+   `static_init_count`, `sym_codegen_count`).
+
+**Two things the comparison rests on**, as in the thirty-ninth part: a
+field or variable nothing writes is zero (true of a file-level variable
+by the language; true of a field when its struct is zeroed where it is
+made), and the 4,888 programs are compiled, not run. The suites below
+run them.
+
+**Measured, on the final build.**
+
+| Check | Result |
+| --- | --- |
+| C, diagnostics and exit code for 4,888 programs, against `main`'s | 4,888 the same, 0 differ |
+| `tests/run.sh` | 5342 passed, 0 failed |
+| `tests/run-flags.sh` | 233 passed, 0 failed |
+| `tests/run-leak-check.sh` | 781 passed, 0 failed, 36 known-open (as before) |
+| `tests/run-turi.sh` | 3875 passed, 0 failed, 1398 skipped of 5273 |
+| `tests/run-jit.sh`, the fixtures named `owned*`, `mut-*`, `sum-local*`, `thread-local*` | 324 passed, 0 failed |
+| `owned-probes.sh`, 880 probes | 880 as their headers say, 0 not; leak table 48 rows, in step |
+
+Not run: the forced-on suite (`owned-suite.sh`), as before.
+
 ### Roadmap
 
 Four stages. Each has a bar, so that "releasable" means something that can
@@ -8637,8 +8771,9 @@ The runs recorded in this plan are its history and are not a bar.
 **R2. One ownership flag (item 9). Decided 2026-12-23: this flag
 replaces `owned-containers`. The flag and its fixtures went on 2027-01-01
 (thirty-seventh part, above); its hooks into the elaborator the same day
-(thirty-eighth part), and what only they filled in after that
-(thirty-ninth part); what is left of its code is listed there.** 212 clean, 17 leak, 104 refused of 333 (208 and 108 until step 8),
+(thirty-eighth part), what only they filled in after that
+(thirty-ninth part), and its per-function inference on 2027-01-02
+(fortieth part); what is left of its code is listed there.** 212 clean, 17 leak, 104 refused of 333 (208 and 108 until step 8),
 against `owned-containers`' 304 clean, 29 leak and no refusals on the same
 programs. Parity by adding rules is not the goal and cannot be: 74 of the
 108 are refusals by design, and the other 34 are the whole of what rules
