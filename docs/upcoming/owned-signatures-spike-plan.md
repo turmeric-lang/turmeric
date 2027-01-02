@@ -28,6 +28,78 @@
 > Forty-second part (2027-01-02): twenty new generator seeds, 6,000
 > programs, found no use of freed memory and no wrong output, and one
 > program that built without the flag and not with it; fixed.**
+>
+> **2027-01-02, after the forty-second part: the flag ships as it is in
+> v0.74.0 (`VERSION` on `main`), still a prototype. This plan never weighed
+> the language's own `^affine` types against an inferred pass; see "Not
+> considered: the linear and affine checker", next.**
+
+## Not considered: the linear and affine checker
+
+Written 2027-01-02. This plan is 9,500 lines and does not once weigh the
+language's substructural types (`^linear`, `^affine`, on by default, no
+flag: [substructural-types-guide](../guides/substructural-types-guide.md))
+against a pass that infers ownership. `owned-containers-plan.md` weighs it
+in one clause: "making closures `^affine`" is set aside because it would
+"change far more code than containers do". Nothing in either plan measures
+it.
+
+**What the default build already does for a type that says it is owned.**
+`stdlib/numvec.tur` declares its arrays this way:
+
+```turmeric
+(defopaque ^affine F64Vec :int)
+(defopaque F64View :int)
+(definstance Drop [F64Vec] (drop [x] : void (f64vec-free x)))
+```
+
+That is this plan's model -- an owner, a view, a move -- written as types.
+Probed on `main` (`1018cbb9`), no flag:
+
+| Program | Result |
+| --- | --- |
+| `(let [v (f64vec-new 4 7.1)] (println (f64vec-len v)) 0)` | the emitted C drops `v` at scope exit (`__inst_Drop_drop_F64Vec`) |
+| `(+ (eat v) (eat v))`, `eat` a function that takes an `F64Vec` | refused, `TUR-E0201`: "cannot copy unique value 'v'" |
+
+**What `Vec` and `MutableMap` are.** `(defstruct ^heap Vec [A] ...)` and
+`(defstruct ^heap MutableMap [K V] ...)` in `stdlib/vec.tur` and
+`stdlib/mutmap.tur`: no discipline and no `Drop` instance. The checker that
+frees and move-checks an `F64Vec` has nothing to go on for a `Vec`, and
+`elab_ownsig.c` (11,105 lines) infers for it what the type does not say.
+
+**The question this leaves open, and what would settle it.** How much of
+what this pass does -- a free at scope exit, a move into a container or a
+taking parameter, a refusal on a second use -- does the existing checker
+give if the library's containers, and a lambda that captures, are `^affine`
+with a `Drop` instance? Not measured. One branch settles it: mark `Vec`
+that way, run `tests/run.sh`, and sort the failures as
+`tools/spike/owned-suite.sh` does, against the count below. What it will
+not give by itself is known from this plan: a view type for an element read
+out of a container (numvec has `F64View` for this), and anything about a
+value held across a `perform`.
+
+**The count to compare against** (2027-01-02, `main` at `1018cbb9`,
+`bash tools/spike/owned-suite.sh --enable=owned-sig`, no ASan; this is the
+forced-on run the forty-first and forty-second parts say was not made):
+
+| Class | Fixtures |
+| --- | --- |
+| pass | 5,087 |
+| refused (`TUR-E0724`) | 96 |
+| only `expected.c` differs | 158 |
+| build failure | 0 |
+| wrong | 1: `cli-run-program-args`, which compares the compiler's output and sees the experiment's `TUR-W0060` line |
+
+It was 94 refused at run 58 (2026-12-23). Of the 96, 92 are refused at
+sites in the fixture's own code only, 3 in the fixture and the library,
+and 1 in the library only (`rc-family-type-in-app-argument`). The reasons
+that name a function value ("a value a closure or an untyped call may
+still hold is moved" 12, "a lambda's value must be owned" 10, "a function
+that may keep a parameter is used as a value" 6, "a function that consumes
+a parameter is used as a value" 5, "a function whose value is a view is
+used as a value" 1) are on 34 fixture-and-reason pairs; "used after it was
+moved" is on 16 fixtures and "a part of a local is stored where an owner
+is needed" on 12.
 
 ## The question
 
