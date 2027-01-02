@@ -11816,12 +11816,7 @@ Expr *elab_tailcall(Elab *e, const Form *call) {
                             "`^tailcall (f x)`");
         return NULL;
     }
-    /* owned-containers-plan P6: a call through a place under `^tailcall`
-     * cannot be counted (elab_owned_place_rewrite_call). */
-    const Form *saved_tail = g_ov_place_tail_form;
-    g_ov_place_tail_form = call->as.list.items[1];
     Expr *inner = elab_form(e, call->as.list.items[1]);
-    g_ov_place_tail_form = saved_tail;
     if (!inner) return NULL;
 
     Expr *target = inner;

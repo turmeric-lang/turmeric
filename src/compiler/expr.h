@@ -491,92 +491,15 @@ struct Binding {
     /* owned-containers-plan R1: this local was moved into a `^own` slot, so a
      * loop body that does it is refused the way a Drop owner's move is. */
     bool          own_moved;
-    /* ...on some paths only: an `if` or `match` one arm of which moved it
-     * into an owner (elab_owned_join_moved).  It reads as moved after the
-     * join -- a later use is TUR-E0005, a loop that may run the move twice
-     * is refused -- while the scope exit still drops it on the paths that
-     * kept it (ov_move_handoff). */
-    bool          owned_maybe_moved;
     /* affine-field-moved-out-twice-accepted: the move was a read of a
      * move-only field, `(rel (.r b))` (elab_affine_field_read_moves). */
     bool          moved_by_field_read;
-    /* owned-containers-plan R2: this local is bound to a borrowed read of a
-     * container's owning element (`(let [g (vec-get v 0)] ...)`), so it is
-     * not an owner R1 can move into a `^own` slot. */
-    bool          owned_is_read;
-    /* owned-containers-plan P7: a `let` bound one of this struct local's
-     * container fields (`(let [xs (. r items)] ...)`), so moving the struct
-     * into a container would leave that local sharing what the container now
-     * owns: R1 refuses the move. */
-    bool          owned_field_lent;
-    /* owned-containers-plan P5: this struct local owns every container it
-     * holds (built fresh) and hands them all on to one rebuild chain -- a
-     * later binding's init or its `let`'s value, `(let [s (make) s (add s
-     * 1)] ...)` -- every other use lending them.  That value owns them; this
-     * local drops none (ov_struct_whole_xfer). */
-    bool          owned_whole_xfer;
-    /* ...and the containers of its nested inline parts too: it was built
-     * deep fresh (ov_struct_deep_fresh) and only lends them as well. */
-    bool          owned_xfer_deep;
-    /* owned-containers-plan P7: this `let` local's initializer, whatever its
-     * kind (let_init holds a call only), so R1 can tell what a container,
-     * glued sum or struct of containers moved into another owner was bound
-     * to -- a global's, a parameter's, a field's or an element's value is
-     * still that holder's.  Set under --enable=owned-containers only. */
-    const struct Expr *owned_init;
     /* owned-containers-plan P4: a lambda's parameter (owned_lambda_param),
      * and a defn parameter the body hands to a `^own` slot
      * (own_consumed_param) -- inferred consuming, so the function's own
      * own_param_mask gains its bit and its callers owe it an owner. */
     bool          owned_lambda_param;
     bool          own_consumed_param;
-    /* owned-containers-plan P5: this fresh optional-container or carrier-sum
-     * local's scope hands it out by a `match` arm that takes a container it
-     * binds -- `(match r (Ok p) (.toks p) ...)` -- and drops it on every
-     * other leaf (ov_take_handoff), so such an arm's value is fresh. */
-    bool          owned_take_handoff;
-    /* sum-with-container-arm-node-never-freed: the same hand-off over a
-     * deep sum local whose spine alone is its own (ov_dsum_spine_take): its
-     * nodes are freed around a sub-node an arm hands out, never its
-     * containers, so the arm's value is a spine (ov_spine_tail), not
-     * fresh.  Kept apart from owned_take_handoff, which the fresh readers
-     * take for a whole value handed on. */
-    bool          owned_take_spine;
-    /* An optional container or carrier sum local the scope hands to the
-     * `let`'s value on some leaves and drops on the others (ov_cond_handoff,
-     * ov_ret_drops): such a leaf owns it. */
-    bool          owned_sum_handoff;
-    /* owned-containers-plan P5: this deep sum local's scope drop walks its
-     * nodes, the first one too (ov_dsum_free_named), so the base drop of a
-     * fresh sum local's box (let_binding_sum_box_freeable) steps back. */
-    bool          owned_dsum_walked;
-    /* owned-containers-plan P5: this `^mut` optional-container local's
-     * scope hands its value on (ov_mut_optc_local's hand case): it held only
-     * fresh values, each `set!` freed the one it replaced and nothing else
-     * names it, so the value it hands on is fresh. */
-    bool          owned_optc_handed;
-    /* owned-containers-plan P5: a constructor arm's binder -- the match's
-     * scrutinee, so R1 can move a container out of a fresh one's binder,
-     * `(Ok p) (vec-push! kept (.toks p))`.  Set under --enable=owned-containers
-     * only. */
-    const struct Expr *owned_binder_scrut;
-    /* ...and the container field R1 moved out of it (ov_binder_field_take),
-     * which the scrutinee's take hand-off exempts. */
-    const struct Expr *owned_binder_taken;
-    /* owned-containers-plan P5: a fresh struct local's container field R1
-     * moved into an owner as a statement, `(vec-push! rows (.xs a))`
-     * (ov_slocal_field_take) -- one field, on up to four paths.  The local
-     * reads as moved after each (owned_binder_taken lets a scalar field be
-     * read still), and its scope drops the field on the paths that kept it
-     * or refuses the take (ov_stake_check). */
-    const struct Expr *owned_stakes[4];
-    uint8_t            owned_n_stakes;
-    /* owned-containers-plan P5: the argument nodes R1 moved this local (or
-     * an alias of it) into an owner at, which the path move hand-off finds
-     * as statements on some paths (ov_move_handoff); owned_n_moves is 5
-     * once more than four were seen. */
-    const struct Expr *owned_moves[4];
-    uint8_t       owned_n_moves;
     /* owned-containers-plan P5: the sequence number of this binding's last
      * owned move (elab_owned.c, ov_stamp), so a lambda can tell a capture its
      * body moved (elab_owned_check_capture_moves).  0 when never moved. */
@@ -600,13 +523,6 @@ struct Binding {
      * the value it replaces (emit_set_field_stmt).  NULL when it does not. */
     const struct Binding *owned_cell_dropw;
     int64_t       owned_cell_desc;
-    /* owned-containers-plan P4: a local bound to `(vec-get v i)` of a
-     * TYPE-VARIABLE element -- an element some instance makes an owner. */
-    bool          owned_tyvar_read;
-    /* owned-containers-plan R1: the local this closure local was bound to
-     * (`(let [h f] ...)`, and the alias `vec-set!` / `vec-of` bind their
-     * value to), so moving one moves the other. */
-    struct Binding *owned_alias_of;
     /* UT0: Uniqueness type -- whether this binding holds a unique value */
     bool          is_unique;
     /* UT0: whether the unique value has been consumed (moved/aliased) */
@@ -1265,39 +1181,6 @@ struct Binding {
      * may keep or free it (owned_vec_infer_masks, elab_owned.c).  A caller's
      * fresh Vec local passed there stays its own to drop at scope exit. */
     uint32_t            owned_vec_nonretain_mask;
-    /* owned-containers-plan P5 (self-tail-call-fresh-container-leaks): bit i
-     * set when container parameter i (elements owning nothing, lent by this
-     * body, never `set!`) is handed a FRESH container by some self call of
-     * this function, whose argument carries `owned_tco_fresh`.  A self TAIL
-     * call is a back edge with no "after" to free the argument in: the loop
-     * owns it instead (tco_owned_params, emit_fns.c), and owned_tco_drops[i]
-     * is its drop.  elab_owned_stamp_self_tail_drops sets both. */
-    uint32_t            owned_tco_mask;
-    struct Expr       **owned_tco_drops;
-    /* ...and the function's result is itself a container (owning nothing
-     * beyond its storage) that may be one of those parameters
-     * (owned_vec_returns_param_mask: `(if (= n 0) m (build (- n 1)
-     * (map-assoc m n n)))`).  A `return` then frees a loop-owned parameter
-     * only when it is not the word being returned. */
-    bool                owned_tco_ret_cmp;
-    /* named-let-loop-owned-container-leaks: a named let's loop binding whose
-     * owned facts above were inferred as a defn's are (elab_owned_named_loop):
-     * its lambda is called and never handed on, from its own body and the
-     * entry call alone.  Only the consumers that free containers read them
-     * (ov_fresh, the self tail drops, the entry call's argument): R1 and R2
-     * still take a call of it for a call through a function value, whose
-     * captures facts about parameters do not describe.  The lifted function's
-     * binding points back at it (owned_loop_of), for the emitter's loop-owned
-     * parameters. */
-    bool                owned_local_fn;
-    struct Binding     *owned_loop_of;
-    /* owned-get-or-default-local-leaks: a container local whose init is an
-     * `if` with a fresh leaf and a leaf that may be a borrowed read --
-     * `(if (map-has? m k) (map-get m k) (vec-new))`.  Non-NULL: a synthetic
-     * bool local no `let` binds; the C emitter declares it (false) ahead of
-     * the init, the fresh leaves (Expr.owned_ovf_set) set it, and the scope
-     * drop runs under it (Expr.owned_ovf_read). */
-    struct Binding     *owned_ovf_flag;
     /* owned-containers-plan P5: bit i set when container parameter i is
      * kept nowhere but may be this body's value -- `(defn add [v : (Vec
      * int) x : int] : (Vec int) (do (vec-push! v x) v))`.  Read only by the
@@ -1316,9 +1199,6 @@ struct Binding {
      * an `(Option (Vec int))` argument the payload is the container, not a
      * copy).  A call that hands such an argument in reads this mask. */
     uint32_t            owned_payload_nonretain_mask;
-    /* owned-containers-plan P7: the value a field store's rewrite binds to
-     * this `__ov_fs_new` local, for an optional container field. */
-    const struct Expr  *owned_optc_init;
     /* owned-containers-plan: bit i set when parameter i is declared `^own`. */
     uint32_t            own_param_mask;
     /* owned-signatures-spike-plan (hole 35): what a defn says of its own
@@ -1400,29 +1280,6 @@ struct Binding {
      * never has an element dropped or replaced by this body, so a borrow of
      * one of its elements a caller holds survives the call. */
     uint32_t            owned_vec_keeps_elems_mask;
-    /* owned-containers-plan P6: a `^mut` global holding a closure is a
-     * PLACE: `set!` drops the value it overwrites, deferred while a call
-     * through the global runs.  Its 1-based row in the place table
-     * (stdlib/vec.tur's tur-owned-place-op), 0 when it is not one; and
-     * whether some call through it went uncounted (a `^tailcall`, or a use
-     * elaborated before its `def`), which turns its drops off. */
-    uint16_t            owned_place_id;
-    bool                owned_place_uncounted;
-    /* owned-containers-plan P7: a `^mut` global holding a container (its
-     * OvKind, 0 for a closure place) whose elements own nothing.  A `set!`
-     * frees the container it replaces, deferred while a use that lends it
-     * runs.  owned_place_nested_set: some `set!` of it is not a top-level
-     * form of its own, so it can run while a use is in flight and the uses
-     * must count.  owned_place_set_at / owned_place_keep_at: the first
-     * `set!` and the first use that does not lend it (R2), whichever comes
-     * second is refused. */
-    uint8_t             owned_place_kind;
-    bool                owned_place_nested_set;
-    bool                owned_place_has_set;   /* a set!, or a discard (below) */
-    bool                owned_place_set_is_discard; /* ...the first was a vec-set! */
-    bool                owned_place_has_keep;
-    Span                owned_place_set_at;
-    Span                owned_place_keep_at;
     /* owned-containers-plan P7 S2 (elab_owned.c, owned_vec_infer_masks).
      * owned_struct_lend_mask: bit i set when parameter i is a `&T` borrow of
      * a struct holding containers that this body only lends -- its container
@@ -1461,26 +1318,6 @@ struct Binding {
      * it cannot name -- a field of a local, a nested element -- counts a call
      * that hands such a parameter anything that may reach that container. */
     uint32_t            owned_deep_drops_mask;
-    /* owned-containers-plan P5/P7: while this function holds (or lends) a
-     * read of an element of a container parameter (owned_held_readp, a
-     * mask), it calls function parameters (owned_held_callp) and may take
-     * elements out of global places (owned_held_takes, bit id & 63).  Its
-     * body cannot see what a caller hands it there, so a caller that passes
-     * a function value that drops through the container, or a global it
-     * takes from, is refused (TUR-E0720).  Set by R2; a wrapper inherits a
-     * callee's through its own parameters. */
-    uint32_t            owned_held_readp;
-    uint32_t            owned_held_callp;
-    uint64_t            owned_held_takes;
-    /* ...and while it holds a read of an element of a container parameter
-     * (owned_held_dreadp) or of a global it names (owned_held_gread, bit id
-     * & 63), it may drop, replace or take an element through these other
-     * parameters (owned_held_dropp).  A caller handing it one container for
-     * both, `(f v v)`, or that global for the second, frees the element
-     * under the read: refused at the call. */
-    uint32_t            owned_held_dreadp;
-    uint32_t            owned_held_dropp;
-    uint64_t            owned_held_gread;
     /* owned-containers-plan P4: this generic function hands a container's
      * element of type-variable type to a `^own` slot -- it copies an element
      * from one owner into another.  Harmless for a scalar `A`; for an owning
@@ -1584,38 +1421,6 @@ struct Binding {
      * over, its top level fresh and every part fresh where those arguments
      * own theirs (owned_struct_deep is set only when it holds regardless). */
     uint32_t            owned_part_param_mask;
-    /* owned-containers-plan P5/P7: the owned facts above were inferred
-     * while the body calls a function whose own are not final (a cycle's
-     * forward callee), so they may still grow (elab_owned_reinfer_forward). */
-    bool                owned_facts_waiting;
-    /* ...and this local was bound to one (elab_owned_note_let_init), from
-     * `owned_sum_init`.  A struct place's `set!` that took it marks it
-     * `owned_sum_stored`: the place frees the payload on a later `set!`,
-     * so the local may be used only that once (ov_sum_stored_walk). */
-    bool                owned_sum_fresh;
-    bool                owned_sum_stored;
-    const struct Expr  *owned_sum_init;
-    /* owned-containers-plan P7: this function's value is, on every path, a
-     * read of an element of parameter (owned_returns_read_param - 1) --
-     * `(defn get-it [A] [v : (Vec A) i : int] : A (vec-get v i))` -- so a
-     * call of it is a read of that argument (a borrow), as vec-get is.  0:
-     * not one.  Inferred when its body is checked (elab_owned_check_reads),
-     * and only when no caller looked at it before that (owned_seen_unchecked):
-     * a caller checked first took its value for an owner. */
-    uint8_t             owned_returns_read_param;
-    /* owned-containers-plan P7: this function takes no parameters and its
-     * value is, on every path, the value of the sum place with this id (a
-     * getter of an `(Option Pos)` global), so a call of it is a read of that
-     * global -- lent, matched in place, or refused where it may be kept, as
-     * the global itself is.  0: not one.  Inferred as owned_returns_read_param
-     * is, under the same owned_seen_unchecked rule. */
-    uint16_t            owned_returns_place;
-    /* ...and of a container place -- a global Vec or MutableMap whose
-     * elements own something, or a struct place's container field
-     * (`(defn get-g [] gv)`): a read of an element of the call's value is a
-     * read of that place's, checked against its takes
-     * (owned-place-alias-read-held-across-take).  0: not one. */
-    uint16_t            owned_returns_cplace;
     /* owned-containers-plan P5/P7: this function's value may, on some path,
      * be (or hold) a value a global still owns -- `(defn getrow [] g-row)`,
      * a field or an element of one, a constructor over one -- so a local
@@ -1627,8 +1432,6 @@ struct Binding {
      * a call of it shares that argument unless the argument was fresh or
      * the function consumes it (own_param_mask). */
     uint32_t            owned_returns_param_may;
-    bool                owned_reads_checked;
-    bool                owned_seen_unchecked;
     /* closure-drop-glue S1c (fresh-closure-returning fn): true when this function
      * binding's body is a bare capturing EX_CLOSURE with only scalar (Copy)
      * captures and a scalar result -- so every call mallocs a FRESH, uniquely
@@ -2588,12 +2391,6 @@ struct Expr {
      * under-saturated call to a defn built (elab_partial_apply).  A statement
      * position that discards it warns, TUR-W0047 (elab_note_discarded_linear). */
     bool     from_pap;
-    /* owned-containers-plan P7: this read of a deep sum place is the old
-     * value a `set!` hands to a function that rebuilds it, `(set! root (ins
-     * root k))`, proved free of other holders for the whole program
-     * (owned_place_rebuild_finalize): the base own pass reads it as an owner,
-     * so the callee frees the nodes it takes apart. */
-    bool     owned_place_handoff;
     /* owned-containers-plan P5: this argument of a rebuild call may share
      * nodes with a binding read after the call -- one it was taken out of,
      * or one taken out of it (owned_rebuild_exclusive_finalize): the base own
@@ -2605,51 +2402,6 @@ struct Expr {
      * handed, or the owner frees containers a view reads
      * (elab_owned_check_rebuild_owners refuses it then). */
     bool     owned_rb_owner;
-    /* owned-containers-plan P5: this call hands back a part of a deep sum
-     * local its `let` walks but for that value -- `(let [t (mk 3) u (tl t)]
-     * ...)` (ov_part_walk_drop): the value is its own local's alone, so the
-     * base own pass reads it as an owner, and a rebuild call handed it frees
-     * the nodes it takes apart. */
-    bool     owned_part_owner;
-    /* owned-containers-plan P5: this rebuild call over a local the scope
-     * owns whole, lent straight to a reading callee, `(sum (app t (mk 2)))`,
-     * is hoisted and freed after that call -- unless something read after it
-     * still points into the local, which elab_owned_check_rebuild_owners
-     * asks once every function is elaborated (the free is dropped then). */
-    bool     owned_rb_temp;
-    /* owned-containers-plan P5: this argument of a self call is a fresh
-     * container its parameter lends (Binding.owned_tco_mask): a self tail
-     * call's loop owns it from here. */
-    bool     owned_tco_fresh;
-    /* owned-param-wrapped-in-sum-other-path-leaks: this `let` is
-     * elab_owned_hoist_fresh_args's binding of a call that wraps fresh
-     * arguments in its optional container or carrier sum
-     * (owned_wrap_param_mask): the call's value, fresh, and each argument
-     * freed after it unless the value holds it. */
-    bool     owned_wrap_fresh;
-    /* accumulate-and-return-self-tail-call-leaks (the caller's side): a call
-     * of a function that hands back a parameter or a fresh container, given
-     * a FRESH container (argument owned_rarg_idx) for that parameter --
-     * `(build 5 (map-new))`.  The call's value is its consumer's; the
-     * argument is the caller's to free unless it IS that value.  The emitter
-     * binds it to owned_rarg_bind ahead of the call and runs owned_rarg_drop
-     * (its drop) after it when the value is another container. */
-    uint32_t        owned_rarg_idx;
-    struct Binding *owned_rarg_bind;
-    struct Expr    *owned_rarg_drop;
-    /* owned-result-of-local-argument-leaks: an EX_BOOL_LIT `false` that the
-     * C emitter reads as "do these two locals hold different words?" -- the
-     * guard of the drop of owned_same_a, a local bound to a call that hands
-     * back the local owned_same_b or a fresh container.  Any other reader
-     * sees `false`: no drop, a leak at worst, never a double free. */
-    struct Binding *owned_same_a;
-    struct Binding *owned_same_b;
-    /* owned-get-or-default-local-leaks: on a fresh leaf of such an init,
-     * the flag it sets (Binding.owned_ovf_flag); on an EX_BOOL_LIT guard, the
-     * flag it reads.  An emitter that has not declared the flag in scope
-     * emits neither: no drop, a leak at worst. */
-    struct Binding *owned_ovf_set;
-    struct Binding *owned_ovf_read;
     union {
         bool         b;
         int64_t      i;

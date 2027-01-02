@@ -1422,69 +1422,10 @@ static void emit_tail_void_return(EmitCtx *ctx, Buf *body) {
     buf_puts(body, "return;\n");
 }
 
-/* fresh-option-arg-to-tail-self-call-loop-leaks: does this self tail call
- * hand fd->params[i] a FRESH sum box its function provably does not keep?  The
- * same question the non-tail self call's drop-after stamp answers
- * (elab_stamp_self_call_sum_drops); here there is no "after", so the loop
- * takes the box instead. */
-/* self-tail-call-fresh-container-leaks: does every variable of a parameter's
- * drop name that parameter?  (A specialized clone's parameters are other
- * bindings than the ones the drop was elaborated over.) */
-typedef struct { const Binding *p; bool ok; } TcoDropNames;
-static bool tco_drop_names_visit(const Expr *e, void *ud) {
-    TcoDropNames *s = (TcoDropNames *)ud;
-    if (e->kind == EX_VAR && e->as.var.binding != s->p) s->ok = false;
-    cps_visit_children(e, tco_drop_names_visit, ud);
-    return false;
-}
-
-/* self-tail-call-fresh-container-leaks: is fd->params[i] a container
- * parameter whose fresh argument a self tail call's loop may own
- * (elab_owned_stamp_self_tail_drops)?  The lend bit is read again here, final
- * once every function is elaborated. */
-/* The binding whose owned facts describe fd's parameters: its own, or --
- * named-let-loop-owned-container-leaks -- the named let's loop binding a
- * lifted loop's facts were inferred on (elab_owned_named_loop), whose
- * parameter indices start after the env. */
-static const Binding *tco_facts(const FnDef *fd) {
-    const Binding *fb = fd->binding;
-    return (fb && fb->owned_loop_of) ? fb->owned_loop_of : fb;
-}
-
-static bool tco_ct_param(const FnDef *fd, uint32_t i) {
-    const Binding *fb = tco_facts(fd);
-    uint32_t off = tco_env_offset(fd);
-    if (!fb || i >= fd->n_params || i < off || (off && fb == fd->binding)) return false;
-    uint32_t j = i - off;
-    if (j >= 32 || !(fb->owned_tco_mask & (1u << j)) || !fb->owned_tco_drops ||
-        !fb->owned_tco_drops[j])
-        return false;
-    /* (lent, or -- accumulate-and-return-self-tail-call-leaks -- handed back
-     * as the result, which each return compares against) */
-    uint32_t ok = fb->owned_vec_nonretain_mask;
-    if (fb->owned_tco_ret_cmp) ok |= fb->owned_vec_returns_param_mask;
-    if (!(ok & (1u << j))) return false;
-    TcoDropNames s = { fd->params[i], true };
-    tco_drop_names_visit(fb->owned_tco_drops[j], &s);
-    return s.ok;
-}
-
-/* tco_ct_param's drop of fd->params[i]. */
-static Expr *tco_ct_drop(const FnDef *fd, uint32_t i) {
-    return tco_facts(fd)->owned_tco_drops[i - tco_env_offset(fd)];
-}
-
 static bool tco_arg_owned_fresh(EmitCtx *ctx, const FnDef *fd, uint32_t off,
                                 const Expr *call, uint32_t i) {
     const Binding *fb = fd->binding;
     uint32_t ai = i - off;
-    if (i >= off && ai < call->as.call_.n_args && tco_ct_param(fd, i)) {
-        for (const Expr *a = call->as.call_.args[ai]; a; a = a->as.ascribe_.inner) {
-            if (a->owned_tco_fresh) return true;
-            if (a->kind != EX_ASCRIBE) break;
-        }
-        return false;
-    }
     if (!fb || i < off || ai >= 32 || ai >= call->as.call_.n_args ||
         !(fb->nonretain_sum_param_mask & (1u << ai)))
         return false;
@@ -1505,9 +1446,7 @@ static bool tco_own_scan_visit(const Expr *e, void *ud) {
  * bits).  Only a function whose own result is a non-pointer scalar: nothing
  * it returns can point into the box (the mask's result gate). */
 static uint64_t tco_owned_params(EmitCtx *ctx, const Expr *fn_e, FnDef *fd) {
-    const Binding *ofb = tco_facts(fd);
-    if (!fd->binding ||
-        (!fd->binding->nonretain_sum_param_mask && !(ofb && ofb->owned_tco_mask)))
+    if (!fd->binding || !fd->binding->nonretain_sum_param_mask)
         return 0;
     const char *rc = ctx->current_fn_ret_ctype;
     if (!rc || strcmp(rc, "tur_tagged_t") == 0) return 0;
@@ -1515,16 +1454,14 @@ static uint64_t tco_owned_params(EmitCtx *ctx, const Expr *fn_e, FnDef *fd) {
      * compared at each return instead (owned_tco_ret_cmp); a sum box's
      * parameter still wants a result that cannot point into it. */
     bool ret_ptr = strchr(rc, '*') != NULL;
-    if (ret_ptr && !ofb->owned_tco_ret_cmp) return 0;
+    if (ret_ptr) return 0;
     TcoOwnScan s = { ctx, fd, tco_env_offset(fd), 0 };
     tco_own_scan_visit(fd->body, &s);
     for (uint32_t i = 0; i < fd->n_params && i < 64; i++) {
         if (!(s.mask & (1ull << i))) continue;
         Type pt = tco_param_type(ctx, fn_e, fd, (uint8_t)i);
         if (tco_param_kept(ctx, fn_e, fd, i) ||
-            (ofb->owned_tco_ret_cmp && !tco_ct_param(fd, i)) ||
-            (!tco_ct_param(fd, i) &&
-             emit_sum_box_drop_kind(ctx, emit_type_c_name(ctx, pt), pt) < 0))
+            emit_sum_box_drop_kind(ctx, emit_type_c_name(ctx, pt), pt) < 0)
             s.mask &= ~(1ull << i);
     }
     return s.mask;
@@ -2478,7 +2415,6 @@ static void emit_tail(EmitCtx *ctx, Buf *body, const Expr *fn_e, FnDef *fd,
                 for (uint32_t i = 0; i < e->as.let_.n; i++) {
                     const Binding *b = e->as.let_.bindings[i].binding;
                     char *bn = name_for_binding(ctx, b);
-                    emit_ovf_decl(ctx, body, b);
                     char *iv = emit_value(ctx, body, e->as.let_.bindings[i].init);
                     char *hoist_src = emit_let_hoist_mark_take(e, iv);
                     if (g_opt_owned_sig && hoist_src) osig_note_base_free(b);
@@ -7764,11 +7700,7 @@ static void emit_fn_def_body(EmitCtx *ctx, Buf *file, const Expr *e) {
             int saved_indent = ctx->indent;
             ctx->indent = 0;
             Type pt = tco_param_type(ctx, e, fd, (uint8_t)i);
-            if (tco_ct_param(fd, i))
-                /* (a container the loop owns: its parameter's drop) */
-                emit_stmt(ctx, &fb, tco_ct_drop(fd, i));
-            else
-                emit_pending_drop_stmt(ctx, &fb,
+            emit_pending_drop_stmt(ctx, &fb,
                                        emit_sum_box_drop_kind(ctx, emit_type_c_name(ctx, pt), pt),
                                        pn, pt);
             ctx->indent = saved_indent;
@@ -7777,13 +7709,7 @@ static void emit_fn_def_body(EmitCtx *ctx, Buf *file, const Expr *e) {
             size_t L = strlen(fb.data);
             while (L && (fb.data[L - 1] == ' ' || fb.data[L - 1] == ';')) fb.data[--L] = '\0';
             Buf stmt; buf_init(&stmt);
-            if (tco_facts(fd)->owned_tco_ret_cmp && tco_ct_param(fd, i))
-                /* accumulate-and-return-self-tail-call-leaks: never the
-                 * container being returned */
-                buf_printf(&stmt, "if (__tur_lown_%u && (void *)(intptr_t)(%s) != "
-                                  TCO_LRET_TOKEN ") { %s; }", i, pn, fb.data);
-            else
-                buf_printf(&stmt, "if (__tur_lown_%u) { %s; }", i, fb.data);
+            buf_printf(&stmt, "if (__tur_lown_%u) { %s; }", i, fb.data);
             buf_putc(&stmt, '\0');
             any_scope_drops_push(ctx, stmt.data);
             buf_free(&stmt);

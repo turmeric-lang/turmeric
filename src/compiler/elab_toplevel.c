@@ -955,11 +955,7 @@ static Expr *elab_form_impl(Elab *e, Form *f) {
                     }
                 }
             }
-            /* UT1: Check for use-after-consume of a unique binding (more specific than generic move) */
-            /* (a drop the owned pass builds for a local moved on some paths
-             * only names it on the paths that still own it:
-             * elab_owned_drop_reads_maybe_moved) */
-            if (b->is_unique && b->is_moved && !elab_owned_drop_reads_maybe_moved(b)) {
+            if (b->is_unique && b->is_moved) {
                 e0201_second_use(b, f->span);
                 return NULL;
             }
@@ -3544,7 +3540,6 @@ Expr *elaborate_program_session(Arena *arena, SymbolTable *st,
         e.adt_lend_pending_lets  = NULL;
         e.adt_mask_pending_fns   = NULL;
         e.rc_read_pending        = NULL;
-        e.owned_tent_pending     = NULL;
         /* PS4: everything defined so far belongs to earlier turns. */
         e.turn_continues_session = true;
         e.turn_start_n_globals   = e.global.n;
@@ -4293,9 +4288,7 @@ Expr *elaborate_program_session(Arena *arena, SymbolTable *st,
     /* byval-adt-lend-across-mutual-recursion: and every mask is final, so a
      * move into a forward callee can be read as the lend it may be. */
     elab_adt_lend_resolve_pending(&e);
-    /* owned-containers P7: the same for a scope drop that took a lend to a
-     * cycle's forward callee. */
-    elab_owned_resolve_tentative_lends(&e);
+    /* ...and an R1 move of a forward callee's result can be checked. */
     elab_owned_resolve_deferred_reads(&e);
     /* owned-signatures-spike-plan: the whole-program summary pass.  From
      * here on the emitter and the CPS pass see owned-containers' frees. */

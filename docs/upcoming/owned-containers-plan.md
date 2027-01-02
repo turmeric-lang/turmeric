@@ -15,13 +15,21 @@
 > earlier version of this line said nothing could reach that analysis once
 > the flag was gone; that was wrong, and
 > [owned-signatures-spike-plan](owned-signatures-spike-plan.md), "Step 8,
-> thirty-eighth part", has what was measured. **What is left: what only
-> the deleted hooks filled in.** 40 fields (the old flag's "places", a
-> `^mut` global that owned its value, among them) have no code left that
-> writes them, and the 280 places that read one, 226 of them in
-> `elab_owned.c` and the rest in the emitter and the continuation-passing
-> pass, are dead and not yet deleted. This plan moves to `docs/archive/`
-> when that is gone, not before: P8 below is not done and will not be.
+> thirty-eighth part", has what was measured. **What only the hooks
+> filled in is deleted as well** (third change, same day): 67 fields no code wrote any more,
+> the 279 functions that could only be reached through a read of one, and
+> most of the "places" machinery (a `^mut` global that owned its value),
+> 9,080 lines, again with the 4,888 programs' output unchanged.
+> `elab_owned.c` is 15,911 lines. **What is left** is listed in
+> [owned-signatures-spike-plan](owned-signatures-spike-plan.md), "Step 8,
+> thirty-ninth part": old code that still runs and whose answer nothing
+> may use (not measured), the place table in the runtime and the code
+> that can still build a call to it, the internal switch
+> `g_opt_owned_containers`,
+> the file `elab_owned.c` as the home of what `owned-sig` uses, three
+> error codes, and comments that name deleted code. This plan moves to
+> `docs/archive/` when that is gone, not before: P8 below is not done and
+> will not be.
 > What follows is
 > the state when work stopped on 2026-12-17 (written 2026-12-09, last
 > touched by PR #1548 on 2026-12-22). P1-P7 are built behind

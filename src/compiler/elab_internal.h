@@ -1073,24 +1073,9 @@ typedef struct Elab {
      * lists. */
     struct AdtLendPendingMove *adt_lend_pending_moves;
     struct AdtLendPendingLet  *adt_lend_pending_lets;
-    /* owned-containers P7: scope drops that took a lend to a callee not
-     * inferred yet (a cycle's forward reference), checked once every body
-     * is (elab_owned_resolve_tentative_lends).  Arena memory. */
-    void *owned_tent_pending;
-    /* ...functions whose owned facts wait on a callee's
-     * (elab_owned_reinfer_forward), and R2 lends to such a callee checked
-     * once every fact is final (elab_owned_resolve_deferred_reads). */
-    void *owned_reinfer_pending;
-    void *owned_r2_pending;
     /* ...and R1 moves of such a callee's result into a `^own` slot (a
      * recursive or forward builder's), taken as owners until then. */
     void *owned_r1_pending;
-    /* P7: reads of a global place's element held in a `let`, checked
-     * against takes once every callee's facts are final. */
-    void *owned_place_reads;
-    /* P5/P7: calls to check against their callee's owned_held_* facts (a
-     * callback or a global handed beside a container the callee reads). */
-    void *owned_held_calls;
     struct AdtMaskPending     *adt_mask_pending_fns;
     uint64_t          borrow_clock;
     uint64_t         *borrow_loop_marks;
@@ -2702,7 +2687,6 @@ bool osig_type_reaches_container(Elab *e, const Type *t);
 Expr *osig_build_drop_replaced(Elab *e, Binding *v, uint32_t mask, Span span);
 bool owned_container_type(const Type *t);
 int64_t elab_owned_value_desc(const Type *t);
-bool elab_owned_drop_reads_maybe_moved(const Binding *b);
 /* returned-sum-closure-payload-never-dropped: a `match` written in place on a
  * call of a user function returning a by-value sum of closures, bound to a
  * `let` of its own, whose drop the emitter decides
@@ -2724,11 +2708,10 @@ void elab_rc_release_fresh_operand(Elab *e, Expr *node, Expr **slot);
 void elab_rc_release_fresh_field_read(Elab *e, Expr *node);
 Expr *elab_hoist_localowned_scrutinee(Elab *e, Expr *m);   /* elab_forms.c */
 bool owned_vec_init_is_fresh(const Expr *init);
-void elab_owned_resolve_tentative_lends(Elab *e);
 void elab_owned_resolve_deferred_reads(Elab *e);
-/* owned-containers-plan P6: a `^mut` global holding a closure is a place. */
+/* Forget what the last compile in this process left in elab_owned.c's
+ * tables. */
 void elab_owned_reset_places(void);
-extern const Form *g_ov_place_tail_form;
 void owned_vec_infer_masks(Binding *b, Binding *const *params, uint32_t n_params,
                            const Expr *body);
 /* P7: the parameters of the defn whose body is being elaborated (a call

@@ -5142,8 +5142,6 @@ static bool let_binding_sum_box_freeable(EmitCtx *ctx, const Expr *e,
     if (!d->plain || !d->bind_c || strcmp(d->bind_c, "int64_t") != 0 ||
         !d->init_recorded_i64)
         return false;
-    /* owned-containers-plan P5: the owned drop walks every node of it */
-    if (b && b->owned_dsum_walked) return false;
     const Expr *fin = e->as.let_.bindings[i].init;
     while (fin && fin->kind == EX_ASCRIBE) fin = fin->as.ascribe_.inner;
     if (!emit_init_owns_fresh_sum(ctx, fin)) return false;
@@ -8990,7 +8988,6 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
         const Binding *b = e->as.let_.bindings[i].binding;
         char *bn = name_for_binding(ctx, b);
         if (knot) letrec_knot_owner(ctx, e, i);
-        emit_ovf_decl(ctx, body, b);
         char *iv = emit_value(ctx, body, e->as.let_.bindings[i].init);
         /* A unit that declares an effect binds a constructor's call arguments
          * out ahead of it (elab_hoist_control_operands), each into a temp the
@@ -10273,23 +10270,6 @@ void emit_frame_push_defer(EmitCtx *ctx, Buf *body, const char *frame_var,
     if (!defer_expr) return;   /* a per-spec drop with nothing to drop here */
     uint8_t n_captures = it->as.defer_.n_captures;
     Binding **captures = it->as.defer_.captures;
-    /* owned-get-or-default-local-leaks: a drop guarded by a local's flag
-     * reads it in the thunk -- capture it beside the local. */
-    const Expr *gd = it->as.defer_.body;
-    if (gd && gd->kind == EX_IF && gd->as.if_.cond && gd->as.if_.cond->kind == EX_BOOL_LIT &&
-        gd->as.if_.cond->owned_ovf_read && n_captures < UINT8_MAX &&
-        emit_ovf_live(ctx, gd->as.if_.cond->owned_ovf_read)) {
-        Binding *fb = gd->as.if_.cond->owned_ovf_read;
-        bool have = false;
-        for (uint8_t j = 0; j < n_captures && !have; j++) have = captures[j] == fb;
-        if (!have && ctx->type_arena) {
-            Binding **c2 = (Binding **)arena_alloc(ctx->type_arena,
-                                                   (n_captures + 1u) * sizeof(Binding *));
-            if (n_captures) memcpy(c2, captures, n_captures * sizeof(Binding *));
-            c2[n_captures++] = fb;
-            captures = c2;
-        }
-    }
 
     if (n_captures == 0) {
         /* No captures - generate thunk */
@@ -13467,58 +13447,6 @@ bool emit_ovf_live(const EmitCtx *ctx, const Binding *fb) {
     return false;
 }
 
-void emit_ovf_decl(EmitCtx *ctx, Buf *body, const Binding *b) {
-    /* (full: not declared, so neither its leaves nor its drop name it) */
-    if (!b || !b->owned_ovf_flag || ctx->n_ovf_live >= 32) return;
-    char *fn = name_for_binding(ctx, b->owned_ovf_flag);
-    indent_buf(body, ctx->indent);
-    buf_printf(body, "bool %s = false; (void)%s;\n", fn, fn);
-    free(fn);
-    ctx->ovf_live[ctx->n_ovf_live++] = b->owned_ovf_flag;
-}
-
-/* accumulate-and-return-self-tail-call-leaks, the caller's side
- * (ov_stamp_rarg): bind the fresh argument, make the call, and free the
- * argument unless the call handed it back. */
-static char *emit_rarg_call(EmitCtx *ctx, Buf *body, const Expr *e) {
-    Expr *ce = (Expr *)e;
-    uint32_t i = ce->owned_rarg_idx;
-    Expr *orig = ce->as.call_.args[i];
-    Binding *tb = ce->owned_rarg_bind;
-    char *av = emit_value(ctx, body, orig);
-    char *tn = name_for_binding(ctx, tb);
-    Type at = emit_resolve_type(ctx, orig->type);
-    indent_buf(body, ctx->indent);
-    buf_printf(body, "%s %s = %s;\n", emit_type_c_name(ctx, at), tn, av);
-    free(av);
-    Expr v;
-    memset(&v, 0, sizeof v);
-    v.kind = EX_VAR;
-    v.type = orig->type;
-    v.span = orig->span;
-    v.as.var.binding = tb;
-    ce->as.call_.args[i] = &v;
-    const Expr *saved = ctx->rarg_active;
-    ctx->rarg_active = e;
-    char *cv = emit_value(ctx, body, e);
-    ctx->rarg_active = saved;
-    ce->as.call_.args[i] = orig;
-    char *r = fresh_tmp(ctx);
-    indent_buf(body, ctx->indent);
-    buf_printf(body, "%s %s = %s;\n", emit_type_c_name(ctx, emit_resolve_type(ctx, e->type)),
-               r, cv);
-    free(cv);
-    indent_buf(body, ctx->indent);
-    buf_printf(body, "if ((void *)(intptr_t)(%s) != (void *)(intptr_t)(%s)) {\n", r, tn);
-    ctx->indent++;
-    emit_stmt(ctx, body, ce->owned_rarg_drop);
-    ctx->indent--;
-    indent_buf(body, ctx->indent);
-    buf_puts(body, "}\n");
-    free(tn);
-    return r;
-}
-
 /* A match binder's read of its scrutinee's field is cast to the binder's C
  * type -- except when that type is a struct (`tur_adt_*`, `tur_tagged_t`):
  * the field already has it, and gcc/clang take a same-type struct cast as a
@@ -13562,22 +13490,6 @@ char *emit_value(EmitCtx *ctx, Buf *body, const Expr *e) {
      * verbatim (the suspended sub-expression's already-delivered value). */
     for (uint8_t i = 0; i < ctx->n_sub_holes; i++)
         if (ctx->sub_holes[i] == e) return strdup(ctx->sub_names[i]);
-    if (e && e->kind == EX_CALL && e->owned_rarg_bind && e->owned_rarg_drop &&
-        ctx->rarg_active != e && e->owned_rarg_idx < e->as.call_.n_args)
-        return emit_rarg_call(ctx, body, e);
-    /* owned-get-or-default-local-leaks: a fresh leaf of a container local's
-     * `if`/`match` init records that it ran, inside its own branch. */
-    if (e && e->owned_ovf_set && ctx->ovf_active != e && emit_ovf_live(ctx, e->owned_ovf_set)) {
-        const Expr *saved = ctx->ovf_active;
-        ctx->ovf_active = e;
-        char *v = emit_value(ctx, body, e);
-        ctx->ovf_active = saved;
-        char *fn = name_for_binding(ctx, e->owned_ovf_set);
-        indent_buf(body, ctx->indent);
-        buf_printf(body, "%s = true;\n", fn);
-        free(fn);
-        return v;
-    }
     /* emit-depth-guard-loses-race-with-asan-stack: the counter is a proxy for
      * stack headroom, and on an ASan-instrumented build the redzone-inflated
      * frames of this three-frame cycle (emit_value -> emit_value_dispatch ->
@@ -15428,31 +15340,6 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
         case EX_DYN_METHOD: return emit_dyn_method(ctx, body, e);
         case EX_NIL_LIT:  return atom_nil();
         case EX_BOOL_LIT:
-            /* owned-get-or-default-local-leaks: the guard of a drop of a local
-             * a fresh leaf may have filled -- its flag, while declared here. */
-            if (e->owned_ovf_read) {
-                if (!emit_ovf_live(ctx, e->owned_ovf_read)) return strdup("0");
-                char *fn = name_for_binding(ctx, e->owned_ovf_read);
-                size_t n = strlen(fn) + 4;
-                char *o = (char *)malloc(n);
-                if (!o) { fprintf(stderr, "tur: oom\n"); abort(); }
-                snprintf(o, n, "(%s)", fn);
-                free(fn);
-                return o;
-            }
-            /* owned-result-of-local-argument-leaks: the guard of a drop of a
-             * local that may be another local's container. */
-            if (e->owned_same_a && e->owned_same_b) {
-                char *a = name_for_binding(ctx, e->owned_same_a);
-                char *b = name_for_binding(ctx, e->owned_same_b);
-                size_t n = strlen(a) + strlen(b) + 64;
-                char *o = (char *)malloc(n);
-                if (!o) { fprintf(stderr, "tur: oom\n"); abort(); }
-                snprintf(o, n, "((void *)(intptr_t)(%s) != (void *)(intptr_t)(%s))", a, b);
-                free(a);
-                free(b);
-                return o;
-            }
             return atom_bool(e->as.b);
         case EX_INT_LIT:  return atom_int_typed(e->as.i, e->type.kind);
         case EX_FLOAT_LIT:

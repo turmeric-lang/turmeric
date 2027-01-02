@@ -6545,11 +6545,6 @@ bool drop_glue_handed_by_return(const Expr *d, const Expr *ret) {
  * `(rc/drop x)`, `(drop! (.f o))` or a Drop-method call on `x`. */
 static const Binding *emit_drop_glue_root(const Expr *d) {
     const Expr *arg = NULL;
-    /* (under the guard of owned-result-of-local-argument-leaks: the drop it
-     * runs where the local is not the other one's container) */
-    if (d->kind == EX_IF && d->as.if_.cond && d->as.if_.cond->kind == EX_BOOL_LIT &&
-        (d->as.if_.cond->owned_same_a || d->as.if_.cond->owned_ovf_read) && d->as.if_.then_)
-        d = d->as.if_.then_;
     if (d->kind == EX_RC_DROP) arg = d->as.rc_drop_.expr;
     else if (d->kind == EX_BUILTIN && d->as.builtin.n == 1) arg = d->as.builtin.args[0];
     else if (d->kind == EX_CALL && d->as.call_.n_args == 1) arg = d->as.call_.args[0];
@@ -12271,16 +12266,9 @@ static bool own_expr(const Expr *e) {
     if (e && e->owned_not_exclusive) return false;
     e = own_peel(e);
     if (!e || e->owned_not_exclusive) return false;
-    /* owned-containers-plan P5: a part call whose value its `let` local owns
-     * alone -- the scope walks the root but for it (ov_part_walk_drop). */
-    if (e->kind == EX_CALL && e->owned_part_owner) return true;
     switch (e->kind) {
         case EX_VAR: {
             const Binding *b = e->as.var.binding;
-            /* owned-containers-plan P7: a deep sum place's old value its
-             * `set!` hands to a rebuild function, proved unshared
-             * (owned_place_rebuild_finalize). */
-            if (e->owned_place_handoff) return true;
             if (!b || b->is_global || b->is_borrow) return false;
             if (own_map_get(&g_own_captured, b, NULL)) return false;
             if (own_map_get(&g_own_set, b, NULL)) return true;
@@ -13103,8 +13091,6 @@ static bool own_let_match_discharges(EmitCtx *ctx, const FnDef *fd, const Expr *
     if (!xs || xs->is_param || xs->is_global || xs->is_borrow ||
         xs->drops_local_owned)
         return false;
-    /* A deep sum local the owned-containers walk frees whole. */
-    if (xs->owned_dsum_walked) return false;
     if (!emit_own_binding_owned(ctx, xs)) return false;
     if (own_map_get(&g_own_captured, xs, NULL)) return false;
     OwnLetFind lf = { xs, NULL, 0 };
