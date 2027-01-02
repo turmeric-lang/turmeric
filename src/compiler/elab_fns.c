@@ -175,15 +175,9 @@ static bool fresh_sum_walk(const Expr *e, Binding **params, uint32_t n_params,
  * keeps `r` apart from the tail that returns it.  The tail is peeled through
  * `do` and ascriptions only; an `r` returned from inside an `if` or `match`
  * arm stays not-fresh, the safe answer. */
-/* The value item of a `do`: its last, past the owned-containers drops
- * trailing it (elab_owned.c's ov_drop_defer -- a container dropped after a
- * leaf that does not hand it on), which yield nothing.  NULL when empty. */
+/* The value item of a `do`: its last.  NULL when empty. */
 static const Expr *fresh_do_value(const Expr *e) {
     uint32_t n = e->as.do_.n;
-    while (n > 1 && e->as.do_.items[n - 1] &&
-           e->as.do_.items[n - 1]->kind == EX_DEFER &&
-           e->as.do_.items[n - 1]->as.defer_.owned_container_drop)
-        n--;
     return n ? e->as.do_.items[n - 1] : NULL;
 }
 
@@ -292,14 +286,13 @@ static bool fresh_let_binding_returned(const Expr *e, Binding **params,
         bool ok = true;
         if (nrv) esc_set_ignored_tails(rv, nrv);
         /* (an owned-containers drop trailing the value -- a guard that reads
-         * `b`'s words to decide whether to free an argument `b` may wrap,
-         * ov_wrap_guard_drop -- keeps nothing of it) */
+         * `b`'s words to decide whether to free an argument `b` may wrap --
+         * keeps nothing of it) */
         const Expr *bd = e->as.let_.body;
         while (bd && bd->kind == EX_ASCRIBE) bd = bd->as.ascribe_.inner;
         if (bd && bd->kind == EX_DO) {
             for (uint32_t k = 0; ok && k < bd->as.do_.n; k++) {
                 const Expr *it = bd->as.do_.items[k];
-                if (it && it->kind == EX_DEFER && it->as.defer_.owned_container_drop) continue;
                 if (esc(it, b, tail, g_fresh_reaped, set_ok, NULL))
                     ok = false;
             }
@@ -17300,10 +17293,6 @@ static Expr *elab_fn_impl(Elab *e, const Form *call) {
             b->is_borrow = true;
             next_param_borrow = false;
         }
-        /* owned-containers-plan P4: a call through a lambda is not checked
-         * against its parameters, so a lambda's parameter is never inferred
-         * consuming the way a defn's is. */
-        b->owned_lambda_param = true;
         /* A#1 (bare-fat-lambda-param-plan): a bare ^fat lambda param holds a
          * fat-closure box.  Default it to :ptr<void> + is_fat so (g x) routes
          * through the fat-dispatch path; a later `:(fn [...] :T)` annotation

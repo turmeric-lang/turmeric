@@ -1,8 +1,8 @@
 # mut-container-arg-read-after-later-argument-sets-it
 
-> **Under `--enable=owned-sig`** (measured 2026-12-24; `owned-sig` replaces
-> `owned-containers`, decided 2026-12-23): `tools/spike/reports/mut-container-arg-read-after-later-argument-sets-it.0.tur` leaks 112 B with no flag, leaks 56 B with `owned-containers` and is refused (TUR-E0724) with `owned-sig`. Of the 1 fixture this report names, built with `owned-sig` and none of their own flags: 1 are refused. **Still open**: the change of flag does not close it. Run it again with
-> `bash tools/spike/owned-reports.sh mut-container-arg-read-after-later-argument-sets-it`; the table for every report is in
+> **Under `--enable=owned-sig`** (measured 2027-01-02; `owned-sig` replaced
+> `owned-containers`, which was removed on 2027-01-01): `tools/spike/reports/mut-container-arg-read-after-later-argument-sets-it.0.tur` leaks 112 B with no flag and is refused (TUR-E0724) with `owned-sig`. Of the 1 fixture this report names, built with `owned-sig` and none of their own flags: 1 are refused. **Still open.** Run it again with
+> `bash tools/spike/owned-reports.sh mut-container-arg-read-after-later-argument-sets-it`; the table of 2026-12-24, which still had a column for the removed flag, is in
 > [owned-signatures-spike-plan](../upcoming/owned-signatures-spike-plan.md), "Step 8, third part".
 
 Severity: low (the compiled engines disagree with the interpreter; flag off,

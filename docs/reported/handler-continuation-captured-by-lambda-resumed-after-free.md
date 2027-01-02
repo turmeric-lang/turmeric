@@ -1,8 +1,8 @@
 # A handler continuation captured by a lambda that outlives the handle is resumed after free
 
-> **Under `--enable=owned-sig`** (measured 2026-12-24; `owned-sig` replaces
-> `owned-containers`, decided 2026-12-23): `tools/spike/reports/handler-continuation-captured-by-lambda-resumed-after-free.0.tur` has a memory error with no flag, has a memory error with `owned-containers` and has a memory error with `owned-sig` (which says TUR-W0725). **Still open**: the change of flag does not close it. Run it again with
-> `bash tools/spike/owned-reports.sh handler-continuation-captured-by-lambda-resumed-after-free`; the table for every report is in
+> **Under `--enable=owned-sig`** (measured 2027-01-02; `owned-sig` replaced
+> `owned-containers`, which was removed on 2027-01-01): `tools/spike/reports/handler-continuation-captured-by-lambda-resumed-after-free.0.tur` has a memory error with no flag and has a memory error with `owned-sig` (which says TUR-W0725). **Still open.** Run it again with
+> `bash tools/spike/owned-reports.sh handler-continuation-captured-by-lambda-resumed-after-free`; the table of 2026-12-24, which still had a column for the removed flag, is in
 > [owned-signatures-spike-plan](../upcoming/owned-signatures-spike-plan.md), "Step 8, third part".
 
 **Severity: medium (use-after-free in accepted code).** Found 2026-12-13 while

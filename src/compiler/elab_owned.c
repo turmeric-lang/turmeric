@@ -238,10 +238,7 @@ static bool ov_def_reaches_container(const AdtDef *def) {
 }
 
 /* P7: does a value of `t` hold a closure in a sum's constructor -- `(Run
- * (fn ...))`, `(Some f)`, through the sums and structs it holds?  A struct's
- * own closure field is a struct place's business (P7 S3); in a sum nothing
- * but a sum place (OV_CSUM_PLACE) frees it, so a `set!` of a global that is
- * no place would leak it, and TUR-E0722 refuses it. */
+ * (fn ...))`, `(Some f)`, through the sums and structs it holds? */
 static bool ov_csum_type_closure(const Type *ft);
 static bool ov_csum_type_cstruct(const Type *ft);
 static bool ov_optc_cstruct(const Type *t);
@@ -305,7 +302,7 @@ static bool ov_scalar_kind(TypeKind k) {
 }
 
 /* P7: how a by-value sum's payload is held, field by field, once its type
- * arguments are put in -- the question both ov_scalar_sum and
+ * arguments are put in -- the question both ov_scalar_sum_d and
  * ov_glued_sum ask.  A sum is laid out as a tag and a union, copied whole,
  * and a container rides it in a box of its own (the wide by-value element
  * box vec-free frees):
@@ -420,8 +417,7 @@ static bool ov_glued_sum_one_box(const Type *t) {
  * plain structs (inline, or in a payload box of their own).  An element of
  * one is a box (the container's) holding the sum, as a glued sum's is: the
  * container frees the live constructor's closures and payload boxes through
- * the program's glue for the type (kind 5), then the box.  A match on a read
- * of one binds views of its closures (ov_match_on_node). */
+ * the program's glue for the type (kind 5), then the box. */
 static bool ov_csum_type_closure(const Type *ft);
 static bool ov_vcsum_elem(const Type *t);
 static bool ov_fsum_elem(const Type *t) {
@@ -561,8 +557,7 @@ static bool ov_owns_nothing(Type t, int depth) {
 
 
 
-/* The `set!` under a `(let [__ov_mut_old v] (set! v NEW) DROP)` that
- * ov_mut_set_patch made of it, or NULL. */
+/* The `set!` under a `(let [__ov_mut_old v] (set! v NEW) DROP)`, or NULL. */
 static const Expr *ov_mut_set_patched(const Expr *x) {
     if (!x || x->kind != EX_LET || x->as.let_.n != 1) return NULL;
     const Binding *ob = x->as.let_.bindings[0].binding;
@@ -593,11 +588,6 @@ static const char *ov_fn_name(const Binding *fb) {
     return (fb && fb->name) ? fb->name->name : NULL;
 }
 
-/* P7: is `x` a take (vec-pop!, vec-remove!, vec-replace!, mutmap-take!) of
- * a struct of containers (ov_cstruct_elem) a container owned?  It hands the
- * caller everything the struct holds: its containers (ov_struct_field_drops'
- * `whole`), and its closures, which the base compiler's fn-field drop then
- * frees with the local (elab_forms.c fnfield_fresh_walk). */
 static bool ov_cstruct_elem(const Type *t);
 static const char *ov_fn_name(const Binding *b);
 
@@ -615,11 +605,6 @@ static const Symbol *g_ov_cur_fn;
 
 static Type ov_csum_field_type(const Type *t, const CtorDef *c, uint32_t fi);
 
-
-/* The move of `v` (an R1 move, Binding.owned_moves) the statement `a` is --
- * an argument of a store primitive's call, `(vec-push! out v)` -- or NULL.
- * (A store primitive stores last: nothing that could panic runs after the
- * container is the owner's.) */
 static const char *ov_fn_name(const Binding *fb);
 
 /* P5: a lambda that captures the handle lends it while it is called -- when
@@ -634,17 +619,6 @@ static const char *ov_fn_name(const Binding *fb);
 bool closure_binding_escapes(const Expr *e, const Binding *b);
 bool closure_let_binding_escapes(const Expr *let, uint32_t idx);
 
-/* owned-param-wrapped-in-sum-other-path-leaks: the container local `v` of a
- * `let` whose value is a call that builds its value over `v` on one path and
- * keeps it nowhere else (ov_wrap_view_call) -- `(let [v (read)] (validate
- * v))`.  The value holds `v` or nothing of it, so the scope hands `v` on
- * where it holds it and frees it where it does not (ov_wrap_tail_handoff:
- * a guard on the value's words), and the value is fresh where `v` is
- * (ov_let_wrap_tail_fresh).  The rest of the scope must only lend `v`.  The
- * slot of the call -- or of a later local of the `let` bound to it, or of the
- * drop side's rewrite of either, a `let` of an OV_WT_PREFIX local -- or NULL;
- * the call in *callp. */
-#define OV_WT_PREFIX "__ov_wt_"
 
 static const AdtDef *ov_field_part(const AdtDef *def, uint32_t fi, int depth);
 static const AdtDef *ov_field_boxed(const AdtDef *def, uint32_t fi);
@@ -675,7 +649,7 @@ typedef struct OvR1Pending {
     Span                at;
     uint32_t            argi;
     uint8_t             kind;    /* 0 a deep sum, 1 a struct, 2 a container,
-                                  * 3 a local bound to it (owned_returns_global) */
+                                  * 3 a local bound to it */
     bool                filled;
 } OvR1Pending;
 
@@ -689,24 +663,6 @@ static bool ov_cstruct_part_fields(const AdtDef *pd, int depth);
 
 static bool ov_nested_cstruct(const Type *t);
 
-/* ---- P7 S2: a struct lent by reference, and a function that rebuilds it ----
- *
- * A struct place is handed whole to a function by reference, `(render (& g))`
- * to `[s : &State]` (handing the struct itself moves it).  Three facts about
- * a function, each inferred from its body:
- *
- *   owned_struct_lend_mask  a `&T` parameter is only lent: each container
- *                           field read is lent (P5's field walk), the struct
- *                           handed on only to other such parameters.
- *   owned_rebuilds          its result is the struct rebuilt over fresh
- *                           containers or the container fields of one `&T`
- *                           parameter, each at most once, so the free at
- *                           `(set! g (step (& g) dt))` keeps what it hands
- *                           back.
- *   owned_sets_places       the places a call of it may reassign: a rebuild
- *                           that reassigned g itself would park a free of the
- *                           containers it is about to hand back. */
-
 /* The struct a `&T` parameter borrows, when T is one a struct place may
  * have. */
 static const AdtDef *ov_nested_part(const Type *t, int depth);
@@ -718,32 +674,12 @@ static bool ov_def_has_nested_container(const AdtDef *def);
 
 static int64_t ov_elem_desc(const Type *t);
 
-
-/* ---- P5: a deep sum built over a parameter's container ------------------ *
- * `(defn parse-sum [toks i terms] (if done (Sum terms) (do (vec-push! terms
- * x) (parse-sum toks (+ i 1) terms))))` returns a tree that holds the Vec it
- * was handed: fresh where that argument is (owned_sum_param_mask).  Sound
- * when, path by path, the value takes the container at most once -- into a
- * constructor, or handed on to the function's own call at the same place --
- * and every other occurrence only lends it. */
-
-
 static bool ov_def_has_nested_container(const AdtDef *def);
 
 /* P7: a by-value struct a part of containers may be (the fields
  * ov_cstruct_part takes), as a parameter's type. */
 static bool ov_cstruct_part_fields(const AdtDef *pd, int depth);
 
-/* P5/P7: what the value `x` -- a tail of `self`'s body or a `return`'s -- may
- * be, or hold, that its caller does not get to own: a value a global still
- * owns (OV_RG_GLOBAL: the global itself, not a named function, whose every
- * use mints a handle) or one of `self`'s parameters (bit i) -- itself, a
- * field of it, a local or a `match` binder taken from it, a constructor over
- * it, or the value of a call that may hand one of those back
- * (owned_returns_global, owned_returns_param_may; `self`'s own calls add
- * nothing, a least fixed point).  An element read is R2's: it is refused
- * where it may be kept. */
-#define OV_RG_GLOBAL (1ull << 63)
 
 
 /* ------------------------------------------------------------------------- *
@@ -773,12 +709,6 @@ static const AdtDef *ov_cstruct_part(const AdtDef *d, uint32_t fi, int depth);
 
 static bool ov_csum_local_type(const Type *t);
 
-/* P5: `a` is `(unwrap o)` / `(ok-val r)` -- a call of a function that hands
- * back the payload of its parameter (owned_returns_payload_mask) -- over a
- * local optional container or carrier sum that owns it: the payload's take,
- * so a move of the local (R1, ov_own_arg_refusal), whose other paths drop it
- * (ov_move_handoff).  The local's node, or NULL.  (Not a node on the carrier:
- * its box would be the taking path's to free.) */
 static bool ov_csum_is_node(const Type *t);
 
 /* ------------------------------------------------------------------------- *
@@ -1386,8 +1316,7 @@ static Form *ov_optc_free_named(Elab *e, const Type *t, const char *old, Span sp
 static Form *ov_csum_free_named(Elab *e, const Type *t, const char *old, int64_t id, Span sp);
 static bool g_ov_csum_free_local;
 /* P5: the drop of an optional container or carrier sum local `v` -- its
- * scope drop's free -- on a path that still owns it (ov_move_handoff: a take
- * of its payload, `(vec-push! out (unwrap o))`, ran on the others). */
+ * scope drop's free -- on a path that still owns it. */
 static Expr *ov_sum_local_drop_call(Elab *e, const Binding *v, Span span) {
     bool optc = ov_optc_inner(&v->type, NULL);
     bool saved = g_ov_building_drop;
@@ -1423,8 +1352,7 @@ static Expr *ov_drop_call(Elab *e, const Binding *v, const char *field, OvKind k
  * elements with it -- what they own by the field's type (closures, a
  * descriptor, MutableMap value boxes), as a container local's drop frees
  * them: R1 moves every element in and R2 borrows every read, by the element
- * type, wherever the container is.  Its discards -- `vec-set!` on the
- * field -- free what they replace (ov_field_elem_patch). */
+ * type, wherever the container is. */
 static Expr *ov_field_drop_call(Elab *e, const Binding *v, const AdtDef *def, uint32_t fi,
                                 OvKind kind, Span span) {
     const Type *ft = def->ctors[0]->fields[fi].full_type;
@@ -1503,25 +1431,10 @@ static const AdtDef *ov_field_boxed(const AdtDef *def, uint32_t fi);
  * from -- `a` itself, the by-value source of a rebuild chain, `(add (add a
  * 1) 2)`, or each branch of an `if` -- appended to `nodes` as the walk meets
  * them; false when `x` is no such value. */
-/* `dslots` (NULL: none): the arms of an `if` that do not hand `a` on but
- * yield another fresh struct (ov_struct_whole_fresh, and deep for one
- * nesting parts) and never name it, `(if c a (make 1))`, appended -- each to
- * drop `a` whole before it runs (ov_whole_struct_drop_before). */
 static uint32_t ov_rb_count(const Expr *x, const Binding *b);
 
-/* P5: does every use of the struct local `v` in the scope but the nodes
- * `ex` lend each container of its nested inline parts (the path walk
- * ov_struct_nested_drops runs)? */
 typedef struct OvLeaf OvLeaf;
 static uint32_t ov_struct_leaves(const AdtDef *def, OvLeaf *out);
-
-/* P5: a struct local built fresh (ov_struct_whole_fresh) that hands its
- * whole struct on to exactly one rebuild chain -- a later binding's init or
- * the `let`'s value, `(let [s (make) s (add s 1)] ...)` -- and only lends its
- * containers anywhere else: that value owns them all (owned_whole_xfer), so
- * a struct local bound to it drops them, or a function returning it is a
- * fresh rebuild.  The local itself drops none: handing it on is a keep its
- * own field walks refuse. */
 
 /* Point the call `x` at the `-o` twin `to` of its callee, which takes one
  * more argument, the `owned` word.  The stdlib's helpers are inline C over
@@ -1596,21 +1509,6 @@ static bool ov_rb_count_visit(const Expr *c, void *ud) {
     }
 }
 
-/* P5: a deep sum parameter `p` the body's one `match` takes apart -- `(defn
- * app [a : L b : L] : L (match a (Nil) b (Cons v r) (Cons v (app r b))))`.
- * Where every caller hands it an owner (tur-owned-param-own: the base
- * compiler's whole-program own analysis, folded by the backend; false on
- * every other engine), what an arm binds was copied out of the node, so the
- * node is garbage, and so is a field the arm binds but never names.  Each
- * arm starts by freeing them --
- *   (do (if (tur-owned-param-own P)
- *          (do REST (tur-owned-node-release P) 0) 0)
- *       BODY)
- * -- before its body, which keeps a tail call its jump.  The match is on the
- * body's spine (run once per call), `p` named nowhere else, and nothing in
- * the body may capture a continuation that would run the match again.  The
- * frees are built here, while the parameters are in scope, and put in place
- * by ov_rb_attach once the inference makes `p` a rebuild parameter. */
 static bool ov_csum_is_node(const Type *t);
 static int64_t ov_dsum_field_code(const AdtDef *d, uint32_t ci, uint32_t fi);
 static Type ov_csum_field_type(const Type *t, const CtorDef *c, uint32_t fi);
@@ -1634,12 +1532,6 @@ static Type ov_csum_field_type(const Type *t, const CtorDef *c, uint32_t fi);
  * values, containers and nodes.  `*var` is the value's variable node. */
 static int64_t ov_dsum_field_code(const AdtDef *d, uint32_t ci, uint32_t fi);
 
-/* sum-with-container-arm-node-never-freed: a carrier sum node -- a
- * non-generic defdata on the carrier (ov_csum_is_node) -- with a walk table
- * whose fields are containers and plain values alone: a take leaf whose
- * statements move a container binder out, `(Drag v k) (do (vec-push! keep v)
- * 1)`, frees the node's other containers (ov_dsum_rest_free_keep) and
- * releases the node. */
 bool owned_dsum_walkable(const AdtDef *d);
 
 static bool ov_csum_is_node(const Type *t);
@@ -1737,7 +1629,7 @@ static void ov_env_walk(OvEnvUd *u, const Expr *x) {
  * outlives the `let` (elab_byval_capture_escapes) -- `(let [h (Hold 1 (ref
  * 9))] (fn [] : int (deref (.r h))))`.  The `let` keeps its hands off the
  * fields (the lambda's copy still reads them), and nothing released them.
- * Hand them to the env as ov_env_takes hands a container: when that lambda
+ * Hand them to the env: when that lambda
  * is the struct's only holder after it is made (ov_env_walk), made once, its
  * body and everything before it only read the fields, and the env's common
  * checks hold, the env owns the struct and its drop glue releases the fields
@@ -1804,108 +1696,9 @@ bool elab_byval_env_take(Binding *v, const AdtDef *ad, const Expr *const *later,
  * each `set!` the value it replaces. */
 static bool ov_tco_cannot_hold(const Type *t, const AdtDef *self, int depth);
 
-/* ------------------------------------------------------------------------- *
- * R2: a read borrows
- * ------------------------------------------------------------------------- *
- *
- * `vec-get` of an OWNING element -- a closure, for now -- hands out the
- * element's own handle, usable while the container holds it.  So under the
- * flag (elab_owned_check_reads, once per defn body, its lambdas included):
- *
- *   - the read may be called (`((vec-get v 0) x)`), bound by `let`, passed
- *     to a parameter that only calls it (nonretain_param_mask, or ^borrow),
- *     or discarded -- anything else keeps it: TUR-E0720;
- *   - a `let`-bound read obeys the same rules through its name, and may not
- *     be used after an operation that drops or replaces an element of the
- *     container it was read from (evaluation order, both arms of a branch,
- *     two turns of a loop);
- *   - in `((vec-get v 0) args...)` the arguments, evaluated after the read,
- *     may not drop or replace one of v's elements.
- *
- * "Drops or replaces" (ov_may_drop_elems): a call to vec-set!, vec-pop!,
- * vec-drop-last!, vec-free, vec-remove! or vec-replace! on the container (or
- * a local bound to it), the container handed to a callee that may do one
- * (an inline-C callee other than a `#reads` frame or vec-push!, a Turmeric
- * callee without the inferred owned_vec_keeps_elems_mask bit, an indirect
- * callee), or a lambda that captures it.  A container that is not a local or
- * a parameter -- a field, a global -- is P6's (a place the running code can
- * reach); for it, only an explicit drop operation counts.
- */
-
-/* ---- does `x` drop or replace one of the elements of container `c`? ---- */
-
-
-/* ---- deep drops: what a body may drop that a parameter reaches ---- */
-
-
-/* ---- a let-bound read: its uses, and the order against drops ---- */
-
-/* ---- P5/P7: what a function does while it holds a parameter's read ----
- *
- * A read of an element of a container parameter, held across a call through
- * a function parameter, is safe only if the caller's function value leaves
- * the container's elements alone: `run` cannot see that, its caller can.
- * And a global handed to that parameter is not counted for the read (it is
- * a parameter's read), so a call that takes an element out of the global
- * frees it under the read.  R2 records both as the function's owned_held_*
- * facts; a caller is checked against them (elab_owned_resolve_deferred_reads). */
-
-/* ---- the walk over a body: where may a read stand? ---- */
-
-/* ------------------------------------------------------------------------- *
- * P5/P7: owned facts across a cycle of functions
- * ------------------------------------------------------------------------- *
- *
- * A function's owned facts (owned_vec_infer_masks) read its callees' -- a
- * callee not inferred yet is read as keeping what it is handed, so they come
- * out short, never wrong.  fwd_gen_order cannot put every callee first in a
- * cycle: `(defn eval [^borrow e : Ex] (match e (Sum xs) (sum-at xs 0 0) ...))`
- * with `sum-at` (which calls `eval` on its elements) defined after it was
- * inferred keeping `e`, for good -- so `sum-at`'s `(eval (vec-get xs i))`
- * was a false TUR-E0720 and a caller's tree handed to `eval` leaked.
- *
- * So a function whose body calls one whose facts are not final -- not
- * inferred yet, or itself waiting -- waits here (owned_facts_waiting), and is
- * inferred again each time one of those arrives or grows, until none is
- * left.  Every pass reads only facts that hold, so each answer holds; a
- * caller checked against a shorter one stays as conservative as it was.  An
- * R2 lend to a function whose facts are not final is taken for a lend and
- * checked once every fact is (elab_owned_resolve_deferred_reads), where a
- * refusal is reported as it would have been at the call.  A speculative
- * elaboration (a capture frame), whose body and diagnostics may be rolled
- * back, only notes that it waits -- a kept one is never elaborated again,
- * and a rolled-back one's retry replaces the note; it neither infers others
- * again from its facts nor defers a refusal. */
-
-/* P5/P7: R1 of a value built by a function whose owned facts are not final
- * yet -- the one being elaborated, recursing (`(Node (vec-of (build (- d
- * 1)) ...))`), or one defined after it -- would read facts nobody has
- * inferred: a false TUR-E0719 on every recursive tree builder.  While the
- * `^own` arguments of a call are checked (g_ov_r1_tent), such a call is
- * taken for a fresh value and recorded; once every fact is, the same
- * question is asked of the final facts (elab_owned_resolve_deferred_reads),
- * and a refusal is reported at the argument as it would have been.  The
- * questions are pure: a call accepted only through the locals it is handed
- * (a mask path that moves them) is not deferred. */
-
-
-/* ------------------------------------------------------------------------- *
- * owned-binder-moved-out-then-sum-read: a value read after a `match` moved a
- * part of it out
- * ------------------------------------------------------------------------- *
- *
- * `(match d (Drag v k) (vec-push! kk v) (Stop) nil)` hands `v` to `kk` (R1),
- * but `d` still points at it: a later read of `d` reads `kk`'s element.  So
- * what runs after the move treats `d` as R2 treats a `let`-bound read of
- * that element (ov_check_let_read): it may only be lent, and not after the
- * container may have dropped the element -- an operation on it, or the end
- * of its `let`, which here is structural so that the interpreter, which has
- * no drop glue, refuses the same programs.  A part moved into a value this
- * cannot follow to a container leaves `d` unreadable after the move. */
-
 /* ---- P5: a rebuild call's argument is the callee's alone ----------------- *
  *
- * A rebuild function (owned_dsum_own_param_mask) frees the nodes it takes
+ * A rebuild function frees the nodes it takes
  * apart when every caller hands it an owner -- the base own pass's verdict
  * (emit_own_param_owned).  That pass reads a `let` local bound to a fresh
  * value, and a binder of a `match` on one, as an owner; but neither is the
@@ -1992,8 +1785,8 @@ static void ovx_collect(OvxCtx *c, const Expr *x) {
             return;
         case EX_LET: case EX_LETREC:
             /* (not the old value a `^mut` local's patched `set!` frees around
-             * the new one, ov_mut_set_patch / ov_mds_patch: read only there,
-             * before any later call can take its nodes) */
+             * the new one: read only there, before any later call can take
+             * its nodes) */
             if (ov_mut_set_patched(x)) break;
             for (uint32_t i = 0; i < x->as.let_.n; i++)
                 ovx_def_add(c, x->as.let_.bindings[i].binding, x->as.let_.bindings[i].init, NULL,
@@ -2344,7 +2137,6 @@ static void ovx_scan(const Expr *root, const Expr *x) {
                 if (!(m & (1u << i))) continue;
                 Expr *a = x->as.call_.args[i];
                 const Expr *pa = ov_peel(a);
-                /* (a global's read is owned_place_rebuild_finalize's) */
                 if (pa && pa->kind == EX_VAR && pa->as.var.binding &&
                     pa->as.var.binding->is_global)
                     continue;
@@ -2452,44 +2244,6 @@ void elab_owned_reset_places(void) {
     g_ov_glue_n = 0;
 }
 
-
-/* ------------------------------------------------------------------------- *
- * P7: a `^mut` global that holds a container is a place
- * ------------------------------------------------------------------------- *
- *
- * `(def ^mut cache (map-new))` owns its container: a `set!` frees the one it
- * replaces.  The first step covers a `Vec`, `MutableMap`, `Map` or `Set`
- * whose elements own nothing (scalars, `cstr`, plain by-value structs; a
- * map's or set's keys scalars), initialised fresh.  Elements that own
- * something -- closures -- and a struct holding a container keep TUR-E0722
- * until their reads are counted too.
- *
- * The free is deferred while a use that holds the old container runs
- * Turmeric code (which may reassign the global): a call that lends it to a
- * Turmeric function, and a stdlib macro's `let` that binds it before its
- * later arguments run (`vec-set!` binds the Vec, then its value).  Both are
- * counted with the place's enter and leave.  A `set!` then frees the old
- * container now, or parks a thunk that frees it until the count is zero:
- *
- *   (set! g v)  =>  (let [__ov_place_new v
- *                         __ov_place_old g]
- *                     (set! g __ov_place_new)
- *                     (let [__ov_place_s (tur-owned-place-state ID)]
- *                       (when (= __ov_place_s 1) (FREE __ov_place_old))
- *                       (when (= __ov_place_s 2)
- *                         (tur-owned-place-park ID (fn [] (FREE __ov_place_old) 0)))))
- *
- * State 0 is "keep" -- the whole-program decision (cps_place_finalize)
- * turned the place's drops off -- and the old container leaks, as before.
- *
- * R1: what a `set!` stores is an owner -- a fresh container, or a local,
- * which is moved.  R2: the global is only lent.  Any other use -- returned,
- * stored, bound by a `let` of the program's own, handed to a callee that
- * keeps or frees it -- is refused once the global is also reassigned,
- * whichever of the two the compiler meets second (TUR-E0720).  A global
- * that is never reassigned is not restricted, and its uses are not counted
- * (cps_place_finalize names id 0 for them). */
-
 /* Is `t` a Vec, MutableMap or Map of closures (freed with it)? */
 static bool ov_type_elem_closures(const Type *t) {
     if (!t) return false;
@@ -2534,8 +2288,7 @@ static bool ov_part_fields(const AdtDef *def, int depth, bool *owns) {
             *owns = true;
             continue;
         }
-        /* P7: an optional struct, its payload box the place's
-         * (ov_struct_sums, at the part's path). */
+        /* P7: an optional struct, its payload box the place's. */
         if (!c->fields[fi].drop_inner_def && ov_glued_sum_one_box(ft)) {
             *owns = true;
             continue;
@@ -2757,7 +2510,7 @@ static bool ov_optc_inner(const Type *t, Type *inner) {
     return true;
 }
 
-/* ---- P7: a carrier sum place (OV_CSUM_PLACE) ----
+/* ---- P7: a carrier sum place ----
  *
  * `(def ^mut mode : Mode (Idle))` of `(defdata Mode (Idle) (Drag (Vec int)
  * int) (Pick int))`: the global's word is a malloc'd node, and the containers
@@ -2807,8 +2560,7 @@ static bool ov_csum_type_plain_struct(const Type *ft) {
  * as it holds a plain struct; the sum place frees its containers through a
  * `match` binder of it, each read by its field (its leaves,
  * ov_struct_leaves), and then the box.  A `match` binder of it is a copy
- * that shares those containers: R2 takes it for the place in the arm, and a
- * field of it for the place's container (ov_cstruct_alias_read). */
+ * that shares those containers. */
 static bool ov_csum_type_cstruct(const Type *ft) {
     const AdtDef *d = ov_byval_struct(ft);
     if (!d) return false;
@@ -2848,7 +2600,7 @@ static bool ov_cstruct_owner_field(const AdtDef *d, uint32_t fi) {
 }
 
 /* The sum `t` names: a defdata, a `(Result C E)` monomorph, an `(Option F)`
- * of a closure (an Option of a container is OV_OPTC_PLACE's), or another
+ * of a closure, or another
  * generic defdata's application that is a by-value monomorph (SR2's
  * `tur_adt_Bag__int`, as a Result's is; one on the int64 carrier is no place
  * here) -- its type arguments in args[0..*n). */
@@ -2968,9 +2720,8 @@ static const AdtDef *ov_csum_def(const Type *t) {
  * container's) holding the sum, as a glued sum's is: the container frees the
  * live constructor's containers by their descriptors, its closures and its
  * payload boxes through the program's glue for the type (kind 5), then the
- * box.  A match on a read of one binds views of its containers
- * (ov_match_on_node).  (A struct of containers in one is left out: its
- * leaves would need the glue's struct walk.) */
+ * box.  (A struct of containers in one is left out: its leaves would need
+ * the glue's struct walk.) */
 static bool ov_vcsum_elem(const Type *t) {
     if (!t || ov_csum_is_node(t) || !ov_csum_def(t) || ov_glued_sum(t)) return false;
     Type args[16];
@@ -3320,7 +3071,7 @@ static Form *ov_csum_free_named(Elab *e, const Type *t, const char *old, int64_t
     return form_list(a, sp, do_i, 4);
 }
 
-/* ---- P7: a deep sum place (OV_DSUM_PLACE) ----
+/* ---- P7: a deep sum place ----
  *
  * `(def ^mut stack : L (Nil))` of `(defdata L (Cons (Vec int) L) (Nil))`: a
  * carrier sum that holds itself -- a list, a tree -- or another carrier sum
@@ -3332,9 +3083,7 @@ static Form *ov_csum_free_named(Elab *e, const Type *t, const char *old, int64_t
  * a `set!` may push onto the old value, `(Cons v stack)` (the walk frees
  * nothing when the old value sits within the push's depth of the new one),
  * and pop it, `(match stack (Cons v r) r (Nil) (Nil))` (the walk stops at
- * the new value), as well as replace it.  R1 (ov_ds_tail) lets the new
- * value take nothing else of the old one; R2 takes each `match` binder of a
- * node or a container of it for the place, so nothing keeps one. */
+ * the new value), as well as replace it. */
 
 #define OV_DS_SELF  (-5)
 #define OV_DS_OTHER (-6)
@@ -3411,7 +3160,7 @@ static int64_t ov_dsum_field_code(const AdtDef *d, uint32_t ci, uint32_t fi) {
     return ov_dsum_code(d, ci, fi, NULL, path, 1);
 }
 
-/* P7: a carrier sum a deep sum place may be (OV_DSUM_PLACE): a defdata of
+/* P7: a carrier sum a deep sum place may be: a defdata of
  * two or more constructors on the int64 carrier, not generic, that reaches
  * a container and that ov_csum_def leaves out -- it holds itself, or another
  * such sum -- with every field one the walk frees (ov_dsum_code). */
@@ -3450,12 +3199,9 @@ static int g_ov_dsum_nv;
  * whose fields the walk frees (ov_dsum_code) or is a closure, one at least.
  * The walk's table leaves the closures alone (owned_dsum_field_code: 0); the
  * program's `__tur_owned_sum_glue` drops the live constructor's by their own
- * header before it walks (elab_owned_glue_dsum_closures).  R1 at a push is a
- * carrier sum place's (ov_csum_value_why: its closures fresh or locals
- * moved), and R2 takes a read's binders, the closures with the rest, as
- * views (ov_node_arm_alias).  Only an element: a deep sum place or local,
- * whose R2 takes no closure binder, never walks one (ov_dsum_walkable leaves
- * closures out). */
+ * header before it walks (elab_owned_glue_dsum_closures).  Only an element:
+ * a deep sum place or local, whose R2 takes no closure binder, never walks
+ * one (ov_dsum_walkable leaves closures out). */
 static bool ov_dsum_clo_elem_def(const AdtDef *d) {
     if (!d || d->n_type_params != 0 || d->is_heap || d->is_opaque || d->has_result_types ||
         d->is_refined || d->is_self_recursive || adt_is_byvalue_product(d) || !d->ctors ||
@@ -3630,32 +3376,9 @@ int64_t owned_dsum_field_code(const AdtDef *d, uint32_t ci, uint32_t fi, const A
     return c == OV_DS_BAD ? 0 : c;
 }
 
-/* ---- sum-with-container-arm-node-never-freed: a node passed through ----- *
- *
- * owned_csum_pass_mask.  A carrier-sum parameter `p` the function reads
- * only as a `match` scrutinee, every leaf of its value a constructor of a
- * carrier sum over fresh containers and the container binders of that
- * match, each binder named once in its arm, and nothing else -- never `p`,
- * never a binder of `p` whole.  `p`'s containers then reach the caller only
- * inside the value, and `p`'s node nowhere: the caller frees the node it
- * handed in after the call (tur-owned-node-release) and takes the value
- * for fresh where the node was.  A container an arm binds and does not put
- * in the value leaks with the node released (the safe direction). */
-
-/* ---- P5: rebuild parameters (owned_dsum_own_param_mask) ----------------- *
- *
- * `(defn ins [t : T k : int] : T (match t (Leaf) (Node (Leaf) (vec-of k)
- * (Leaf)) (Node l v r) (if (< k (vec-get v 0)) (Node (ins l k) v r) (Node
- * l v (ins r k)))))` hands back a tree built of what it was handed: taking
- * `t` for fresh, and the binders of a match on it (or on one of those) for
- * its own, the value is a fresh deep sum -- each owned binding in it once on
- * a path, its own calls fresh where their arguments there are.  A caller
- * that hands in a fresh tree gets a fresh one back (ov_ds_fresh_call). */
-
 /* P5: a deep sum local's scope drop, `(tur-owned-sum-walk (tur-owned-sum-table
  * (& NM)) (tur-owned-sum-word (& NM)) 0 0)`: every node and what it holds,
- * the first node too, so the base drop of a fresh sum local's box steps
- * back (owned_dsum_walked, let_binding_sum_box_freeable). */
+ * the first node too. */
 static Form *ov_dsum_free_named(Elab *e, const char *nm, Span sp) {
     Arena *a = e->arena;
     Form *ref_i[2] = { form_sym(a, sp, intern_cstr(e->st, "&")),
@@ -3671,19 +3394,6 @@ static Form *ov_dsum_free_named(Elab *e, const char *nm, Span sp) {
                         form_int(a, sp, 0), form_int(a, sp, 0) };
     return form_list(a, sp, walk_i, 5);
 }
-
-/* ---- P5: a `^mut` deep sum local ------------------------------------------ *
- *
- * `(let [^mut acc (mk 2)] ... (set! acc (Cons (vec-of i) acc)) ... (sum acc))`:
- * each `set!` frees what of the old value the new one lets go of -- a deep
- * sum place's R1 (ov_ds_tail, the local as its `g`: a push, a pop, a part or
- * rebuild call over it, a fresh value) and its free (tur-owned-sum-walk
- * around the new value's word, `depth` levels of push; -1 when a rebuild call
- * took the old value over) -- and the scope frees the last value.  All or
- * nothing: every `set!` of it must sit where no view of its old value can be
- * live (ov_mds_walk), every new value pass R1, and the rest of the scope only
- * lend it (ov_scope_walk, each `set!` taken as given).  Else nothing changes,
- * and its nodes leak as they always have -- never a new refusal. */
 
 /* The deep sum local `v`'s walk drop (ov_dsum_free_named), elaborated by the
  * name `v` resolves to here -- moved or not: the drop is the scope's own
@@ -4270,13 +3980,6 @@ Expr *elab_hoist_closure_sum_scrutinee(Elab *e, Expr *m) {
     return let;
 }
 
-
-
-/* ---- owned-param-wrapped-in-sum-other-path-leaks ------------------------ *
- * A fresh argument handed to a parameter the callee wraps in its value
- * (owned_wrap_param_mask) on one path and only lends on the others: bound
- * ahead of the call, and freed after it unless the value holds it -- a word
- * compare against each field of the live constructor that may. */
 static bool ov_tco_cannot_hold(const Type *t, const AdtDef *self, int depth);
 
 /* self-tail-call-fresh-container-leaks: can a value of `t` hold a container
@@ -4884,11 +4587,10 @@ bool osig_type_reaches_container(Elab *e, const Type *t) {
 }
 
 /* The lambda `lam`'s captured data takes the container local `v`: its drop
- * glue frees `v` by its descriptor, as the base own pass arranges for a
- * local it proves the lambda the only holder of (ov_env_takes).  Who else
- * can reach `v` is the caller's to have settled; this is the part that
- * depends on the type and on the lambda's representation.  False: no
- * descriptor frees that type, or the env cannot own a capture. */
+ * glue frees `v` by its descriptor.  Who else can reach `v` is the caller's
+ * to have settled; this is the part that depends on the type and on the
+ * lambda's representation.  False: no descriptor frees that type, or the env
+ * cannot own a capture. */
 bool closure_container_capture_can_be_owned(const Expr *lam, const Binding *b);
 bool osig_env_take(Elab *e, const Expr *lam, Binding *v) {
     if (!lam || lam->kind != EX_CLOSURE || !v || g_interpret_mode) return false;
@@ -5269,8 +4971,8 @@ void osig_retarget(Expr *x, const Binding *from, Binding *to) {
 
 /* owned-sig (leak A, owned-sig-mut-cell-leak-investigation): the descriptor a
  * `^mut` cell that owns its container drops it by -- 0 unless the type is a
- * container whose elements (and keys) can hold nothing, ov_cell_own's own
- * test.  The spike decides the rest itself. */
+ * container whose elements (and keys) can hold nothing.  The spike decides
+ * the rest itself. */
 int64_t osig_cell_desc(const Type *t) {
     Type ev, ek;
     memset(&ev, 0, sizeof ev);

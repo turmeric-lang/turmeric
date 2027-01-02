@@ -125,9 +125,9 @@ This section used to describe `--enable=owned-containers`, an earlier
 experiment with the same goal that made each decision from the types at the
 place of use. It was removed on 2027-01-01 and `owned-sig` replaced it;
 `--enable=owned-containers` is now `TUR-E0310`, an unknown experiment. Its
-own errors for this (`TUR-E0719`, `TUR-E0720`, `TUR-E0722`) are no longer
-reported for a container's elements: the same mistakes are `TUR-E0724`
-under `owned-sig`.
+own errors for this (`TUR-E0719`, `TUR-E0720`, `TUR-E0722`) are retired,
+and nothing reports them: the same mistakes are `TUR-E0724` under
+`owned-sig`.
 
 ## Reassigning an `rc<T>` binding with `set!`
 

@@ -1816,13 +1816,11 @@ bool cps_compile_is_whole_program(void) {
     return !g_build_shared_lib && g_emit_split == EMIT_SPLIT_NONE;
 }
 
-/* owned-containers-plan P1: drop every Vec scope-exit drop (an EX_DEFER with
- * owned_container_drop, elab_owned.c) from the `do` blocks of `e`.  Nested
- * function bodies are colored -- and stripped -- on their own.  P2's element
- * drop at a discard goes too: a `vec-set!`, `vec-drop-last!` or explicit
- * `vec-free` the elaborator gave `owned` 4 (bit 2, ov_elem_patch) keeps its
+/* The element drop at a discard, in `e`: a `vec-set!`, `vec-drop-last!` or
+ * explicit `vec-free` the elaborator gave `owned` 4 (bit 2) keeps its
  * elements again, since a continuation resumed twice would run it twice over
- * one moved closure. */
+ * one moved closure.  Nested function bodies are colored -- and stripped --
+ * on their own. */
 static bool cps_strip_owned_visit(const Expr *c, void *ud);
 static void cps_strip_owned_container_drops(Expr *e) {
     if (!e) return;
@@ -1846,16 +1844,6 @@ static void cps_strip_owned_container_drops(Expr *e) {
              strcmp(nm, "vec-free-o") == 0 || strcmp(nm, "mutmap-set-o!") == 0 ||
              strcmp(nm, "mutmap-delete-o!") == 0 || strcmp(nm, "mutmap-free-o") == 0))
             last->as.i = 0;
-    }
-    if (e->kind == EX_DO) {
-        uint32_t k = 0;
-        for (uint32_t i = 0; i < e->as.do_.n; i++) {
-            Expr *it = e->as.do_.items[i];
-            if (it && it->kind == EX_DEFER && it->as.defer_.owned_container_drop)
-                continue;
-            e->as.do_.items[k++] = it;
-        }
-        e->as.do_.n = k;
     }
     cps_visit_children(e, cps_strip_owned_visit, NULL);
 }
@@ -2543,8 +2531,6 @@ static Expr *cps_mark_expr(Arena *a, Expr *e) {
             out->as.return_.n_moved = e->as.return_.n_moved;
             out->as.return_.owned = e->as.return_.owned;
             out->as.return_.n_owned = e->as.return_.n_owned;
-            out->as.return_.owned_hands = e->as.return_.owned_hands;
-            out->as.return_.n_owned_hands = e->as.return_.n_owned_hands;
             if (e->as.return_.n_owed > 0) {
                 uint32_t n = e->as.return_.n_owed;
                 Expr **owed = (Expr **)arena_alloc(a, n * sizeof(Expr *));
@@ -2579,7 +2565,6 @@ static Expr *cps_mark_expr(Arena *a, Expr *e) {
             out->as.defer_.n_captures = e->as.defer_.n_captures;
             out->as.defer_.is_drop_glue = e->as.defer_.is_drop_glue;
             out->as.defer_.spec_drop_of = e->as.defer_.spec_drop_of;
-            out->as.defer_.owned_container_drop = e->as.defer_.owned_container_drop;
             out->as.defer_.resume_once_drop = e->as.defer_.resume_once_drop;
             return out;
         }

@@ -23,15 +23,17 @@
 > **The flag's per-function inference is deleted too** (2027-01-02,
 > fourth change): it never ran once the flag was gone, and with it went
 > 36 more fields and 324 functions, 10,839 lines, the 4,888 programs'
-> output unchanged again. `elab_owned.c` is 5,284 lines. **What is left**
-> is listed in
+> output unchanged again. A fifth change the same day cleared what
+> those left lying: a drop marker nothing set, 84 comment lines that
+> named deleted code, and the explain text of the two error codes
+> nothing reports. `elab_owned.c` is 4,986 lines. **What is left** is
+> listed in
 > [owned-signatures-spike-plan](owned-signatures-spike-plan.md), "Step 8,
-> fortieth part": ten functions no measured program entered, old code
-> that still runs and whose answer nothing may use (not measured), the
-> place table in the runtime and the code that can still build a call to
-> it, the internal switch `g_opt_owned_containers`, the file
-> `elab_owned.c` as the home of what `owned-sig` uses, three error codes,
-> and comments that name deleted code. This plan moves to
+> forty-first part": ten functions no measured program entered, old code
+> that still runs and whose answer nothing may use (not measured; the
+> place table in the runtime is in that group), and two names that are
+> now `owned-sig`'s, the switch `g_opt_owned_containers` and the file
+> `elab_owned.c`. This plan moves to
 > `docs/archive/` when that is gone, not before: P8 below is not done and
 > will not be.
 > What follows is

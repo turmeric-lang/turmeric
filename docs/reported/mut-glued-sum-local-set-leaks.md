@@ -1,8 +1,8 @@
 # mut-glued-sum-local-set-leaks
 
-> **Under `--enable=owned-sig`** (measured 2026-12-24; `owned-sig` replaces
-> `owned-containers`, decided 2026-12-23): `tools/spike/reports/mut-glued-sum-local-set-leaks.0.tur` leaks 112 B with no flag, leaks 112 B with `owned-containers` and leaks 112 B with `owned-sig`. Of the 7 fixtures this report names, built with `owned-sig` and none of their own flags: 5 run clean, 2 leak. **Still open**: the change of flag does not close it. Run it again with
-> `bash tools/spike/owned-reports.sh mut-glued-sum-local-set-leaks`; the table for every report is in
+> **Under `--enable=owned-sig`** (measured 2027-01-02; `owned-sig` replaced
+> `owned-containers`, which was removed on 2027-01-01): `tools/spike/reports/mut-glued-sum-local-set-leaks.0.tur` leaks 112 B with no flag and leaks 112 B with `owned-sig`. Of the 7 fixtures this report names, built with `owned-sig` and none of their own flags: 6 run clean, 1 leak. **Still open.** Run it again with
+> `bash tools/spike/owned-reports.sh mut-glued-sum-local-set-leaks`; the table of 2026-12-24, which still had a column for the removed flag, is in
 > [owned-signatures-spike-plan](../upcoming/owned-signatures-spike-plan.md), "Step 8, third part".
 
 Severity: low (a leak, flag or no flag, never an early free). Narrowed

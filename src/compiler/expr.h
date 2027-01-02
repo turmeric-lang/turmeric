@@ -485,8 +485,7 @@ struct Binding {
     bool          rc_param_lent;
     /* owned-containers-plan: a `^own` parameter -- the mirror of ^borrow.
      * The callee takes ownership of what it is handed, so the caller may not
-     * use it again.  Recorded on the function as own_param_mask; checked at
-     * a call under --enable=owned-containers (elab_owned_check_own_args). */
+     * use it again.  Recorded on the function as own_param_mask. */
     bool          is_own;
     /* owned-containers-plan R1: this local was moved into a `^own` slot, so a
      * loop body that does it is refused the way a Drop owner's move is. */
@@ -494,16 +493,10 @@ struct Binding {
     /* affine-field-moved-out-twice-accepted: the move was a read of a
      * move-only field, `(rel (.r b))` (elab_affine_field_read_moves). */
     bool          moved_by_field_read;
-    /* owned-containers-plan P4: a lambda's parameter (owned_lambda_param),
-     * and a defn parameter the body hands to a `^own` slot
-     * (own_consumed_param) -- inferred consuming, so the function's own
-     * own_param_mask gains its bit and its callers owe it an owner. */
-    bool          owned_lambda_param;
+    /* owned-containers-plan P4: a defn parameter the body hands to a `^own`
+     * slot -- inferred consuming, so the function's own own_param_mask gains
+     * its bit and its callers owe it an owner. */
     bool          own_consumed_param;
-    /* owned-containers-plan P5: the sequence number of this binding's last
-     * owned move (elab_owned.c, ov_stamp), so a lambda can tell a capture its
-     * body moved (elab_owned_check_capture_moves).  0 when never moved. */
-    uint32_t      own_moved_seq;
     /* owned-containers-plan P5: this container local is owned by the env of
      * the one lambda that captures it (Closure.owned_capture_mask, with
      * owned_by_capture): the env's drop glue frees it through
@@ -2378,12 +2371,6 @@ struct Expr {
              * the active specialization and runs that type's Drop method when
              * it is a move-only Drop opaque (emit_defer_body), else nothing. */
             struct Binding *spec_drop_of;
-            /* owned-containers-plan P1: the scope-exit drop of a fresh Vec
-             * local (elab_owned.c).  A CPS-colored function re-runs a block's
-             * tail on every resume of a multi-shot continuation, so its drop
-             * could run twice; cps_color_program strips these from every
-             * colored body (the container leaks there, as before). */
-            bool owned_container_drop;
             /* struct-temporary-with-owning-field-passed-by-value-leaks: the
              * release of a struct temporary handed to a callee that may
              * perform (elab_rc_release_fresh_operand).  Kept in a colored body
@@ -2415,13 +2402,6 @@ struct Expr {
              * this `return` is told to release it (elab_returns_release). */
             struct Binding **owned;
             uint32_t n_owned;
-            /* owned-containers-plan P5: the container locals this `return`'s
-             * value takes over from their `let` (ov_ret_hands, elab_owned.c):
-             * the local's scope drop does not run on this exit
-             * (drop_glue_handed_by_return), and the function's freshness reads
-             * them as handed over. */
-            struct Binding **owned_hands;
-            uint32_t n_owned_hands;
         } return_;
         /* Phase 5 */
         struct { Expr *expr; }        ref_;    /* (ref expr) - inner expression */

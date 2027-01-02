@@ -7571,9 +7571,7 @@ void elab_ownsig_finish(Elab *e) {
  *     owns nothing, and no other argument of that call can write the cell;
  *   - each `set!` of it stores a fresh value;
  *   - each lambda over it is bound by the `let`, and is only called -- there,
- *     or by a callee that does not keep it.
- * owned-containers' ov_cell_own, with this pass's summaries in place of its
- * callee facts. */
+ *     or by a callee that does not keep it. */
 typedef struct {
     Os            *os;
     const Binding *cb;

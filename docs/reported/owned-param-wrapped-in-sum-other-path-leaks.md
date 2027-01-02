@@ -1,8 +1,8 @@
 # owned-param-wrapped-in-sum-other-path-leaks
 
-> **Under `--enable=owned-sig`** (measured 2026-12-24; `owned-sig` replaces
-> `owned-containers`, decided 2026-12-23): `tools/spike/reports/owned-param-wrapped-in-sum-other-path-leaks.0.tur` leaks 336 B with no flag, leaks 224 B with `owned-containers` and runs clean with `owned-sig`. Of the 6 fixtures this report names, built with `owned-sig` and none of their own flags: 3 run clean, 3 are refused. **Still open**: the change of flag does not close it. Run it again with
-> `bash tools/spike/owned-reports.sh owned-param-wrapped-in-sum-other-path-leaks`; the table for every report is in
+> **Under `--enable=owned-sig`** (measured 2027-01-02; `owned-sig` replaced
+> `owned-containers`, which was removed on 2027-01-01): `tools/spike/reports/owned-param-wrapped-in-sum-other-path-leaks.0.tur` leaks 336 B with no flag and runs clean with `owned-sig`. Of the 6 fixtures this report names, built with `owned-sig` and none of their own flags: 3 run clean, 3 are refused. **Still open.** Run it again with
+> `bash tools/spike/owned-reports.sh owned-param-wrapped-in-sum-other-path-leaks`; the table of 2026-12-24, which still had a column for the removed flag, is in
 > [owned-signatures-spike-plan](../upcoming/owned-signatures-spike-plan.md), "Step 8, third part".
 
 Severity: low (a leak under `--enable=owned-containers`, never an early free).

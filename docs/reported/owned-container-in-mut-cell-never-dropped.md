@@ -1,8 +1,8 @@
 # owned-container-in-mut-cell-never-dropped
 
-> **Under `--enable=owned-sig`** (measured 2026-12-24; `owned-sig` replaces
-> `owned-containers`, decided 2026-12-23): `tools/spike/reports/owned-container-in-mut-cell-never-dropped.0.tur` leaks 224 B with no flag, runs clean with `owned-containers` and runs clean with `owned-sig`. Of the 2 fixtures this report names, built with `owned-sig` and none of their own flags: 2 run clean. **Still open**: the change of flag does not close it. Run it again with
-> `bash tools/spike/owned-reports.sh owned-container-in-mut-cell-never-dropped`; the table for every report is in
+> **Under `--enable=owned-sig`** (measured 2027-01-02; `owned-sig` replaced
+> `owned-containers`, which was removed on 2027-01-01): `tools/spike/reports/owned-container-in-mut-cell-never-dropped.0.tur` leaks 224 B with no flag and runs clean with `owned-sig`. Of the 2 fixtures this report names, built with `owned-sig` and none of their own flags: 2 run clean. **Still open.** Run it again with
+> `bash tools/spike/owned-reports.sh owned-container-in-mut-cell-never-dropped`; the table of 2026-12-24, which still had a column for the removed flag, is in
 > [owned-signatures-spike-plan](../upcoming/owned-signatures-spike-plan.md), "Step 8, third part".
 
 Severity: low (a leak under `--enable=owned-containers`; no wrong answer, no

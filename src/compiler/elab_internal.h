@@ -2348,7 +2348,7 @@ void elab_fnfield_note_let(Elab *e, Binding *b, const Expr *init,
  * a `let` of it in `scope` (that `let`) would own it. */
 void elab_fnfield_own_arg_temp(Elab *e, Binding *b, const Expr *init, const Expr *scope);
 /* owned-containers-plan P5: a struct whose containers the flag's argument
- * hoist frees (elab_owned_hoist_fresh_args). */
+ * hoist frees. */
 bool elab_owned_struct_owns_containers(const Type *t);
 /* fnfield-owner-struct-copy-outlives-scope: Binding.nonretain_fnfield_param_mask,
  * stamped once the body is elaborated and decided again at the end. */
@@ -2707,9 +2707,7 @@ Expr *elab_hoist_localowned_scrutinee(Elab *e, Expr *m);   /* elab_forms.c */
 /* Forget what the last compile in this process left in elab_owned.c's
  * tables. */
 void elab_owned_reset_places(void);
-/* P7: the parameters of the defn whose body is being elaborated (a call
- * forwarding one of them to a lending generic, ov_check_fnres_call; P5: a
- * builder parameter's result taken for fresh, ov_fnparam_call_fresh). */
+/* P7: the parameters of the defn whose body is being elaborated. */
 void elab_owned_body_params(Elab *e, const Symbol *fn_name, Binding *const *params,
                             uint32_t n_params);
 /* owned-drop-parameter-is-never-dropped (elab_fns.c). */

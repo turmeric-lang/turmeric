@@ -446,7 +446,7 @@ void emit_set_field_stmt(EmitCtx *ctx, Buf *body, const Expr *e) {
                               sft->as.fn.boxed && !sft->as.fn.cfnptr;
         char *old_box = NULL;
         /* owned-container-in-mut-cell-never-dropped: the write of a cell
-         * that owns its container (ov_cell_own) drops the one it replaces --
+         * that owns its container drops the one it replaces --
          * after the store, so a value that reads the old one is built
          * first. */
         const Binding *own_cell = NULL;

@@ -1,8 +1,8 @@
 # A closure stored where it outlives its `let` is never freed
 
-> **Under `--enable=owned-sig`** (measured 2026-12-24; `owned-sig` replaces
-> `owned-containers`, decided 2026-12-23): `tools/spike/reports/closure-stored-beyond-its-let-has-no-owner.0.tur` runs clean with no flag, runs clean with `owned-containers` and runs clean with `owned-sig` (which says TUR-W0731); `tools/spike/reports/closure-stored-beyond-its-let-has-no-owner.1.tur` leaks 80 B with no flag, runs clean with `owned-containers` and runs clean with `owned-sig`. Of the 50 fixtures this report names, built with `owned-sig` and none of their own flags: 20 run clean, 17 leak, 12 are refused, 1 have a memory error. **Still open**: the change of flag does not close it. Run it again with
-> `bash tools/spike/owned-reports.sh closure-stored-beyond-its-let-has-no-owner`; the table for every report is in
+> **Under `--enable=owned-sig`** (measured 2027-01-02; `owned-sig` replaced
+> `owned-containers`, which was removed on 2027-01-01): `tools/spike/reports/closure-stored-beyond-its-let-has-no-owner.0.tur` runs clean with no flag and runs clean with `owned-sig`; `tools/spike/reports/closure-stored-beyond-its-let-has-no-owner.1.tur` leaks 80 B with no flag and runs clean with `owned-sig`. Of the 50 fixtures this report names, built with `owned-sig` and none of their own flags: 30 run clean, 7 leak, 12 are refused, 1 have a memory error. **Still open.** Run it again with
+> `bash tools/spike/owned-reports.sh closure-stored-beyond-its-let-has-no-owner`; the table of 2026-12-24, which still had a column for the removed flag, is in
 > [owned-signatures-spike-plan](../upcoming/owned-signatures-spike-plan.md), "Step 8, third part".
 
 ## What remains

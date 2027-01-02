@@ -8339,8 +8339,8 @@ experimental-flags and error-handling guides name this flag.
 
 **Left of R2, none of it started:**
 
-1. **Delete the code.** Started: see the thirty-eighth, thirty-ninth and
-   fortieth parts, below, for what is deleted and what is left. (This item said the old flag's
+1. **Delete the code.** Started: see the thirty-eighth to forty-first
+   parts, below, for what is deleted and what is left. (This item said the old flag's
    analysis could not be reached once every compile starts with the switch
    off. That was wrong: this pass turns the switch on around the free
    calls it builds, and elaborating those calls ran 31 of the old flag's
@@ -8698,6 +8698,92 @@ run them.
 
 Not run: the forced-on suite (`owned-suite.sh`), as before.
 
+### Step 8, forty-first part (2027-01-02): what the deletions left lying
+
+Items 5 and 6 of the fortieth part's "left" list, one more field nothing
+sets, and the open reports' headers. Small: 732 lines deleted and 104
+added over 18 source files. The compiler's output for the 4,888 programs
+is unchanged again.
+
+1. **A marker nothing sets.** `owned_container_drop` marked a scope-exit
+   drop as the old flag's. Its one setter was in the group the fortieth
+   part deleted; what was left was a copy of the field in the
+   continuation-passing pass, which the fortieth part's "has a writer"
+   check counted as a writer. It is not one. Eleven places still tested
+   the marker: the tail-call grammar (`tco_strip_owned_drops`, which
+   could strip nothing), the continuation pass, the escape walk, the
+   early-`return` exits of all three back ends
+   (`drop_glue_handed_by_return`, always false). All folded. The same
+   check, done properly this time (a write that is not a copy of the
+   field itself), found `return_.owned_hands` in the same state, and
+   four fields nothing read: `owned_lambda_param`, `own_moved_seq`,
+   `rarg_active`, `ovf_live`.
+2. **Comments.** 84 comment lines in 11 files named a function, field,
+   variable, type or macro that no code has any more. Each is fixed or
+   deleted; 361 comment lines went, most of them whole sections of
+   `elab_owned.c` on rules no code applies (R2's borrow rules, the
+   "place" rewrite of a `set!`). A script lists such lines and now
+   lists none. Checked separately: with comments and whitespace removed,
+   the eleven files are the same text as before.
+3. **Error codes.** Nothing reports `TUR-E0719` or `TUR-E0720`. Their
+   `tur explain` text said "under --enable=owned-containers ..." as if
+   the flag existed. Both are marked retired, as `TUR-E0722` already
+   was: the number stays reserved and the text says what replaced it.
+4. **The open reports.** 16 reports carried a header that quoted a
+   measurement in three columns, one of them the removed flag's. Each
+   was measured again (`tools/spike/owned-reports.sh`, 185 programs, no
+   flag and `owned-sig`) and its header rewritten from the result. All
+   16 stay open.
+
+**Checked along the way, because the tail-call code said it mattered:**
+the deleted `tco_strip_owned_drops` existed so that a container's drop
+would not turn a self tail call into real recursion. Since the
+thirty-ninth part at the latest nothing could set the marker, so it
+stripped nothing. A loop of 3,000,000 self tail
+calls with a fresh `Vec` local in each turn runs to the end under
+`owned-sig` on the default stack, so the loop is still a loop.
+
+**What is left of the old flag:**
+
+1. **Ten functions no program entered** (106 lines), as in the fortieth
+   part. Not proved dead.
+2. **Code that runs and whose answer nothing uses.** Still not measured.
+   The runtime's place table (`stdlib/vec.tur`, `tur-owned-place-op`) is
+   in this group and is not dead: the containers' own element drops go
+   through it. What changed is that every place id the compiler passes
+   is now 0. Making that a plain drop changes the emitted C, so it is a
+   change of its own and not a deletion.
+3. **Two names.** The switch is still called `g_opt_owned_containers`
+   (78 lines) and the file `elab_owned.c` (4,986 lines). Both now belong
+   to this flag. Renaming them is mechanical and touches every open
+   branch that edits the file, so it waits for the owner's word.
+4. **Comments that describe a rule no code applies, without naming
+   anything deleted.** The script in item 2 cannot see these. Some
+   section banners in `elab_owned.c` are like that ("R1: a `^own`
+   argument must be an owner", "R3: an explicit `vec-free` consumes the
+   local"). Not counted.
+5. The body text of the 16 reports, and comments in 466 fixture inputs,
+   still say `--enable=owned-containers` where they tell the history.
+6. Not the old flag's: three exported emitter functions nothing calls
+   (`emit_reresolved_receiver_is_by_ptr`, `static_init_count`,
+   `sym_codegen_count`).
+
+**Measured, on the final build.**
+
+| Check | Result |
+| --- | --- |
+| C, diagnostics and exit code for 4,888 programs, against `main`'s | 4,888 the same, 0 differ |
+| `tests/run.sh` | 5342 passed, 0 failed |
+| `tests/run-flags.sh` | 233 passed, 0 failed |
+| `tests/run-leak-check.sh` | 781 passed, 0 failed, 36 known-open (as before) |
+| `tests/run-turi.sh` | 3875 passed, 0 failed, 1398 skipped of 5273 |
+| `tests/run-jit.sh`, the fixtures named `owned*`, `mut-*`, `sum-local*`, `thread-local*` | 324 passed, 0 failed |
+| `owned-probes.sh`, 880 probes | 880 as their headers say, 0 not; leak table 48 rows, in step |
+
+Not run: the forced-on suite (`owned-suite.sh`), as before. The
+brace-less-body audit could not parse `src/turi/eval.c`; its one change
+there is a single hand-edited condition.
+
 ### Roadmap
 
 Four stages. Each has a bar, so that "releasable" means something that can
@@ -8773,7 +8859,8 @@ replaces `owned-containers`. The flag and its fixtures went on 2027-01-01
 (thirty-seventh part, above); its hooks into the elaborator the same day
 (thirty-eighth part), what only they filled in after that
 (thirty-ninth part), and its per-function inference on 2027-01-02
-(fortieth part); what is left of its code is listed there.** 212 clean, 17 leak, 104 refused of 333 (208 and 108 until step 8),
+(fortieth part); what is left of its code is listed in the forty-first
+part.** 212 clean, 17 leak, 104 refused of 333 (208 and 108 until step 8),
 against `owned-containers`' 304 clean, 29 leak and no refusals on the same
 programs. Parity by adding rules is not the goal and cannot be: 74 of the
 108 are refusals by design, and the other 34 are the whole of what rules

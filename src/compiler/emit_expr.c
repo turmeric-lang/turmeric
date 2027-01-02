@@ -4401,10 +4401,10 @@ bool emit_call_owes_sum_drop(EmitCtx *ctx, const Expr *e) {
  * copying reader in this sense -- its None path returns the DEFAULT argument,
  * which may be a live binding -- and stays out. */
 static bool emit_call_takes_boxed_elem(EmitCtx *ctx, const Expr *e);
-/* owned-containers-plan P5: the call under the `let` elab_owned_hoist_fresh_args
- * binds a call's fresh container arguments ahead of -- `(let [__ov_arg_N
- * (vec-of ...)] (do (f __ov_arg_N) DROPS))` -- or `x` itself.  The sum the
- * call returns is the call's, the arguments' drops notwithstanding. */
+/* owned-containers-plan P5: the call under the `let` that binds a call's
+ * fresh container arguments ahead of it -- `(let [__ov_arg_N (vec-of ...)]
+ * (do (f __ov_arg_N) DROPS))` -- or `x` itself.  The sum the call returns is
+ * the call's, the arguments' drops notwithstanding. */
 static const Expr *emit_unhoist_owned_args(const Expr *x) {
     if (!x || x->kind != EX_LET || x->as.let_.n == 0) return x;
     /* (...and the call's value bound last, `__ov_res_N`, when a guard on it
@@ -7849,12 +7849,7 @@ static const Expr *vsp_handout_peel(const Expr *t) {
         if (t->kind == EX_ASCRIBE) {
             t = t->as.ascribe_.inner;
         } else if (t->kind == EX_DO && t->as.do_.n > 0) {
-            uint32_t n = t->as.do_.n;
-            while (n > 1 && t->as.do_.items[n - 1] &&
-                   t->as.do_.items[n - 1]->kind == EX_DEFER &&
-                   t->as.do_.items[n - 1]->as.defer_.owned_container_drop)
-                n--;
-            t = t->as.do_.items[n - 1];
+            t = t->as.do_.items[t->as.do_.n - 1];
         } else {
             break;
         }
@@ -8073,12 +8068,7 @@ static const Expr *let_body_tail_var_of(const Expr *body, const Binding *b) {
     for (int k = 0; t && k < 16; k++) {
         if (t->kind == EX_ASCRIBE) { t = t->as.ascribe_.inner; continue; }
         if (t->kind == EX_DO && t->as.do_.n > 0) {
-            uint32_t n = t->as.do_.n;
-            while (n > 1 && t->as.do_.items[n - 1] &&
-                   t->as.do_.items[n - 1]->kind == EX_DEFER &&
-                   t->as.do_.items[n - 1]->as.defer_.owned_container_drop)
-                n--;
-            t = t->as.do_.items[n - 1];
+            t = t->as.do_.items[t->as.do_.n - 1];
             continue;
         }
         break;
@@ -8980,7 +8970,6 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
     bool knot = e->kind == EX_LETREC;
     LetrecKnotSave knot_save;
     if (knot) letrec_knot_begin(ctx, e, &knot_save);
-    uint32_t ovf_mark = ctx->n_ovf_live;
     /* Taken before the inits: a lambda's env drop joins the channel as soon
      * as it is bound, when a later init can `return` (see below). */
     uint32_t any_scope_mark = ctx->n_any_scope_drops;
@@ -9322,7 +9311,6 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
         }
         free(env_free_names);
         g_n_vsp_set = vsp_set_mark;
-        ctx->n_ovf_live = ovf_mark;
         /* Close scope */
         ctx->indent -= 4;
         indent_buf(body, ctx->indent);
@@ -9543,7 +9531,6 @@ static char *emit_let_value(EmitCtx *ctx, Buf *body, const Expr *e) {
     }
     free(locown_names);
     free(locown_types);
-    ctx->n_ovf_live = ovf_mark;
 
     ctx->indent -= 4;
     indent_buf(body, ctx->indent);
@@ -13435,17 +13422,6 @@ bool emit_call_result_is_owned_carrier(EmitCtx *ctx, const Expr *e, const char *
     return false;
 }
 
-/* owned-get-or-default-local-leaks: is the flag declared in a `let` block
- * open here, or captured by the defer thunk being emitted? */
-bool emit_ovf_live(const EmitCtx *ctx, const Binding *fb) {
-    if (!fb) return false;
-    for (uint32_t i = 0; i < ctx->n_ovf_live; i++)
-        if (ctx->ovf_live[i] == fb) return true;
-    if (ctx->env_var_name)
-        for (uint8_t i = 0; i < ctx->n_defer_captures; i++)
-            if (ctx->defer_captures[i] == fb) return true;
-    return false;
-}
 
 /* A match binder's read of its scrutinee's field is cast to the binder's C
  * type -- except when that type is a struct (`tur_adt_*`, `tur_tagged_t`):
@@ -16539,8 +16515,8 @@ static char *emit_value_dispatch(EmitCtx *ctx, Buf *body, const Expr *e) {
              * every caller of the function being emitted hand its deep sum
              * parameter P over, an owner (the own analysis,
              * emit_own_param_owned)?  Its node and what it binds unnamed are
-             * then the callee's to free (ov_param_rebuild_frees).  0 for
-             * anything else, and the stdlib's fallback body is false. */
+             * then the callee's to free.  0 for anything else, and the
+             * stdlib's fallback body is false. */
             if (fn_binding && fn_binding->name && fn_binding->name->name &&
                 strcmp(fn_binding->name->name, "tur-owned-param-own") == 0 &&
                 e->as.call_.n_args == 1) {
@@ -29808,7 +29784,7 @@ char *emit_mut_cell_box_free(EmitCtx *ctx, const Binding *cb, const char *x) {
     if (fres.kind == TY_REF && cb->ref_cell_frees) wide = true;
     free_struct_app_type(fres);
     /* owned-container-in-mut-cell-never-dropped: a cell that owns the
-     * container it holds (ov_cell_own) drops its last value by descriptor --
+     * container it holds drops its last value by descriptor --
      * unless the program can resume a continuation twice, where owned drops
      * are off (cps_owned_drops_kept). */
     bool owned = !wide && !rc && cb->owned_cell_dropw && cps_owned_drops_kept();
