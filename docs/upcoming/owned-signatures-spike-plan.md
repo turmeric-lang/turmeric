@@ -8339,8 +8339,8 @@ experimental-flags and error-handling guides name this flag.
 
 **Left of R2, none of it started:**
 
-1. **Delete the code.** Started: see the thirty-eighth part, below, for
-   what is deleted and what is left. (This item said the old flag's
+1. **Delete the code.** Started: see the thirty-eighth and thirty-ninth
+   parts, below, for what is deleted and what is left. (This item said the old flag's
    analysis could not be reached once every compile starts with the switch
    off. That was wrong: this pass turns the switch on around the free
    calls it builds, and elaborating those calls ran 31 of the old flag's
@@ -8415,7 +8415,8 @@ proof.
 
 **What is left of the old flag, not started:**
 
-1. **What only the deleted hooks filled in.** 40 fields of `Binding` and
+1. **What only the deleted hooks filled in.** (Done the same day: the
+   thirty-ninth part, below.) 40 fields of `Binding` and
    `Expr` (`owned_place_id`, `owned_place_kind`, `owned_init`,
    `owned_alias_of`, the `owned_tco_*` fields and 35 more) have no code
    left that writes them. 280 places read one: 226 in `elab_owned.c`, 45
@@ -8452,6 +8453,116 @@ proof.
 Not run: the forced-on suite (`owned-suite.sh`). The first row compares
 the same programs with the flag forced on, as emitted C; it does not run
 them.
+
+### Step 8, thirty-ninth part (2027-01-01): what only the old hooks filled in is deleted
+
+Item 1 of the thirty-eighth part's "left" list, and more than it named.
+**67 fields and 279 functions are gone, and `elab_owned.c` is 15,911
+lines, from 24,279.** The compiler's output for the same 4,888 programs
+is byte for byte what `main`'s is.
+
+**Method.** The thirty-eighth part's idea again, by script, because 280
+reads were too many to fold by hand.
+
+1. Every read of a field that nothing writes was replaced by its constant
+   (`NULL`, `false`, 0) and the field's declaration deleted. The table of
+   "places" (`g_ov_places`, `g_ov_n_places`), which nothing fills either,
+   went the same way.
+2. A script folded the constants through the code. An `if` whose
+   condition is now constant keeps one branch. Code after an
+   unconditional `return` goes. A local that can only hold a constant
+   becomes it. A function that can now only return one constant is
+   replaced by that constant at its calls and deleted. A call was dropped
+   only when gcc itself says the callee has no side effects (its
+   `-Wsuggest-attribute=pure` list, 522 functions) or when the function
+   was read and found to have none (4 functions).
+3. The compiler's unused warnings named what nothing used any more. That
+   was deleted, and again until they named nothing.
+4. **A ring of functions that call each other is not "unused" to the
+   compiler.** The linker was asked instead: each function in a section
+   of its own, then `--gc-sections --print-gc-sections`. It named 164
+   functions nothing can reach the first time and 37 more over the next
+   two rounds. The whole walk over "places" (`ov_gp_walk` and the 14
+   other `ov_gp_*` functions) was among them: its one caller went in the thirty-eighth part, and
+   nothing had entered it since.
+5. Deleting those left 16 more fields with no writer: the lists
+   `owned_r2_pending`, `owned_place_reads`, `owned_held_calls` and
+   `owned_tent_pending`, which only deleted code appended to, and 12
+   others. Steps 1 to 4 again for those, and a third time for the 7 that
+   round left (`owned_is_read` and six `owned_held_*` masks). After the
+   third round every `owned_*` field that is left has a writer.
+6. By hand: 15 functions the script could not prove constant (each read,
+   each listed in the pull request), the sites it could not fold, the
+   comments left above deleted code, 57 types and 14 macros nothing
+   names, and eight statics (`g_ov_place_keeps` and the other per-place
+   tables) that were set or reset and never read.
+
+| | Before | After |
+| --- | --- | --- |
+| `elab_owned.c` | 24,279 lines, 815 functions | 15,911 lines, 547 functions |
+| `owned_*` fields in `expr.h` and `elab_internal.h` | | 67 fewer |
+| the twelve files touched | | 9,080 lines deleted, 52 added |
+| lines that name `g_opt_owned_containers` | 85 | 80 |
+
+Gone with them, in the emitter: the loop-owned parameters of a self tail
+call (`owned_tco_drops`), the flag local of a "fresh on one leaf" init
+(`owned_ovf_flag`), the rebuild-argument temporaries (`owned_rarg_*`) and
+the place drops at function exit. In the continuation-passing pass: the
+whole-program decision of which "place" keeps what a `set!` replaces
+(`cps_place_finalize`), which ran only when the place table had an entry.
+
+**Two things the comparison rests on.**
+
+- **A field nothing writes is zero.** That holds when the struct is
+  zeroed where it is made. One that was not would have held garbage in
+  such a field, and the deleted code would have acted on it where the
+  new code acts on zero. The 4,888 programs agree; that is evidence and
+  not proof.
+- **The 4,888 are programs that compile or are refused. They are not
+  run.** The suites below run them.
+
+**What is left of the old flag:**
+
+1. **Code that still runs and whose result nothing uses.** This round
+   deleted what cannot run: a field nothing writes, a function nothing
+   can reach. A field that is written and read by code that can be
+   reached stays, whether or not this pass has a use for the answer. How
+   much of what is left is like that is not measured. It needs the
+   thirty-eighth part's counter (which functions are entered at all over
+   the suite and the probes) and then reading, not this round's method.
+   Also, the linker check was run on the six files this change touches,
+   not on the whole compiler.
+   One case is known: the table that counted calls through a "place"
+   is still in the runtime (`stdlib/vec.tur`, `tur-owned-place-op` and
+   the functions around it), and `ov_csum_free_named` can still build a
+   call to `tur-owned-place-replace`. Whether any program reaches that
+   branch now is not measured.
+2. **The switch itself** (`g_opt_owned_containers`, 80 lines).
+   Unchanged from the thirty-eighth part.
+3. **`elab_owned.c` is still the wrong home** for what this pass uses of
+   it. Unchanged.
+4. The error codes `TUR-E0719`, `TUR-E0720` and `TUR-E0722`, when nothing
+   reports them. Unchanged.
+5. **Comments that name something deleted.** 31 places in the source
+   name a function or field this round deleted (23 of them in
+   `elab_owned.c`), on top of the 48 the thirty-eighth part counted. A
+   few are paragraphs on how "places" worked, which no code does any
+   more.
+
+**Measured, on the final build.**
+
+| Check | Result |
+| --- | --- |
+| C, diagnostics and exit code for 4,888 programs, against `main`'s | 4,888 the same, 0 differ |
+| `tests/run.sh` | 5342 passed, 0 failed |
+| `tests/run-flags.sh` | 233 passed, 0 failed |
+| `tests/run-leak-check.sh` | 781 passed, 0 failed, 36 known-open (as before) |
+| `tests/run-turi.sh` | 3875 passed, 0 failed, 1398 skipped of 5273 |
+| `tests/run-jit.sh`, the fixtures named `owned*`, `mut-*`, `sum-local*`, `thread-local*` | 324 passed, 0 failed |
+| `owned-probes.sh`, 880 probes | 880 as their headers say, 0 not; leak table 48 rows, in step |
+
+Not run: the forced-on suite (`owned-suite.sh`), as in the thirty-eighth
+part.
 
 ### Roadmap
 
@@ -8526,7 +8637,8 @@ The runs recorded in this plan are its history and are not a bar.
 **R2. One ownership flag (item 9). Decided 2026-12-23: this flag
 replaces `owned-containers`. The flag and its fixtures went on 2027-01-01
 (thirty-seventh part, above); its hooks into the elaborator the same day
-(thirty-eighth part), and what only they filled in is still to delete.** 212 clean, 17 leak, 104 refused of 333 (208 and 108 until step 8),
+(thirty-eighth part), and what only they filled in after that
+(thirty-ninth part); what is left of its code is listed there.** 212 clean, 17 leak, 104 refused of 333 (208 and 108 until step 8),
 against `owned-containers`' 304 clean, 29 leak and no refusals on the same
 programs. Parity by adding rules is not the goal and cannot be: 74 of the
 108 are refusals by design, and the other 34 are the whole of what rules
