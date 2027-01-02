@@ -2,6 +2,54 @@
 
 All notable changes to Turmeric are documented here.
 
+## [0.74.0] -- 2027-01-02
+
+### Added
+
+- **Ownership from per-function summaries, behind `--enable=owned-sig`.** Each
+  function gets a summary (its value is owned, or a view of a parameter; which
+  parameters it consumes) and the frees of containers, capturing lambdas and
+  the structs and sums that hold them are placed from those summaries. A
+  program whose owner cannot be placed is a compile error (TUR-E0724, with a
+  help line and `tur explain TUR-E0724 <topic>`) instead of a silent leak, and
+  a value the pass keeps is warned (TUR-W0721 to TUR-W0733). Opt-in, compiled
+  path only; `docs/guides/owned-sig-guide.md` says what it checks and what it
+  does not.
+- **Per-thread cycle collector.** Each thread collects the `rc<T>` cycles it
+  owns, and `rc/adopt!` hands an rc graph over to another thread's collector.
+- **The Send check looks inside structs**, and warns on globals in a program
+  that can start a thread.
+
+### Changed
+
+- **`tur fmt` lays out to 80 columns.** The stdlib is reformatted to match, and
+  `tur new` scaffolds in the same layout.
+- **Modules: a plain name needs `:refer`.** An export is no longer another
+  module's forward declaration.
+- **Linear values.** A statement-level `defer` consumes a linear value at scope
+  exit, a let-bound lambda that borrows a linear value is good only while the
+  value is, and TUR-E0110 is reported at the push that fixes an inferred
+  container's element to a linear type.
+
+### Removed
+
+- **`--enable=owned-containers`.** `owned-sig` replaces it. The name is an
+  unknown experiment now (TUR-E0310), and TUR-E0719 / TUR-E0720 are retired.
+
+### Fixed
+
+- **Function values.** A curried function value, a function result with a type
+  variable and a typeclass method's function result are closure handles; a
+  generic's returned closures are built at a float instantiation at every
+  depth; a `match` or `if` joining a pattern-bound function with a local lambda
+  no longer jumps into the heap (one of its two shapes).
+- **Effects.** A function that performs may return a function value, and a
+  performing lambda may capture a concrete generic sum.
+- **Threads.** The last strong drop of an `rc<T>` on a non-owner thread no
+  longer races the owner's collection, and an exiting thread's collector
+  record is freed.
+- **Windows.** A parameter or field named `far` or `near` compiles.
+
 ## [0.73.1] -- 2026-12-16
 
 ### Added
